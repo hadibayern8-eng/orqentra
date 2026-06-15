@@ -1,3 +1,4 @@
+import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -15,6 +16,22 @@ vi.mock('react-router-dom', async (importOriginal) => {
 vi.mock('@/services/eventsApi', () => ({
   fetchEvents:    vi.fn(),
   buildEventsUrl: vi.fn().mockReturnValue('http://localhost:5000/v1/events'),
+}));
+
+// Provide a valid org so useGlobalSearch passes the org.id to fetchEvents.
+vi.mock('@/context/OrganizationContext', () => ({
+  useOrganization: vi.fn(() => ({
+    organization: {
+      id:       '00000000-0000-0000-0000-000000000001',
+      name:     'Integration Test Org',
+      slug:     'org-integration-test-001',
+      timezone: 'UTC',
+      region:   'eu-west',
+    },
+    loading: false,
+    error:   null,
+  })),
+  OrganizationProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
 const minimalTheme = createLightTheme({
@@ -169,7 +186,7 @@ describe('GlobalSearchBox', () => {
     await waitFor(() => expect(eventsApi.fetchEvents).toHaveBeenCalledTimes(1));
   });
 
-  it('passes search term and undefined orgId so org comes from env var', async () => {
+  it('passes organization.id from context and search term to fetchEvents', async () => {
     renderBox();
     const input = screen.getByTestId('global-search-input');
     await act(async () => { fireEvent.change(input, { target: { value: 'odoo' } }); });
@@ -177,7 +194,7 @@ describe('GlobalSearchBox', () => {
     vi.useRealTimers();
     await waitFor(() =>
       expect(vi.mocked(eventsApi.fetchEvents)).toHaveBeenCalledWith(
-        undefined, 10, undefined, 'odoo',
+        '00000000-0000-0000-0000-000000000001', 10, undefined, 'odoo',
       ),
     );
   });

@@ -12,7 +12,6 @@ import type {
 } from '@/types/connector';
 
 const DEFAULT_API_URL = import.meta.env.VITE_ORQENTRA_API_URL ?? 'http://localhost:5000';
-const DEFAULT_ORG_ID  = import.meta.env.VITE_ORQENTRA_ORGANIZATION_ID ?? 'org-integration-test-001';
 
 export function buildConnectorsUrl(apiUrl: string, orgId: string): string {
   const url = new URL(`${apiUrl}/v1/connectors`);
@@ -21,7 +20,7 @@ export function buildConnectorsUrl(apiUrl: string, orgId: string): string {
 }
 
 export async function fetchConnectors(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<Connector[]> {
   const url = buildConnectorsUrl(apiUrl, orgId);
@@ -34,7 +33,7 @@ export async function fetchConnectors(
 // ── Odoo-specific API calls ───────────────────────────────────────────────────
 
 export async function getOdooConfig(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooConfigResponse | null> {
   const url = `${apiUrl}/v1/connectors/odoo/config?organization_id=${encodeURIComponent(orgId)}`;
@@ -47,7 +46,7 @@ export async function getOdooConfig(
 
 export async function configureOdooConnector(
   req: OdooConfigureRequest,
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<Connector> {
   const url = `${apiUrl}/v1/connectors/odoo/configure?organization_id=${encodeURIComponent(orgId)}`;
@@ -62,7 +61,7 @@ export async function configureOdooConnector(
 }
 
 export async function testOdooConnection(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooTestResult> {
   const url = `${apiUrl}/v1/connectors/odoo/test-connection?organization_id=${encodeURIComponent(orgId)}`;
@@ -73,7 +72,7 @@ export async function testOdooConnection(
 }
 
 export async function syncNowOdoo(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooSyncResult> {
   const url = `${apiUrl}/v1/connectors/odoo/sync-now?organization_id=${encodeURIComponent(orgId)}`;
@@ -84,7 +83,7 @@ export async function syncNowOdoo(
 }
 
 export async function getSyncHistoryOdoo(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooSyncRun[]> {
   const url = `${apiUrl}/v1/connectors/odoo/sync-history?organization_id=${encodeURIComponent(orgId)}`;
@@ -97,7 +96,7 @@ export async function getSyncHistoryOdoo(
 // ── Odoo discovery API calls ──────────────────────────────────────────────────
 
 export async function runOdooDiscovery(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooDiscoverySnapshot> {
   const url = `${apiUrl}/v1/connectors/odoo/discovery/run?organization_id=${encodeURIComponent(orgId)}`;
@@ -108,7 +107,7 @@ export async function runOdooDiscovery(
 }
 
 export async function getOdooDiscovery(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooDiscoverySnapshot | null> {
   const url = `${apiUrl}/v1/connectors/odoo/discovery?organization_id=${encodeURIComponent(orgId)}`;
@@ -121,7 +120,7 @@ export async function getOdooDiscovery(
 
 export async function backfillOdoo(
   request: OdooBackfillRequest,
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooBackfillResult> {
   const url = `${apiUrl}/v1/connectors/odoo/backfill?organization_id=${encodeURIComponent(orgId)}`;
@@ -140,7 +139,7 @@ export async function backfillOdoo(
 }
 
 export async function getOdooSyncPlan(
-  orgId  = DEFAULT_ORG_ID,
+  orgId: string,
   apiUrl = DEFAULT_API_URL,
 ): Promise<OdooSyncPlan | null> {
   const url = `${apiUrl}/v1/connectors/odoo/sync-plan?organization_id=${encodeURIComponent(orgId)}`;

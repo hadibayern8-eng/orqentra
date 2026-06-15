@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import type { Connector } from '@/types/connector';
 import { fetchConnectors } from '@/services/connectorsApi';
+import { useOrganization } from '@/context/OrganizationContext';
 
 export interface UseConnectorsResult {
   connectors: Connector[];
@@ -10,6 +11,7 @@ export interface UseConnectorsResult {
 }
 
 export function useConnectors(): UseConnectorsResult {
+  const { organization } = useOrganization();
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [loading, setLoading]       = useState(true);
   const [error, setError]           = useState<string | null>(null);
@@ -22,8 +24,9 @@ export function useConnectors(): UseConnectorsResult {
   }, []);
 
   useEffect(() => {
+    if (!organization) return;
     let cancelled = false;
-    fetchConnectors()
+    fetchConnectors(organization.id)
       .then(data => {
         if (!cancelled) { setConnectors(data); setLoading(false); }
       })
@@ -31,7 +34,7 @@ export function useConnectors(): UseConnectorsResult {
         if (!cancelled) { setError(err.message); setLoading(false); }
       });
     return () => { cancelled = true; };
-  }, [tick]);
+  }, [tick, organization]);
 
   return { connectors, loading, error, reload };
 }

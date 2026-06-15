@@ -17,6 +17,7 @@ import { DetailDrawer } from '@/components/DetailDrawer';
 import { OdooConfigurePanel } from '@/components/OdooConfigurePanel';
 import { OdooDiscoveryPanel } from '@/components/OdooDiscoveryPanel';
 import { useConnectors } from '@/hooks/useConnectors';
+import { useOrganization } from '@/context/OrganizationContext';
 import {
   testOdooConnection, syncNowOdoo, getSyncHistoryOdoo,
   runOdooDiscovery, getOdooDiscovery, backfillOdoo,
@@ -464,6 +465,7 @@ function HistorySummaryCue({
 function OdooActionRow({
   c, onRefresh, onLatestSync,
 }: { c: Connector; onRefresh: () => void; onLatestSync: (at: string) => void }) {
+  const { organization } = useOrganization();
   const styles = useStyles();
   const [odooState, setOdooState]         = useState<OdooConnectorState>('idle');
   const [feedback, setFeedback]           = useState<string | null>(null);
@@ -484,24 +486,27 @@ function OdooActionRow({
   }, []);
 
   useEffect(() => {
-    getSyncHistoryOdoo()
+    if (!organization) return;
+    getSyncHistoryOdoo(organization.id)
       .then(runs => {
         setSyncHistory(runs);
         if (runs.length > 0) onLatestSync(runs[0].started_at);
       })
       .catch(() => { /* history is non-critical */ });
 
-    getOdooDiscovery()
+    getOdooDiscovery(organization.id)
       .then(snap => setDiscoverySnapshot(snap))
       .catch(() => { /* discovery snapshot is non-critical */ });
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [organization]);
 
   async function handleRunDiscovery() {
+    if (!organization) return;
     setDiscoveryLoading(true);
     setDiscoveryError(null);
     setDiscoveryDrawerOpen(true);
     try {
-      const snap = await runOdooDiscovery();
+      const snap = await runOdooDiscovery(organization.id);
       setDiscoverySnapshot(snap);
     } catch (err) {
       setDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
@@ -511,10 +516,11 @@ function OdooActionRow({
   }
 
   async function handleTest() {
+    if (!organization) return;
     setOdooState('testing');
     setFeedback(null);
     try {
-      const res = await testOdooConnection();
+      const res = await testOdooConnection(organization.id);
       const mock = res.mock_mode ? ' (mock mode — configure with real credentials for live check)' : '';
       if (res.success) {
         setOdooState('connection-healthy');
@@ -534,11 +540,12 @@ function OdooActionRow({
 
   async function handleSync() {
     if (odooState === 'syncing') return;
+    if (!organization) return;
     setOdooState('syncing');
     setFeedback(null);
     setSyncWarnings([]);
     try {
-      const res = await syncNowOdoo();
+      const res = await syncNowOdoo(organization.id);
       setOdooState('sync-complete');
       const fetched = res.records_fetched != null
         ? `${res.records_fetched} record(s) fetched, ` : '';
@@ -554,7 +561,7 @@ function OdooActionRow({
         setSyncWarnings(res.warnings);
       }
       onRefresh();
-      getSyncHistoryOdoo()
+      getSyncHistoryOdoo(organization.id)
         .then(runs => {
           setSyncHistory(runs);
           if (runs.length > 0) onLatestSync(runs[0].started_at);
@@ -728,6 +735,7 @@ function OdooBackfillDrawer({
   open, onClose, discoverySnapshot,
 }: { open: boolean; onClose: () => void; discoverySnapshot: OdooDiscoverySnapshot | null }) {
   const styles = useStyles();
+  const { organization } = useOrganization();
   const [mode, setMode]         = useState<OdooBackfillMode>('rebuild_missing_events');
   const [dryRun, setDryRun]     = useState(true);
   const [fromDate, setFromDate] = useState('');
@@ -771,6 +779,7 @@ function OdooBackfillDrawer({
   }, [open]);
 
   async function handleRun() {
+    if (!organization) return;
     setRunning(true);
     setError(null);
     setResult(null);
@@ -786,7 +795,7 @@ function OdooBackfillDrawer({
         to:   toDate   || undefined,
         models: modelsToSend,
         confirm_force_republish: mode === 'force_republish' ? confirmForce : undefined,
-      });
+      }, organization.id);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backfill failed');

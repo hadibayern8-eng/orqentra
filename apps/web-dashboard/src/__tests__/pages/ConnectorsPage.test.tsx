@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { ReactNode } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,6 +10,23 @@ import * as connectorsApi from '@/services/connectorsApi';
 
 vi.mock('@/hooks/useConnectors', () => ({
   useConnectors: vi.fn(),
+}));
+
+// Odoo action/backfill/configure components read organization.id from context.
+const TEST_ORG_ID = '00000000-0000-0000-0000-000000000001';
+vi.mock('@/context/OrganizationContext', () => ({
+  useOrganization: () => ({
+    organization: {
+      id:       TEST_ORG_ID,
+      name:     'Integration Test Org',
+      slug:     'org-integration-test-001',
+      timezone: 'UTC',
+      region:   'eu-west',
+    },
+    loading: false,
+    error:   null,
+  }),
+  OrganizationProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
 vi.mock('@/services/connectorsApi', () => ({
@@ -813,6 +831,7 @@ describe('Configure panel API key persistence', () => {
     await waitFor(() => {
       expect(connectorsApi.configureOdooConnector).toHaveBeenCalledWith(
         expect.objectContaining({ api_key: '' }),
+        TEST_ORG_ID,
       );
     });
   });

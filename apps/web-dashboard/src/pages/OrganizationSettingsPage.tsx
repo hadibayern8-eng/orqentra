@@ -72,11 +72,11 @@ export function OrganizationSettingsPage() {
         <div className={styles.fieldGrid}>
           <div>
             <label className={styles.fieldLabel} htmlFor="org-name">Organization Name</label>
-            <Input id="org-name" placeholder="e.g. Acme Industries" disabled style={{ width: '100%' }} />
+            <Input id="org-name" placeholder="e.g. Your Organization" disabled style={{ width: '100%' }} />
           </div>
           <div>
             <label className={styles.fieldLabel} htmlFor="org-slug">Slug</label>
-            <Input id="org-slug" placeholder="e.g. acme-industries" disabled style={{ width: '100%' }} />
+            <Input id="org-slug" placeholder="e.g. your-organization" disabled style={{ width: '100%' }} />
           </div>
           <div>
             <label className={styles.fieldLabel} htmlFor="org-timezone">Timezone</label>

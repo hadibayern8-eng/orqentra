@@ -9,6 +9,7 @@ import {
 } from '@fluentui/react-components';
 import { SettingsRegular } from '@fluentui/react-icons';
 import { configureOdooConnector, getOdooConfig } from '@/services/connectorsApi';
+import { useOrganization } from '@/context/OrganizationContext';
 import type { OdooConfigureRequest, OdooApiMode } from '@/types/connector';
 
 const useStyles = makeStyles({
@@ -58,6 +59,7 @@ const API_MODE_OPTIONS: { value: OdooApiMode; label: string; description: string
 
 export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false }: Props) {
   const styles = useStyles();
+  const { organization } = useOrganization();
   const [open, setOpen]       = useState(false);
   const [saving, setSaving]   = useState(false);
   const [error, setError]     = useState<string | null>(null);
@@ -69,8 +71,8 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
 
   // Pre-fill form with existing config when dialog opens
   useEffect(() => {
-    if (!open) return;
-    getOdooConfig().then(cfg => {
+    if (!open || !organization) return;
+    getOdooConfig(organization.id).then(cfg => {
       if (cfg) {
         setForm(prev => ({
           ...prev,
@@ -82,7 +84,7 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
         }));
       }
     }).catch(() => { /* config not yet saved — form stays empty */ });
-  }, [open]);
+  }, [open, organization]);
 
   function handleChange(field: keyof OdooConfigureRequest) {
     return (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
@@ -90,6 +92,10 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
   }
 
   async function handleSubmit() {
+    if (!organization) {
+      setError('No organization selected.');
+      return;
+    }
     const apiKeyRequired = !credentialsConfigured;
     if (!form.url || !form.database || !form.username) {
       setError('URL, database, and username are required.');
@@ -102,7 +108,7 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
     setSaving(true);
     setError(null);
     try {
-      await configureOdooConnector(form);
+      await configureOdooConnector(form, organization.id);
       setSuccess(true);
       setForm(prev => ({ ...prev, api_key: '' }));
       onConfigured?.();

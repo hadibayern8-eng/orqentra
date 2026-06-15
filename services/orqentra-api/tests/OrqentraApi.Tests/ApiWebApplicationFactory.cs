@@ -7,9 +7,11 @@ using Microsoft.Extensions.Hosting;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
+using OrqentraApi.Organizations;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Connectors;
 using OrqentraApi.Tests.Events;
+using OrqentraApi.Tests.Organizations;
 
 namespace OrqentraApi.Tests;
 
@@ -23,6 +25,9 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
 
     // Exposed so backfill tests can inspect calls and configure results.
     public InMemoryOdooBackfillService BackfillService { get; } = new();
+
+    // Exposed so organization endpoint tests can seed additional orgs.
+    public InMemoryOrganizationRepository OrganizationRepository { get; } = new();
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
@@ -68,6 +73,10 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IOdooDiscoveryRepository>();
             services.RemoveAll<IOdooDiscoveryService>();
             services.AddScoped<IOdooDiscoveryService, InMemoryOdooDiscoveryService>();
+
+            // Swap out PostgresOrganizationRepository with the in-memory fake.
+            services.RemoveAll<IOrganizationRepository>();
+            services.AddSingleton<IOrganizationRepository>(OrganizationRepository);
 
             // Replace Odoo API client factory with a no-op stub —
             // it will never be called because InMemoryOdooConnectorService handles everything.

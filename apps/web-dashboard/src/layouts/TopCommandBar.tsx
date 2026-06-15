@@ -24,6 +24,7 @@ import {
 import { topBarHeight } from '@/theme/tokens';
 import logoHorizontal from '@/assets/logo-horizontal.svg?url';
 import { GlobalSearchBox } from '@/components/GlobalSearchBox';
+import { useOrganization } from '@/context/OrganizationContext';
 
 interface TopCommandBarProps {
   sidebarCollapsed: boolean;
@@ -101,6 +102,8 @@ const useStyles = makeStyles({
 
 export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandBarProps) {
   const styles = useStyles();
+  const { organization, loading: orgLoading } = useOrganization();
+  const orgName = orgLoading ? '…' : (organization?.name ?? 'Organization');
 
   return (
     <header className={styles.bar} role="banner">
@@ -125,16 +128,16 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
         <Menu>
           <MenuTrigger disableButtonEnhancement>
             <button className={styles.orgSelector} aria-label="Select organization">
-              <Text className={styles.orgName}>Acme Industries</Text>
+              <Text className={styles.orgName} data-testid="org-name">{orgName}</Text>
               <ChevronDownRegular style={{ fontSize: 12, color: '#6B7280' }} />
             </button>
           </MenuTrigger>
           <MenuPopover>
             <MenuList>
-              <MenuItem disabled>
-                <Text size={200} style={{ color: '#6B7280' }}>
-                  — Organization selector placeholder —
-                </Text>
+              {/* Single-org display: the current organization, shown as a
+                  disabled/current item. Org switching is not implemented yet. */}
+              <MenuItem disabled data-testid="org-menu-current">
+                <Text size={200}>{orgName}</Text>
               </MenuItem>
             </MenuList>
           </MenuPopover>

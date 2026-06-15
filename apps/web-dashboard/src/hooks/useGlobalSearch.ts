@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import type { OrqentraEvent } from '@/types/event';
 import { fetchEvents } from '@/services/eventsApi';
 import { ROUTES } from '@/app/routes';
+import { useOrganization } from '@/context/OrganizationContext';
 
 export interface NavResult {
   label: string;
@@ -36,6 +37,7 @@ export interface GlobalSearchState {
 }
 
 export function useGlobalSearch(): GlobalSearchState {
+  const { organization }           = useOrganization();
   const [query, setQueryState]     = useState('');
   const [isOpen, setIsOpen]        = useState(false);
   const [eventResults, setEvents]  = useState<OrqentraEvent[]>([]);
@@ -57,12 +59,13 @@ export function useGlobalSearch(): GlobalSearchState {
       return;
     }
 
+    if (!organization) return;
     setLoading(true);
     setError(null);
     let cancelled = false;
 
     const timer = setTimeout(() => {
-      fetchEvents(undefined, 10, undefined, trimmed)
+      fetchEvents(organization.id, 10, undefined, trimmed)
         .then(data => {
           if (!cancelled) { setEvents(data); setLoading(false); }
         })
@@ -75,7 +78,7 @@ export function useGlobalSearch(): GlobalSearchState {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, organization]);
 
   const setQuery = useCallback((q: string) => {
     setQueryState(q);
