@@ -213,13 +213,13 @@ it('renders credentials_configured as Configured when true', () => {
   expect(screen.getByTestId('cred-yes')).toBeInTheDocument();
 });
 
-it('renders credentials_configured as Missing when false', () => {
+it('renders Mock mode for an unconfigured Odoo connector', () => {
   const missingCred = { ...mockConnector, credentials_configured: false };
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [missingCred], loading: false, error: null, reload: mockReload,
   });
   renderPage();
-  expect(screen.getByTestId('cred-no')).toBeInTheDocument();
+  expect(screen.getByTestId('cred-mock')).toBeInTheDocument();
 });
 
 it('does not render credential_ref value anywhere in the page', () => {
@@ -763,14 +763,24 @@ describe('Credentials display', () => {
     expect(screen.getByText('Configured')).toBeInTheDocument();
   });
 
-  it('shows Missing when credentials_configured is false', () => {
+  it('shows Mock mode for an unconfigured Odoo connector', () => {
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [{ ...mockConnector, credentials_configured: false }],
       loading: false, error: null, reload: mockReload,
     });
     renderPage();
+    expect(screen.getByTestId('cred-mock')).toBeInTheDocument();
+    expect(screen.getByText('Mock mode')).toBeInTheDocument();
+  });
+
+  it('shows Not configured for an unconfigured non-Odoo connector', () => {
+    const sap = { ...mockConnector, source_system: 'sap', credentials_configured: false };
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [sap], loading: false, error: null, reload: mockReload,
+    });
+    renderPage();
     expect(screen.getByTestId('cred-no')).toBeInTheDocument();
-    expect(screen.getByText('Missing')).toBeInTheDocument();
+    expect(screen.getByText('Not configured')).toBeInTheDocument();
   });
 });
 
@@ -1080,5 +1090,111 @@ describe('Rebuild Events button and drawer', () => {
     await waitFor(() => {
       expect(screen.getByTestId('backfill-mode-warning')).toBeInTheDocument();
     });
+  });
+
+  it('reset_sync_state run button is disabled until confirmation is checked', async () => {
+    renderPage();
+    await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
+    await waitFor(() => expect(screen.getByTestId('backfill-mode-reset')).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId('backfill-mode-reset'));
+
+    await waitFor(() => expect(screen.getByTestId('backfill-confirm-reset')).toBeInTheDocument());
+    // Disabled until the user acknowledges the destructive action.
+    expect(screen.getByTestId('backfill-run-btn')).toBeDisabled();
+
+    await userEvent.click(screen.getByTestId('backfill-confirm-reset'));
+    expect(screen.getByTestId('backfill-run-btn')).not.toBeDisabled();
+  });
+
+  it('refreshes connector data after a successful non-dry-run backfill, passing organization.id', async () => {
+    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue({
+      mode: 'rebuild_missing_events', dry_run: false, models: [],
+      total_records_scanned: 0, total_events_missing: 0, total_events_republished: 2,
+      total_events_already_present: 0, total_failed_records: 0,
+      status: 'success', started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
+    });
+
+    renderPage();
+    await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
+    await waitFor(() => expect(screen.getByTestId('backfill-dry-run')).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId('backfill-dry-run')); // uncheck → real run
+    await userEvent.click(screen.getByTestId('backfill-run-btn'));
+
+    await waitFor(() => expect(mockReload).toHaveBeenCalled());
+    expect(connectorsApi.backfillOdoo).toHaveBeenCalledWith(
+      expect.objectContaining({ dry_run: false }),
+      TEST_ORG_ID,
+    );
+  });
+
+  it('does not refresh connector data on a dry-run preview', async () => {
+    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue({
+      mode: 'rebuild_missing_events', dry_run: true, models: [],
+      total_records_scanned: 0, total_events_missing: 0, total_events_republished: 0,
+      total_events_already_present: 0, total_failed_records: 0,
+      status: 'dry_run', started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
+    });
+
+    renderPage();
+    await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
+    await waitFor(() => expect(screen.getByTestId('backfill-run-btn')).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId('backfill-run-btn')); // dry-run is on by default
+
+    await waitFor(() => expect(screen.getByTestId('backfill-result')).toBeInTheDocument());
+    expect(mockReload).not.toHaveBeenCalled();
+  });
+});
+
+// ── Mock-mode visibility & unconfigured action safety ─────────────────────────
+
+describe('Unconfigured Odoo connector safety', () => {
+  it('shows the mock-mode hint and disables live actions when not configured', () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [{ ...mockConnector, credentials_configured: false }],
+      loading: false, error: null, reload: mockReload,
+    });
+    renderPage();
+
+    expect(screen.getByTestId('odoo-mock-hint')).toBeInTheDocument();
+    // Live actions gated…
+    expect(screen.getByTestId('odoo-sync-btn')).toBeDisabled();
+    expect(screen.getByTestId('odoo-run-discovery-btn')).toBeDisabled();
+    expect(screen.getByTestId('odoo-backfill-btn')).toBeDisabled();
+    // …but Configure and Test Connection remain available.
+    expect(screen.getByTestId('odoo-configure-btn')).not.toBeDisabled();
+    expect(screen.getByTestId('odoo-test-btn')).not.toBeDisabled();
+  });
+
+  it('does not show the mock-mode hint and enables Sync Now when configured', () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    renderPage();
+
+    expect(screen.queryByTestId('odoo-mock-hint')).not.toBeInTheDocument();
+    expect(screen.getByTestId('odoo-sync-btn')).not.toBeDisabled();
+  });
+
+  it('shows the Sync-Now-vs-Rebuild action-row explanation', () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    renderPage();
+    expect(screen.getByTestId('odoo-action-hint')).toHaveTextContent(/Sync Now fetches recent changes/i);
+  });
+});
+
+// ── Empty-state CTA cleanup ───────────────────────────────────────────────────
+
+describe('Empty-state CTA', () => {
+  it('is not a dead click — Add Connector is disabled with coming-soon messaging', () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [], loading: false, error: null, reload: mockReload,
+    });
+    renderPage();
+
+    expect(screen.getByText(/Connector setup is coming soon/i)).toBeInTheDocument();
+    // The only Add Connector affordance is the disabled toolbar button — no enabled dead click.
+    expect(screen.getByRole('button', { name: /add connector/i })).toBeDisabled();
   });
 });

@@ -573,8 +573,23 @@ function OdooActionRow({
     }
   }
 
-  const isTesting = odooState === 'testing';
-  const isSyncing = odooState === 'syncing';
+  // Refresh connector metrics + sync history after a real (non-dry-run) backfill.
+  const refreshAfterBackfill = useCallback(() => {
+    onRefresh();
+    if (!organization) return;
+    getSyncHistoryOdoo(organization.id)
+      .then(runs => {
+        setSyncHistory(runs);
+        if (runs.length > 0) onLatestSync(runs[0].started_at);
+      })
+      .catch(() => { /* history refresh is non-critical */ });
+  }, [onRefresh, organization, onLatestSync]);
+
+  const isTesting     = odooState === 'testing';
+  const isSyncing     = odooState === 'syncing';
+  // Until real credentials are configured, the connector runs in mock mode.
+  // Live actions are gated to prevent mock data being mistaken for production data.
+  const notConfigured = !c.credentials_configured;
 
   return (
     <>
@@ -598,7 +613,11 @@ function OdooActionRow({
         </Tooltip>
 
         <Tooltip
-          content={isSyncing ? 'Sync in progress — please wait' : 'Trigger an immediate sync from Odoo'}
+          content={
+            notConfigured
+              ? 'Configure Odoo credentials to enable live sync'
+              : isSyncing ? 'Sync in progress — please wait' : 'Trigger an immediate sync from Odoo'
+          }
           relationship="label"
         >
           <Button
@@ -606,7 +625,7 @@ function OdooActionRow({
             size="small"
             icon={isSyncing ? <Spinner size="tiny" /> : <ArrowSyncRegular />}
             onClick={handleSync}
-            disabled={isTesting || isSyncing}
+            disabled={isTesting || isSyncing || notConfigured}
             data-testid="odoo-sync-btn"
             aria-busy={isSyncing}
           >
@@ -615,7 +634,11 @@ function OdooActionRow({
         </Tooltip>
 
         <Tooltip
-          content={discoveryLoading ? 'Discovering…' : 'Detect available Odoo models and build sync plan'}
+          content={
+            notConfigured
+              ? 'Configure Odoo credentials to enable discovery'
+              : discoveryLoading ? 'Discovering…' : 'Detect available Odoo models and build sync plan'
+          }
           relationship="label"
         >
           <Button
@@ -623,7 +646,7 @@ function OdooActionRow({
             size="small"
             icon={discoveryLoading ? <Spinner size="tiny" /> : <DatabaseSearchRegular />}
             onClick={handleRunDiscovery}
-            disabled={isTesting || isSyncing || discoveryLoading}
+            disabled={isTesting || isSyncing || discoveryLoading || notConfigured}
             data-testid="odoo-run-discovery-btn"
           >
             {discoveryLoading ? 'Discovering…' : 'Run Discovery'}
@@ -645,7 +668,11 @@ function OdooActionRow({
         )}
 
         <Tooltip
-          content="Rebuild events missing from the event store, or reset sync state for a full re-ingest"
+          content={
+            notConfigured
+              ? 'Configure Odoo credentials to enable rebuild'
+              : 'Rebuild events missing from the event store, or reset sync state for a full re-ingest'
+          }
           relationship="label"
         >
           <Button
@@ -653,7 +680,7 @@ function OdooActionRow({
             size="small"
             icon={<ArrowRepeatAllRegular />}
             onClick={() => setBackfillDrawerOpen(true)}
-            disabled={isTesting || isSyncing}
+            disabled={isTesting || isSyncing || notConfigured}
             data-testid="odoo-backfill-btn"
           >
             Rebuild Events
@@ -668,6 +695,19 @@ function OdooActionRow({
           </Tooltip>
         )}
       </div>
+
+      <Text className={styles.muted} block style={{ marginTop: '6px' }} data-testid="odoo-action-hint">
+        Sync Now fetches recent changes. Rebuild Events reprocesses historical records.
+      </Text>
+
+      {notConfigured && (
+        <MessageBar intent="warning" className={styles.actionFeedback} data-testid="odoo-mock-hint">
+          <MessageBarBody style={{ fontSize: '12px' }}>
+            Running in mock mode — configure real credentials for live data. Sync, Discovery, and
+            Rebuild are disabled until credentials are configured.
+          </MessageBarBody>
+        </MessageBar>
+      )}
 
       {feedback && (
         <MessageBar
@@ -706,6 +746,7 @@ function OdooActionRow({
         open={backfillDrawerOpen}
         onClose={() => setBackfillDrawerOpen(false)}
         discoverySnapshot={discoverySnapshot}
+        onRefresh={refreshAfterBackfill}
       />
 
       <DetailDrawer
@@ -732,8 +773,13 @@ function OdooActionRow({
 // ── Odoo backfill drawer ──────────────────────────────────────────────────────
 
 function OdooBackfillDrawer({
-  open, onClose, discoverySnapshot,
-}: { open: boolean; onClose: () => void; discoverySnapshot: OdooDiscoverySnapshot | null }) {
+  open, onClose, discoverySnapshot, onRefresh,
+}: {
+  open: boolean;
+  onClose: () => void;
+  discoverySnapshot: OdooDiscoverySnapshot | null;
+  onRefresh?: () => void;
+}) {
   const styles = useStyles();
   const { organization } = useOrganization();
   const [mode, setMode]         = useState<OdooBackfillMode>('rebuild_missing_events');
@@ -741,7 +787,8 @@ function OdooBackfillDrawer({
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate]     = useState('');
   const [selectedModels, setSelectedModels] = useState<string[] | null>(null);
-  const [confirmForce, setConfirmForce]     = useState(false);
+  // Required acknowledgement for destructive modes (force_republish, reset_sync_state).
+  const [confirmDestructive, setConfirmDestructive] = useState(false);
   const [running, setRunning]   = useState(false);
   const [result, setResult]     = useState<OdooBackfillResult | null>(null);
   const [error, setError]       = useState<string | null>(null);
@@ -774,7 +821,7 @@ function OdooBackfillDrawer({
     if (!open) {
       setResult(null);
       setError(null);
-      setConfirmForce(false);
+      setConfirmDestructive(false);
     }
   }, [open]);
 
@@ -794,9 +841,12 @@ function OdooBackfillDrawer({
         from: fromDate || undefined,
         to:   toDate   || undefined,
         models: modelsToSend,
-        confirm_force_republish: mode === 'force_republish' ? confirmForce : undefined,
+        confirm_force_republish: mode === 'force_republish' ? confirmDestructive : undefined,
       }, organization.id);
       setResult(res);
+      // Refresh connector metrics + history only after a real (non-dry-run) run
+      // changed data. Dry-run previews leave nothing to refresh.
+      if (!dryRun) onRefresh?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backfill failed');
     } finally {
@@ -807,7 +857,8 @@ function OdooBackfillDrawer({
   const isSafe   = mode === 'rebuild_missing_events';
   const isForce  = mode === 'force_republish';
   const isReset  = mode === 'reset_sync_state';
-  const canRun   = !running && (!isForce || confirmForce);
+  const needsConfirm = isForce || isReset;
+  const canRun   = !running && (!needsConfirm || confirmDestructive);
 
   return (
     <DetailDrawer
@@ -831,7 +882,7 @@ function OdooBackfillDrawer({
           <div className={styles.backfillLabel}>Recovery mode</div>
           <RadioGroup
             value={mode}
-            onChange={(_, d) => { setMode(d.value as OdooBackfillMode); setConfirmForce(false); }}
+            onChange={(_, d) => { setMode(d.value as OdooBackfillMode); setConfirmDestructive(false); }}
             data-testid="backfill-mode-group"
           >
             <Radio
@@ -854,7 +905,7 @@ function OdooBackfillDrawer({
 
         {/* Date range */}
         <div className={styles.backfillSection}>
-          <div className={styles.backfillLabel}>Date range (write_date)</div>
+          <div className={styles.backfillLabel}>Date range (record last-modified)</div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <div style={{ flex: 1 }}>
               <Label size="small" style={{ display: 'block', marginBottom: '4px' }}>From</Label>
@@ -941,13 +992,15 @@ function OdooBackfillDrawer({
             </MessageBarBody>
           </MessageBar>
         )}
-        {isForce && (
+        {needsConfirm && (
           <div className={styles.backfillSection}>
             <Checkbox
-              label="I understand — confirm force republish"
-              checked={confirmForce}
-              onChange={(_, d) => setConfirmForce(!!d.checked)}
-              data-testid="backfill-confirm-force"
+              label={isReset
+                ? 'I understand — confirm reset sync state'
+                : 'I understand — confirm force republish'}
+              checked={confirmDestructive}
+              onChange={(_, d) => setConfirmDestructive(!!d.checked)}
+              data-testid={isReset ? 'backfill-confirm-reset' : 'backfill-confirm-force'}
             />
           </div>
         )}
@@ -1056,7 +1109,7 @@ function CredentialsCell({
   }
   return configured
     ? <span className={styles.credCheck} data-testid="cred-yes"><CheckmarkCircleRegular style={{ color: '#16A34A' }} /> Configured</span>
-    : <span className={styles.credCheck} data-testid="cred-no"><DismissCircleRegular style={{ color: '#DC2626' }} /> Missing</span>;
+    : <span className={styles.credCheck} data-testid="cred-no"><DismissCircleRegular style={{ color: '#DC2626' }} /> Not configured</span>;
 }
 
 // ── Connector row ─────────────────────────────────────────────────────────────
@@ -1102,7 +1155,10 @@ function ConnectorRow({
         </div>
       </TableCell>
       <TableCell>
-        <CredentialsCell configured={c.credentials_configured} />
+        <CredentialsCell
+          configured={c.credentials_configured}
+          isMockMode={isOdoo && !c.credentials_configured}
+        />
       </TableCell>
       <TableCell>
         <Text className={styles.idCell} data-testid="connector-id-cell">
@@ -1135,9 +1191,11 @@ export function ConnectorsPage() {
 
       <div className={styles.toolbar}>
         <Text className={styles.sectionTitle}>Installed Connectors</Text>
-        <Button appearance="primary" icon={<AddRegular />} disabled>
-          Add Connector
-        </Button>
+        <Tooltip content="Connector setup coming soon" relationship="description">
+          <Button appearance="primary" icon={<AddRegular />} disabled>
+            Add Connector
+          </Button>
+        </Tooltip>
       </div>
 
       {loading && (
@@ -1153,10 +1211,7 @@ export function ConnectorsPage() {
         <EmptyState
           icon={<PlugConnectedRegular style={{ fontSize: 40 }} />}
           heading="No connectors configured yet"
-          body="Connect your first source system to start ingesting events into Orqentra."
-          actionLabel="Add Connector"
-          onAction={() => { /* placeholder: open connector wizard */ }}
-          data-testid="connectors-empty"
+          body="Connector setup is coming soon. Once available, you'll connect source systems here to start ingesting events into Orqentra."
         />
       )}
 
