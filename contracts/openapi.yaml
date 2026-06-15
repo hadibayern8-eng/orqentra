@@ -1,0 +1,390 @@
+openapi: "3.1.0"
+info:
+  title: Orqentra API
+  version: "1"
+  description: |
+    Orqentra Organizational Intelligence Platform REST API.
+
+    **Base URL:** `https://api.{region}.orqentraiq.io/v1`
+
+    Regions: `me-south` (Bahrain) · `eu-west` (Frankfurt) · `us-east` (Virginia)
+
+    All responses are wrapped in the standard envelope:
+    ```json
+    { "data": {}, "meta": { "request_id": "...", "timestamp": "...", "api_version": "1", "organization_id": "..." }, "pagination": null, "errors": [] }
+    ```
+
+    **Authentication:** JWT RS256 bearer token (15-minute expiry) issued by `POST /v1/auth/login`.
+
+    This file is a structural placeholder. Full OpenAPI spec is generated from the orqentra-api service
+    and published to the developer portal at Build Step 25.
+  contact:
+    name: Orqentra Engineering
+  license:
+    name: Proprietary
+
+servers:
+  - url: https://api.me-south.orqentraiq.io/v1
+    description: Bahrain (Middle East)
+  - url: https://api.eu-west.orqentraiq.io/v1
+    description: Frankfurt (Europe)
+  - url: https://api.us-east.orqentraiq.io/v1
+    description: Virginia (United States)
+
+security:
+  - BearerAuth: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 JWT access token (15-minute expiry). Obtain via POST /v1/auth/login.
+
+  schemas:
+    StandardMeta:
+      type: object
+      required: [request_id, timestamp, api_version, organization_id]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time
+        api_version:
+          type: string
+        organization_id:
+          type: string
+
+    Pagination:
+      type: object
+      properties:
+        total:
+          type: integer
+        limit:
+          type: integer
+        cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code (see error-codes.md)
+        message:
+          type: string
+        field:
+          type: string
+          nullable: true
+
+tags:
+  - name: Auth
+    description: Authentication — 14 endpoints. Login, logout, token refresh, MFA, password management.
+  - name: Events
+    description: Events — 13 endpoints. Query, filter, resolve, stream events.
+  - name: Dashboard
+    description: Dashboard & Health — 11 endpoints. Org health, KPIs, live feed, WebSocket.
+  - name: AI
+    description: AI & Intelligence — 15 endpoints. RCA, forecasts, executive console, knowledge base.
+  - name: Connectors
+    description: Connectors & Agents — 15 endpoints. Register, test, manage, view sync logs.
+  - name: Organizations
+    description: Organizations & Users — 18 endpoints. Org settings, user management, roles, plans.
+  - name: Alerts
+    description: Alerts & Notifications — 18 endpoints. Alert rules, escalation chains, delivery logs.
+  - name: Entities
+    description: Entities — 8 endpoints. Canonical registry, aliases, merge proposals, dependency graph.
+
+paths:
+  /health:
+    get:
+      summary: API health check
+      description: Returns 200 if the API is reachable. Does not require authentication.
+      security: []
+      tags: [Dashboard]
+      responses:
+        "200":
+          description: API is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  version:
+                    type: string
+                    example: "1"
+
+  /auth/login:
+    post:
+      summary: Login and obtain access token
+      description: Validates credentials, issues JWT access token, sets HttpOnly refresh cookie.
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+                totp_code:
+                  type: string
+                  description: Required if MFA is enabled for this account
+      responses:
+        "200":
+          description: Login successful
+          headers:
+            Set-Cookie:
+              description: HttpOnly Secure orqentra_refresh cookie (7-day sliding)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      access_token:
+                        type: string
+                      expires_in:
+                        type: integer
+                        example: 900
+                  meta:
+                    $ref: "#/components/schemas/StandardMeta"
+                  errors:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Invalid credentials or MFA required
+
+  /auth/refresh:
+    post:
+      summary: Refresh access token
+      description: Uses the HttpOnly refresh cookie to issue a new access token. Cookie is rotated.
+      security: []
+      tags: [Auth]
+      responses:
+        "200":
+          description: New access token issued
+        "401":
+          description: Refresh token invalid or expired
+
+  /auth/logout:
+    post:
+      summary: Logout
+      description: Invalidates session, clears refresh cookie.
+      tags: [Auth]
+      responses:
+        "204":
+          description: Logged out successfully
+
+  /events:
+    get:
+      summary: List events
+      description: |
+        Returns paginated events for the authenticated org. Cursor-based pagination.
+        Filtered by role — manager sees only their department; analyst and admin see all.
+      tags: [Events]
+      parameters:
+        - name: severity
+          in: query
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [critical, high, warning, info, resolved]
+        - name: category
+          in: query
+          schema:
+            type: string
+        - name: source_system
+          in: query
+          schema:
+            type: string
+        - name: department
+          in: query
+          schema:
+            type: string
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 500
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Event list
+        "403":
+          description: Insufficient permissions
+
+  /events/{event_id}:
+    get:
+      summary: Get event by ID
+      tags: [Events]
+      parameters:
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Event detail
+        "404":
+          description: Event not found
+
+  /events/{event_id}/causal-chain:
+    get:
+      summary: Get the full causal chain for an event
+      tags: [Events]
+      parameters:
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Ordered causal chain
+        "404":
+          description: Event not found
+
+  /dashboard/health:
+    get:
+      summary: Organization health snapshot
+      description: Redis-cached (~3ms). Returns org health score, active event counts, connector health.
+      tags: [Dashboard]
+      responses:
+        "200":
+          description: Health snapshot
+
+  /ai/rca:
+    post:
+      summary: Trigger root cause analysis
+      description: |
+        Triggers RCA for a given event. Returns 202 Accepted immediately.
+        Result is available via WebSocket event `correlation.formed` or by polling `GET /ai/rca/{rca_id}`.
+        RCA is automatically triggered for critical/high events — this endpoint is for manual analyst triggers.
+      tags: [AI]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event_id]
+              properties:
+                event_id:
+                  type: string
+                  format: uuid
+      responses:
+        "202":
+          description: RCA accepted — processing
+        "403":
+          description: Insufficient role
+
+  /ai/query:
+    post:
+      summary: Executive AI Console query
+      description: |
+        Natural language question answered with SSE streaming response.
+        Pass `stream: true` to receive SSE. Pass `stream: false` for a synchronous JSON response.
+        Every factual claim in the response is cited to a specific event ID or KB entry.
+      tags: [AI]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  example: "Why did profitability drop last quarter?"
+                stream:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Streaming SSE response (when stream=true) or JSON answer (when stream=false)
+        "403":
+          description: Executive or Admin role required
+
+  /ai/forecasts:
+    get:
+      summary: List active forecasts
+      description: Returns active forecast alerts for the org, sorted by probability descending.
+      tags: [AI]
+      responses:
+        "200":
+          description: Active forecasts with evidence chains
+
+  /connectors:
+    get:
+      summary: List registered connectors
+      tags: [Connectors]
+      responses:
+        "200":
+          description: Connector list with health status
+    post:
+      summary: Register a new connector
+      description: Registers a connector for this org. Credentials must reference a Vault path.
+      tags: [Connectors]
+      responses:
+        "201":
+          description: Connector registered
+        "403":
+          description: Admin role required
+
+  /connectors/{connector_id}/test:
+    post:
+      summary: Test connector connection
+      description: Validates credentials and returns reachability status without producing events.
+      tags: [Connectors]
+      parameters:
+        - name: connector_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Connection test result (success or failure with details)

@@ -1,0 +1,15 @@
+{
+  "id": 771,
+  "product_id": {
+    "id": 55,
+    "name": "Industrial Pump Model X500",
+    "uom_id": { "id": 1, "name": "Units" }
+  },
+  "location_id": { "id": 8, "name": "WH/Stock" },
+  "qty_on_hand": 3,
+  "virtual_available": 1,
+  "reserved_quantity": 2,
+  "reorder_min_qty": 10,
+  "write_date": "2026-06-01T07:45:00.000Z",
+  "company_id": { "id": 1, "name": "Orqentra Demo Corp" }
+}

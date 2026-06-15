@@ -1,0 +1,489 @@
+# =============================================================================
+# Orqentra — Local Development Infrastructure
+# =============================================================================
+# Starts all local infrastructure dependencies.
+# Does NOT start application services — run those individually during development.
+#
+# Usage:
+#   cp .env.example .env         # fill in local values
+#   docker compose up -d         # start everything
+#   docker compose down -v       # stop and remove volumes
+#
+# Optional UIs:
+#   Kafka UI  → http://localhost:${KAFKA_UI_PORT:-8080}
+#   pgAdmin   → http://localhost:${PGADMIN_PORT:-5050}
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — relational store (tenants, users, connectors, entity registry)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: orqentra-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-orqentra}
+      POSTGRES_USER: ${POSTGRES_USER:-orqentra_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orqentra_dev} -d ${POSTGRES_DB:-orqentra}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 — cache, pub/sub, session store, quota counters
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: orqentra-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
+  # Apache Kafka — KRaft mode (no Zookeeper), message streaming backbone
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: orqentra-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # INTERNAL — used by Docker containers (kafka-init, app services, kafka-ui): kafka:9092
+      # EXTERNAL — used by Windows host tools and application code on the host: localhost:29092
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      # CLUSTER_ID is required by the cp-kafka image startup script (dub ensure CLUSTER_ID).
+      # Must be a base64url-encoded UUID without padding (22 chars), e.g. from kafka-storage random-uuid.
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?KAFKA_CLUSTER_ID must be set in .env}
+      KAFKA_CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    ports:
+      - "${KAFKA_BROKER_PORT:-29092}:29092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+      - ./kafka/init-topics.sh:/init-topics.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - orqentra-dev
+
+  # Initializes Kafka topics after the broker is healthy
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: orqentra-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/init-topics.sh"]
+    volumes:
+      - ./kafka/init-topics.sh:/init-topics.sh:ro
+    environment:
+      KAFKA_BROKER: kafka:9092
+    networks:
+      - orqentra-dev
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # ClickHouse 24 — event store, 4-tier tiered storage (local dev: single disk)
+  # ---------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: orqentra-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-orqentra}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-orqentra_dev}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be set in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "${CLICKHOUSE_PORT:-8123}:8123"
+      - "${CLICKHOUSE_TCP_PORT:-9000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse/config/users.xml:/etc/clickhouse-server/users.d/orqentra.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q 'Ok.'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - orqentra-dev
+
+  # Applies ClickHouse schema after ClickHouse is healthy.
+  # Uses the same one-shot pattern as kafka-init.
+  # Init scripts in /docker-entrypoint-initdb.d only run on empty volumes;
+  # this container ensures the schema is always present on every stack start.
+  clickhouse-init:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: orqentra-clickhouse-init
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        clickhouse-client
+        --host clickhouse
+        --user "$${CLICKHOUSE_USER:-orqentra_dev}"
+        --password "$$CLICKHOUSE_PASSWORD"
+        --multiquery
+        < /init/01_events_table.sql
+    volumes:
+      - ./clickhouse/init:/init:ro
+    environment:
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be set in .env}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-orqentra_dev}
+    networks:
+      - orqentra-dev
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Pipeline services — built from repo root via Dockerfile.pipeline-service
+  # ---------------------------------------------------------------------------
+
+  orqentra-ingest:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-ingest
+    image: orqentra-ingest:local
+    container_name: orqentra-ingest
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      PORT: 3001
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-ingest
+      KAFKA_RAW_EVENTS_TOPIC_PREFIX: orqentra.raw.events
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  orqentra-validate:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-validate
+    image: orqentra-validate:local
+    container_name: orqentra-validate
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: 3002
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-validate
+      KAFKA_CONSUMER_GROUP: orqentra-validate
+      KAFKA_RAW_EVENTS_TOPIC_PREFIX: orqentra.raw.events
+      KAFKA_VALIDATED_TOPIC: orqentra.pipeline.validated
+      KAFKA_DLQ_TOPIC: orqentra.dlq.pipeline
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      LATE_ARRIVAL_THRESHOLD_SEC: 300
+      DEDUP_TTL_SEC: 3600
+    ports:
+      - "3002:3002"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  orqentra-resolve:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-resolve
+    image: orqentra-resolve:local
+    container_name: orqentra-resolve
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: 3003
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-resolve
+      KAFKA_CONSUMER_GROUP: orqentra-resolve
+      KAFKA_VALIDATED_TOPIC: orqentra.pipeline.validated
+      KAFKA_RESOLVED_TOPIC: orqentra.pipeline.resolved
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      ENTITY_CACHE_TTL_SEC: 300
+      FUZZY_AUTO_LINK_THRESHOLD: 0.92
+      FUZZY_MERGE_PROPOSAL_THRESHOLD: 0.75
+    ports:
+      - "3003:3003"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3003/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  orqentra-classify:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-classify
+    image: orqentra-classify:local
+    container_name: orqentra-classify
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      PORT: 3004
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-classify
+      KAFKA_CONSUMER_GROUP: orqentra-classify
+      KAFKA_RESOLVED_TOPIC: orqentra.pipeline.resolved
+      KAFKA_CLASSIFIED_TOPIC: orqentra.pipeline.classified
+      KAFKA_DLQ_TOPIC: orqentra.dlq.pipeline
+    ports:
+      - "3004:3004"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3004/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  orqentra-enrich:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-enrich
+    image: orqentra-enrich:local
+    container_name: orqentra-enrich
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      PORT: 3005
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-enrich
+      KAFKA_CONSUMER_GROUP: orqentra-enrich
+      KAFKA_CLASSIFIED_TOPIC: orqentra.pipeline.classified
+      KAFKA_NORMALIZED_TOPIC: orqentra.normalized.events
+      KAFKA_DLQ_TOPIC: orqentra.dlq.pipeline
+    ports:
+      - "3005:3005"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  orqentra-store:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.pipeline-service
+      args:
+        SERVICE_NAME: orqentra-store
+    image: orqentra-store:local
+    container_name: orqentra-store
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+      clickhouse-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: 3006
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CLIENT_ID: orqentra-store
+      KAFKA_CONSUMER_GROUP: orqentra-store
+      KAFKA_NORMALIZED_TOPIC: orqentra.normalized.events
+      KAFKA_ANOMALIES_TOPIC: orqentra.ai.anomalies
+      KAFKA_CORRELATIONS_TOPIC: orqentra.ai.correlations
+      KAFKA_FORECASTS_TOPIC: orqentra.ai.forecasts
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USERNAME: ${CLICKHOUSE_USER:-orqentra_dev}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be set in .env}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DB:-orqentra}
+      CLICKHOUSE_EVENTS_TABLE: events
+      CLICKHOUSE_CORRELATIONS_TABLE: orqentra_correlations
+      CLICKHOUSE_FORECASTS_TABLE: orqentra_forecast_results
+      JOIN_WINDOW_MS: 60000
+      BATCH_MAX_SIZE: 500
+      BATCH_MAX_AGE_MS: 100
+    ports:
+      - "3006:3006"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3006/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
+  # Kafka UI — optional web UI for inspecting topics and messages
+  # ---------------------------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: orqentra-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: orqentra-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    profiles:
+      - tools
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
+  # pgAdmin 4 — optional web UI for PostgreSQL
+  # ---------------------------------------------------------------------------
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: orqentra-pgadmin
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-dev@local.example}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:?PGADMIN_DEFAULT_PASSWORD must be set in .env}
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    profiles:
+      - tools
+    networks:
+      - orqentra-dev
+
+# =============================================================================
+# Named volumes — all data persists across container restarts
+# =============================================================================
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:
+  clickhouse_data:
+  pgadmin_data:
+
+# =============================================================================
+# Network — all containers on a shared bridge network
+# =============================================================================
+networks:
+  orqentra-dev:
+    driver: bridge

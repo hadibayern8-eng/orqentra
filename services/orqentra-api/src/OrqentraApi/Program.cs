@@ -1,0 +1,230 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using OrqentraApi.Common;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Events;
+using OrqentraApi.Filters;
+using OrqentraApi.Middleware;
+using OrqentraApi.Secrets;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// ── Controllers ──────────────────────────────────────────────────────────────
+builder.Services.AddControllers(options =>
+{
+    options.Filters.Add<GlobalExceptionFilter>();
+});
+
+// Return validation failures in the standard ApiResponse envelope (not ProblemDetails).
+builder.Services.Configure<ApiBehaviorOptions>(opts =>
+{
+    opts.InvalidModelStateResponseFactory = ctx =>
+    {
+        var requestId = ctx.HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string
+                        ?? Guid.NewGuid().ToString();
+        var orgId = ctx.HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
+
+        var errors = ctx.ModelState
+            .Where(kv => kv.Value?.Errors.Count > 0)
+            .SelectMany(kv => kv.Value!.Errors.Select(e =>
+                new ApiError("VALIDATION_ERROR", e.ErrorMessage, kv.Key)))
+            .ToList();
+
+        var envelope = new ApiResponse<object>(
+            Data: null,
+            Meta: new ApiMeta(requestId, DateTimeOffset.UtcNow, "1", orgId),
+            Pagination: null,
+            Errors: errors);
+
+        return new UnprocessableEntityObjectResult(envelope);
+    };
+});
+
+// ── Services ──────────────────────────────────────────────────────────────────
+// IConnectorRepository is scoped (one DB connection per request).
+// In production this is PostgresConnectorRepository.
+// Tests override this binding with InMemoryConnectorRepository via WebApplicationFactory.
+builder.Services.AddScoped<IConnectorRepository, PostgresConnectorRepository>();
+builder.Services.AddScoped<IConnectorService, ConnectorService>();
+
+// Secret storage — AES-GCM encrypted, PostgreSQL-backed, tenant-isolated.
+// Key source: Secrets:EncryptionKey config or ORQENTRA_SECRET_ENCRYPTION_KEY env var.
+// In Development, a well-known fallback key is used with a startup warning.
+// In Production, startup fails if no key is configured.
+builder.Services.Configure<SecretEncryptionOptions>(builder.Configuration.GetSection("Secrets"));
+builder.Services.Configure<SecretEncryptionOptions>(opts =>
+{
+    // Also check the flat env var ORQENTRA_SECRET_ENCRYPTION_KEY.
+    var envKey = builder.Configuration["ORQENTRA_SECRET_ENCRYPTION_KEY"];
+    if (!string.IsNullOrWhiteSpace(envKey) && string.IsNullOrWhiteSpace(opts.EncryptionKey))
+        opts.EncryptionKey = envKey;
+});
+builder.Services.AddSingleton<ISecretEncryptor, AesGcmSecretEncryptor>();
+builder.Services.AddScoped<ISecretStore, PostgresSecretStore>();
+
+// Odoo connector — API client factory (singleton; stateless) + scoped services.
+builder.Services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();
+builder.Services.AddScoped<IOdooSyncHistoryRepository, PostgresOdooSyncHistoryRepository>();
+builder.Services.AddScoped<OdooModelSyncOrchestrator>();
+builder.Services.AddScoped<IOdooConnectorService, OdooConnectorService>();
+builder.Services.AddScoped<IOdooDiscoveryRepository, PostgresOdooDiscoveryRepository>();
+builder.Services.AddScoped<IOdooDiscoveryService, OdooDiscoveryService>();
+
+builder.Services.AddScoped<IOdooBackfillService, OdooBackfillService>();
+
+// Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.
+builder.Services.Configure<OdooPollingOptions>(builder.Configuration.GetSection("Odoo"));
+builder.Services.AddHostedService<OdooSchedulerService>();
+
+// ── ClickHouse event store ────────────────────────────────────────────────────
+// Reads CLICKHOUSE_* env vars (flat names) for compatibility with the Docker Compose
+// pipeline stack. Falls back to local-dev defaults when env vars are absent.
+// Tests override IEventRepository with InMemoryEventRepository via WebApplicationFactory.
+builder.Services.AddHttpClient();
+builder.Services.Configure<ClickHouseOptions>(opts =>
+{
+    opts.Url          = builder.Configuration["CLICKHOUSE_URL"]          ?? "http://localhost:8123";
+    opts.Username     = builder.Configuration["CLICKHOUSE_USERNAME"]     ?? "default";
+    opts.Password     = builder.Configuration["CLICKHOUSE_PASSWORD"]     ?? "";
+    opts.Database     = builder.Configuration["CLICKHOUSE_DATABASE"]     ?? "orqentra";
+    opts.EventsTable  = builder.Configuration["CLICKHOUSE_EVENTS_TABLE"] ?? "events";
+});
+builder.Services.AddScoped<IEventRepository, ClickHouseEventRepository>();
+builder.Services.AddScoped<IEventService, EventService>();
+
+// ── JWT Authentication (RS256) ────────────────────────────────────────────────
+// In production the public key is supplied via Jwt__PublicKey env var (PEM).
+// In Development/Test, signature validation may be bypassed via Auth:BypassSignatureValidation.
+// Bypass in Production is a hard startup failure.
+var jwtConfig = builder.Configuration.GetSection("Jwt");
+var publicKeyPem = jwtConfig["PublicKey"];
+var bypassEnabled = builder.Configuration.GetValue<bool>("Auth:BypassSignatureValidation");
+
+// Guard runs at startup, not lazily — must not be inside an options delegate.
+if (bypassEnabled && builder.Environment.IsProduction())
+    throw new InvalidOperationException(
+        "JWT signature bypass (Auth:BypassSignatureValidation) must never be enabled in Production.");
+
+var allowBypass = bypassEnabled &&
+    (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Test"));
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.MapInboundClaims = false; // preserve raw claim names, including 'org'
+        if (!string.IsNullOrWhiteSpace(publicKeyPem))
+        {
+            var rsa = System.Security.Cryptography.RSA.Create();
+            rsa.ImportFromPem(publicKeyPem);
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new RsaSecurityKey(rsa),
+                ValidateIssuer = true,
+                ValidIssuer = jwtConfig["Issuer"],
+                ValidateAudience = false,
+                ValidateLifetime = true,
+                ClockSkew = TimeSpan.Zero,
+            };
+        }
+        else if (allowBypass)
+        {
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuerSigningKey = false,
+                ValidateIssuer = false,
+                ValidateAudience = false,
+                ValidateLifetime = false,
+                SignatureValidator = (token, _) =>
+                {
+                    var handler = new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler();
+                    return handler.ReadJsonWebToken(token);
+                },
+            };
+        }
+        else
+        {
+            // No public key and bypass not enabled — reject all tokens until properly configured.
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(
+                    "UNCONFIGURED_NO_REQUESTS_WILL_PASS")),
+                ValidateIssuer = false,
+                ValidateAudience = false,
+                ValidateLifetime = false,
+            };
+        }
+    });
+
+builder.Services.AddAuthorization();
+
+// ── OpenAPI / Swagger ─────────────────────────────────────────────────────────
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(c =>
+{
+    c.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "Orqentra API",
+        Version = "v1",
+        Description = "Orqentra Organizational Intelligence Platform — REST API",
+    });
+
+    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Name = "Authorization",
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        In = ParameterLocation.Header,
+        Description = "JWT RS256 access token (15-minute expiry). Format: Bearer {token}",
+    });
+
+    c.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        {
+            new OpenApiSecurityScheme
+            {
+                Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
+            },
+            []
+        }
+    });
+});
+
+// ── CORS (Development only — allows local dashboard origin) ───────────────────
+builder.Services.AddCors(options =>
+    options.AddPolicy("LocalDashboard", policy =>
+        policy.WithOrigins("http://localhost:5174")
+              .AllowAnyMethod()
+              .AllowAnyHeader()));
+
+// ─────────────────────────────────────────────────────────────────────────────
+var app = builder.Build();
+
+// ── Middleware pipeline (order matters) ───────────────────────────────────────
+app.UseMiddleware<RequestIdMiddleware>();
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "Orqentra API v1"));
+}
+
+if (app.Environment.IsDevelopment())
+    app.UseCors("LocalDashboard");
+
+app.UseAuthentication();
+app.UseMiddleware<OrganizationContextMiddleware>(); // must run after UseAuthentication
+app.UseAuthorization();
+
+app.MapControllers();
+
+app.Run();
+
+// Expose Program for WebApplicationFactory in tests
+public partial class Program { }

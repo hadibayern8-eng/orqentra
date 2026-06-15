@@ -1,0 +1,33 @@
+# =============================================================================
+# Orqentra — Docker Compose Developer Overrides
+# =============================================================================
+# This file is automatically merged with docker-compose.yml by Docker Compose.
+# Use it for personal local overrides: different ports, extra mounts, etc.
+# Do NOT commit personal changes — add this file to your .gitignore if needed.
+#
+# Defaults here are safe for a typical developer machine.
+# =============================================================================
+
+services:
+
+  postgres:
+    # Expose a stable local port for IDE database tools (e.g., DataGrip)
+    ports:
+      - "5432:5432"
+
+  redis:
+    # Expose Redis on the standard port for local CLI access
+    ports:
+      - "6379:6379"
+
+  kafka:
+    # Expose the EXTERNAL listener on host port 29092 for local producer/consumer testing.
+    # Docker containers connect on kafka:9092 (INTERNAL, not exposed to the host).
+    ports:
+      - "29092:29092"
+
+  clickhouse:
+    # Expose ClickHouse HTTP and native TCP ports for local query tools
+    ports:
+      - "8123:8123"
+      - "9000:9000"

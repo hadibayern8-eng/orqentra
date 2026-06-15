@@ -1,0 +1,79 @@
+/* Orqentra global styles */
+
+:root {
+  --orq-blue: #3478F6;
+  --orq-cyan: #00C2FF;
+  --orq-navy: #0B1020;
+  --orq-bg: #F8FAFC;
+  --orq-surface: #FFFFFF;
+  --orq-border: #E5E7EB;
+  --orq-text: #111827;
+  --orq-muted: #6B7280;
+  --orq-sidebar-width: 240px;
+  --orq-sidebar-width-collapsed: 48px;
+  --orq-topbar-height: 48px;
+
+  --orq-severity-critical: #DC2626;
+  --orq-severity-high: #EA580C;
+  --orq-severity-warning: #D97706;
+  --orq-severity-info: #3B82F6;
+  --orq-severity-resolved: #16A34A;
+  --orq-severity-unclassified: #6B7280;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
+  background-color: var(--orq-bg);
+  color: var(--orq-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Remove outline for mouse users, keep for keyboard */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--orq-blue);
+  outline-offset: 2px;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--orq-border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--orq-muted);
+}
+
+/* Placeholder banner utility */
+.placeholder-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(217, 119, 6, 0.08);
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  border-radius: 4px;
+  font-size: 12px;
+  color: #92400E;
+  margin-bottom: 16px;
+}

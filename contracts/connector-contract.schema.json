@@ -1,0 +1,137 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://orqentraiq.io/schemas/connector-contract/v1",
+  "title": "Connector Contract Schema",
+  "description": "Every connector registered in Orqentra must conform to this contract. No connector may bypass this framework or write directly to databases, AI services, or delivery topics.",
+  "version": "1.0",
+  "type": "object",
+  "required": [
+    "connector_id",
+    "connector_type",
+    "source_system",
+    "auth_method",
+    "credential_ref",
+    "transport_mode",
+    "event_type_definitions",
+    "ues_mapping",
+    "retry_policy",
+    "rate_limit_policy",
+    "organization_id",
+    "version",
+    "enabled"
+  ],
+  "properties": {
+    "connector_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "UUID assigned at registration"
+    },
+    "connector_type": {
+      "type": "string",
+      "enum": ["erp", "collaboration", "it_infrastructure", "industrial"],
+      "description": "Top-level connector category"
+    },
+    "source_system": {
+      "type": "string",
+      "description": "Human-readable system name (e.g., 'odoo', 'siemens_s7', 'wazuh')"
+    },
+    "auth_method": {
+      "type": "string",
+      "enum": ["oauth2", "api_key", "basic", "mtls", "saml"],
+      "description": "Authentication method used to connect to the source system"
+    },
+    "credential_ref": {
+      "type": "string",
+      "description": "Vault path where credentials are stored. NEVER the credentials themselves."
+    },
+    "transport_mode": {
+      "type": "string",
+      "enum": ["polling", "webhook", "grpc_stream"],
+      "description": "How this connector receives data from the source system"
+    },
+    "polling_interval_sec": {
+      "type": "integer",
+      "description": "Required when transport_mode = 'polling'. How often to poll the source."
+    },
+    "event_type_definitions": {
+      "type": "array",
+      "description": "All event types this connector can produce. Events of undeclared types are rejected by orqentra-validate.",
+      "items": {
+        "type": "object",
+        "required": ["event_type", "default_category", "default_subcategory", "default_severity"],
+        "properties": {
+          "event_type": { "type": "string" },
+          "default_category": { "type": "string" },
+          "default_subcategory": { "type": "string" },
+          "default_severity": {
+            "type": "string",
+            "enum": ["critical", "high", "warning", "info"]
+          },
+          "default_ai_tags": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ues_mapping": {
+      "type": "object",
+      "description": "Source field → UES field mapping for each event type. Keys are event_type names."
+    },
+    "retry_policy": {
+      "type": "object",
+      "required": ["max_retries", "backoff_strategy", "dlq_topic"],
+      "properties": {
+        "max_retries": { "type": "integer" },
+        "backoff_strategy": {
+          "type": "string",
+          "enum": ["linear", "exponential"]
+        },
+        "dlq_topic": { "type": "string" }
+      }
+    },
+    "rate_limit_policy": {
+      "type": "object",
+      "required": ["max_requests_per_minute", "burst_ceiling"],
+      "properties": {
+        "max_requests_per_minute": { "type": "integer" },
+        "burst_ceiling": { "type": "integer" }
+      }
+    },
+    "backfill_supported": {
+      "type": "boolean",
+      "description": "Can this connector retrieve historical events on demand?"
+    },
+    "incremental_sync_supported": {
+      "type": "boolean",
+      "description": "Can this connector sync only changed records since last sync?"
+    },
+    "data_retention_policy": {
+      "type": "string",
+      "description": "Retention period for raw event cache before discard (e.g., '7d')"
+    },
+    "sync_log_retention_days": {
+      "type": "integer",
+      "description": "How long connector sync logs are retained"
+    },
+    "version": {
+      "type": "string",
+      "description": "Semantic version of this connector implementation (e.g., '1.2.0')"
+    },
+    "organization_id": {
+      "type": "string",
+      "description": "The tenant that owns this connector instance"
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Can be disabled without deleting credentials"
+    }
+  },
+  "invariants": [
+    "Connectors publish ONLY to orqentra.raw.events.* Kafka topics",
+    "Credentials MUST be retrieved from Vault at runtime — never cached beyond the current request",
+    "Every connector MUST implement test_connection without producing events",
+    "Event types MUST be declared before events of that type are accepted",
+    "Unique source-system fields belong in the payload object — UES envelope fields are fixed"
+  ]
+}

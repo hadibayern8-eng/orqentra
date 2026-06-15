@@ -1,0 +1,189 @@
+{
+  "$schema": "https://orqentraiq.io/schemas/connector-contract/v1",
+  "connector_id": "{{assigned-at-registration}}",
+  "connector_type": "erp",
+  "source_system": "odoo",
+  "version": "1.0.0",
+  "auth_method": "api_key",
+  "credential_ref": "vault://orqentra/connectors/odoo/{{organization_id}}/credentials",
+  "transport_mode": "polling",
+  "polling_interval_sec": 300,
+  "organization_id": "{{assigned-at-registration}}",
+  "enabled": true,
+  "backfill_supported": true,
+  "incremental_sync_supported": true,
+  "data_retention_policy": "7d",
+  "sync_log_retention_days": 30,
+  "event_type_definitions": [
+    {
+      "event_type": "order_created",
+      "default_category": "financial",
+      "default_subcategory": "order_created",
+      "default_severity": "info",
+      "default_ai_tags": ["revenue_signal", "demand_signal"]
+    },
+    {
+      "event_type": "inventory_threshold",
+      "default_category": "operational",
+      "default_subcategory": "inventory_threshold",
+      "default_severity": "warning",
+      "default_ai_tags": ["inventory_risk", "supply_chain_risk"]
+    },
+    {
+      "event_type": "supplier_delay",
+      "default_category": "operational",
+      "default_subcategory": "supplier_delay",
+      "default_severity": "warning",
+      "default_ai_tags": ["supply_chain_risk", "delivery_risk"]
+    },
+    {
+      "event_type": "payment_failed",
+      "default_category": "financial",
+      "default_subcategory": "payment_failure",
+      "default_severity": "high",
+      "default_ai_tags": ["revenue_risk", "payment_failure"]
+    },
+    {
+      "event_type": "sync_failure",
+      "default_category": "system",
+      "default_subcategory": "sync_failure",
+      "default_severity": "high",
+      "default_ai_tags": ["connectivity_issue", "data_integrity_risk"]
+    },
+    {
+      "event_type": "delivery_delay",
+      "default_category": "operational",
+      "default_subcategory": "delivery_delay",
+      "default_severity": "warning",
+      "default_ai_tags": ["delivery_risk", "customer_impact"]
+    },
+    {
+      "event_type": "invoice_overdue",
+      "default_category": "financial",
+      "default_subcategory": "invoice_overdue",
+      "default_severity": "warning",
+      "default_ai_tags": ["revenue_risk", "collections_risk"]
+    },
+    {
+      "event_type": "stock_mismatch",
+      "default_category": "operational",
+      "default_subcategory": "stock_mismatch",
+      "default_severity": "warning",
+      "default_ai_tags": ["inventory_risk", "data_integrity_risk"]
+    }
+  ],
+  "ues_mapping": {
+    "order_created": {
+      "event_time":              "$.date_order",
+      "source_raw":              "$.name",
+      "department":              "$.team_id.name",
+      "payload.order_name":      "$.name",
+      "payload.state":           "$.state",
+      "payload.amount_total":    "$.amount_total",
+      "payload.currency":        "$.currency_id.name",
+      "payload.customer_id":     "$.partner_id.id",
+      "payload.customer_name":   "$.partner_id.name",
+      "payload.warehouse":       "$.warehouse_id.name",
+      "payload.line_count":      "$.order_line | length",
+      "payload.salesperson":     "$.user_id.name"
+    },
+    "inventory_threshold": {
+      "event_time":              "$.write_date",
+      "source_raw":              "$.product_id.name",
+      "department":              "$.location_id.name",
+      "payload.product_id":      "$.product_id.id",
+      "payload.product_name":    "$.product_id.name",
+      "payload.qty_on_hand":     "$.qty_on_hand",
+      "payload.virtual_available": "$.virtual_available",
+      "payload.reorder_min_qty": "$.reorder_min_qty",
+      "payload.location":        "$.location_id.name",
+      "payload.unit":            "$.product_id.uom_id.name"
+    },
+    "supplier_delay": {
+      "event_time":              "$.date_planned",
+      "source_raw":              "$.name",
+      "department":              "$.picking_type_id.warehouse_id.name",
+      "payload.po_name":         "$.name",
+      "payload.vendor_id":       "$.partner_id.id",
+      "payload.vendor_name":     "$.partner_id.name",
+      "payload.date_planned":    "$.date_planned",
+      "payload.date_approve":    "$.date_approve",
+      "payload.delay_days":      "$.delay_days",
+      "payload.amount_total":    "$.amount_total",
+      "payload.currency":        "$.currency_id.name",
+      "payload.state":           "$.state"
+    },
+    "payment_failed": {
+      "event_time":              "$.invoice_date",
+      "source_raw":              "$.name",
+      "department":              "$.journal_id.name",
+      "payload.invoice_name":    "$.name",
+      "payload.customer_id":     "$.partner_id.id",
+      "payload.customer_name":   "$.partner_id.name",
+      "payload.amount_total":    "$.amount_total",
+      "payload.amount_residual": "$.amount_residual",
+      "payload.currency":        "$.currency_id.name",
+      "payload.payment_state":   "$.payment_state",
+      "payload.failure_reason":  "$.narration"
+    },
+    "sync_failure": {
+      "event_time":              "$.create_date",
+      "source_raw":              "$.name",
+      "payload.error_message":   "$.message",
+      "payload.func":            "$.func",
+      "payload.path":            "$.path",
+      "payload.log_level":       "$.level",
+      "payload.log_type":        "$.type"
+    },
+    "delivery_delay": {
+      "event_time":              "$.scheduled_date",
+      "source_raw":              "$.name",
+      "department":              "$.picking_type_id.name",
+      "payload.picking_name":    "$.name",
+      "payload.origin":          "$.origin",
+      "payload.partner_id":      "$.partner_id.id",
+      "payload.partner_name":    "$.partner_id.name",
+      "payload.carrier_id":      "$.carrier_id.id",
+      "payload.carrier_name":    "$.carrier_id.name",
+      "payload.scheduled_date":  "$.scheduled_date",
+      "payload.delay_days":      "$.delay_days",
+      "payload.state":           "$.state"
+    },
+    "invoice_overdue": {
+      "event_time":              "$.invoice_date_due",
+      "source_raw":              "$.name",
+      "department":              "$.journal_id.name",
+      "payload.invoice_name":    "$.name",
+      "payload.customer_id":     "$.partner_id.id",
+      "payload.customer_name":   "$.partner_id.name",
+      "payload.invoice_date":    "$.invoice_date",
+      "payload.invoice_date_due": "$.invoice_date_due",
+      "payload.amount_total":    "$.amount_total",
+      "payload.amount_residual": "$.amount_residual",
+      "payload.currency":        "$.currency_id.name",
+      "payload.overdue_days":    "$.overdue_days",
+      "payload.payment_state":   "$.payment_state"
+    },
+    "stock_mismatch": {
+      "event_time":              "$.date",
+      "source_raw":              "$.product_id.name",
+      "department":              "$.location_id.name",
+      "payload.product_id":      "$.product_id.id",
+      "payload.product_name":    "$.product_id.name",
+      "payload.location":        "$.location_id.name",
+      "payload.theoretical_qty": "$.theoretical_qty",
+      "payload.counted_qty":     "$.product_qty",
+      "payload.difference_qty":  "$.difference_qty",
+      "payload.state":           "$.state"
+    }
+  },
+  "retry_policy": {
+    "max_retries": 5,
+    "backoff_strategy": "exponential",
+    "dlq_topic": "orqentra.dlq.connector.odoo"
+  },
+  "rate_limit_policy": {
+    "max_requests_per_minute": 120,
+    "burst_ceiling": 20
+  }
+}

@@ -1,0 +1,44 @@
+﻿# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.next/
+.vite/
+coverage/
+
+# .NET
+bin/
+obj/
+TestResults/
+
+# Environment / secrets
+.env
+.env.*
+*.secret
+*.key
+*.pem
+
+# Logs
+*.log
+logs/
+
+# Local assistant / workspace notes
+.claude/
+run server.txt
+to do future do not forget.txt
+
+# IDE / OS
+.vscode/settings.json
+.vscode/launch.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Docker/local data
+data/
+volumes/
+tmp/
+temp/

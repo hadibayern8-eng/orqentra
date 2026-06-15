@@ -1,0 +1,206 @@
+import {
+  makeStyles,
+  tokens,
+  Button,
+  Avatar,
+  Badge,
+  Menu,
+  MenuTrigger,
+  MenuPopover,
+  MenuList,
+  MenuItem,
+  MenuDivider,
+  Text,
+} from '@fluentui/react-components';
+import {
+  AlertRegular,
+  QuestionCircleRegular,
+  ChevronDownRegular,
+  NavigationRegular,
+  PersonRegular,
+  SignOutRegular,
+  SettingsRegular,
+} from '@fluentui/react-icons';
+import { topBarHeight } from '@/theme/tokens';
+import logoHorizontal from '@/assets/logo-horizontal.svg?url';
+import { GlobalSearchBox } from '@/components/GlobalSearchBox';
+
+interface TopCommandBarProps {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+}
+
+const useStyles = makeStyles({
+  bar: {
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: `${topBarHeight}px`,
+    zIndex: 200,
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '0 16px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    borderBottom: `1px solid ${tokens.colorNeutralStroke1}`,
+  },
+  logoArea: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    minWidth: '192px',
+    transition: 'min-width 0.2s ease',
+  },
+  logoAreaCollapsed: {
+    minWidth: '0px',
+  },
+  logoImg: {
+    height: '44px',
+    width: 'auto',
+    pointerEvents: 'none',
+    flexShrink: 0,
+  },
+  center: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flex: 1,
+    maxWidth: '600px',
+  },
+  orgSelector: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '4px 10px',
+    border: `1px solid ${tokens.colorNeutralStroke1}`,
+    borderRadius: '4px',
+    cursor: 'pointer',
+    backgroundColor: tokens.colorNeutralBackground1,
+    whiteSpace: 'nowrap',
+    ':hover': {
+      backgroundColor: tokens.colorNeutralBackground3,
+    },
+  },
+  orgName: {
+    fontSize: '13px',
+    fontWeight: '500',
+    color: tokens.colorNeutralForeground1,
+  },
+  right: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '4px',
+    marginLeft: 'auto',
+  },
+  notificationWrapper: {
+    position: 'relative',
+    display: 'inline-flex',
+  },
+});
+
+export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandBarProps) {
+  const styles = useStyles();
+
+  return (
+    <header className={styles.bar} role="banner">
+      {/* Hamburger + Logo */}
+      <div className={`${styles.logoArea}${sidebarCollapsed ? ` ${styles.logoAreaCollapsed}` : ''}`}>
+        <Button
+          appearance="subtle"
+          icon={<NavigationRegular />}
+          onClick={onToggleSidebar}
+          aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        />
+        <img
+          src={logoHorizontal}
+          alt="Orqentra"
+          className={styles.logoImg}
+        />
+      </div>
+
+      {/* Center: org selector + search */}
+      <div className={styles.center}>
+        {/* Placeholder org selector */}
+        <Menu>
+          <MenuTrigger disableButtonEnhancement>
+            <button className={styles.orgSelector} aria-label="Select organization">
+              <Text className={styles.orgName}>Acme Industries</Text>
+              <ChevronDownRegular style={{ fontSize: 12, color: '#6B7280' }} />
+            </button>
+          </MenuTrigger>
+          <MenuPopover>
+            <MenuList>
+              <MenuItem disabled>
+                <Text size={200} style={{ color: '#6B7280' }}>
+                  — Organization selector placeholder —
+                </Text>
+              </MenuItem>
+            </MenuList>
+          </MenuPopover>
+        </Menu>
+
+        {/* Global search */}
+        <GlobalSearchBox />
+      </div>
+
+      {/* Right: actions */}
+      <div className={styles.right}>
+        {/* Notifications */}
+        <div className={styles.notificationWrapper}>
+          <Button
+            appearance="subtle"
+            icon={<AlertRegular />}
+            aria-label="Notifications (placeholder)"
+          />
+          <Badge
+            appearance="filled"
+            color="danger"
+            size="extra-small"
+            style={{ position: 'absolute', top: 4, right: 4 }}
+          >
+            3
+          </Badge>
+        </div>
+
+        {/* Help */}
+        <Button
+          appearance="subtle"
+          icon={<QuestionCircleRegular />}
+          aria-label="Help"
+        />
+
+        {/* User menu */}
+        <Menu>
+          <MenuTrigger disableButtonEnhancement>
+            <button
+              style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '0 4px', display: 'flex', alignItems: 'center', gap: 6 }}
+              aria-label="User menu"
+            >
+              <Avatar
+                size={28}
+                name="Admin User"
+                icon={<PersonRegular />}
+                aria-hidden="true"
+              />
+            </button>
+          </MenuTrigger>
+          <MenuPopover>
+            <MenuList>
+              <MenuItem icon={<PersonRegular />} disabled>
+                Admin User
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem icon={<SettingsRegular />} disabled>
+                Profile Settings
+              </MenuItem>
+              <MenuItem icon={<SignOutRegular />} disabled>
+                Sign Out
+              </MenuItem>
+            </MenuList>
+          </MenuPopover>
+        </Menu>
+      </div>
+    </header>
+  );
+}

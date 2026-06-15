@@ -1,0 +1,7 @@
+-- =============================================================================
+-- PostgreSQL initialization — placeholder (extensions only in 01_extensions.sql)
+-- =============================================================================
+-- Schema is created entirely by Flyway migrations in migrations/postgresql/.
+-- Flyway is the single source of truth for all table definitions.
+-- Do NOT create tables here — they will conflict with Flyway migrations.
+-- =============================================================================

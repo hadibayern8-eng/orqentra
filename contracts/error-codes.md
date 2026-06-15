@@ -1,0 +1,95 @@
+# Error Codes
+
+Standard machine-readable error codes used across all Orqentra API responses and internal systems.
+
+---
+
+## Authentication & Authorization
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `AUTH_TOKEN_MISSING` | 401 | No Authorization header or cookie present |
+| `AUTH_TOKEN_INVALID` | 401 | JWT signature invalid or malformed |
+| `AUTH_TOKEN_EXPIRED` | 401 | Access token has expired — use refresh endpoint |
+| `AUTH_REFRESH_INVALID` | 401 | Refresh token invalid or revoked |
+| `AUTH_MFA_REQUIRED` | 403 | MFA not completed — TOTP required for this role |
+| `AUTH_INSUFFICIENT_ROLE` | 403 | User role does not have permission for this resource |
+| `AUTH_ORG_MISMATCH` | 403 | Request organization_id does not match token claims |
+
+---
+
+## Tenant & Quota
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `QUOTA_EVENT_LIMIT_EXCEEDED` | 429 | Daily event ingestion quota exhausted |
+| `QUOTA_API_RATE_LIMIT` | 429 | API rate limit exceeded for this endpoint and tier |
+| `QUOTA_CONNECTOR_LIMIT` | 402 | Connector count limit reached for current plan |
+| `QUOTA_USER_LIMIT` | 402 | User seat limit reached for current plan |
+| `ORG_NOT_FOUND` | 404 | Organization does not exist or has been deleted |
+| `ORG_SUSPENDED` | 403 | Organization account is suspended |
+
+---
+
+## Connector & Ingestion
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `CONNECTOR_NOT_FOUND` | 404 | Connector ID does not exist for this org |
+| `CONNECTOR_DISABLED` | 422 | Connector exists but is currently disabled |
+| `CONNECTOR_UNKNOWN_EVENT_TYPE` | 422 | Event type not declared in connector's event type contract |
+| `CONNECTOR_CREDENTIAL_INVALID` | 422 | Vault credential reference failed to resolve or authenticate |
+| `CONNECTOR_TEST_FAILED` | 422 | test_connection check returned unreachable or auth failure |
+| `INGEST_SCHEMA_INVALID` | 400 | Inbound event fails schema validation |
+| `INGEST_DUPLICATE` | 200 | Event accepted but already processed (idempotent — returns 200, not error) |
+
+---
+
+## Entity Resolution
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `ENTITY_NOT_FOUND` | 404 | Canonical entity ID does not exist |
+| `ENTITY_MERGE_CONFLICT` | 409 | Merge proposal conflicts with existing approved merge |
+| `ENTITY_PROPOSAL_NOT_FOUND` | 404 | Merge proposal ID does not exist |
+
+---
+
+## AI & Intelligence
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `AI_RCA_NOT_READY` | 202 | RCA is still being generated — poll or subscribe via WebSocket |
+| `AI_RCA_FAILED` | 500 | RCA generation failed — Claude API error or timeout |
+| `AI_FORECAST_NOT_AVAILABLE` | 404 | No active forecast exists for the requested resource |
+| `AI_CONSOLE_STREAM_ERROR` | 500 | Executive console SSE stream interrupted |
+
+---
+
+## Events
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `EVENT_NOT_FOUND` | 404 | Event ID does not exist for this org |
+| `EVENT_RESOLVE_ALREADY_CLOSED` | 422 | Event is already in resolved or closed state |
+
+---
+
+## Validation
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `VALIDATION_REQUIRED_FIELD` | 400 | Required field is missing |
+| `VALIDATION_INVALID_FORMAT` | 400 | Field value is in an invalid format |
+| `VALIDATION_OUT_OF_RANGE` | 400 | Numeric value is outside the allowed range |
+| `VALIDATION_INVALID_ENUM` | 400 | Value is not a valid member of the expected enum |
+
+---
+
+## System
+
+| Code | HTTP Status | Description |
+|------|------------|-------------|
+| `INTERNAL_ERROR` | 500 | Unexpected internal error — request_id should be provided for investigation |
+| `SERVICE_UNAVAILABLE` | 503 | Dependency unavailable (ClickHouse, Kafka, etc.) |
+| `IDEMPOTENCY_KEY_CONFLICT` | 409 | Idempotency-Key used in a previous request with different body |

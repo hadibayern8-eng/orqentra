@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://orqentraiq.io/schemas/standard-api-response/v1",
+  "title": "Standard API Response Envelope",
+  "description": "Every response from the Orqentra REST API is wrapped in this envelope.",
+  "version": "1.0",
+  "type": "object",
+  "required": ["data", "meta", "errors"],
+  "properties": {
+    "data": {
+      "description": "The response payload. Object for single-resource responses, array for list responses."
+    },
+    "meta": {
+      "type": "object",
+      "required": ["request_id", "timestamp", "api_version", "organization_id"],
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "UUID injected by the API gateway. Traceable through all services via OpenTelemetry."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO 8601 UTC response timestamp"
+        },
+        "api_version": {
+          "type": "string",
+          "description": "API version (e.g., '1')"
+        },
+        "organization_id": {
+          "type": "string",
+          "description": "The org context for this request"
+        }
+      }
+    },
+    "pagination": {
+      "type": ["object", "null"],
+      "description": "Present on list endpoints only.",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "description": "Total count of matching resources"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Page size requested"
+        },
+        "cursor": {
+          "type": ["string", "null"],
+          "description": "Opaque cursor for the next page. Base64-encoded."
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "description": "Empty array on success. Populated on validation errors or partial failures.",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable error code from error-codes.md"
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable error description"
+          },
+          "field": {
+            "type": "string",
+            "description": "The request field that caused this error, if applicable"
+          }
+        }
+      }
+    }
+  }
+}

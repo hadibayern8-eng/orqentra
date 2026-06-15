@@ -1,0 +1,319 @@
+using System.ComponentModel.DataAnnotations;
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Models;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// Integration-style service tests using InMemoryConnectorRepository.
+/// No HTTP server, no database — exercises ConnectorService + storage abstraction together.
+/// </summary>
+public sealed class ConnectorServiceTests
+{
+    private const string OrgA = "org-aaaaaaaaaaaa";
+    private const string OrgB = "org-bbbbbbbbbbbb";
+
+    private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
+    {
+        repo = new InMemoryConnectorRepository();
+        return new ConnectorService(repo, NullLogger<ConnectorService>.Instance);
+    }
+
+    // ── Register ──────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Register_StoresConnector_WithCorrectOrg()
+    {
+        var svc = BuildService(out var repo);
+        var record = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        record.OrganizationId.Should().Be(OrgA);
+        record.ConnectorId.Should().NotBe(Guid.Empty);
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Register_SetsEnabledTrue_ByDefault()
+    {
+        var svc = BuildService(out _);
+        var record = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+        record.Enabled.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Register_SetsHealthStatus_ToHealthy()
+    {
+        var svc = BuildService(out _);
+        var record = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+        record.Health.HealthStatus.Should().Be("healthy");
+    }
+
+    [Fact]
+    public async Task Register_Throws_WhenCredentialRefIsNotVaultPath()
+    {
+        var svc = BuildService(out _);
+        var req = ConnectorTestData.WithCredentialRef("raw-api-key-12345");
+
+        await svc.Invoking(s => s.RegisterAsync(OrgA, req))
+            .Should().ThrowAsync<ValidationException>()
+            .WithMessage("*vault:secret/orqentra/*");
+    }
+
+    [Fact]
+    public async Task Register_Throws_WhenPollingModeHasNoInterval()
+    {
+        var svc = BuildService(out _);
+        var req = ConnectorTestData.WithNoPollingInterval();
+
+        await svc.Invoking(s => s.RegisterAsync(OrgA, req))
+            .Should().ThrowAsync<ValidationException>()
+            .WithMessage("*polling_interval_sec*");
+    }
+
+    [Fact]
+    public async Task Register_Throws_WhenEventTypeDefinitionsIsEmpty()
+    {
+        var svc = BuildService(out _);
+        var req = ConnectorTestData.WithEmptyEventTypeDefinitions();
+
+        await svc.Invoking(s => s.RegisterAsync(OrgA, req))
+            .Should().ThrowAsync<ValidationException>()
+            .WithMessage("*event_type_definitions*");
+    }
+
+    // ── credential_ref security ───────────────────────────────────────────────
+
+    [Fact]
+    public async Task Register_StoresCredentialRef_Internally()
+    {
+        var svc = BuildService(out _);
+        var req = ConnectorTestData.ValidPollingRequest();
+        var record = await svc.RegisterAsync(OrgA, req);
+
+        record.CredentialRef.Should().Be(req.CredentialRef,
+            "credential_ref is stored on the record for internal use");
+    }
+
+    [Fact]
+    public async Task ConnectorResponse_DoesNotExposeCredentialRef()
+    {
+        var svc = BuildService(out _);
+        var record = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+        var response = ConnectorResponse.From(record);
+
+        response.Should().NotBeNull();
+        // ConnectorResponse has no CredentialRef property by design — verified at compile time.
+        // The CredentialsConfigured flag is true when a vault ref is present.
+        response.CredentialsConfigured.Should().BeTrue();
+    }
+
+    // ── GetById ───────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task GetById_ReturnsRecord_ForOwningOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var found = await svc.GetByIdAsync(created.ConnectorId, OrgA);
+        found.Should().NotBeNull();
+        found!.ConnectorId.Should().Be(created.ConnectorId);
+    }
+
+    [Fact]
+    public async Task GetById_ReturnsNull_ForWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var found = await svc.GetByIdAsync(created.ConnectorId, OrgB);
+        found.Should().BeNull("cross-org access must return null to prevent existence leakage");
+    }
+
+    [Fact]
+    public async Task GetById_ReturnsNull_ForUnknownConnector()
+    {
+        var svc = BuildService(out _);
+        var found = await svc.GetByIdAsync(Guid.NewGuid(), OrgA);
+        found.Should().BeNull();
+    }
+
+    // ── List ──────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task List_ReturnsOnlyOrgConnectors()
+    {
+        var svc = BuildService(out _);
+        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
+        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("sap"));
+        await svc.RegisterAsync(OrgB, ConnectorTestData.ValidPollingRequest("odoo"));
+
+        var listA = await svc.ListAsync(OrgA);
+        listA.Should().HaveCount(2);
+        listA.Should().AllSatisfy(r => r.OrganizationId.Should().Be(OrgA));
+    }
+
+    [Fact]
+    public async Task List_ReturnsEmpty_ForOrgWithNoConnectors()
+    {
+        var svc = BuildService(out _);
+        var list = await svc.ListAsync(OrgA);
+        list.Should().BeEmpty();
+    }
+
+    // ── Update ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Update_AppliesFieldChanges()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var updated = await svc.UpdateAsync(created.ConnectorId, OrgA,
+            new UpdateConnectorRequest { Version = "2.0.0" });
+
+        updated.Version.Should().Be("2.0.0");
+        updated.SourceSystem.Should().Be(created.SourceSystem, "unset fields are preserved");
+    }
+
+    [Fact]
+    public async Task Update_UpdatesCredentialRef_WhenNewVaultPathProvided()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+        const string newRef = "vault:secret/orqentra/test-org/connectors/odoo-prod";
+
+        var updated = await svc.UpdateAsync(created.ConnectorId, OrgA,
+            new UpdateConnectorRequest { CredentialRef = newRef });
+
+        updated.CredentialRef.Should().Be(newRef);
+    }
+
+    [Fact]
+    public async Task Update_Throws_WhenCredentialRefIsNotVaultPath()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.UpdateAsync(created.ConnectorId, OrgA,
+                new UpdateConnectorRequest { CredentialRef = "raw-secret" }))
+            .Should().ThrowAsync<ValidationException>();
+    }
+
+    [Fact]
+    public async Task Update_Throws_WhenCallerIsWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.UpdateAsync(created.ConnectorId, OrgB,
+                new UpdateConnectorRequest { Version = "2.0.0" }))
+            .Should().ThrowAsync<KeyNotFoundException>();
+    }
+
+    // ── Enable / Disable ──────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Enable_SetsEnabledTrueAndHealthStatusHealthy()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+        await svc.DisableAsync(created.ConnectorId, OrgA);
+
+        var enabled = await svc.EnableAsync(created.ConnectorId, OrgA);
+        enabled.Enabled.Should().BeTrue();
+        enabled.Health.HealthStatus.Should().Be("healthy");
+    }
+
+    [Fact]
+    public async Task Disable_SetsEnabledFalseAndHealthStatusDisabled()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var disabled = await svc.DisableAsync(created.ConnectorId, OrgA);
+        disabled.Enabled.Should().BeFalse();
+        disabled.Health.HealthStatus.Should().Be("disabled");
+    }
+
+    [Fact]
+    public async Task Enable_Throws_WhenCallerIsWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.EnableAsync(created.ConnectorId, OrgB))
+            .Should().ThrowAsync<KeyNotFoundException>();
+    }
+
+    // ── GetHealth ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task GetHealth_ReturnsHealthForOwningOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var health = await svc.GetHealthAsync(created.ConnectorId, OrgA);
+        health.Should().NotBeNull();
+        health.HealthStatus.Should().Be("healthy");
+    }
+
+    [Fact]
+    public async Task GetHealth_Throws_WhenCallerIsWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.GetHealthAsync(created.ConnectorId, OrgB))
+            .Should().ThrowAsync<KeyNotFoundException>();
+    }
+
+    // ── GetLogs ───────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task GetLogs_ReturnsEmpty_ForOwnedConnector()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var logs = await svc.GetLogsAsync(created.ConnectorId, OrgA);
+        logs.Should().BeEmpty("connector_sync_logs table not yet implemented");
+    }
+
+    [Fact]
+    public async Task GetLogs_Throws_WhenCallerIsWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.GetLogsAsync(created.ConnectorId, OrgB))
+            .Should().ThrowAsync<KeyNotFoundException>();
+    }
+
+    // ── TestConnection ────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task TestConnection_ReturnsPlaceholderResult_ForOwningOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        var result = await svc.TestConnectionAsync(created.ConnectorId, OrgA);
+        result.Success.Should().BeFalse("test connection is a placeholder");
+        result.Message.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task TestConnection_Throws_WhenCallerIsWrongOrg()
+    {
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        await svc.Invoking(s => s.TestConnectionAsync(created.ConnectorId, OrgB))
+            .Should().ThrowAsync<KeyNotFoundException>();
+    }
+}

@@ -1,0 +1,43 @@
+import { Module } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtModule } from '@nestjs/jwt';
+import { PassportModule } from '@nestjs/passport';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AuthService } from './auth.service.js';
+import { AuthController } from './auth.controller.js';
+import { JwtStrategy } from './jwt/jwt.strategy.js';
+import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
+import { RbacGuard } from './guards/rbac.guard.js';
+import { UserSessionEntity } from './entities/user-session.entity.js';
+import { UserSessionsRepository } from './repositories/user-sessions.repository.js';
+import { UsersModule } from '../users/users.module.js';
+import { OrganizationsModule } from '../organizations/organizations.module.js';
+import { AuditModule } from '../audit/audit.module.js';
+
+@Module({
+  imports: [
+    PassportModule.register({ defaultStrategy: 'jwt' }),
+
+    JwtModule.registerAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        privateKey: config.getOrThrow<string>('JWT_PRIVATE_KEY').replace(/\\n/g, '\n'),
+        publicKey: config.getOrThrow<string>('JWT_PUBLIC_KEY').replace(/\\n/g, '\n'),
+        signOptions: {
+          algorithm: 'RS256',
+          expiresIn: config.get<number>('JWT_EXPIRES_IN', 900),
+        },
+      }),
+    }),
+
+    TypeOrmModule.forFeature([UserSessionEntity]),
+
+    UsersModule,
+    OrganizationsModule,
+    AuditModule,
+  ],
+  controllers: [AuthController],
+  providers: [AuthService, JwtStrategy, JwtAuthGuard, RbacGuard, UserSessionsRepository],
+  exports: [AuthService, JwtAuthGuard, RbacGuard, JwtModule],
+})
+export class AuthModule {}

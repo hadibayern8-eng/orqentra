@@ -1,0 +1,27 @@
+{
+  "id": 533,
+  "name": "PO/2026/00533",
+  "state": "purchase",
+  "partner_id": { "id": 204, "name": "Global Hydraulics Supply Co" },
+  "date_order": "2026-05-01T10:00:00.000Z",
+  "date_approve": "2026-05-02T08:30:00.000Z",
+  "date_planned": "2026-05-20T00:00:00.000Z",
+  "delay_days": 12,
+  "picking_type_id": {
+    "id": 2,
+    "name": "Receipts",
+    "warehouse_id": { "id": 1, "name": "Main Warehouse" }
+  },
+  "order_line": [
+    {
+      "id": 1101,
+      "product_id": { "id": 55, "name": "Industrial Pump Model X500" },
+      "product_qty": 15,
+      "price_unit": 3200.00,
+      "price_subtotal": 48000.00
+    }
+  ],
+  "amount_total": 48000.00,
+  "currency_id": { "id": 1, "name": "USD" },
+  "company_id": { "id": 1, "name": "Orqentra Demo Corp" }
+}

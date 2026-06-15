@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+#
+# Generic NestJS pipeline service image.
+#
+# Build context : repo root (e.g.  docker build -f infra/docker/Dockerfile.pipeline-service .)
+# Build arg     : SERVICE_NAME — subfolder under services/  (e.g. orqentra-ingest)
+#
+# Usage in docker-compose (from infra/docker/docker-compose.yml):
+#   build:
+#     context: ../..
+#     dockerfile: infra/docker/Dockerfile.pipeline-service
+#     args:
+#       SERVICE_NAME: orqentra-ingest
+
+FROM node:20-alpine
+
+ARG SERVICE_NAME
+ENV SERVICE_NAME=${SERVICE_NAME}
+
+# Enable corepack so the image uses the pnpm version declared in package.json
+RUN corepack enable && corepack prepare pnpm@9.0.0 --activate
+
+WORKDIR /app
+
+# Copy workspace manifests first — better layer cache for install step.
+# Source files change more often; keeping them in a later layer avoids
+# re-running pnpm install on every code change.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+
+# Copy all sub-package manifests so pnpm can resolve the workspace graph.
+# .dockerignore excludes node_modules and dist so only source+manifest is copied.
+COPY packages/ ./packages/
+COPY services/ ./services/
+COPY connectors/ ./connectors/
+COPY apps/ ./apps/
+COPY contracts/ ./contracts/
+
+# Install all workspace dependencies.
+# Installing the full workspace ensures transitive type packages (e.g. @types/express)
+# are available to every service without needing them listed in every package.json.
+# --frozen-lockfile: fail if pnpm-lock.yaml is out of sync with package.json.
+RUN pnpm install --frozen-lockfile
+
+# Compile TypeScript
+RUN pnpm --filter "${SERVICE_NAME}" run build
+
+WORKDIR /app/services/${SERVICE_NAME}
+
+# Ingest default port; overridden at runtime via PORT env var in docker-compose.
+EXPOSE 3000
+
+CMD ["node", "dist/main"]

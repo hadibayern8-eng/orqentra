@@ -1,0 +1,56 @@
+namespace OrqentraApi.Connectors.Odoo.Adapters;
+
+public static class SyncKind
+{
+    public const string Snapshot         = "snapshot";
+    public const string Event            = "event";
+    public const string EventAndSnapshot = "event_and_snapshot";
+}
+
+/// <summary>One event produced by an adapter for a single Odoo record.</summary>
+public sealed record AdapterEvent(
+    object Payload,
+    string RecordId,
+    string WriteDate,
+    string EventType,
+    DateTimeNormalizationResult? NormInfo = null);
+
+/// <summary>
+/// Stateless adapter for one Odoo model.
+/// Adapters are globally registered but only activated when the tenant's discovery
+/// sync plan marks that model as available and recommended (SyncEnabledRecommended).
+/// Must never throw — all errors must be returned as null from MapRecord.
+/// </summary>
+public interface IOdooModelSyncAdapter
+{
+    string ModelName  { get; }
+    string DomainName { get; }
+    string SyncKind   { get; }
+    IReadOnlyList<string> RequiredFields { get; }
+    IReadOnlyList<string> OptionalFields { get; }
+    bool   SupportsIncrementalSync { get; }
+
+    /// <summary>
+    /// Build the Odoo search domain for this fetch.
+    /// Each element is a 3-item array [field, op, value].
+    /// Returns null to fetch without a domain filter (full snapshot).
+    /// </summary>
+    IReadOnlyList<object[]>? BuildSearchDomain(DateTimeOffset? since);
+
+    /// <summary>
+    /// Build the field list for this request, intersecting known fields with
+    /// what's available in the tenant's discovery plan.
+    /// </summary>
+    IReadOnlyList<string> BuildFieldList(IReadOnlySet<string> availableFields);
+
+    /// <summary>
+    /// Map one raw Odoo record to an Orqentra event payload.
+    /// Returns null if the record cannot be mapped (counted as failed, not thrown).
+    /// </summary>
+    AdapterEvent? MapRecord(
+        IReadOnlyDictionary<string, object?> record,
+        string connectorId,
+        string organizationId,
+        string? connectorTimezone,
+        string? dateFormat);
+}

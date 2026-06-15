@@ -1,0 +1,213 @@
+# orqentra-api
+
+**Layer:** Delivery  
+**Language:** C# / .NET 8 (ASP.NET Core)  
+**Replicas:** 3–20
+
+## Responsibility
+
+The primary REST API server. Serves all 112 tenant-facing REST endpoints plus 2 super-admin/provisioning endpoints (114 total). Also serves SSE streaming for the Executive AI Console via `Anthropic.SDK`.
+
+WebSocket, SSE, and Agent gRPC are separate protocols served alongside the REST API and are not counted in the 114 REST endpoint total.
+
+## Endpoint Groups
+
+| Group | Count |
+|-------|-------|
+| Auth | 14 |
+| Events | 13 |
+| Dashboard & Health | 11 |
+| AI & Intelligence | 15 |
+| Connectors & Agents | 15 |
+| Organizations & Users | 18 |
+| Alerts & Notifications | 18 |
+| Entities | 8 |
+| **Total REST** | **112** |
+
+## Key Behaviors
+
+- Cache-aside on all reads: Redis → ClickHouse/PostgreSQL fallback
+- All responses use the standard envelope: `{ data, meta, pagination, errors }`
+- Cursor-based pagination for all list endpoints
+- All POST requests accept `Idempotency-Key` header
+- SSE streaming for Executive Console via `POST /v1/ai/query` with `stream: true`
+- RBAC enforced on every endpoint via OPA policy at the gateway
+
+## Primary Dependencies
+
+- ClickHouse (event queries)
+- PostgreSQL (org config, users)
+- Redis (cache, health snapshots)
+- Pinecone (semantic search, knowledge base)
+- Anthropic SDK (Executive AI Console SSE)
+
+## API Base URL
+
+```
+https://api.{region}.orqentraiq.io/v1
+```
+
+Regions: `me-south` (Bahrain) · `eu-west` (Frankfurt) · `us-east` (Virginia)
+
+---
+
+## Implemented Endpoints
+
+### Events
+
+| Method | Route | Auth | Description |
+|--------|-------|------|-------------|
+| `GET` | `/v1/events` | Optional (see below) | List recent events ordered by ingestion_time DESC |
+| `GET` | `/v1/events/recent` | Optional (see below) | Alias for GET /v1/events |
+| `GET` | `/v1/events/{id}` | Optional (see below) | Get single event by event_id (UUID) |
+
+**Query parameters:**
+
+| Parameter | Default | Max | Description |
+|-----------|---------|-----|-------------|
+| `limit` | 50 | 200 | Number of events to return. Values outside 1–200 are clamped. |
+| `organization_id` | — | — | Dev/local fallback when no JWT Bearer token is present (see Auth below). |
+
+**Response fields:**
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `event_id` | string (UUID) | |
+| `organization_id` | string | |
+| `event_time` | string | ClickHouse DateTime64 format: `"YYYY-MM-DD HH:mm:ss.SSS"` |
+| `ingestion_time` | string | Same format; set automatically by ClickHouse at write time |
+| `source_system` | string | e.g. `odoo`, `teams`, `crowdstrike` |
+| `source_category` | string | `erp`, `collaboration`, `security`, `infrastructure`, `industrial` |
+| `source_raw` | string \| null | Not stored in current schema — always null |
+| `connector_id` | string (UUID) | |
+| `department` | string \| null | Not stored in current schema — always null |
+| `location` | string \| null | Not stored in current schema — always null |
+| `category` | string | |
+| `subcategory` | string | |
+| `preliminary_severity` | string | |
+| `final_severity` | string \| null | |
+| `entity_resolution_status` | string \| null | Not stored in current schema — always null |
+| `payload` | object | JSON-parsed ClickHouse String column |
+| `entities` | array | JSON-parsed ClickHouse String column |
+
+### Connectors
+
+9 endpoints for connector registration, management, health, and logs. See source for details.
+
+---
+
+## Auth / Org Isolation
+
+**Production:** JWT RS256 Bearer token required. The `org` claim in the token is the `organization_id`. All events returned are filtered to the caller's org — no cross-org access.
+
+**Development/local (GET endpoints):** Auth is optional on read-only event endpoints. Supply the org as `?organization_id=<org>` instead:
+
+```
+GET http://localhost:5000/v1/events?organization_id=org-integration-test-001&limit=10
+```
+
+Write endpoints (`PATCH /v1/events/{id}/resolve`) always require a Bearer token.
+
+---
+
+## Running Locally
+
+```powershell
+# 1. Make sure the Docker pipeline stack is running (for ClickHouse)
+#    cd e:\orqentra\infra\docker && docker compose up -d
+
+# 2. Set required environment variables (or rely on appsettings.Development.json defaults)
+$env:CLICKHOUSE_URL      = "http://localhost:8123"
+$env:CLICKHOUSE_USERNAME = "orqentra_dev"
+$env:CLICKHOUSE_PASSWORD = "12345"   # match CLICKHOUSE_PASSWORD in infra/docker/.env
+$env:CLICKHOUSE_DATABASE = "orqentra"
+
+# 3. Run the API
+dotnet run --project services/orqentra-api/src/OrqentraApi/OrqentraApi.csproj
+
+# Default port: https://localhost:7xxx / http://localhost:5xxx
+# Swagger UI: http://localhost:<http-port>/swagger
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP endpoint |
+| `CLICKHOUSE_USERNAME` | `default` | ClickHouse user |
+| `CLICKHOUSE_PASSWORD` | _(empty)_ | ClickHouse password |
+| `CLICKHOUSE_DATABASE` | `orqentra` | ClickHouse database |
+| `CLICKHOUSE_EVENTS_TABLE` | `events` | Events table name |
+
+---
+
+## Running Tests
+
+```powershell
+dotnet test services/orqentra-api/OrqentraApi.sln
+```
+
+Tests use `InMemoryEventRepository` (no ClickHouse connection needed). The `ApiWebApplicationFactory` wires the in-memory repository in place of the ClickHouse-backed one.
+
+---
+
+## Example API Calls
+
+**List recent events (no auth, dev mode):**
+```powershell
+Invoke-RestMethod "http://localhost:5000/v1/events?organization_id=org-integration-test-001&limit=10"
+```
+
+**List recent events (JWT Bearer token):**
+```powershell
+$headers = @{ Authorization = "Bearer <token>" }
+Invoke-RestMethod "http://localhost:5000/v1/events?limit=10" -Headers $headers
+```
+
+**Get single event:**
+```powershell
+Invoke-RestMethod "http://localhost:5000/v1/events/8ef1c1d5-0c05-4253-a48b-e7eb3d21fdbf?organization_id=org-integration-test-001"
+```
+
+**Example response shape:**
+```json
+{
+  "data": [
+    {
+      "event_id": "8ef1c1d5-0c05-4253-a48b-e7eb3d21fdbf",
+      "organization_id": "org-integration-test-001",
+      "event_time": "2026-06-10 17:04:48.604",
+      "ingestion_time": "2026-06-10 17:05:00.123",
+      "source_system": "odoo",
+      "source_category": "erp",
+      "source_raw": null,
+      "connector_id": "a1b2c3d4-...",
+      "department": null,
+      "location": null,
+      "category": "operational",
+      "subcategory": "logistics",
+      "preliminary_severity": "warning",
+      "final_severity": null,
+      "entity_resolution_status": null,
+      "payload": { "order_name": "S00001", "order_id": "42" },
+      "entities": [{ "type": "product", "canonical_id": "p-001" }]
+    }
+  ],
+  "meta": {
+    "request_id": "uuid",
+    "timestamp": "2026-06-10T17:05:01Z",
+    "api_version": "1",
+    "organization_id": null
+  },
+  "pagination": null,
+  "errors": []
+}
+```
+
+---
+
+## Status
+
+**Build Step 4** (partial). Connectors and Events read are implemented. Remaining endpoints return `501 Not Implemented`.
+
+Next: IAM service, organizations, roles, tenant plans, quotas (Build Step 3).

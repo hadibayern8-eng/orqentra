@@ -1,0 +1,180 @@
+# 07 — UI/UX Specification
+
+Design language and component system for all Orqentra product interfaces.
+
+Source: Section 20 of `/docs/Orqentra_Master_Documentation.md`.
+
+---
+
+## Design Philosophy
+
+Orqentra is a premium enterprise command center. The UI serves executives, administrators, operations managers, and analysts working inside large, complex organizations.
+
+| Principle | What It Means |
+|-----------|--------------|
+| Premium enterprise SaaS | The interface communicates trust, competence, and reliability — not consumer-app playfulness |
+| Microsoft Fluent 2 inspired | Soft corners, clean spacing, neutral backgrounds, subtle borders, clear hierarchy |
+| Data-dense but scannable | Priority, severity, and status visible at a glance without reading every word |
+| AI-first but explainable | Every score, prediction, and recommendation shows its evidence |
+| Built for investigations | Alert → event → causal chain → entity → resolution — no navigation friction |
+| Accessible and keyboard-navigable | WCAG AA minimum contrast, focus states, keyboard navigation |
+
+---
+
+## Color Palette
+
+| Role | Name | Hex |
+|------|------|-----|
+| Primary accent | Enterprise Blue | `#3478F6` |
+| Secondary accent | Cyan | `#00C2FF` |
+| Dark background | Dark Navy | `#0B1020` |
+| Page background | Background Light | `#F8FAFC` |
+| Card / surface | Surface White | `#FFFFFF` |
+| Borders | Border Gray | `#E5E7EB` |
+| Primary text | Text Dark | `#111827` |
+| Secondary text | Text Muted | `#6B7280` |
+
+## Severity Colors
+
+| Severity | Color | Hex |
+|----------|-------|-----|
+| `critical` | Red | `#DC2626` |
+| `high` | Orange | `#EA580C` |
+| `warning` | Amber | `#D97706` |
+| `info` | Blue | `#3B82F6` |
+| `resolved` | Green | `#16A34A` |
+| `unclassified` | Gray | `#6B7280` |
+
+Status badges use colored background at 12% opacity with colored text.
+
+---
+
+## Visual Language Rules
+
+- **Corners:** Soft rounded 4–8px on cards, badges, inputs, buttons. 2px on tables.
+- **Shadows:** Subtle only — 1px border preferred over drop shadow. Shadows for modals and drawers only.
+- **Typography:** System font stack — Segoe UI (Windows), SF Pro (Mac), Inter (web fallback).
+- **Spacing:** 4px base unit. 16px/24px/32px section spacing. Dense tables: 12px row padding.
+- **Icons:** Line icons, 20px default, 16px in dense tables. No filled icons except active/selected states.
+- **Buttons:** Primary (filled blue), Secondary (outlined), Tertiary (text only), Destructive (red outlined). No gradient buttons.
+- **Tables:** Sticky column headers, sortable columns, row hover, checkbox for bulk actions.
+- **Side panels:** Slide in from right, 480–640px wide. Close on Escape.
+- **Empty states:** Illustrated (simple line art) + heading + one-sentence explanation + primary action.
+- **Skeleton loaders:** Match the shape of the content they replace.
+
+---
+
+## Shell Layout
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  TOP BAR: Logo · Org selector · Search · Notifications · User   │
+├──────────┬──────────────────────────────────────────────────────┤
+│          │  BREADCRUMB / PAGE HEADER + COMMAND BAR              │
+│  LEFT    ├──────────────────────────────────────────────────────┤
+│  SIDEBAR │                                                       │
+│  NAV     │  MAIN CONTENT CANVAS                                 │
+│          │  (tables, cards, timelines, graphs, forms)           │
+│          │                                      ┌───────────────┤
+│          │                                      │ DETAIL PANEL  │
+│          │                                      │ (slide-in)    │
+└──────────┴──────────────────────────────────────┴───────────────┘
+```
+
+---
+
+## Navigation Structure
+
+| # | Nav Item | Roles |
+|---|----------|-------|
+| 1 | Overview | All |
+| 2 | Live Dashboard | Analyst, Manager, Admin |
+| 3 | Events | Analyst, Manager, Admin |
+| 4 | Incidents | Manager, Admin, Executive |
+| 5 | Correlations | Analyst, Manager, Admin |
+| 6 | Forecasts | Manager, Admin, Executive |
+| 7 | Executive Console | Executive, Admin |
+| 8 | Reports | Manager, Admin, Executive |
+| 9 | Knowledge Base | Analyst, Manager, Admin |
+| 10 | Entities | Analyst, Admin |
+| 11 | Connectors | Admin |
+| 12 | Alerts | Manager, Admin |
+| 13 | Users & Roles | Admin |
+| 14 | Organization Settings | Admin |
+| 15 | Security & Compliance | Admin |
+| 16 | Audit Logs | Admin, Executive |
+| 17 | Usage & Billing | Admin |
+| 18 | Developer Portal | Admin |
+| 19 | Super Admin | Orqentra internal only |
+
+---
+
+## Component System
+
+| Component | Description |
+|-----------|-------------|
+| `AppShell` | Top bar + sidebar + canvas + optional detail panel |
+| `SidebarNav` | Collapsible left navigation, grouped, role-filtered |
+| `CommandBar` | Page-level actions: primary, secondary, filter, export |
+| `PageHeader` | Breadcrumb + title + optional subtitle |
+| `KPICard` | Single metric with label, value, trend, click action |
+| `EventTable` | Dense sortable filterable event list with severity badges |
+| `EventTimeline` | Horizontal/vertical timeline of events in a correlation window |
+| `SeverityBadge` | Pill badge — critical/high/warning/info/resolved/unclassified |
+| `ConnectorCard` | Logo, health status, last sync, quick actions |
+| `SetupWizard` | 8-step modal with step indicator and live test step |
+| `DetailDrawer` | Right-slide panel — header, scrollable body, sticky footer |
+| `FilterBar` | Horizontal filter dropdowns + search + active filter chips |
+| `AIAnswerPanel` | Streaming SSE answer with evidence citations and feedback |
+| `EvidenceChain` | Ordered evidence items with source, event ID link, weight |
+| `DependencyGraph` | Interactive graph — pan, zoom, node selection |
+| `AnomalyGauge` | Value vs. baseline gauge with threshold line |
+
+---
+
+## AI Feature UX Rules
+
+For every AI-generated output (RCA, forecast, anomaly score, console answer), the UI must always show:
+
+- Confidence level (% with tooltip explaining what reduces it)
+- Evidence chain (ordered list of contributing events/entities/KB entries)
+- Clickable source event links
+- Related systems that contributed
+- Historical matches used as context
+- "Why am I seeing this?" plain-language explanation
+- Recommended actions (prioritized, specific, assignable)
+- Feedback buttons (Useful / Not useful)
+- AI audit entry (model name, prompt version, input count, timestamp — expandable)
+
+**Never:**
+- Show an AI score without explaining what it measures
+- Show a recommendation without linking to evidence
+- Use certainty language ("This will fail") instead of probability ("74% probability within 12 days based on 4 signals")
+
+---
+
+## Responsive Breakpoints
+
+| Breakpoint | Context | Behavior |
+|-----------|---------|---------|
+| ≥ 1440px | Wide desktop / NOC | Full sidebar expanded, multi-column layouts |
+| 1024–1440px | Standard laptop | Default layout, sidebar collapsible |
+| 768–1024px | Tablet | Sidebar icon-only, tables scroll horizontally |
+| < 768px | Mobile web | Hamburger nav, summary cards only — redirect to native app for operational tasks |
+
+---
+
+## Design Deliverables Required Before Development
+
+Design must precede engineering for every new interface:
+
+- [ ] Design tokens (CSS variables + JSON)
+- [ ] Component library in Figma with variants, states, and annotations
+- [ ] Marketing website (desktop 1440px + mobile 375px)
+- [ ] Operations dashboard (all screens, desktop)
+- [ ] Admin portal (connector management, user management, settings)
+- [ ] Executive console (query interface, answer panel, evidence chain)
+- [ ] Mobile app (digest, alert detail, RCA summary, AI query)
+- [ ] Dark mode and light mode variants
+- [ ] Accessibility guidelines (WCAG AA)
+- [ ] Empty / loading / error states for all components

@@ -1,0 +1,87 @@
+# 00 — Implementation Rules for Claude
+
+These rules govern every code change Claude makes to the Orqentra platform.
+
+---
+
+## Source of Truth
+
+- **`/docs/Orqentra_Master_Documentation.md` is the source of truth** for architecture, services, connectors, APIs, database design, UX/UI direction, and enterprise build order.
+- Read it before making any architecture decisions.
+- Do not invent new services, database tables, or Kafka topics outside the approved inventory.
+
+---
+
+## Build Discipline
+
+- Do not build the whole platform in one prompt.
+- Work in small, reviewable steps.
+- Before coding, produce a short implementation plan and wait for confirmation.
+- Stop after each major stream and wait for review.
+- Do not change architecture without approval.
+
+---
+
+## Architecture Rules
+
+| Rule | Detail |
+|------|--------|
+| Single responsibility | Each service owns one domain. Never combine domains in one service. |
+| Kafka first | Kafka is the default communication layer between services. Synchronous HTTP only when a response is required in the same request path. |
+| Universal Event Schema | Every event must conform to `/contracts/universal-event-schema.json`. |
+| Kafka headers | Every Kafka message must include `schema_version`, `organization_id`, `request_id`. See `/contracts/kafka-message-headers.md`. |
+| Tenant isolation | Every tenant-facing operation must enforce `organization_id` at every database query. Never return data across org boundaries. |
+| Connector framework | New data sources must be added through the connector framework. Never modify core AI, dashboard, storage, notification, or forecast layers for a new source. |
+| Connectors publish only to `raw.events` | Connectors must never write to databases or call AI services directly. |
+
+---
+
+## Security Rules
+
+| Rule | Detail |
+|------|--------|
+| No hardcoded secrets | Never hardcode credentials, API keys, tokens, tenant IDs, or passwords. |
+| Vault for connector credentials | Connector credentials stored only as Vault path references — never in PostgreSQL or environment variables. |
+| No credential logging | Never log credentials, tokens, refresh tokens, or sensitive payloads. |
+| RBAC everywhere | Enforce role-based access control on every API endpoint. |
+| Audit logging | Add audit log entries for all important user and system actions. |
+
+---
+
+## Testing Rules
+
+- Every backend feature must include tests.
+- Every API endpoint must include validation tests.
+- Every connector must include mock-source tests.
+- Do not mark work complete until tests pass.
+
+---
+
+## UI Rules
+
+- Internal SaaS UI must follow the enterprise Fluent-style direction in Section 20 of the master documentation.
+- Build premium enterprise admin-console experience only. No consumer-style screens.
+- Marketing website must use Orqentra identity. Do not copy Microsoft text or layout directly.
+
+---
+
+## Database Write Order
+
+When writing across multiple databases in a single operation, always follow this order:
+
+1. **Kafka first** — delivery guarantee before any database write
+2. **ClickHouse second** — primary event store
+3. **Neo4j/AGE third** — graph enrichment (references event_ids that must exist in ClickHouse)
+4. **Pinecone fourth** — semantic index (rebuildable if missing)
+5. **PostgreSQL fifth** — operational metadata
+6. **Redis last** — always derived from confirmed durable data
+
+---
+
+## Forbidden Actions
+
+- Do not `git push --force` to any shared branch without confirmation
+- Do not delete migrations or schema history files
+- Do not commit secrets, credentials, `.env` files, or Vault tokens
+- Do not bypass linting or test hooks (`--no-verify`)
+- Do not add `console.log` with sensitive data to any file

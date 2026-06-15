@@ -1,0 +1,255 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://orqentraiq.io/schemas/universal-event-schema/v1",
+  "title": "Universal Event Schema",
+  "description": "The canonical event structure for all events in the Orqentra platform. Every signal from every source system is normalized into this schema before storage or AI processing.",
+  "version": "1.0.0",
+  "type": "object",
+  "required": [
+    "event_id",
+    "schema_version",
+    "organization_id",
+    "event_time",
+    "processing_time",
+    "source_system",
+    "source_category",
+    "connector_id",
+    "category",
+    "subcategory",
+    "preliminary_severity",
+    "entities",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "UUID v4 — unique identifier for this event"
+    },
+    "schema_version": {
+      "type": "string",
+      "description": "UES schema version this event conforms to (e.g., '1.0.0'). Set at ingest time. Must match UES_SCHEMA_VERSION constant."
+    },
+    "raw_event_id": {
+      "type": ["string", "null"],
+      "description": "Optional connector-assigned event ID from the source system, before normalization. Null if the source system does not provide one."
+    },
+    "correlation_id": {
+      "type": ["string", "null"],
+      "format": "uuid",
+      "description": "UUID v4 or null — links events in the same causal chain"
+    },
+    "source_idempotency_key": {
+      "type": "string",
+      "description": "SHA-256 of (source_system + connector_id + event_time + payload_hash) — used for deduplication"
+    },
+    "organization_id": {
+      "type": "string",
+      "description": "Tenant identifier — enforced on every database query. Never omitted."
+    },
+    "event_time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 UTC — when the event occurred at the source system"
+    },
+    "processing_time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 UTC — when orqentra-ingest received the event"
+    },
+    "arrival_lag_sec": {
+      "type": "number",
+      "description": "processing_time - event_time in seconds. Set by orqentra-validate."
+    },
+    "is_late_arrival": {
+      "type": "boolean",
+      "description": "true if arrival_lag_sec > 300. Events with lag > 86400 are stored but excluded from anomaly scoring."
+    },
+    "source_system": {
+      "type": "string",
+      "description": "Human-readable source system name (e.g., 'SCADA', 'Odoo', 'Wazuh')"
+    },
+    "source_raw": {
+      "type": "string",
+      "description": "The raw source identifier from the connector (e.g., 'machine_3_sensor_feed')"
+    },
+    "source_category": {
+      "type": "string",
+      "enum": ["erp", "collaboration", "security", "infrastructure", "industrial"],
+      "description": "Top-level category of the source system"
+    },
+    "connector_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "UUID of the registered connector that produced this event"
+    },
+    "department": {
+      "type": ["string", "null"],
+      "description": "Organizational department (e.g., 'production', 'finance', 'it')"
+    },
+    "location": {
+      "type": ["string", "null"],
+      "description": "Physical or logical location (e.g., 'line_2', 'warehouse_a')"
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "operational",
+        "infrastructure",
+        "communication",
+        "workforce",
+        "financial",
+        "customer",
+        "security",
+        "system",
+        "commercial",
+        "master_data",
+        "finance",
+        "productivity",
+        "inventory",
+        "procurement",
+        "manufacturing",
+        "projects",
+        "service"
+      ],
+      "description": "Top-level event category — assigned by orqentra-classify rule engine. Must stay in sync with EventCategory in orqentra-classify/src/rules/classification-rule.interface.ts."
+    },
+    "subcategory": {
+      "type": "string",
+      "description": "Subcategory within the category (e.g., 'equipment_threshold', 'auth_failure', 'supplier_delay')"
+    },
+    "preliminary_severity": {
+      "type": "string",
+      "enum": ["critical", "high", "warning", "info", "resolved"],
+      "description": "Rule-based severity assigned by orqentra-classify. Available at T+318ms. 'resolved' is emitted by recovery rules (e.g. system.recovery.resolved)."
+    },
+    "final_severity": {
+      "type": ["string", "null"],
+      "enum": ["critical", "high", "warning", "info", "resolved", null],
+      "description": "max(preliminary_severity, derived_from_anomaly_score). Set by orqentra-anomaly at T+360ms."
+    },
+    "severity_score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "0.0–1.0. Business and operational seriousness. Combines rule severity, anomaly score, entity criticality, and downstream impact. Set by orqentra-classify."
+    },
+    "entities": {
+      "type": "array",
+      "description": "Canonical entities involved in this event",
+      "items": {
+        "type": "object",
+        "required": ["type", "canonical_id", "name", "role"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Entity type (e.g., 'equipment', 'team', 'location', 'system', 'person')"
+          },
+          "canonical_id": {
+            "type": "string",
+            "description": "Canonical entity ID from the entity registry"
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable canonical name"
+          },
+          "role": {
+            "type": "string",
+            "enum": ["causal", "affected", "notified"],
+            "description": "Role of this entity in the event"
+          }
+        }
+      }
+    },
+    "entity_resolution_status": {
+      "type": "string",
+      "enum": ["resolved", "unresolved", "new"],
+      "description": "Set by orqentra-resolve. 'resolved' = matched to canonical; 'new' = auto-created; 'unresolved' = merge proposal pending"
+    },
+    "payload": {
+      "type": "object",
+      "description": "Source-specific metric data. Structure varies by connector. Unique fields for new sources go here — the UES envelope is fixed."
+    },
+    "business_impact": {
+      "type": "object",
+      "properties": {
+        "affected_services": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "downstream_entities": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Canonical entity IDs of downstream-impacted entities. Populated by orqentra-enrich for priority events."
+        },
+        "estimated_cost_usd": {
+          "type": ["number", "null"]
+        },
+        "sla_breach_risk": {
+          "type": "boolean"
+        },
+        "customers_at_risk": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "related_event_ids": {
+      "type": "array",
+      "items": { "type": "string", "format": "uuid" },
+      "description": "Event IDs in the same correlation or causal chain"
+    },
+    "parent_event_id": {
+      "type": ["string", "null"],
+      "format": "uuid",
+      "description": "Parent event in a causal chain, if applicable"
+    },
+    "causal_chain_id": {
+      "type": ["string", "null"],
+      "format": "uuid",
+      "description": "ID linking all events in the same root cause chain"
+    },
+    "ai_tags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "AI-assigned tags (e.g., 'maintenance_risk', 'escalation_needed'). Set by orqentra-classify."
+    },
+    "anomaly_score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "0.0–1.0. Statistical deviation from learned baseline. null until orqentra-anomaly scores the event. Distinct from severity_score."
+    },
+    "embedding_stored": {
+      "type": "boolean",
+      "description": "Whether this event has been embedded in Pinecone"
+    },
+    "embedding_decided_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "embedding_score_at_decision": {
+      "type": ["number", "null"]
+    },
+    "forecast_model_ids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "IDs of forecast models that reference this event as a signal"
+    },
+    "resolution": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["open", "acknowledged", "in_progress", "resolved", "closed"]
+        },
+        "assigned_to": { "type": ["string", "null"] },
+        "resolved_at": { "type": ["string", "null"], "format": "date-time" },
+        "resolution": { "type": ["string", "null"], "description": "Resolution notes" },
+        "time_to_detect_sec": { "type": ["number", "null"] },
+        "time_to_resolve_sec": { "type": ["number", "null"] }
+      }
+    }
+  },
+  "additionalProperties": false
+}

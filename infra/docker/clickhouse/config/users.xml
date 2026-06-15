@@ -1,0 +1,41 @@
+<!--
+  ClickHouse user configuration for local development.
+  The orqentra_dev user is created by the CLICKHOUSE_USER/CLICKHOUSE_PASSWORD
+  environment variables in docker-compose.yml.
+
+  This file adds:
+  - Quota limits (loose for local dev)
+  - Profile settings (log queries, keep reasonable memory limits)
+
+  Production: per-org users with max_concurrent_queries, max_execution_time,
+  and row-level policies are created by orqentra-provision at Build Step 12.
+-->
+<clickhouse>
+
+  <profiles>
+    <orqentra_dev_profile>
+      <max_memory_usage>2000000000</max_memory_usage>
+      <use_uncompressed_cache>0</use_uncompressed_cache>
+      <load_balancing>random</load_balancing>
+      <log_queries>1</log_queries>
+    </orqentra_dev_profile>
+
+    <readonly_profile>
+      <readonly>1</readonly>
+    </readonly_profile>
+  </profiles>
+
+  <quotas>
+    <orqentra_dev_quota>
+      <interval>
+        <duration>3600</duration>
+        <queries>10000</queries>
+        <errors>1000</errors>
+        <result_rows>100000000</result_rows>
+        <read_rows>1000000000</read_rows>
+        <execution_time>3600</execution_time>
+      </interval>
+    </orqentra_dev_quota>
+  </quotas>
+
+</clickhouse>

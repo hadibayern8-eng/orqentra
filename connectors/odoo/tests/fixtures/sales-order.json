@@ -1,0 +1,30 @@
+{
+  "id": 1042,
+  "name": "SO/2026/01042",
+  "state": "sale",
+  "date_order": "2026-06-01T09:15:00.000Z",
+  "partner_id": { "id": 87, "name": "Acme Industries Ltd" },
+  "team_id": { "id": 3, "name": "Enterprise Sales" },
+  "user_id": { "id": 12, "name": "Sarah Chen" },
+  "warehouse_id": { "id": 1, "name": "Main Warehouse" },
+  "order_line": [
+    {
+      "id": 3001,
+      "product_id": { "id": 55, "name": "Industrial Pump Model X500" },
+      "product_uom_qty": 10,
+      "price_unit": 4200.00,
+      "price_subtotal": 42000.00
+    },
+    {
+      "id": 3002,
+      "product_id": { "id": 61, "name": "Pump Seal Kit" },
+      "product_uom_qty": 20,
+      "price_unit": 180.00,
+      "price_subtotal": 3600.00
+    }
+  ],
+  "amount_total": 45600.00,
+  "currency_id": { "id": 1, "name": "USD" },
+  "note": null,
+  "company_id": { "id": 1, "name": "Orqentra Demo Corp" }
+}

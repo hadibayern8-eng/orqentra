@@ -1,0 +1,18 @@
+{
+  "id": 2201,
+  "name": "INV/2026/02201",
+  "move_type": "out_invoice",
+  "state": "posted",
+  "partner_id": { "id": 87, "name": "Acme Industries Ltd" },
+  "invoice_date": "2026-04-15T00:00:00.000Z",
+  "invoice_date_due": "2026-05-15T00:00:00.000Z",
+  "journal_id": { "id": 2, "name": "Customer Invoices" },
+  "amount_total": 45600.00,
+  "amount_residual": 45600.00,
+  "currency_id": { "id": 1, "name": "USD" },
+  "payment_state": "not_paid",
+  "narration": null,
+  "overdue_days": 23,
+  "invoice_line_ids": [3001, 3002],
+  "company_id": { "id": 1, "name": "Orqentra Demo Corp" }
+}

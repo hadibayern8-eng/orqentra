@@ -1,0 +1,106 @@
+# 01 — Repository Structure
+
+This document describes the layout of the Orqentra monorepo and the purpose of every top-level directory.
+
+---
+
+## Directory Map
+
+```
+orqentra/
+├── apps/                   Client-facing applications
+│   ├── web-dashboard/      Enterprise SaaS web application (React + TypeScript)
+│   ├── marketing-site/     Public marketing website (Next.js)
+│   └── mobile-app/         iOS and Android intelligence app (React Native)
+│
+├── services/               Backend microservices — one directory per service
+│   ├── orqentra-api/       REST API server (C# / .NET 8) — 114 endpoints
+│   ├── orqentra-iam/       Authentication and identity (TypeScript / NestJS)
+│   ├── orqentra-ingest/    Event ingestion gateway (TypeScript / NestJS)
+│   ├── orqentra-validate/  Normalization stage 1: validate + deduplicate (TypeScript / NestJS)
+│   ├── orqentra-resolve/   Normalization stage 2: entity resolution (TypeScript / NestJS)
+│   ├── orqentra-classify/  Normalization stage 3: rule engine + routing (TypeScript / NestJS)
+│   ├── orqentra-enrich/    Normalization stage 4: graph traversal + UES assembly (TypeScript / NestJS)
+│   ├── orqentra-store/     Event persistence to ClickHouse (TypeScript / NestJS)
+│   ├── orqentra-graph/     Entity dependency graph maintenance (TypeScript / NestJS)
+│   ├── orqentra-vector/    Embedding decisions and Pinecone management (TypeScript / NestJS)
+│   ├── orqentra-anomaly/   Anomaly scoring authority (C# / .NET 8)
+│   ├── orqentra-correlate/ AI root cause correlation engine (TypeScript / NestJS)
+│   ├── orqentra-forecast/  Forecast model evaluation (C# / .NET 8)
+│   ├── orqentra-realtime/  WebSocket and SSE delivery (TypeScript / NestJS)
+│   ├── orqentra-notify/    Multi-channel notification delivery (TypeScript / NestJS)
+│   ├── orqentra-reports/   Incident report and PDF generation (TypeScript / NestJS)
+│   └── orqentra-provision/ Tenant lifecycle orchestration (TypeScript / NestJS)
+│
+├── connectors/             Data source connectors — one directory per source system
+│   ├── odoo/               Odoo ERP connector
+│   ├── dynamics365/        Microsoft Dynamics 365 connector
+│   ├── sap/                SAP ERP connector
+│   ├── oracle-erp/         Oracle ERP Cloud connector
+│   ├── jira/               Jira connector
+│   ├── slack/              Slack connector
+│   ├── teams/              Microsoft Teams connector
+│   ├── gmail/              Gmail / Google Workspace connector
+│   ├── exchange/           Microsoft Exchange connector
+│   └── wazuh/              Wazuh SIEM connector
+│
+├── packages/               Shared internal libraries (not published externally)
+│   ├── shared-types/       TypeScript type definitions for all services
+│   ├── shared-config/      Environment config loaders and constants
+│   ├── shared-logger/      Structured logging (Pino-based)
+│   ├── shared-auth/        JWT validation, RBAC guards, org isolation
+│   └── shared-events/      Kafka producer/consumer factories and headers
+│
+├── contracts/              API and event contracts — source of truth for all integrations
+│   ├── universal-event-schema.json       The UES JSON Schema definition
+│   ├── connector-contract.schema.json    Connector registration schema
+│   ├── standard-api-response.json        Standard REST response envelope
+│   ├── kafka-message-headers.md          Required Kafka message headers
+│   ├── error-codes.md                    All machine-readable error codes
+│   └── openapi.yaml                      OpenAPI 3.1 specification
+│
+├── docs/                   Engineering documentation
+│   ├── Orqentra_Master_Documentation.md  MASTER SOURCE OF TRUTH
+│   ├── 00_IMPLEMENTATION_RULES_FOR_CLAUDE.md
+│   ├── 01_REPO_STRUCTURE.md              (this file)
+│   ├── 02_BUILD_ORDER.md
+│   ├── 03_BACKEND_RULES.md
+│   ├── 04_DATABASE_SCHEMA.md
+│   ├── 05_API_SPEC.md
+│   ├── 06_CONNECTOR_FRAMEWORK.md
+│   ├── 07_UI_UX_SPEC.md
+│   ├── 08_SECURITY_RULES.md
+│   └── 09_TESTING_RULES.md
+│
+├── infra/                  Infrastructure-as-code
+│   ├── docker/             Docker Compose for local development
+│   ├── kubernetes/         Kubernetes manifests (EKS production)
+│   └── terraform/          AWS infrastructure (EKS, RDS, MSK, ElastiCache, Route53)
+│
+├── CLAUDE.md               Claude implementation rules (checked into repo)
+└── README.md               Project overview
+```
+
+---
+
+## Naming Conventions
+
+| Type | Convention | Example |
+|------|-----------|---------|
+| Service directories | `orqentra-{name}` | `orqentra-api` |
+| Connector directories | source system name, lowercase | `dynamics365` |
+| Package directories | `shared-{name}` | `shared-types` |
+| Kafka topics | `orqentra.{stage}.{subtopic}` | `orqentra.raw.events.shared` |
+| Redis keys | `orqentra:{domain}:{org_id}:{key}` | `orqentra:health:org_abc123` |
+| PostgreSQL tables | `snake_case` | `entity_canonical` |
+
+---
+
+## Technology Split by Service
+
+| Runtime | Services |
+|---------|---------|
+| TypeScript / NestJS | orqentra-iam, orqentra-ingest, orqentra-validate, orqentra-resolve, orqentra-classify, orqentra-enrich, orqentra-store, orqentra-graph, orqentra-vector, orqentra-correlate, orqentra-realtime, orqentra-notify, orqentra-reports, orqentra-provision |
+| C# / .NET 8 | orqentra-api, orqentra-anomaly, orqentra-forecast |
+| Kong (Lua) | orqentra-gateway (infra layer — not in /services) |
+| Go 1.22 | Native Orqentra Agent (separate binary — not yet in this repo) |
