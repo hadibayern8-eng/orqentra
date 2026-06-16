@@ -10,6 +10,7 @@ using OrqentraApi.Filters;
 using OrqentraApi.Middleware;
 using OrqentraApi.Organizations;
 using OrqentraApi.Secrets;
+using OrqentraApi.Users;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -48,6 +49,10 @@ builder.Services.Configure<ApiBehaviorOptions>(opts =>
 // Organization repository — scoped (one DB connection per request).
 // Tests override with InMemoryOrganizationRepository via WebApplicationFactory.
 builder.Services.AddScoped<IOrganizationRepository, PostgresOrganizationRepository>();
+
+// User repository — read-only for Step 6B (list users per org, no auth endpoints yet).
+// Tests override with InMemoryUserRepository via WebApplicationFactory.
+builder.Services.AddScoped<IUserRepository, PostgresUserRepository>();
 
 // IConnectorRepository is scoped (one DB connection per request).
 // In production this is PostgresConnectorRepository.
