@@ -16,8 +16,9 @@ vi.mock('@/context/OrganizationContext', () => ({
       timezone: 'UTC',
       region:   'eu-west',
     },
-    loading: false,
-    error:   null,
+    loading:  false,
+    error:    null,
+    refresh:  vi.fn(),
   }),
   OrganizationProvider: ({ children }: { children: ReactNode }) => children,
 }));

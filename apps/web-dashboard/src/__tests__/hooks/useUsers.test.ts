@@ -10,8 +10,9 @@ vi.mock('@/services/usersApi', () => ({ fetchUsers: vi.fn() }));
 vi.mock('@/context/OrganizationContext', () => ({
   useOrganization: () => ({
     organization: { id: TEST_ORG_ID, name: 'Test Org', slug: 'test', timezone: 'UTC', region: 'eu-west' },
-    loading: false,
-    error:   null,
+    loading:  false,
+    error:    null,
+    refresh:  vi.fn(),
   }),
 }));
 

@@ -47,4 +47,32 @@ public sealed class PostgresOrganizationRepository(IConfiguration config) : IOrg
             Timezone: reader.GetString(3),
             Region:   reader.GetString(4));
     }
+
+    // organizations table is not RLS-protected — WHERE id = @id enforces tenant isolation.
+    public async Task<OrganizationRecord?> UpdateAsync(
+        Guid id, string name, string timezone, CancellationToken ct = default)
+    {
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            UPDATE organizations
+            SET name = @name, timezone = @timezone
+            WHERE id = @id AND deleted_at IS NULL
+            RETURNING id, name, slug, timezone, region";
+        cmd.Parameters.AddWithValue("@id",       NpgsqlDbType.Uuid,    id);
+        cmd.Parameters.AddWithValue("@name",     NpgsqlDbType.Text,    name);
+        cmd.Parameters.AddWithValue("@timezone", NpgsqlDbType.Text,    timezone);
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+
+        return new OrganizationRecord(
+            Id:       reader.GetGuid(0),
+            Name:     reader.GetString(1),
+            Slug:     reader.GetString(2),
+            Timezone: reader.GetString(3),
+            Region:   reader.GetString(4));
+    }
 }
