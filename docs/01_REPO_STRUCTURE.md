@@ -14,8 +14,8 @@ orqentra/
 │   └── mobile-app/         iOS and Android intelligence app (React Native)
 │
 ├── services/               Backend microservices — one directory per service
-│   ├── orqentra-api/       REST API server (C# / .NET 8) — 114 endpoints
-│   ├── orqentra-iam/       Authentication and identity (TypeScript / NestJS)
+│   ├── orqentra-api/       Protected resource API — validates IAM-issued JWTs (C# / .NET 8) — 114 endpoints
+│   ├── orqentra-iam/       Authentication & identity owner — JWT issuance, sessions, MFA (TypeScript / NestJS)
 │   ├── orqentra-ingest/    Event ingestion gateway (TypeScript / NestJS)
 │   ├── orqentra-validate/  Normalization stage 1: validate + deduplicate (TypeScript / NestJS)
 │   ├── orqentra-resolve/   Normalization stage 2: entity resolution (TypeScript / NestJS)
@@ -48,7 +48,7 @@ orqentra/
 │   ├── shared-types/       TypeScript type definitions for all services
 │   ├── shared-config/      Environment config loaders and constants
 │   ├── shared-logger/      Structured logging (Pino-based)
-│   ├── shared-auth/        JWT validation, RBAC guards, org isolation
+│   ├── shared-auth/        JWT validation, RBAC guards, org isolation for TypeScript services (never issues tokens)
 │   └── shared-events/      Kafka producer/consumer factories and headers
 │
 ├── contracts/              API and event contracts — source of truth for all integrations
@@ -104,3 +104,14 @@ orqentra/
 | C# / .NET 8 | orqentra-api, orqentra-anomaly, orqentra-forecast |
 | Kong (Lua) | orqentra-gateway (infra layer — not in /services) |
 | Go 1.22 | Native Orqentra Agent (separate binary — not yet in this repo) |
+
+---
+
+## Authentication Ownership Boundaries
+
+| Concern | Owner | Notes |
+|---------|-------|-------|
+| Password hashing, MFA, JWT issuance, refresh-token/session lifecycle, identity & organization-membership writes, invitation acceptance | `orqentra-iam` | Sole writer of `users` and session tables. JWKS-based key distribution is the approved target (not yet implemented); static PEM validation today. |
+| JWT validation, tenant (RLS) context, resource authorization, tenant-facing resource APIs | `orqentra-api` | Protected resource API. Never issues tokens, hashes passwords, or writes sessions; may expose read-only identity views. |
+| Edge JWT validation + OPA authorization, rate limiting | `orqentra-gateway` (Kong + OPA) | Approved target; gateway/OPA config lives under `infra/` and is **not yet present** in the repo. Primary edge control — backend services still enforce checks as defense in depth. |
+| Shared JWT-validation / RBAC / org-isolation helpers | `packages/shared-auth` | TypeScript helpers for TypeScript services. .NET resource services (e.g., `orqentra-api`) validate the same IAM JWT contract using native .NET middleware/components. Neither is a token issuer. |

@@ -26,7 +26,8 @@ These rules apply everywhere with no exceptions:
 - **JWT RS256** access tokens — 15-minute expiry. Issued only by `orqentra-iam`.
 - **HttpOnly Secure cookie** for refresh tokens — never accessible from JavaScript.
 - **TOTP MFA** mandatory for all `admin` and `executive` role accounts — enforced at org policy level.
-- **OPA** (Open Policy Agent) at the API gateway for role + org + resource authorization. Gateway fails closed (DENY) if OPA is unavailable.
+- **OPA** (Open Policy Agent) at the API gateway (Kong) is the **primary** edge enforcement for role + org + resource authorization. Gateway fails closed (DENY) if OPA is unavailable.
+- **Defense in depth** — `orqentra-iam` and `orqentra-api` each independently validate the JWT signature and claims, the organization (tenant) context, and authorization as applicable. Backend authorization is never delegated wholly to Kong/OPA.
 - **mTLS** for Native Agent connections to `orqentra-ingest`.
 - **Istio mTLS** between all internal services — zero-trust network; no implicit trust.
 
@@ -71,6 +72,21 @@ These rules apply everywhere with no exceptions:
 | Redis | Per-org memory budget with key TTL discipline. All keys namespaced by `org_id`. |
 | Pinecone | Per-org vector count limit. All queries filtered by `organization_id` metadata. |
 | Neo4j | Dedicated instance for Enterprise tier. AGE namespace per org for Starter/Growth. |
+
+---
+
+## Database Roles (Target Production Model)
+
+PostgreSQL access uses separate, least-privilege roles. These are the **approved target**; the current local database still uses the transitional superuser role `orqentra_dev`, which must not be presented as the production runtime model.
+
+| Role | Type | Purpose |
+|------|------|---------|
+| `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |
+| `orqentra_api` | runtime (login) | `orqentra-api` runtime. Non-superuser, no BYPASSRLS. No cross-tenant auth-function execution. |
+| `orqentra_auth` | NOLOGIN owner | Owns the hardened `SECURITY DEFINER` auth functions. |
+| `orqentra_migrator` | deployment | Flyway/deployment role only. |
+
+**No service may run with `SUPERUSER` or `BYPASSRLS` in production.** Runtime roles are subject to Row-Level Security; tenant isolation is enforced by RLS, never bypassed.
 
 ---
 

@@ -899,9 +899,9 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 
 ### Service Descriptions
 
-**orqentra-gateway** — Single entry point for all external traffic. Kong Gateway configuration providing TLS termination, JWT RS256 validation, OPA authorization, per-org rate limiting, request ID injection, and Kafka audit logging. Fails closed (DENY) if OPA is unavailable.
+**orqentra-gateway** — Single entry point for all external traffic. Kong Gateway configuration providing TLS termination, JWT RS256 validation, OPA authorization, per-org rate limiting, request ID injection, and Kafka audit logging. Fails closed (DENY) if OPA is unavailable. Kong + OPA are the primary production edge authorization boundary; backend services (`orqentra-iam`, `orqentra-api`) still independently enforce JWT validation, tenant isolation, and resource authorization as mandatory defense in depth.
 
-**orqentra-iam** — All authentication and session management. Issues JWT tokens (15-min expiry, RS256), validates credentials with Argon2id, manages TOTP MFA, maintains refresh token sessions. Only service that writes to `users` and `user_sessions` tables.
+**orqentra-iam** — Sole owner of authentication and identity/session writes. Issues JWT RS256 access tokens (15-min expiry); verification keys are distributed as a static PEM today, with a JWKS endpoint as the approved target for production key distribution (not yet implemented). Validates credentials with Argon2id, owns TOTP MFA enrollment and verification, and owns the refresh-token/session lifecycle. The only service that writes identity and session records — `users` (including user activation/deactivation), `user_sessions`, organization-membership rows, and invitation acceptance. (Approved target refresh model — not yet implemented — is a session family plus an append-only refresh-token history keyed by a selector with an Argon2id verifier, with replay detection, idle expiry, and absolute expiry; the current schema through V030 stores a single per-session Argon2id hash.)
 
 **orqentra-ingest** — Accepts raw events from all data source connectors and the Native Agent. Validates quotas (via Redis throttle flag), determines Kafka topic routing, publishes events. Receives events via: HTTP POST (polling connectors), HMAC-signed webhooks (Slack, Jira), bidirectional gRPC stream (Native Agent, mTLS).
 
@@ -929,7 +929,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 
 **orqentra-notify** — Evaluates alert rules against incoming events. Delivers notifications via email (AWS SES), Slack, SMS (Twilio), mobile push (FCM), webhook, Teams, or PagerDuty. Manages escalation chains — re-alerts additional channels if event remains unacknowledged after a configured delay.
 
-**orqentra-api** — C# / .NET 8 REST API server. Serves 112 tenant-facing REST endpoints, plus 2 super-admin/provisioning endpoints, for 114 total HTTP endpoints. WebSocket, SSE, and Agent gRPC are separate protocols and are not counted as REST endpoints. Cache-aside pattern on all reads (Redis → ClickHouse/PostgreSQL fallback). Also serves SSE streaming for the executive console using `Anthropic.SDK`.
+**orqentra-api** — C# / .NET 8 REST API server and a protected resource API. It validates IAM-issued JWTs independently, sets PostgreSQL tenant (RLS) context from the token, and applies resource authorization before serving tenant-facing data. It never hashes passwords, issues JWTs, or writes `user_sessions`/refresh tokens, and it does not directly mutate IAM-owned identity records (it may expose read-only identity views). Serves 112 tenant-facing REST endpoints, plus 2 super-admin/provisioning endpoints, for 114 total HTTP endpoints. WebSocket, SSE, and Agent gRPC are separate protocols and are not counted as REST endpoints. Cache-aside pattern on all reads (Redis → ClickHouse/PostgreSQL fallback). Also serves SSE streaming for the executive console using `Anthropic.SDK`.
 
 **orqentra-reports** — Consumes RCA results from Kafka. Generates structured incident reports (PostgreSQL) and PDF exports (Puppeteer headless Chrome). Uploads PDFs to S3 and returns pre-signed URLs (24-hour expiry).
 
@@ -1223,7 +1223,7 @@ API Gateway (Kong)
 | Token | Format | Expiry | Storage |
 |-------|--------|--------|---------|
 | Access Token | JWT RS256 | 15 minutes | Memory only |
-| Refresh Token | Opaque (SHA-256 hashed) | 7 days sliding | HttpOnly Secure cookie |
+| Refresh Token | Opaque `selector.secret`, Argon2id verifier (approved target — not yet implemented) | 7 days sliding | HttpOnly Secure cookie |
 | Machine Token | JWT RS256 | 1–730 days | Environment / Key Vault |
 | Agent Certificate | X.509 mTLS | 1 year | Agent binary (pinned) |
 
@@ -1232,8 +1232,10 @@ API Gateway (Kong)
 1. POST /v1/auth/login      → { access_token, expires_in: 900 } + Set-Cookie: orqentra_refresh
 2. GET  /v1/events          → Authorization: Bearer {access_token}
 3. POST /v1/auth/refresh    → { access_token } (cookie auto-sent, token rotated)
-4. POST /v1/auth/logout     → session deleted, cookie cleared
+4. POST /v1/auth/logout     → session revoked and refresh cookie cleared
 ```
+
+All `/v1/auth/*` endpoints are served by `orqentra-iam` and routed to it by Kong. The resource API (`orqentra-api`) issues no tokens; it only validates IAM-issued access tokens on `/v1/...` resource requests.
 
 ### Role Permission Matrix
 

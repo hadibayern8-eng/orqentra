@@ -49,6 +49,17 @@ Source: Section 12 of `/docs/Orqentra_Master_Documentation.md`.
 | `created_at` | TIMESTAMPTZ | |
 | `deactivated_at` | TIMESTAMPTZ NULL | |
 
+### Identity Transition Note
+
+**Current state (through migration V030):** the `users` table above is as applied. `organization_memberships` exists (V028–V030) and `users.platform_role` exists (V029).
+
+- **Legacy / transitional `users` fields.** `users.organization_id` and `users.role` are legacy. They are still in use today but are transitional and will be superseded by `organization_memberships`.
+- **Organization membership & role — target source of truth.** `organization_memberships` (one row per user per organization) is the approved source of truth for organization membership and organization role. `orqentra-iam` owns writes to it.
+- **Platform role.** `users.platform_role` is platform-only and currently permits `super_admin`. It is distinct from organization role.
+- **Approved future session / refresh-token model (not yet applied).** A session family (`user_sessions`) plus an append-only refresh-token history table keyed by a `selector` with an Argon2id `secret` verifier — with replay detection, idle expiry, and absolute expiry. The current schema through V030 stores a single per-session Argon2id hash in `user_sessions.refresh_token_hash`. The new tables/columns are **approved future migration work; not present in the database** and no migration file has been created for them.
+
+All of the above future changes remain in the single shared Flyway stream (`migrations/postgresql/`).
+
 ### tenant_plans
 
 | Column | Type | Notes |

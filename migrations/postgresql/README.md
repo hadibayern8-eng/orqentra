@@ -32,6 +32,18 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V016 | Row-level security policies |
 | V017 | Extend `connectors` — auth_method, polling, retry/rate-limit, version, health counters |
 | V018 | **Local dev seed only** — fixed-UUID dev org + Odoo ERP connector (idempotent, `ON CONFLICT DO NOTHING`) |
+| V019 | `odoo_sync_runs` + `odoo_synced_records` — Odoo connector sync-run history |
+| V020 | `updated_at` trigger on `odoo_sync_runs` |
+| V021 | `connector_secrets` — encrypted secret storage at rest, tenant-isolated |
+| V022 | Atomic idempotency-claim function for sync runs |
+| V023 | `odoo_discovery_snapshots` — Odoo model discovery snapshots |
+| V024 | `odoo_sync_run_models` — per-model detail for a sync run |
+| V025 | `odoo_model_sync_state` — per-model incremental sync state/cursor |
+| V026 | `invitations` — pending organization invitations (SHA-256 token hash) |
+| V027 | Row-level security policy for `invitations` |
+| V028 | `organization_memberships` — user↔org membership and organization role |
+| V029 | Add `users.platform_role` (super_admin); backfill `organization_memberships` from legacy `users` |
+| V030 | Row-level security policy for `organization_memberships` |
 
 ## Running migrations
 
@@ -68,3 +80,11 @@ docker run --rm \
 2. Create `V{NNN}__{description}.sql`.
 3. Never edit a migration that has already been applied to any environment.
 4. Run `flyway validate` before merging to confirm checksums match.
+
+## Migration ownership (single shared stream)
+
+All PostgreSQL migrations live in this one shared Flyway stream. There is no separate API or IAM migration stream.
+
+- Future authentication/session schema work (the approved session-family + append-only refresh-token-history model and hardened `auth.*` `SECURITY DEFINER` functions) is **IAM-logical** but remains in this shared stream. It is **approved future work and has not been authored** — no V031/V032 files exist.
+- IAM-logical migrations that grant runtime privileges or create role-scoped RLS policies require the **out-of-band database-role bootstrap** (`orqentra_api`, `orqentra_iam`, `orqentra_auth`, `orqentra_migrator`) to exist first. Roles are created by a privileged operator outside Flyway, before those grants and policies are applied.
+- Do **not** reserve future migration numbers and do **not** create migration files ahead of approved, scoped work.

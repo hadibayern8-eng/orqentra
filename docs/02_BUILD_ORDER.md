@@ -22,8 +22,8 @@ Orqentra is built as a full enterprise SaaS platform from day one. There is no t
 |------|-----------|-----------|--------|
 | 1 | Finalize architecture blueprint — all schemas, Kafka topics, API contracts, UES v1 locked | — | Pending |
 | 2 | Build DevOps and cloud foundation — EKS, VPC, CI/CD, Istio, observability | Step 1 | Pending |
-| 3 | Build IAM, organizations, roles, tenant plans, and quotas | Step 2 | Pending |
-| 4 | Build core REST API skeleton — health endpoints, auth endpoints, response envelopes, OpenAPI spec | Step 3 | Pending |
+| 3 | Build IAM, organizations, organization-membership model, roles, tenant plans, and quotas | Step 2 | Pending |
+| 4 | Build the protected resource API skeleton — health endpoints, response envelopes, OpenAPI spec, and IAM-token validation (no token issuance) | Step 3 | Pending |
 | 5 | Finalize Universal Event Schema v1 — all fields agreed, ClickHouse table created, Kafka topics defined | Steps 3, 4 | Pending |
 | 6 | Build connector framework — registration, Vault credential storage, event contract declaration, sync logs, health status | Steps 4, 5 | Pending |
 | 7 | Build ERP connectors — Odoo, Microsoft Dynamics 365, SAP, Oracle ERP Cloud | Step 6 | Pending |
@@ -47,6 +47,12 @@ Orqentra is built as a full enterprise SaaS platform from day one. There is no t
 | 25 | Build .NET SDK and developer portal — SDK package, OpenAPI-generated client, connector marketplace | Step 4 | Pending |
 | 26 | Build usage metering and billing — event volume counters, plan limit enforcement, billing integration, upgrade/downgrade flows | Steps 3, 12 | Pending |
 | 27 | Production hardening — load testing (k6/Gatling), chaos engineering, disaster recovery drills, penetration test, compliance evidence collection | All prior steps | Pending |
+
+---
+
+## Step 3 / Step 4 Ownership Note
+
+Step 3 establishes `orqentra-iam` plus the organization, membership, role, plan, and quota foundations. `orqentra-iam` owns authentication, identity, organization-membership writes, the refresh-token/session lifecycle, and JWT issuance. The orchestration boundary between `orqentra-iam` and `orqentra-provision` for organization lifecycle and first-admin provisioning remains to be finalized before implementation. Step 4 (`orqentra-api`) builds the **protected resource API** — it validates IAM-issued tokens, sets tenant context, and serves resource endpoints, issuing no tokens and writing no session records. **All `/v1/auth/*` authentication endpoints are served by `orqentra-iam`, not by `orqentra-api`.**
 
 ---
 

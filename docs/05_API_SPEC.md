@@ -63,9 +63,11 @@ Every REST response:
 | Token | Format | Expiry | Storage |
 |-------|--------|--------|---------|
 | Access Token | JWT RS256 | 15 minutes | Memory only — never localStorage |
-| Refresh Token | Opaque (SHA-256 hashed) | 7 days sliding | HttpOnly Secure cookie |
+| Refresh Token | Opaque `selector.secret`, Argon2id verifier (approved target — not yet implemented) | 7 days sliding | HttpOnly Secure cookie |
 | Machine Token | JWT RS256 | 1–730 days | Environment variable / Key Vault |
 | Agent Certificate | X.509 mTLS | 1 year | Agent binary (pinned) |
+
+All `/v1/auth/*` endpoints (login, refresh, logout, MFA, SSO initiation) are served by `orqentra-iam` and routed to it by Kong; `orqentra-api` issues no tokens. Tokens are issued by IAM (RS256); verification keys are distributed as a static PEM today, with JWKS as the approved target for production key distribution (not yet implemented). The refresh-token `selector.secret` / Argon2id-verifier design above is the **approved target and is not yet implemented** — the current schema through V030 stores a single per-session Argon2id hash.
 
 ---
 
@@ -82,6 +84,8 @@ Every REST response:
 | Alerts & Notifications | 18 | `POST /v1/alert-rules`, `GET /v1/alert-rules`, `POST /v1/alert-rules/{id}/test`, escalation chain management, delivery log |
 | Entities | 8 | `GET /v1/entities`, `GET /v1/entities/{id}`, `GET /v1/entities/proposals`, `POST /v1/entities/proposals/{id}/approve`, `POST /v1/entities/proposals/{id}/reject` |
 | **Total REST** | **112** | + 2 super-admin = 114 total |
+
+**Routing & ownership.** The **Auth** group is served by `orqentra-iam`. Non-auth groups are served by their documented resource owner, currently primarily `orqentra-api`. Identity-affecting writes — invitation acceptance, account lifecycle (activation/deactivation), and role/membership changes — are **owned by `orqentra-iam`**, and direct API mutation of IAM-owned tables (`users`, `organization_memberships`, session tables) is prohibited. The resource API may expose **read-only** identity views (e.g., list users/memberships). The eventual public route arrangement for user-management mutations — a direct IAM route versus an API façade — remains an explicit design decision to be finalized before those endpoints are implemented; neither design is selected yet.
 
 ---
 
@@ -138,3 +142,5 @@ API Gateway (Kong)
     ├── Audit log write (Kafka audit.log topic)
     └── Route to target microservice
 ```
+
+`/v1/auth/*` routes to `orqentra-iam`. Non-auth requests route through Kong to their documented resource owner, currently primarily `orqentra-api`; future dedicated resource services may own their own routes. Kong + OPA are the primary edge control, but each backend service re-validates the JWT and enforces tenant + resource authorization independently as defense in depth.
