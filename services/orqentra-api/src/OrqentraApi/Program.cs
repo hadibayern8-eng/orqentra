@@ -8,6 +8,7 @@ using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
 using OrqentraApi.Filters;
 using OrqentraApi.Middleware;
+using OrqentraApi.Invitations;
 using OrqentraApi.Organizations;
 using OrqentraApi.Secrets;
 using OrqentraApi.Users;
@@ -53,6 +54,10 @@ builder.Services.AddScoped<IOrganizationRepository, PostgresOrganizationReposito
 // User repository — read-only for Step 6B (list users per org, no auth endpoints yet).
 // Tests override with InMemoryUserRepository via WebApplicationFactory.
 builder.Services.AddScoped<IUserRepository, PostgresUserRepository>();
+
+// Invitation repository — read-only for Step 6D (list invitations per org, no POST/accept yet).
+// Tests override with InMemoryInvitationRepository via WebApplicationFactory.
+builder.Services.AddScoped<IInvitationRepository, PostgresInvitationRepository>();
 
 // IConnectorRepository is scoped (one DB connection per request).
 // In production this is PostgresConnectorRepository.

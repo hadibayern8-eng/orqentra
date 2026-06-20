@@ -7,10 +7,12 @@ using Microsoft.Extensions.Hosting;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
+using OrqentraApi.Invitations;
 using OrqentraApi.Organizations;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Connectors;
 using OrqentraApi.Tests.Events;
+using OrqentraApi.Tests.Invitations;
 using OrqentraApi.Tests.Organizations;
 using OrqentraApi.Tests.Users;
 using OrqentraApi.Users;
@@ -33,6 +35,9 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
 
     // Exposed so user endpoint tests can seed users per-org.
     public InMemoryUserRepository UserRepository { get; } = new();
+
+    // Exposed so invitation endpoint tests can seed invitations per-org.
+    public InMemoryInvitationRepository InvitationRepository { get; } = new();
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
@@ -86,6 +91,10 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             // Swap out PostgresUserRepository with the in-memory fake.
             services.RemoveAll<IUserRepository>();
             services.AddSingleton<IUserRepository>(UserRepository);
+
+            // Swap out PostgresInvitationRepository with the in-memory fake.
+            services.RemoveAll<IInvitationRepository>();
+            services.AddSingleton<IInvitationRepository>(InvitationRepository);
 
             // Replace Odoo API client factory with a no-op stub —
             // it will never be called because InMemoryOdooConnectorService handles everything.

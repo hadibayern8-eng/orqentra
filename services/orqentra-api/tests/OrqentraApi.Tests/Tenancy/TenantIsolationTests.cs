@@ -5,6 +5,7 @@ using System.Text.Json;
 using FluentAssertions;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events.Models;
+using OrqentraApi.Invitations;
 using OrqentraApi.Organizations;
 using OrqentraApi.Tests.Connectors;
 using OrqentraApi.Tests.Organizations;
@@ -259,5 +260,44 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
         Key(OrgA).Should().NotBe(Key(OrgB),
             "the same source record in two orgs must produce different idempotency keys");
         Key(OrgA).Should().Be(Key(OrgA), "the key must be deterministic for a given org");
+    }
+
+    // ── Invitation isolation ───────────────────────────────────────────────────
+
+    [Fact]
+    public async Task OrgA_Invitations_AreNotVisibleTo_OrgB()
+    {
+        factory.InvitationRepository.Clear();
+
+        factory.InvitationRepository.Seed(new InvitationRecord(
+            Id:             Guid.NewGuid(),
+            OrganizationId: Guid.Parse(OrgA),
+            Email:          "orgA-invitee@example.com",
+            Role:           "analyst",
+            Status:         "pending",
+            ExpiresAt:      DateTimeOffset.UtcNow.AddDays(3),
+            AcceptedAt:     null,
+            RevokedAt:      null,
+            CreatedAt:      DateTimeOffset.UtcNow.AddMinutes(-10)));
+
+        var client = factory.CreateClient();
+
+        // Org B must see zero invitations.
+        var respB = await client.GetAsync($"/v1/invitations?organization_id={OrgB}");
+        respB.StatusCode.Should().Be(HttpStatusCode.OK);
+        var bodyB = await respB.Content.ReadAsStringAsync();
+        using var docB = JsonDocument.Parse(bodyB);
+        docB.RootElement.GetProperty("data").GetArrayLength()
+            .Should().Be(0, "org B must not see org A's invitations");
+
+        // Sanity: org A does see its own invitation.
+        var respA = await client.GetAsync($"/v1/invitations?organization_id={OrgA}");
+        respA.StatusCode.Should().Be(HttpStatusCode.OK);
+        var bodyA = await respA.Content.ReadAsStringAsync();
+        using var docA = JsonDocument.Parse(bodyA);
+        docA.RootElement.GetProperty("data").GetArrayLength()
+            .Should().Be(1, "org A must see its own invitation");
+
+        factory.InvitationRepository.Clear();
     }
 }
