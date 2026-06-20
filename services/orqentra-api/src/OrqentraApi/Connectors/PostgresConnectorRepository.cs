@@ -154,26 +154,20 @@ public sealed class PostgresConnectorRepository(IConfiguration config) : IConnec
         return result;
     }
 
-    public async Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(
+    // Cross-tenant connector enumeration is UNCONDITIONALLY rejected.
+    //
+    // This path previously read connectors across every tenant and depended on a BYPASSRLS
+    // database role. That is incompatible with the non-superuser, non-BYPASSRLS orqentra_api
+    // runtime role and unsafe under real Row-Level Security. The fence is deliberately
+    // unconditional: it does not consult configuration, the current database user, or the
+    // environment, so it cannot be re-enabled by changing settings later. Cross-tenant polling
+    // must be owned by a dedicated scheduler service/identity, which is deferred.
+    public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(
         string sourceSystem, CancellationToken ct = default)
-    {
-        using var conn = CreateConnection();
-        await conn.OpenAsync(ct);
-
-        // This query bypasses RLS — requires BYPASSRLS on the database role.
-        // See V020 migration for the development grant.
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = SelectBase +
-            " WHERE c.source_system = @source_system AND c.enabled = TRUE ORDER BY c.created_at ASC";
-        cmd.Parameters.AddWithValue("@source_system", sourceSystem);
-
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        var result = new List<ConnectorRecord>();
-        while (await reader.ReadAsync(ct))
-            result.Add(MapRow(reader));
-
-        return result;
-    }
+        => throw new NotSupportedException(
+            "Cross-tenant connector enumeration (ListAllEnabledBySourceSystemAsync) is disabled: " +
+            "cross-tenant scheduler enumeration is deferred pending a dedicated scheduler " +
+            "service/identity. The resource API runtime role must never read connectors across tenants.");
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 

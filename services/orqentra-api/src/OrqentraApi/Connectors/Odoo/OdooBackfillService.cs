@@ -568,15 +568,30 @@ public sealed class OdooBackfillService(
         string mode, IReadOnlyList<string> models, bool dryRun,
         string? from, string? to, CancellationToken ct)
     {
-        if (!Guid.TryParse(organizationId, out var orgGuid)) return;
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            throw new AuditLogWriteException(
+                "Cannot write backfill audit log entry: organization id is not a valid UUID.",
+                new ArgumentException("organization_id is not a valid UUID", nameof(organizationId)));
 
         var cs = configuration.GetConnectionString("Postgres");
-        if (string.IsNullOrEmpty(cs)) return;
+        if (string.IsNullOrEmpty(cs))
+            throw new AuditLogWriteException(
+                "Cannot write backfill audit log entry: PostgreSQL connection is not configured.",
+                new InvalidOperationException("ConnectionStrings:Postgres is missing or empty."));
 
         try
         {
             using var conn = new NpgsqlConnection(cs);
             await conn.OpenAsync(ct);
+
+            // Establish the RLS tenant context on THIS connection before the insert so the
+            // audit_log tenant_isolation WITH CHECK passes under a non-BYPASSRLS role.
+            using (var rls = conn.CreateCommand())
+            {
+                rls.CommandText = "SELECT set_config('app.current_organization_id', @orgCtx, false)";
+                rls.Parameters.AddWithValue("orgCtx", orgGuid.ToString());
+                await rls.ExecuteNonQueryAsync(ct);
+            }
 
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
@@ -605,9 +620,18 @@ public sealed class OdooBackfillService(
 
             await cmd.ExecuteNonQueryAsync(ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not AuditLogWriteException)
         {
-            logger.LogWarning("Backfill audit log write failed: {Error}", ex.Message);
+            // Audit integrity is mandatory. Log safe metadata only — never the connection
+            // string, credentials, tokens, or payload — then fail the operation. The caller
+            // must not report a successful or degraded backfill when the audit entry is missing.
+            logger.LogError(
+                ex,
+                "Backfill audit_log write failed org={OrganizationId} connector={ConnectorId} action={Action}",
+                organizationId, connectorId, "backfill_started");
+
+            throw new AuditLogWriteException(
+                "Failed to write the mandatory backfill audit log entry; backfill aborted.", ex);
         }
     }
 }
