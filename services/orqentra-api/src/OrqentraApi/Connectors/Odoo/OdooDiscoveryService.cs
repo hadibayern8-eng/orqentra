@@ -14,6 +14,7 @@ public sealed class OdooDiscoveryService(
     IOdooApiClientFactory       apiClientFactory,
     IOdooDiscoveryRepository    discoveryRepo,
     ISecretStore                secretStore,
+    IConfiguration              configuration,
     ILogger<OdooDiscoveryService> logger) : IOdooDiscoveryService
 {
     // ── Model catalog ─────────────────────────────────────────────────────────
@@ -165,15 +166,15 @@ public sealed class OdooDiscoveryService(
 
         var connectorId = connector.ConnectorId;
         var config      = GetOdooConfig(connector);
-        var hasKey      = await secretStore.HasSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct);
+        var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
+        var hasKey      = reference is not null
+            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
         if (!hasKey || config is null)
             return FailSnapshot(organizationId, connectorId,
                 "No API key configured — cannot run discovery");
 
-        var apiKey   = (await secretStore.GetSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct))!;
+        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
         var url      = config["url"];
         var db       = config["database"];
         var username = config["username"];

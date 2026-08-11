@@ -69,6 +69,33 @@ services:
       - orqentra-dev
 
   # ---------------------------------------------------------------------------
+  # HashiCorp Vault — local dev-mode server for connector credential storage.
+  # Dev mode is in-memory and unsealed automatically; it is intentionally disposable and
+  # must never be used for anything beyond local development. VAULT_DEV_ROOT_TOKEN is
+  # bootstrap-only — see infra/docker/vault/bootstrap-dev.ps1. The running API never uses
+  # the root token; it uses a least-privilege application token issued by that script.
+  # ---------------------------------------------------------------------------
+  vault:
+    image: hashicorp/vault:1.17
+    container_name: orqentra-vault
+    restart: unless-stopped
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_ROOT_TOKEN:?VAULT_DEV_ROOT_TOKEN must be set in .env}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports:
+      - "${VAULT_PORT:-8200}:8200"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8200/v1/sys/health?standbyok=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
   # Apache Kafka — KRaft mode (no Zookeeper), message streaming backbone
   # ---------------------------------------------------------------------------
   kafka:

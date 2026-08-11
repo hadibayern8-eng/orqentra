@@ -213,7 +213,7 @@ public sealed class OdooDiscoveryServiceTests
         var connRepo    = new InMemoryConnectorRepository();
         var store       = new InMemorySecretStore();
         var odooFactory = new DiscoveryFakeApiClientFactory(apiClient);
-        var cfg         = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg         = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
 
         // Set up an Odoo connector for each test org
         foreach (var orgId in new[] { OrgId, OtherOrgId })
@@ -221,8 +221,9 @@ public sealed class OdooDiscoveryServiceTests
             var connector = MakeConnector(orgId);
             connRepo.CreateAsync(connector).Wait();
             // Store a fake API key (not the real one — never logged)
-            store.StoreSecretAsync(orgId, connector.ConnectorId.ToString(),
-                "api_key", "super-secret-key").Wait();
+            var reference = OrqentraApi.Secrets.CredentialReference.Parse(
+                connector.CredentialRef, "development", Guid.Parse(orgId), connector.ConnectorId);
+            store.StoreSecretAsync(reference, "api_key", "super-secret-key").Wait();
         }
 
         var httpFactory  = new DiscoveryFakeHttpClientFactory(
@@ -240,7 +241,7 @@ public sealed class OdooDiscoveryServiceTests
             NullLogger<OdooConnectorService>.Instance);
 
         var svc = new OdooDiscoveryService(
-            connSvc, odooFactory, repo, store,
+            connSvc, odooFactory, repo, store, cfg,
             NullLogger<OdooDiscoveryService>.Instance);
 
         return (svc, repo);
@@ -248,13 +249,15 @@ public sealed class OdooDiscoveryServiceTests
 
     private static ConnectorRecord MakeConnector(string orgId)
     {
+        var connectorId = Guid.NewGuid();
         var c = new ConnectorRecord
         {
-            ConnectorId    = Guid.NewGuid(),
+            ConnectorId    = connectorId,
             OrganizationId = orgId,
             ConnectorType  = "erp",
             SourceSystem   = "odoo",
-            CredentialRef  = $"vault:secret/orqentra/{orgId}/connectors/odoo",
+            CredentialRef  = OrqentraApi.Secrets.CredentialReference.Create(
+                "development", Guid.Parse(orgId), connectorId).ToString(),
             AuthMethod     = "api_key",
             TransportMode  = "polling",
             Enabled        = true,

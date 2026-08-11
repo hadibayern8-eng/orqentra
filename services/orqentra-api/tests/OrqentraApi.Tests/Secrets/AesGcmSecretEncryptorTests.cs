@@ -135,19 +135,18 @@ public sealed class AesGcmSecretEncryptorTests
         var env  = new FakeHostEnvironment("Production");
 
         var act = () => new AesGcmSecretEncryptor(opts, env, NullLogger<AesGcmSecretEncryptor>.Instance);
-        act.Should().Throw<InvalidOperationException>().WithMessage("*production*");
+        act.Should().Throw<InvalidOperationException>().WithMessage("*EncryptionKey*");
     }
 
     [Fact]
-    public void Constructor_UsesDevFallback_InDevelopment_WhenKeyIsNotSet()
+    public void Constructor_Throws_InDevelopment_WhenKeyIsNotSet()
     {
         var opts = Options.Create(new SecretEncryptionOptions { EncryptionKey = null });
         var env  = new FakeHostEnvironment("Development");
 
-        // Should not throw — uses local dev fallback with a warning.
-        var enc = new AesGcmSecretEncryptor(opts, env, NullLogger<AesGcmSecretEncryptor>.Instance);
-        var result = enc.Decrypt(enc.Encrypt("test-value"));
-        result.Should().Be("test-value");
+        // There is no fallback key in any environment — must fail fast here too.
+        var act = () => new AesGcmSecretEncryptor(opts, env, NullLogger<AesGcmSecretEncryptor>.Instance);
+        act.Should().Throw<InvalidOperationException>().WithMessage("*EncryptionKey*");
     }
 
     [Fact]

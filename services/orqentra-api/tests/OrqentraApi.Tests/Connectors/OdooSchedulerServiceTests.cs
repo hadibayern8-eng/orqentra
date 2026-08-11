@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -38,6 +39,7 @@ public sealed class OdooSchedulerServiceTests
         services.AddSingleton<IConnectorRepository>(repo);
         services.AddSingleton<IOdooConnectorService>(odooSvc);
         services.AddSingleton<ISecretStore>(secretStore);
+        services.AddSingleton<IConfiguration>(OrqentraApi.Tests.Secrets.TestVaultConfig.Build());
         var provider = services.BuildServiceProvider();
 
         var opts = Options.Create(new OdooPollingOptions
@@ -219,7 +221,16 @@ public sealed class OdooSchedulerServiceTests
         var (scheduler, repo, odooSvc, secretStore) =
             BuildScheduler(enableMockPolling: false);
         var connectorId = await SeedEnabledOdooConnectorAsync(repo);
-        await secretStore.StoreSecretAsync(OrgId, connectorId.ToString(), "api_key", "real-api-key");
+
+        // Establish the connector's credential reference (normally done by ConfigureAsync)
+        // before storing the secret, so the scheduler's lookup of connector.CredentialRef
+        // resolves to the same reference used here.
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), connectorId);
+        var connector = (await repo.ListByOrgAsync(OrgId)).First(c => c.ConnectorId == connectorId);
+        connector.CredentialRef = reference.ToString();
+        await repo.UpdateAsync(connector);
+
+        await secretStore.StoreSecretAsync(reference, "api_key", "real-api-key");
 
         await scheduler.TickAsync(CancellationToken.None);
 

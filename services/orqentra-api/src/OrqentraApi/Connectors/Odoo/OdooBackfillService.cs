@@ -140,9 +140,10 @@ public sealed class OdooBackfillService(
         DateTimeOffset startedAt, CancellationToken ct)
     {
         // Resolve Odoo API auth — reads api_key from secret store, never logs it.
-        var config = GetOdooConfig(connector);
-        var hasKey = await secretStore.HasSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct);
+        var config    = GetOdooConfig(connector);
+        var reference = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
+        var hasKey    = reference is not null
+            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
         if (!hasKey || config is null)
         {
@@ -154,8 +155,7 @@ public sealed class OdooBackfillService(
                 "Configure the connector with a real API key before running backfill.");
         }
 
-        var apiKey   = (await secretStore.GetSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct))!;
+        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
         var url      = config["url"];
         var db       = config["database"];
         var username = config["username"];

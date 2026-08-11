@@ -15,20 +15,16 @@ namespace OrqentraApi.Secrets;
 /// Key source (in order of priority):
 ///   1. Secrets:EncryptionKey (config/env: ORQENTRA__SECRETS__ENCRYPTIONKEY)
 ///   2. ORQENTRA_SECRET_ENCRYPTION_KEY environment variable
-///   3. Local dev fallback (non-production only) — logs a prominent warning
 ///
-/// Production startup will fail with a clear error if no key is configured.
+/// Startup fails with a clear error if no key is configured, in every environment including
+/// local Development — there is no fallback key. This store is legacy (Phase A/B); it remains
+/// active only until the Vault-backed store is verified and connector_secrets is removed.
 /// </summary>
 public sealed class AesGcmSecretEncryptor : ISecretEncryptor
 {
     private const int NonceSize = 12;
     private const int TagSize   = 16;
     private const string Prefix = "v1:";
-
-    // Local dev fallback — 32 bytes, clearly labeled, never for production.
-    // "OrqDevFallback2026!NotForProd!!!" = exactly 32 ASCII bytes.
-    private static readonly byte[] LocalDevFallbackKey =
-        Encoding.ASCII.GetBytes("OrqDevFallback2026!NotForProd!!!");
 
     private readonly byte[] _key;
 
@@ -43,40 +39,30 @@ public sealed class AesGcmSecretEncryptor : ISecretEncryptor
 
         if (string.IsNullOrWhiteSpace(rawKey))
         {
-            if (environment.IsProduction())
-                throw new InvalidOperationException(
-                    "Secrets:EncryptionKey (or env ORQENTRA_SECRET_ENCRYPTION_KEY) must be set in production. " +
-                    "Generate a key: openssl rand -base64 32");
-
-            logger.LogWarning(
-                "*** SECRET ENCRYPTION WARNING *** " +
-                "Secrets:EncryptionKey is not configured — using local dev fallback key. " +
-                "Secrets encrypted with this key cannot be decrypted after deploying a real key. " +
-                "Set ORQENTRA_SECRET_ENCRYPTION_KEY before going to production.");
-
-            _key = LocalDevFallbackKey;
+            throw new InvalidOperationException(
+                "Secrets:EncryptionKey (or env ORQENTRA_SECRET_ENCRYPTION_KEY) must be set — " +
+                "there is no fallback key in any environment. " +
+                "Generate a key: openssl rand -base64 32");
         }
-        else
+
+        byte[] decoded;
+        try
         {
-            byte[] decoded;
-            try
-            {
-                decoded = Convert.FromBase64String(rawKey);
-            }
-            catch (FormatException)
-            {
-                throw new InvalidOperationException(
-                    "Secrets:EncryptionKey is not valid base64. " +
-                    "Generate a key: openssl rand -base64 32");
-            }
-
-            if (decoded.Length != 32)
-                throw new InvalidOperationException(
-                    $"Secrets:EncryptionKey must decode to exactly 32 bytes (AES-256). " +
-                    $"Got {decoded.Length} bytes. Generate a key: openssl rand -base64 32");
-
-            _key = decoded;
+            decoded = Convert.FromBase64String(rawKey);
         }
+        catch (FormatException)
+        {
+            throw new InvalidOperationException(
+                "Secrets:EncryptionKey is not valid base64. " +
+                "Generate a key: openssl rand -base64 32");
+        }
+
+        if (decoded.Length != 32)
+            throw new InvalidOperationException(
+                $"Secrets:EncryptionKey must decode to exactly 32 bytes (AES-256). " +
+                $"Got {decoded.Length} bytes. Generate a key: openssl rand -base64 32");
+
+        _key = decoded;
     }
 
     public string Encrypt(string plainText)

@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using OrqentraApi.Common;
@@ -72,8 +73,10 @@ builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
 // Secret storage — AES-GCM encrypted, PostgreSQL-backed, tenant-isolated.
 // Key source: Secrets:EncryptionKey config or ORQENTRA_SECRET_ENCRYPTION_KEY env var.
-// In Development, a well-known fallback key is used with a startup warning.
-// In Production, startup fails if no key is configured.
+// Startup fails fast in every environment (including Development) if no key is configured —
+// there is no fallback key. This is the legacy store; it remains the active ISecretStore through
+// Phase A and Phase B preparation. The Vault-backed store below is built and tested in this
+// phase but is NOT yet wired as the runtime ISecretStore.
 builder.Services.Configure<SecretEncryptionOptions>(builder.Configuration.GetSection("Secrets"));
 builder.Services.Configure<SecretEncryptionOptions>(opts =>
 {
@@ -84,6 +87,23 @@ builder.Services.Configure<SecretEncryptionOptions>(opts =>
 });
 builder.Services.AddSingleton<ISecretEncryptor, AesGcmSecretEncryptor>();
 builder.Services.AddScoped<ISecretStore, PostgresSecretStore>();
+
+// ── Vault-backed secret store (Phase A — built and testable, not yet the runtime ISecretStore) ──
+// AuthMode selects the token source: EnvironmentToken (local dev, ORQENTRA_VAULT_APP_TOKEN) or
+// AgentSinkFile (production preparation — a Vault Agent sidecar manages auth/token rotation;
+// the API only ever reads the current token from the sink file, never performs its own login).
+builder.Services.Configure<VaultClientOptions>(builder.Configuration.GetSection("Vault"));
+builder.Services.AddSingleton<IVaultTokenProvider>(sp =>
+{
+    var opts = sp.GetRequiredService<IOptions<VaultClientOptions>>().Value;
+    return opts.AuthMode switch
+    {
+        VaultAuthMode.AgentSinkFile => new SinkFileVaultTokenProvider(opts.AgentSinkFilePath),
+        _ => new EnvironmentVariableVaultTokenProvider(opts.EnvironmentTokenVariable),
+    };
+});
+builder.Services.AddSingleton<IVaultClient, VaultSharpClient>();
+builder.Services.AddScoped<VaultSecretStore>();
 
 // Odoo connector — API client factory (singleton; stateless) + scoped services.
 builder.Services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();

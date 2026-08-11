@@ -96,9 +96,12 @@ public sealed class OdooSchedulerService(
         try
         {
             using var scope = scopeFactory.CreateScope();
-            var secretStore = scope.ServiceProvider.GetRequiredService<ISecretStore>();
-            var hasKey = await secretStore.HasSecretAsync(
-                connector.OrganizationId, connectorId.ToString(), "api_key", ct);
+            var secretStore   = scope.ServiceProvider.GetRequiredService<ISecretStore>();
+            var configuration = scope.ServiceProvider.GetRequiredService<IConfiguration>();
+            var reference     = CredentialReferenceResolver.TryResolve(
+                connector, configuration, connector.OrganizationId);
+            var hasKey = reference is not null
+                && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
             if (!hasKey && !options.Value.EnableMockPolling)
             {

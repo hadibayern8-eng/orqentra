@@ -121,13 +121,13 @@ public sealed class AuditLogIntegrityTests
     // ── Minimal stubs for dependencies not exercised before the audit write ──
     private sealed class ThrowingSecretStore : ISecretStore
     {
-        public Task StoreSecretAsync(string organizationId, string connectorId, string secretName, string secretValue, CancellationToken ct = default)
+        public Task StoreSecretAsync(CredentialReference reference, string secretName, string secretValue, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
-        public Task<string?> GetSecretAsync(string organizationId, string connectorId, string secretName, CancellationToken ct = default)
+        public Task<string?> GetSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
-        public Task DeleteSecretAsync(string organizationId, string connectorId, string secretName, CancellationToken ct = default)
+        public Task DeleteSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
-        public Task<bool> HasSecretAsync(string organizationId, string connectorId, string secretName, CancellationToken ct = default)
+        public Task<bool> HasSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
     }
 

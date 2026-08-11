@@ -21,6 +21,10 @@ TestResults/
 *.key
 *.pem
 
+# Exception: commit ONLY this specific example env TEMPLATE (must never contain real secrets).
+# Real .env / .env.<name> files — and every other .env.example — stay ignored by the rules above.
+!infra/docker/.env.example
+
 # Logs
 *.log
 logs/

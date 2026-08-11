@@ -79,7 +79,28 @@ public sealed class OdooConnectorService(
 
         connector.UesMapping["_odoo_config"] = configDict;
 
-        connector.CredentialRef = $"vault:secret/orqentra/{organizationId}/connectors/odoo";
+        // Resolve the credential reference used to store the api_key.
+        //   • Fresh/canonical connector  → mint the canonical reference and persist it.
+        //   • Existing valid LEGACY ref  → preserve it untouched during Phase A. Converting legacy
+        //     references to canonical is Phase B's job, not configure's, so we must not rewrite
+        //     credential_ref here or we would silently orphan the existing Phase A/B secret path.
+        var environment = VaultEnvironmentSegment.Resolve(configuration);
+        var organization = Guid.Parse(organizationId);
+
+        CredentialReference reference;
+        if (CredentialReference.IsLegacyOdooReference(connector.CredentialRef))
+        {
+            reference = CredentialReference.FromLegacyOdooReference(
+                connector.CredentialRef, environment, organization, connector.ConnectorId);
+            // credential_ref intentionally left as-is (legacy preserved during Phase A).
+        }
+        else
+        {
+            reference = CredentialReference.Create(
+                environment, organization, connector.ConnectorId);
+            connector.CredentialRef = reference.ToString();
+        }
+
         connector.Enabled        = true;
         connector.Health.HealthStatus        = "healthy";
         connector.Health.ConsecutiveFailures = 0;
@@ -88,8 +109,7 @@ public sealed class OdooConnectorService(
 
         if (!string.IsNullOrWhiteSpace(req.ApiKey))
         {
-            await secretStore.StoreSecretAsync(
-                organizationId, connector.ConnectorId.ToString(), "api_key", req.ApiKey, ct);
+            await secretStore.StoreSecretAsync(reference, "api_key", req.ApiKey, ct);
         }
 
         var updated = await repository.UpdateAsync(connector, ct);
@@ -104,8 +124,9 @@ public sealed class OdooConnectorService(
     {
         var connector = await RequireOdooConnectorAsync(organizationId, ct);
         var config    = GetOdooConfig(connector);
-        var hasKey    = await secretStore.HasSecretAsync(
-            organizationId, connector.ConnectorId.ToString(), "api_key", ct);
+        var reference = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
+        var hasKey    = reference is not null
+            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
         if (!hasKey || config is null)
             return new OdooTestResult(
@@ -115,8 +136,7 @@ public sealed class OdooConnectorService(
                 CheckedAt: DateTimeOffset.UtcNow,
                 MockMode:  true);
 
-        var apiKey   = (await secretStore.GetSecretAsync(
-            organizationId, connector.ConnectorId.ToString(), "api_key", ct))!;
+        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
         var url      = config["url"];
         var db       = config["database"];
         var username = config["username"];
@@ -138,8 +158,9 @@ public sealed class OdooConnectorService(
         var connector   = await RequireOdooConnectorAsync(organizationId, ct);
         var config      = GetOdooConfig(connector);
         var connectorId = connector.ConnectorId;
-        var hasKey      = await secretStore.HasSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct);
+        var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
+        var hasKey      = reference is not null
+            && await secretStore.HasSecretAsync(reference, "api_key", ct);
         var syncMode    = hasKey && config is not null ? "real" : "mock";
 
         // Fast in-process guard: if this connector is already syncing, return immediately.
@@ -160,7 +181,7 @@ public sealed class OdooConnectorService(
         try
         {
             return await RunSyncAsync(
-                connector, config, connectorId, organizationId, syncMode, trigger, ct);
+                connector, config, connectorId, organizationId, syncMode, trigger, reference, ct);
         }
         finally
         {
@@ -205,6 +226,7 @@ public sealed class OdooConnectorService(
         string organizationId,
         string syncMode,
         string trigger,
+        CredentialReference? reference,
         CancellationToken ct)
     {
         var syncRunId = await historyRepository.StartRunAsync(
@@ -218,8 +240,7 @@ public sealed class OdooConnectorService(
         }
 
         // ── Real mode: discovery-driven multi-model sync ──────────────────────
-        var apiKey   = (await secretStore.GetSecretAsync(
-            organizationId, connectorId.ToString(), "api_key", ct))!;
+        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
         var url      = config!["url"];
         var db       = config["database"];
         var username = config["username"];

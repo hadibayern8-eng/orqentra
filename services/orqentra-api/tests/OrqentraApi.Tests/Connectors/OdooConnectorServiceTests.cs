@@ -85,7 +85,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg         = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg         = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator= BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -127,7 +127,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(ingestHandler),
             });
 
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -297,9 +297,10 @@ public sealed class OdooConnectorServiceTests
         });
 
         var connector = await svc.GetConnectorAsync(OrgId);
-        (await store.HasSecretAsync(OrgId, connector!.ConnectorId.ToString(), "api_key"))
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), connector!.ConnectorId);
+        (await store.HasSecretAsync(reference, "api_key"))
             .Should().BeTrue();
-        (await store.GetSecretAsync(OrgId, connector.ConnectorId.ToString(), "api_key"))
+        (await store.GetSecretAsync(reference, "api_key"))
             .Should().Be("runtime-key");
     }
 
@@ -322,8 +323,38 @@ public sealed class OdooConnectorServiceTests
         });
 
         var connector = await svc.GetConnectorAsync(OrgId);
-        (await store.GetSecretAsync(OrgId, connector!.ConnectorId.ToString(), "api_key"))
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), connector!.ConnectorId);
+        (await store.GetSecretAsync(reference, "api_key"))
             .Should().Be("original-key", "empty api_key must not overwrite the existing secret");
+    }
+
+    [Fact]
+    public async Task Configure_PreservesValidLegacyCredentialRef_DuringPhaseA()
+    {
+        var (svc, repo, store, _) = BuildService();
+        var connectorId = await SeedOdooConnectorAsync(repo, OrgId);
+
+        // Simulate a pre-existing connector still on the legacy reference format.
+        var legacyRef = $"vault:secret/orqentra/{OrgId}/connectors/odoo";
+        var seeded = (await repo.ListByOrgAsync(OrgId)).First(c => c.ConnectorId == connectorId);
+        seeded.CredentialRef = legacyRef;
+        await repo.UpdateAsync(seeded);
+
+        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "db",
+            Username = "admin", ApiKey = "legacy-key",
+        });
+
+        // credential_ref must be preserved (legacy), NOT rewritten to canonical during Phase A.
+        var connector = await svc.GetConnectorAsync(OrgId);
+        connector!.CredentialRef.Should().Be(legacyRef,
+            "Phase A must not convert a legacy reference to canonical — that is Phase B's job");
+
+        // The api_key must be retrievable at the legacy-derived reference (org + connector id).
+        var reference = CredentialReference.FromLegacyOdooReference(
+            legacyRef, "development", Guid.Parse(OrgId), connectorId);
+        (await store.GetSecretAsync(reference, "api_key")).Should().Be("legacy-key");
     }
 
     [Fact]
@@ -590,7 +621,7 @@ public sealed class OdooConnectorServiceTests
             new FakeHttpMessageHandler(IngestSuccessResponse));
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient> { ["ingest"] = ingestHttp });
-        var cfg2          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
         var svc2 = new OdooConnectorService(
             repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
@@ -831,7 +862,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -868,7 +899,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -965,7 +996,7 @@ public sealed class OdooConnectorServiceTests
             {
                 ["ingest"] = new System.Net.Http.HttpClient(slowHandler),
             });
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -1016,7 +1047,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse, HttpStatusCode.OK)),
             });
-        var cfg2          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
         var svc2 = new OdooConnectorService(
             repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
@@ -1084,7 +1115,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg2          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
         var svc2 = new OdooConnectorService(
             repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
@@ -1118,7 +1149,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
@@ -1178,7 +1209,7 @@ public sealed class OdooConnectorServiceTests
                 ["ingest"] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
-        var cfg          = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
 
         // Reuse the same history so the first sync's claims persist.
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
@@ -1222,37 +1253,41 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SecretStore_HasSecret_ReturnsFalse_WhenNotSet()
     {
-        var store = new InMemorySecretStore();
-        (await store.HasSecretAsync(OrgId, Guid.NewGuid().ToString(), "api_key"))
+        var store     = new InMemorySecretStore();
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), Guid.NewGuid());
+        (await store.HasSecretAsync(reference, "api_key"))
             .Should().BeFalse();
     }
 
     [Fact]
     public async Task SecretStore_StoreAndGet_ReturnsSecret()
     {
-        var store  = new InMemorySecretStore();
-        var connId = Guid.NewGuid().ToString();
-        await store.StoreSecretAsync(OrgId, connId, "api_key", "my-key");
-        (await store.GetSecretAsync(OrgId, connId, "api_key")).Should().Be("my-key");
-        (await store.HasSecretAsync(OrgId, connId, "api_key")).Should().BeTrue();
+        var store     = new InMemorySecretStore();
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), Guid.NewGuid());
+        await store.StoreSecretAsync(reference, "api_key", "my-key");
+        (await store.GetSecretAsync(reference, "api_key")).Should().Be("my-key");
+        (await store.HasSecretAsync(reference, "api_key")).Should().BeTrue();
     }
 
     [Fact]
     public async Task SecretStore_GetSecret_ReturnsNull_WhenNotSet()
     {
-        var store = new InMemorySecretStore();
-        (await store.GetSecretAsync(OrgId, Guid.NewGuid().ToString(), "api_key"))
+        var store     = new InMemorySecretStore();
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), Guid.NewGuid());
+        (await store.GetSecretAsync(reference, "api_key"))
             .Should().BeNull();
     }
 
     [Fact]
     public async Task SecretStore_CrossOrg_IsIsolated()
     {
-        var store  = new InMemorySecretStore();
-        var connId = Guid.NewGuid().ToString();
-        await store.StoreSecretAsync(OrgId, connId, "api_key", "org1-key");
+        var store      = new InMemorySecretStore();
+        var connId     = Guid.NewGuid();
+        var referenceA = CredentialReference.Create("development", Guid.Parse(OrgId), connId);
+        var referenceB = CredentialReference.Create("development", Guid.Parse(OtherOrgId), connId);
+        await store.StoreSecretAsync(referenceA, "api_key", "org1-key");
 
-        (await store.GetSecretAsync(OtherOrgId, connId, "api_key"))
+        (await store.GetSecretAsync(referenceB, "api_key"))
             .Should().BeNull("different org must not access another org's secrets");
     }
 }
