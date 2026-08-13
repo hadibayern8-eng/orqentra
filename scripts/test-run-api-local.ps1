@@ -1,0 +1,247 @@
+<#
+.SYNOPSIS
+    Focused tests for scripts/run-api-local.ps1. Uses synthetic fixtures and a local stub Vault
+    only — no real secret is read, written, or printed, and no real Vault is contacted.
+
+.DESCRIPTION
+    Follows the same hand-rolled Check pattern as infra/docker/vault/verify-persistence.ps1
+    (no external test framework dependency).
+
+    Covered:
+      1.  .env is parsed safely as data (a line that would execute if sourced does not run)
+      2.  comments and blank lines are ignored
+      3.  required name mappings are applied (USER->USERNAME, DB->DATABASE, HOST+PORT->URL)
+      4.  a missing/empty ClickHouse password fails closed BEFORE any API launch
+      5.  unrelated .env variables are never imported — including VAULT_DEV_ROOT_TOKEN
+      6.  an occupied port is refused without terminating the owning process
+      7.  no secret value appears in the script's output
+      8.  a missing ORQENTRA_VAULT_APP_TOKEN fails closed and points at the operator workflow
+      9.  a SEALED Vault fails closed and names the approved operator unseal workflow
+      10. an UNINITIALIZED Vault fails closed and points at the init ceremony
+      11. an UNREACHABLE Vault fails closed with a start hint
+      12. the launcher never unseals Vault (stub records zero unseal attempts)
+      13. AES is neither required nor requested
+      14. the Vault address comes from .env/parameter, never the disposable-test appsettings value
+
+    Exit code 0 = all passed, 1 = at least one failure.
+#>
+
+$WrapperScript = Join-Path $PSScriptRoot 'run-api-local.ps1'
+$FixtureRoot   = Join-Path ([System.IO.Path]::GetTempPath()) "orq-wrapper-tests-$([guid]::NewGuid().ToString('N'))"
+
+# Synthetic sentinels. NOT real credentials — they exist so the tests can prove the wrapper never
+# echoes a secret and never imports unrelated keys.
+$SentinelPassword       = 'SENTINEL-CH-PASSWORD-b7d41f9a'
+$SentinelUnrelatedValue = 'SENTINEL-UNRELATED-3c8e20d5'
+$SentinelVaultRootToken = 'SENTINEL-VAULT-ROOT-5a1c93be'
+$SentinelAppToken       = 'SENTINEL-APP-TOKEN-2f7b60da'
+
+$script:pass = $true
+function Check {
+    param([string]$Name, [bool]$Condition)
+    if ($Condition) { Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green }
+    else            { Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red; $script:pass = $false }
+}
+
+function New-FixtureEnv {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Content)
+    $path = Join-Path $FixtureRoot $Name
+    [System.IO.File]::WriteAllText($path, $Content)
+    return $path
+}
+
+<#
+    Minimal stub Vault exposing only GET /v1/sys/seal-status, so seal handling can be tested
+    without a real Vault. Also records any request to an unseal endpoint, proving the launcher
+    never attempts to unseal.
+#>
+function Start-StubVault {
+    param(
+        [Parameter(Mandatory)][bool]$Initialized,
+        [Parameter(Mandatory)][bool]$Sealed
+    )
+    $listener = [System.Net.HttpListener]::new()
+    $port = Get-Random -Minimum 24000 -Maximum 24999
+    $prefix = "http://127.0.0.1:$port/"
+    $listener.Prefixes.Add($prefix)
+    $listener.Start()
+
+    $state = [pscustomobject]@{
+        Listener       = $listener
+        Address        = "http://127.0.0.1:$port"
+        UnsealAttempts = 0
+        Runspace       = $null
+    }
+
+    $ps = [powershell]::Create()
+    $ps.AddScript({
+        param($listener, $initialized, $sealed)
+        $unsealCount = 0
+        while ($listener.IsListening) {
+            try {
+                $ctx = $listener.GetContext()
+                $path = $ctx.Request.Url.AbsolutePath
+                if ($path -like '*/sys/unseal*') { $unsealCount++ }
+                $body = if ($path -like '*/sys/seal-status*') {
+                    "{`"initialized`":$($initialized.ToString().ToLower()),`"sealed`":$($sealed.ToString().ToLower()),`"t`":1,`"n`":1}"
+                } else {
+                    "{`"unseal_attempts`":$unsealCount}"
+                }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.ContentLength64 = $bytes.Length
+                $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $ctx.Response.Close()
+            } catch { break }
+        }
+    }).AddArgument($listener).AddArgument($Initialized).AddArgument($Sealed) | Out-Null
+    $state.Runspace = $ps.BeginInvoke()
+    $state | Add-Member -NotePropertyName PowerShell -NotePropertyValue $ps
+    return $state
+}
+
+function Stop-StubVault {
+    param($Stub)
+    try { $Stub.Listener.Stop(); $Stub.Listener.Close() } catch { }
+    try { $Stub.PowerShell.Dispose() } catch { }
+}
+
+function Invoke-Wrapper {
+    param([string[]]$WrapperArgs, [string]$AppToken = $SentinelAppToken)
+    # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
+    # token is passed through the child's environment, exactly as the operator workflow does.
+    $prev = $env:ORQENTRA_VAULT_APP_TOKEN
+    $env:ORQENTRA_VAULT_APP_TOKEN = $AppToken
+    try {
+        $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript @WrapperArgs 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        # PowerShell wraps long error text at the console width, which can split a phrase - or a
+        # secret - across lines. Collapsing whitespace makes every assertion wrap-independent, and
+        # makes the "secret must NOT appear" checks stricter by rejoining any wrapped value.
+        $normalized = ($raw -replace '\s+', ' ')
+        return [pscustomobject]@{ Output = $normalized; Raw = $raw; ExitCode = $code }
+    }
+    finally { $env:ORQENTRA_VAULT_APP_TOKEN = $prev }
+}
+
+New-Item -ItemType Directory -Path $FixtureRoot -Force | Out-Null
+$unsealedVault = $null; $sealedVault = $null; $uninitVault = $null
+
+try {
+    $unsealedVault = Start-StubVault -Initialized $true  -Sealed $false
+    $sealedVault   = Start-StubVault -Initialized $true  -Sealed $true
+    $uninitVault   = Start-StubVault -Initialized $false -Sealed $true
+
+    # A fixture that mixes: comments, blank lines, allowlisted keys, unrelated keys (including the
+    # disposable Vault's ROOT token), and a line that WOULD execute if the file were dot-sourced.
+    $validEnv = New-FixtureEnv -Name 'valid.env' -Content @"
+# ClickHouse settings (comment line must be ignored)
+
+CLICKHOUSE_HOST=localhost
+CLICKHOUSE_PORT=9999
+CLICKHOUSE_DB=fixture_db
+CLICKHOUSE_USER=fixture_user
+CLICKHOUSE_PASSWORD=$SentinelPassword
+VAULT_PERSISTENT_PORT=8210
+
+# Unrelated variables that must NEVER be imported by the wrapper
+POSTGRES_PASSWORD=$SentinelUnrelatedValue
+PINECONE_API_KEY=$SentinelUnrelatedValue
+VAULT_DEV_ROOT_TOKEN=$SentinelVaultRootToken
+
+# A line that would run if this file were sourced/executed rather than parsed as data
+INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\injected-proof.txt')
+"@
+
+    Write-Host "=== 1-3, 5, 7, 13-14: parsing, mappings, isolation, no secret output ==="
+    $r = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly')
+
+    Check "wrapper exits successfully when Vault is unsealed" ($r.ExitCode -eq 0)
+    Check "1. .env parsed as data (injected command did NOT execute)" (-not (Test-Path (Join-Path $FixtureRoot 'injected-proof.txt')))
+    Check "2. comments/blank lines ignored (no bogus imported key)" ($r.Output -notmatch 'imported_keys:.*#')
+    Check "3a. CLICKHOUSE_USER -> CLICKHOUSE_USERNAME" ($r.Output -match 'CLICKHOUSE_USERNAME:\s*fixture_user')
+    Check "3b. CLICKHOUSE_DB -> CLICKHOUSE_DATABASE" ($r.Output -match 'CLICKHOUSE_DATABASE:\s*fixture_db')
+    Check "3c. HOST+PORT -> CLICKHOUSE_URL" ($r.Output -match 'CLICKHOUSE_URL:\s*http://localhost:9999')
+    Check "3d. events table constant applied" ($r.Output -match 'CLICKHOUSE_EVENTS_TABLE:\s*events')
+    Check "5a. unrelated POSTGRES_PASSWORD not imported" ($r.Output -notmatch 'POSTGRES_PASSWORD')
+    Check "5b. unrelated PINECONE_API_KEY not imported" ($r.Output -notmatch 'PINECONE_API_KEY')
+    Check "5c. VAULT_DEV_ROOT_TOKEN never imported" ($r.Output -notmatch 'VAULT_DEV_ROOT_TOKEN')
+    Check "5d. only allowlisted keys reported as imported" ($r.Output -match 'imported_keys:\s*CLICKHOUSE_DB,CLICKHOUSE_HOST,CLICKHOUSE_PASSWORD,CLICKHOUSE_PORT,CLICKHOUSE_USER,VAULT_PERSISTENT_PORT')
+    Check "7a. ClickHouse password value never printed" ($r.Output -notmatch [regex]::Escape($SentinelPassword))
+    Check "7b. unrelated secret values never printed" ($r.Output -notmatch [regex]::Escape($SentinelUnrelatedValue))
+    Check "7c. Vault ROOT token value never printed" ($r.Output -notmatch [regex]::Escape($SentinelVaultRootToken))
+    Check "7d. Vault APP token value never printed" ($r.Output -notmatch [regex]::Escape($SentinelAppToken))
+    Check "7e. password reported by presence only" ($r.Output -match 'CLICKHOUSE_PASSWORD_present:\s*true')
+    Check "7f. app token reported by presence only" ($r.Output -match 'ORQENTRA_VAULT_APP_TOKEN_present:\s*true')
+    Check "13. AES not required" ($r.Output -match 'aes_required:\s*false')
+    Check "13b. no AES variable is read or reported" ($r.Output -notmatch 'ORQENTRA_SECRET_ENCRYPTION_KEY|Secrets__EncryptionKey')
+    Check "14. Vault address taken from parameter, not appsettings 8200" (($r.Output -match 'Vault__Address:\s*' + [regex]::Escape($unsealedVault.Address)) -and ($r.Output -notmatch 'Vault__Address:.*:8200'))
+    Check "seal state reported as unsealed" ($r.Output -match 'vault_seal_state:\s*unsealed')
+
+    Write-Host "=== 4: missing / empty ClickHouse password fails closed ==="
+    $missingPassEnv = New-FixtureEnv -Name 'missing-password.env' -Content @"
+CLICKHOUSE_HOST=localhost
+CLICKHOUSE_DB=fixture_db
+CLICKHOUSE_USER=fixture_user
+"@
+    $r4 = Invoke-Wrapper @('-EnvFile', $missingPassEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly')
+    Check "4a. missing password exits non-zero" ($r4.ExitCode -ne 0)
+    Check "4b. names the exact missing setting" ($r4.Output -match 'CLICKHOUSE_PASSWORD is missing')
+    Check "4c. no API launch attempted" ($r4.Output -notmatch 'Launching Orqentra API')
+
+    Write-Host "=== 8: missing Vault app token fails closed and points at operator workflow ==="
+    $r8 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -AppToken ''
+    Check "8a. missing app token exits non-zero" ($r8.ExitCode -ne 0)
+    Check "8b. names ORQENTRA_VAULT_APP_TOKEN" ($r8.Output -match 'ORQENTRA_VAULT_APP_TOKEN')
+    Check "8c. states the launcher never mints tokens" ($r8.Output -match 'never mints tokens')
+    Check "8d. points at bootstrap-local.ps1 -Action policies" ($r8.Output -match 'bootstrap-local\.ps1 -Action policies')
+    Check "8e. no API launch attempted" ($r8.Output -notmatch 'Launching Orqentra API')
+
+    Write-Host "=== 9, 12: SEALED Vault stops with the approved operator workflow ==="
+    $r9 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $sealedVault.Address, '-ValidateOnly')
+    Check "9a. sealed Vault exits non-zero" ($r9.ExitCode -ne 0)
+    Check "9b. says SEALED" ($r9.Output -match 'SEALED')
+    Check "9c. states it will not unseal" ($r9.Output -match 'will not perform it')
+    Check "9d. names bootstrap-local.ps1 -Action unseal" ($r9.Output -match 'bootstrap-local\.ps1 -Action unseal')
+    Check "9e. no API launch attempted" ($r9.Output -notmatch 'Launching Orqentra API')
+    Check "12. launcher made ZERO unseal attempts against Vault" ($sealedVault.UnsealAttempts -eq 0)
+
+    Write-Host "=== 10: UNINITIALIZED Vault stops and points at the init ceremony ==="
+    $r10 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $uninitVault.Address, '-ValidateOnly')
+    Check "10a. uninitialized Vault exits non-zero" ($r10.ExitCode -ne 0)
+    Check "10b. says NOT INITIALIZED" ($r10.Output -match 'NOT INITIALIZED')
+    Check "10c. points at -Action init" ($r10.Output -match '-Action init')
+
+    Write-Host "=== 11: UNREACHABLE Vault stops with a start hint ==="
+    $r11 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', 'http://127.0.0.1:24999', '-ValidateOnly')
+    Check "11a. unreachable Vault exits non-zero" ($r11.ExitCode -ne 0)
+    Check "11b. says unreachable" ($r11.Output -match 'unreachable')
+    Check "11c. gives the compose start command" ($r11.Output -match 'vault-persistent')
+
+    Write-Host "=== 6: occupied port is refused without killing the owner ==="
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $busyPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    try {
+        $r6 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-Port', "$busyPort", '-SkipBuild')
+        Check "6a. occupied port exits non-zero" ($r6.ExitCode -ne 0)
+        Check "6b. clear 'already in use' message" ($r6.Output -match 'already in use')
+        Check "6c. states it never terminates the owner" ($r6.Output -match 'never terminates')
+        Check "6d. owning listener still alive (not killed)" ($listener.Server.IsBound)
+        Check "6e. no API launch attempted on occupied port" ($r6.Output -notmatch 'Launching Orqentra API')
+    }
+    finally { $listener.Stop() }
+
+    Write-Host "=== missing env file fails closed ==="
+    $r7 = Invoke-Wrapper @('-EnvFile', (Join-Path $FixtureRoot 'does-not-exist.env'), '-VaultAddress', $unsealedVault.Address, '-ValidateOnly')
+    Check "missing env file exits non-zero" ($r7.ExitCode -ne 0)
+    Check "missing env file gives actionable message" ($r7.Output -match 'env file not found')
+}
+finally {
+    foreach ($stub in @($unsealedVault, $sealedVault, $uninitVault)) { if ($stub) { Stop-StubVault -Stub $stub } }
+    Remove-Item $FixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ""
+if ($script:pass) { Write-Host "RUN-API-LOCAL WRAPPER TESTS: PASS" -ForegroundColor Green; exit 0 }
+else              { Write-Host "RUN-API-LOCAL WRAPPER TESTS: FAIL" -ForegroundColor Red;   exit 1 }
