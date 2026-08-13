@@ -37,6 +37,10 @@ internal static class VaultHarnessEnvironment
                 return $"{AddrVar} is not set — disposable Vault harness skipped.";
             if (string.IsNullOrWhiteSpace(Token))
                 return $"{TokenVar} is not set — disposable Vault harness skipped.";
+            // Safeguard: never let the disposable harness run against the durable local-dev Vault.
+            var refusal = PersistentVaultGuard.RefusalReason(Address);
+            if (refusal is not null)
+                return refusal;
             return null;
         }
     }

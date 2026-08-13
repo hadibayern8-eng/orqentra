@@ -102,9 +102,45 @@ $appToken = $null
 $tokenJson = $null
 $tokenObj = $null
 
+# ── Phase B migration identity ────────────────────────────────────────────────
+# A SEPARATE operator identity for the one-time connector_secrets → Vault migration. It is scoped
+# to exactly the same connector-secret paths and capabilities as the runtime role
+# (create/read/update/patch — no delete/list/sys/root), but is a distinct named policy + token so
+# the migration never borrows the runtime app token. Root is used ONLY here to create it.
+$migrationPolicyName = "orqentra-migration-$Environment"
+Write-Host "Writing least-privilege migration policy '$migrationPolicyName' ..."
+
+$migrationPolicyHcl = @"
+path "$MountPoint/data/orqentra/$Environment/organizations/+/connectors/+" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+path "$MountPoint/metadata/orqentra/$Environment/organizations/+/connectors/+" {
+  capabilities = ["read"]
+}
+"@
+
+$migrationPolicyHcl | docker exec -i -e VAULT_TOKEN=$env:VAULT_DEV_ROOT_TOKEN $ContainerName vault policy write $migrationPolicyName - | Out-Null
+
+Write-Host "Issuing a least-privilege migration token bound to '$migrationPolicyName' ..."
+$migTokenJson = Invoke-VaultCli @("token", "create", "-policy=$migrationPolicyName", "-format=json")
+$migTokenObj  = $migTokenJson | ConvertFrom-Json
+$migToken     = $migTokenObj.auth.client_token
+
+if ([string]::IsNullOrWhiteSpace($migToken)) {
+    Write-Error "Failed to obtain a migration token from Vault."
+    return
+}
+
+$env:ORQENTRA_MIGRATION_VAULT_TOKEN = $migToken
+$migToken = $null
+$migTokenJson = $null
+$migTokenObj = $null
+
 Write-Host ""
-Write-Host "ORQENTRA_VAULT_APP_TOKEN has been set in this PowerShell session (value not displayed)."
+Write-Host "ORQENTRA_VAULT_APP_TOKEN and ORQENTRA_MIGRATION_VAULT_TOKEN have been set in this"
+Write-Host "PowerShell session (values not displayed)."
 Write-Host "If this script was not dot-sourced (. .\infra\docker\vault\bootstrap-dev.ps1), the"
-Write-Host "variable was NOT set in your shell — re-run it dot-sourced."
-Write-Host "Policy '$policyName' grants create/read/update on this environment's connector-secret"
+Write-Host "variables were NOT set in your shell — re-run it dot-sourced."
+Write-Host "Both policies grant create/read/update/patch on this environment's connector-secret"
 Write-Host "paths only — no delete, no list, no other mounts, no system/root capabilities."
+Write-Host "The migration token is a SEPARATE operator identity; the runtime API never uses it."

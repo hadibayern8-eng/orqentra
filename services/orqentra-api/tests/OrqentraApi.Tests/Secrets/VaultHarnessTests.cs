@@ -18,6 +18,8 @@ public sealed class VaultHarnessTests
 {
     private static VaultSecretStore BuildRealStore()
     {
+        // Defense in depth: refuse if pointed at the durable local-development Vault.
+        PersistentVaultGuard.EnsureNotPersistent(VaultHarnessEnvironment.Address);
         var tokenProvider = new EnvironmentVariableVaultTokenProvider("ORQENTRA_VAULT_TEST_TOKEN");
         var options = Options.Create(new VaultClientOptions
         {

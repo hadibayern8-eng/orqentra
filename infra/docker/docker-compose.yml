@@ -69,11 +69,15 @@ services:
       - orqentra-dev
 
   # ---------------------------------------------------------------------------
-  # HashiCorp Vault — local dev-mode server for connector credential storage.
-  # Dev mode is in-memory and unsealed automatically; it is intentionally disposable and
-  # must never be used for anything beyond local development. VAULT_DEV_ROOT_TOKEN is
-  # bootstrap-only — see infra/docker/vault/bootstrap-dev.ps1. The running API never uses
-  # the root token; it uses a least-privilege application token issued by that script.
+  # HashiCorp Vault — DISPOSABLE dev-mode server (in-memory, auto-unsealed).
+  #
+  # THIS IS THE DISPOSABLE / TEST Vault. Dev mode keeps everything in memory and is
+  # wiped on every restart, so it must NEVER hold real development connector
+  # credentials — use the durable `orqentra-vault-persistent` service below for that.
+  # It exists to back automated integration tests and quick local experiments.
+  # VAULT_DEV_ROOT_TOKEN is bootstrap-only — see infra/docker/vault/bootstrap-dev.ps1.
+  # The running API never uses the root token; it uses a least-privilege application
+  # token issued by that script.
   # ---------------------------------------------------------------------------
   vault:
     image: hashicorp/vault:1.17
@@ -88,6 +92,55 @@ services:
       - "${VAULT_PORT:-8200}:8200"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8200/v1/sys/health?standbyok=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - orqentra-dev
+
+  # ---------------------------------------------------------------------------
+  # HashiCorp Vault — DURABLE LOCAL-DEVELOPMENT server (Integrated Storage / Raft).
+  #
+  # THIS IS THE PERSISTENT Vault for REAL local-development connector credentials.
+  # Unlike the dev-mode `vault` service above, it runs a normal (non-dev) server with
+  # Raft storage on a named volume, so secrets survive container recreation. It starts
+  # SEALED and must be initialized + unsealed ONCE via an operator security ceremony:
+  #
+  #   docker compose --profile vault-persistent up -d orqentra-vault-persistent
+  #   . .\infra\docker\vault\bootstrap-local.ps1 -Action all
+  #
+  # It is gated behind the `vault-persistent` profile so a plain `docker compose up`
+  # never starts it, and its port is published to 127.0.0.1 only. No root token or
+  # unseal key is stored in this file, in .env, or anywhere in Git — those are handled
+  # interactively by the operator. Config: infra/docker/vault/config/vault-local.hcl.
+  # ---------------------------------------------------------------------------
+  orqentra-vault-persistent:
+    image: hashicorp/vault:1.17
+    container_name: orqentra-vault-persistent
+    restart: unless-stopped
+    profiles:
+      - vault-persistent
+    cap_add:
+      - IPC_LOCK
+    # Just "server": the hashicorp/vault entrypoint auto-appends `-config=/vault/config`
+    # (the mounted dir, which holds only vault-local.hcl). Passing an explicit -config too
+    # would load that file a SECOND time and bind :8200 twice ("address already in use").
+    command: ["server"]
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      # Loopback-only: never exposed beyond the local machine.
+      - "127.0.0.1:${VAULT_PERSISTENT_PORT:-8210}:8200"
+    volumes:
+      # Mounted at /vault/file (not /vault/data): the image pre-creates /vault/file owned
+      # by the vault user, so this fresh named volume is writable by the Raft backend.
+      - vault_persistent_data:/vault/file
+      - ./vault/config:/vault/config:ro
+    healthcheck:
+      # Sealed / uninitialized is the NORMAL state before the one-time bootstrap, so
+      # both are mapped to 200 — this check only proves the Vault process is listening.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -507,6 +560,11 @@ volumes:
   kafka_data:
   clickhouse_data:
   pgadmin_data:
+  # Durable storage for the persistent local-development Vault (Raft). Kept separate
+  # from every other volume so it is never wiped alongside them. NOTE: `docker compose
+  # down -v` removes ALL named volumes (including postgres_data) — never use -v to reset
+  # only Vault; remove this one volume by name instead.
+  vault_persistent_data:
 
 # =============================================================================
 # Network — all containers on a shared bridge network
