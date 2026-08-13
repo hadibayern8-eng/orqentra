@@ -320,6 +320,80 @@ public sealed class OdooVaultRuntimeStoreTests
         h.Ingest.RequestCount.Should().Be(0);
     }
 
+    // ── C4: invalid credential reference fails BEFORE any Vault call (§8D) ────
+
+    [Theory]
+    [InlineData("not-a-reference")]                                                             // malformed
+    [InlineData("vault:secret/orqentra/staging/organizations/00000000-0000-0000-0000-000000000001/connectors/33333333-3333-3333-3333-333333333333")]   // wrong environment
+    [InlineData("vault:secret/orqentra/development/organizations/99999999-9999-9999-9999-999999999999/connectors/33333333-3333-3333-3333-333333333333")] // cross-tenant org
+    public async Task InvalidCredentialReference_FailsBeforeAnyVaultRequest(string badReference)
+    {
+        var h = BuildHarness();
+        var connectorId = Guid.NewGuid();
+        await h.Repo.CreateAsync(new ConnectorRecord
+        {
+            ConnectorId    = connectorId,
+            OrganizationId = OrgId,
+            ConnectorType  = "erp",
+            SourceSystem   = "odoo",
+            CredentialRef  = badReference,
+            AuthMethod     = "api_key",
+            TransportMode  = "polling",
+            Enabled        = true,
+            UesMapping     = new Dictionary<string, Dictionary<string, string>>
+            {
+                ["_odoo_config"] = new()
+                {
+                    ["url"] = "https://odoo.example.com",
+                    ["database"] = "odoo_db",
+                    ["username"] = "admin",
+                    ["api_mode"] = "auto",
+                },
+            },
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+
+        var readsBefore = h.Vault.ReadCallCount;
+
+        var act = async () => await h.Service.TestConnectionAsync(OrgId);
+
+        await act.Should().ThrowAsync<CredentialReferenceException>(
+            "an invalid credential reference is a configuration fault, not a Vault outage");
+
+        h.Vault.ReadCallCount.Should().Be(readsBefore,
+            "validation must reject the reference BEFORE any Vault request is issued");
+        h.Ingest.RequestCount.Should().Be(0);
+    }
+
+    // ── C4: scheduler continues safely under Vault outage (§7) ───────────────
+
+    [Fact]
+    public async Task ScheduledSync_VaultOutage_FailsClosedWithoutFabricatingEvents()
+    {
+        var h = BuildHarness();
+        await SeedConnectorAsync(h.Repo);
+        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "odoo_db",
+            Username = "admin", ApiKey = TestApiKey,
+        });
+
+        var brokenVault = new FakeVaultClient
+        {
+            ThrowOnNextRead = new VaultSecretStoreException("Vault read failed: simulated outage"),
+        };
+        var svc = RebuildServiceWithVault(h, brokenVault);
+
+        // The scheduler invokes exactly this call and catches per-connector exceptions, so the
+        // scheduler loop survives; what matters here is that nothing is fabricated.
+        var act = async () => await svc.SyncNowAsync(OrgId, "scheduled");
+
+        await act.Should().ThrowAsync<VaultSecretStoreException>();
+        h.Ingest.RequestCount.Should().Be(0,
+            "a Vault outage on a scheduled tick must never dispatch mock events");
+    }
+
     /// <summary>Rebuilds the service over the SAME connector repository with a different Vault.</summary>
     private static OdooConnectorService RebuildServiceWithVault(Harness h, FakeVaultClient vault)
     {

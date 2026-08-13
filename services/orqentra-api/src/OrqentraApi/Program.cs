@@ -110,6 +110,17 @@ builder.Services.AddSingleton<IVaultClient, VaultSharpClient>();
 builder.Services.AddScoped<VaultSecretStore>();
 builder.Services.AddScoped<ISecretStore, VaultSecretStore>();
 
+// Named HTTP client used by VaultSharpClient. The explicit timeout is the only bound on an
+// in-flight Vault request — VaultSharp 1.17.x has no cancellation-aware KV v2 overloads, so a
+// caller's CancellationToken cannot abort a request already sent. Without this an unreachable or
+// sealed Vault would hold the caller for HttpClient's 100-second default.
+// ResolveRequestTimeout() validates the configured value and fails fast on a bad setting.
+builder.Services.AddHttpClient("vault", (sp, client) =>
+{
+    var vaultOptions = sp.GetRequiredService<IOptions<VaultClientOptions>>().Value;
+    client.Timeout = vaultOptions.ResolveRequestTimeout();
+});
+
 // Odoo connector — API client factory (singleton; stateless) + scoped services.
 builder.Services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();
 builder.Services.AddScoped<IOdooSyncHistoryRepository, PostgresOdooSyncHistoryRepository>();

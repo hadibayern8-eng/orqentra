@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using OrqentraApi.Common;
+using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Filters;
 
@@ -39,6 +40,24 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
     private static (int StatusCode, IReadOnlyList<ApiError> Errors) Map(Exception exception)
         => exception switch
         {
+            // ── Connector secret-store failures (Phase C) ────────────────────────────────
+            // Vault infrastructure/auth failure: unavailable, sealed, token invalid/expired,
+            // permission denied, or request timeout. Always fails closed — there is no fallback to
+            // PostgreSQL and no mock mode. The client-visible message is a FIXED generic string:
+            // the exception's own message can carry Vault status codes and path detail, so it is
+            // never returned to the caller (it is still logged server-side above).
+            VaultSecretStoreException => (StatusCodes.Status503ServiceUnavailable,
+                [new ApiError("SECRET_STORE_UNAVAILABLE",
+                    "Connector credential service is temporarily unavailable.")]),
+
+            // Credential reference is malformed, non-canonical, or does not belong to the
+            // environment/organization/connector it is attached to. This is a connector
+            // CONFIGURATION fault detected before any Vault call — not a transient outage.
+            // Expected vs actual identifiers are never disclosed to the caller.
+            CredentialReferenceException => (StatusCodes.Status409Conflict,
+                [new ApiError("CONNECTOR_CREDENTIAL_CONFIGURATION_INVALID",
+                    "Connector credential configuration is invalid.")]),
+
             ValidationException ve => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("VALIDATION_ERROR", ve.Message)]),
 
