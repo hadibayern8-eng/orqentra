@@ -11,7 +11,7 @@
     The two connector-secret policies written here are intentionally identical to the
     ones in infra/docker/vault/bootstrap-dev.ps1 (the disposable dev-mode Vault):
     create/read/update/patch on this environment's connector-secret data path, read on
-    its metadata path, and NOTHING else — no delete, no list, no sys/*, no root, no
+    its metadata path, and NOTHING else - no delete, no list, no sys/*, no root, no
     other mount. If you change one set, change the other.
 #>
 
@@ -32,7 +32,7 @@ function Invoke-VaultLocal {
 }
 
 # Returns the parsed `vault status` object (Initialized / Sealed / ...), or $null if the
-# server is not responding yet. `vault status` returns exit code 2 when sealed — that is
+# server is not responding yet. `vault status` returns exit code 2 when sealed - that is
 # expected and not an error here.
 function Get-VaultLocalState {
     param([Parameter(Mandatory)][string]$ContainerName)
@@ -56,7 +56,7 @@ function Wait-VaultLocalListening {
 
 # Unseals using a single key. The key is passed as an argument (piping to `docker exec -i`
 # stdin from Windows PowerShell mangles it via output encoding). This briefly exposes the
-# key in the container's process list — acceptable ONLY because this is a local-development
+# key in the container's process list - acceptable ONLY because this is a local-development
 # Vault. The printed unseal status table does not contain the key.
 function Invoke-VaultLocalUnseal {
     param(
@@ -140,4 +140,215 @@ function Write-VaultLocalPolicies {
     }
 
     return @{ Runtime = $runtimeName; Migration = $migrationName }
+}
+
+# =============================================================================
+# HTTP API transport (operator workflow)
+# =============================================================================
+#
+# Everything below talks to the local Vault HTTP API instead of the vault CLI.
+# Reason: no secret may appear in a process command line.
+#
+#   * Passing the key/token as a CLI argument puts it in the container's argv.
+#   * Passing it as "docker exec -e VAULT_TOKEN=..." puts it in the HOST docker
+#     process argv, which any local process can read via Win32_Process.
+#   * Piping it to "docker exec -i" stdin is not usable from Windows PowerShell
+#     5.1: the pipeline prepends a UTF-8 BOM (EF BB BF) and appends CRLF, which
+#     corrupts the value. This was verified empirically, not assumed.
+#
+# With the HTTP API the secret exists only inside this process, as a SecureString
+# that is unwrapped at the last possible moment into an in-memory request body or
+# header, and is zeroed immediately afterwards. Nothing touches argv, stdin, the
+# filesystem, or the environment.
+#
+# The functions above (docker/CLI based) are intentionally left unchanged: they
+# are still used by verify-persistence.ps1, which mints and destroys its own
+# throwaway key against a disposable Vault.
+
+# Unwraps a SecureString into a plain string. The caller is responsible for
+# discarding the result promptly. The intermediate BSTR is always zeroed.
+function ConvertFrom-VaultLocalSecureString {
+    param([Parameter(Mandatory)][System.Security.SecureString]$Secure)
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try     { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+# Resolves the loopback HTTP address of the published Vault port. Asking docker
+# for the mapping avoids hardcoding a port, and carries no secret in argv.
+function Resolve-VaultLocalApiAddress {
+    param(
+        [Parameter(Mandatory)][string]$ContainerName,
+        [string]$Address
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Address)) { return $Address.TrimEnd('/') }
+
+    $mapping = docker port $ContainerName 8200 2>$null
+    if ($LASTEXITCODE -eq 0 -and $mapping) {
+        $line = ($mapping | Select-Object -First 1).ToString().Trim()
+        if ($line -match ':(\d+)\s*$') { return "http://127.0.0.1:$($Matches[1])" }
+    }
+
+    $port = $env:VAULT_PERSISTENT_PORT
+    if ([string]::IsNullOrWhiteSpace($port)) { $port = "8210" }
+    return "http://127.0.0.1:$port"
+}
+
+# Single choke point for every Vault HTTP call. The token is accepted only as a
+# SecureString and is unwrapped into the header immediately before the request.
+function Invoke-VaultLocalApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][string]$Path,
+        [string]$Method = "Get",
+        $BodyObject,
+        [System.Security.SecureString]$TokenSecure,
+        [int]$TimeoutSec = 15
+    )
+    $uri     = "$($Address.TrimEnd('/'))/v1/$($Path.TrimStart('/'))"
+    $headers = @{}
+    $plainToken = $null
+    try {
+        if ($TokenSecure) {
+            $plainToken = ConvertFrom-VaultLocalSecureString -Secure $TokenSecure
+            $headers['X-Vault-Token'] = $plainToken
+        }
+
+        $params = @{
+            Uri         = $uri
+            Method      = $Method
+            Headers     = $headers
+            TimeoutSec  = $TimeoutSec
+            ErrorAction = 'Stop'
+        }
+        if ($null -ne $BodyObject) {
+            $params['Body']        = ($BodyObject | ConvertTo-Json -Depth 6 -Compress)
+            $params['ContentType'] = 'application/json'
+        }
+
+        return Invoke-RestMethod @params
+    }
+    finally {
+        # Drop every in-memory copy of the token as soon as the call completes.
+        if ($headers.ContainsKey('X-Vault-Token')) { $headers['X-Vault-Token'] = $null }
+        $headers    = $null
+        $plainToken = $null
+        if ($params -and $params.ContainsKey('Headers')) { $params['Headers'] = $null }
+    }
+}
+
+# Unauthenticated. Returns the seal-status object, or $null if Vault is unreachable.
+function Get-VaultLocalSealStatusApi {
+    param([Parameter(Mandatory)][string]$Address)
+    try   { return Invoke-VaultLocalApi -Address $Address -Path 'sys/seal-status' -Method Get }
+    catch { return $null }
+}
+
+# Unseals with a single key supplied as a SecureString. The key travels only in
+# the in-memory JSON request body. Returns the resulting seal-status object.
+function Invoke-VaultLocalUnsealApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$UnsealKeySecure
+    )
+    $plain = $null
+    $body  = $null
+    try {
+        $plain = ConvertFrom-VaultLocalSecureString -Secure $UnsealKeySecure
+        $body  = @{ key = $plain }
+        return Invoke-VaultLocalApi -Address $Address -Path 'sys/unseal' -Method Put -BodyObject $body
+    }
+    finally {
+        if ($body) { $body['key'] = $null }
+        $body  = $null
+        $plain = $null
+    }
+}
+
+# First-time initialization over the API. Returns the unseal key and root token as
+# SecureStrings so callers never hold plain copies.
+function Invoke-VaultLocalInitApi {
+    param([Parameter(Mandatory)][string]$Address)
+    $result = Invoke-VaultLocalApi -Address $Address -Path 'sys/init' -Method Put -BodyObject @{
+        secret_shares    = 1
+        secret_threshold = 1
+    }
+    $keyPlain   = $result.keys_base64[0]
+    $tokenPlain = $result.root_token
+    $out = @{
+        UnsealKey = (ConvertTo-SecureString -String $keyPlain   -AsPlainText -Force)
+        RootToken = (ConvertTo-SecureString -String $tokenPlain -AsPlainText -Force)
+    }
+    $keyPlain = $null; $tokenPlain = $null; $result = $null
+    return $out
+}
+
+# Verifies that "$MountPoint/" is specifically KV v2, enabling it as v2 if absent.
+# Never assumes an existing mount is v2.
+function Enable-VaultLocalKvV2Api {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [string]$MountPoint = "secret"
+    )
+    $mounts   = Invoke-VaultLocalApi -Address $Address -Path 'sys/mounts' -Method Get -TokenSecure $TokenSecure
+    $mountKey = "$MountPoint/"
+
+    # Vault returns the mount table either at the root or under .data.
+    $table = if ($mounts.PSObject.Properties.Name -contains 'data') { $mounts.data } else { $mounts }
+    $prop  = $table.PSObject.Properties | Where-Object { $_.Name -eq $mountKey }
+
+    if ($prop) {
+        $version = $prop.Value.options.version
+        if ($version -ne "2") {
+            throw "Mount '$mountKey' exists but reports KV version '$version', not '2'. Refusing to proceed."
+        }
+        return "confirmed"
+    }
+
+    Invoke-VaultLocalApi -Address $Address -Path "sys/mounts/$MountPoint" -Method Post -TokenSecure $TokenSecure -BodyObject @{
+        type    = "kv"
+        options = @{ version = "2" }
+    } | Out-Null
+    return "enabled"
+}
+
+# Writes the runtime and migration policies over the API. Sending the HCL in a JSON
+# body also removes the BOM-free-temp-file plus "docker cp" workaround that the CLI
+# path needs under Windows PowerShell 5.1.
+function Write-VaultLocalPoliciesApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Environment,
+        [string]$MountPoint = "secret"
+    )
+    $hcl           = Get-VaultLocalConnectorPolicyHcl -Environment $Environment -MountPoint $MountPoint
+    $runtimeName   = "orqentra-api-$Environment"
+    $migrationName = "orqentra-migration-$Environment"
+
+    foreach ($name in @($runtimeName, $migrationName)) {
+        Invoke-VaultLocalApi -Address $Address -Path "sys/policies/acl/$name" -Method Put -TokenSecure $TokenSecure -BodyObject @{
+            policy = $hcl
+        } | Out-Null
+    }
+
+    return @{ Runtime = $runtimeName; Migration = $migrationName }
+}
+
+# Issues one least-privilege token bound to a single policy. Returns a SecureString.
+function New-VaultLocalTokenApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$PolicyName
+    )
+    $result = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/create' -Method Post -TokenSecure $TokenSecure -BodyObject @{
+        policies  = @($PolicyName)
+        renewable = $true
+    }
+    $plain = $result.auth.client_token
+    $out   = ConvertTo-SecureString -String $plain -AsPlainText -Force
+    $plain = $null; $result = $null
+    return $out
 }
