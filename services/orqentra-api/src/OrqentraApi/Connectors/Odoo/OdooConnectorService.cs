@@ -361,6 +361,16 @@ public sealed class OdooConnectorService(
             // EventsIngestedToday is NOT incremented here — it is computed on-the-fly
             // from ClickHouse (actual stored events) in ConnectorsController.List().
         }
+
+        // A real sync that completed without failures resolves any currently recorded error, even
+        // when it dispatched nothing: "no upstream records changed" is a healthy outcome, not a
+        // reason to keep showing the previous failure. Historical failures stay in odoo_sync_runs.
+        if (outcome.TotalFailed == 0)
+        {
+            connector.Health.HealthStatus = "healthy";
+            connector.Health.LastError    = null;
+        }
+
         connector.UpdatedAt = DateTimeOffset.UtcNow;
         await repository.UpdateAsync(connector, ct);
 
@@ -750,7 +760,17 @@ public sealed class OdooConnectorService(
     {
         connector.Health.HealthStatus = status;
         if (errorMessage is not null)
+        {
             connector.Health.LastError = new ConnectorLastError(errorMessage, DateTimeOffset.UtcNow);
+        }
+        else if (status == "healthy")
+        {
+            // LastError represents the CURRENT unresolved problem, not a history log. A successful
+            // operation resolves it, so it must be cleared — otherwise a healthy connector keeps
+            // showing a stale error badge forever. Historical failures are preserved separately in
+            // odoo_sync_runs.error_message and the audit log.
+            connector.Health.LastError = null;
+        }
         connector.UpdatedAt = DateTimeOffset.UtcNow;
         await repository.UpdateAsync(connector, ct);
     }

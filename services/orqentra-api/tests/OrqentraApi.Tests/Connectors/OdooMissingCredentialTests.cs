@@ -304,6 +304,108 @@ public sealed class OdooMissingCredentialTests
             "a scheduled tick must never fabricate events for a configured connector");
     }
 
+    // ── Last-error lifecycle: current error clears on a later success ─────────
+    // LastError models the CURRENT unresolved problem. A failure sets it; a subsequent successful
+    // real operation must clear it, or a healthy connector shows a stale error badge forever.
+    // Historical failures remain in sync-run history (asserted below).
+
+    /// <summary>Restores the api_key that ConfigureThenRemoveSecretAsync deleted.</summary>
+    private static async Task RestoreSecretAsync(Harness h)
+    {
+        var connector = (await h.Service.GetConnectorAsync(OrgId))!;
+        var reference = CredentialReference.Parse(
+            connector.CredentialRef, "development", Guid.Parse(OrgId), connector.ConnectorId);
+        await h.Store.StoreSecretAsync(reference, "api_key", FakeApiKey);
+    }
+
+    [Fact]
+    public async Task LastError_IsSet_WhenOperationFails()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        await h.Service.TestConnectionAsync(OrgId);
+
+        var connector = await h.Service.GetConnectorAsync(OrgId);
+        connector!.Health.LastError.Should().NotBeNull("a failure must record the current error");
+        connector.Health.HealthStatus.Should().Be("failed");
+    }
+
+    [Fact]
+    public async Task LastError_IsCleared_BySubsequentSuccessfulTestConnection()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+        await h.Service.TestConnectionAsync(OrgId);
+        (await h.Service.GetConnectorAsync(OrgId))!.Health.LastError.Should().NotBeNull();
+
+        await RestoreSecretAsync(h);
+        var result = await h.Service.TestConnectionAsync(OrgId);
+
+        result.Success.Should().BeTrue();
+        var connector = await h.Service.GetConnectorAsync(OrgId);
+        connector!.Health.HealthStatus.Should().Be("healthy");
+        connector.Health.LastError.Should().BeNull(
+            "a successful test connection resolves the current error");
+    }
+
+    [Fact]
+    public async Task LastError_IsCleared_BySuccessfulSync_EvenWhenNothingWasDispatched()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+        await h.Service.TestConnectionAsync(OrgId);
+        (await h.Service.GetConnectorAsync(OrgId))!.Health.LastError.Should().NotBeNull();
+
+        await RestoreSecretAsync(h);
+        // The stub Odoo client returns no records, so this sync dispatches zero events —
+        // exactly the real-world case that previously left the stale error in place.
+        var sync = await h.Service.SyncNowAsync(OrgId);
+
+        sync.Status.Should().Be("success");
+        sync.EventsDispatched.Should().Be(0);
+
+        var connector = await h.Service.GetConnectorAsync(OrgId);
+        connector!.Health.HealthStatus.Should().Be("healthy");
+        connector.Health.LastError.Should().BeNull(
+            "a successful real sync resolves the current error even with nothing new to dispatch");
+    }
+
+    [Fact]
+    public async Task LastError_IsNotCleared_WhenTheOperationStillFails()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        await h.Service.TestConnectionAsync(OrgId);
+        await h.Service.SyncNowAsync(OrgId);   // still no credential
+
+        var connector = await h.Service.GetConnectorAsync(OrgId);
+        connector!.Health.LastError.Should().NotBeNull("an unresolved problem must stay visible");
+        connector.Health.HealthStatus.Should().Be("failed");
+    }
+
+    [Fact]
+    public async Task HistoricalFailures_RemainInSyncHistory_AfterTheCurrentErrorIsCleared()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+        var failed = await h.Service.SyncNowAsync(OrgId);
+        failed.Status.Should().Be("failed");
+
+        await RestoreSecretAsync(h);
+        await h.Service.SyncNowAsync(OrgId);
+
+        var connector = (await h.Service.GetConnectorAsync(OrgId))!;
+        connector.Health.LastError.Should().BeNull("current error is resolved");
+
+        var runs = await h.History.GetRecentRunsAsync(OrgId, connector.ConnectorId, 20);
+        runs.Should().Contain(r => r.SyncRunId == failed.SyncRunId && r.Status == "failed",
+            "the historical failure must remain in sync-run history");
+        runs.Should().Contain(r => r.Status == "success",
+            "the later success is recorded alongside it");
+    }
+
     // ── 7. Discovery remains safe ─────────────────────────────────────────────
 
     [Fact]
