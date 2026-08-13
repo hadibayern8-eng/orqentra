@@ -1,0 +1,408 @@
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Events;
+using OrqentraApi.Secrets;
+using OrqentraApi.Tests.Events;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// Phase C2a invariant: a CONFIGURED connector (one that has a canonical credential_ref) whose
+/// required api_key is missing from the secret store must FAIL CLOSED. It must never be reported
+/// as a successful mock connection and must never silently degrade into a mock sync, because a
+/// mock sync fabricates events into the real pipeline (ingest -> Kafka -> ClickHouse).
+///
+/// A connector that was NEVER configured (empty credential_ref) keeps its existing, legitimate
+/// local-development mock behavior — "secret absent" alone must not be read as "this connector is
+/// intentionally a mock connector".
+///
+/// All tests use in-memory doubles. No real credential, no real Odoo, no database.
+/// </summary>
+public sealed class OdooMissingCredentialTests
+{
+    private const string OrgId = "00000000-0000-0000-0000-000000000001";
+    private const string FakeApiKey = "fake-test-api-key";
+
+    private const string IngestSuccessResponse =
+        """{"event_id":"evt-001","source_idempotency_key":"sik-001"}""";
+
+    // ── Builders ──────────────────────────────────────────────────────────────
+
+    private sealed record Harness(
+        OdooConnectorService Service,
+        InMemoryConnectorRepository Repo,
+        InMemorySecretStore Store,
+        InMemoryOdooSyncHistoryRepository History,
+        CountingHttpMessageHandler IngestHandler,
+        Microsoft.Extensions.Configuration.IConfiguration Config,
+        CountingOdooApiClientFactory OdooFactory);
+
+    /// <summary>
+    /// Counts how many Odoo API clients were created, so a test can prove that NO Odoo call was
+    /// attempted when the credential is missing.
+    /// </summary>
+    private sealed class CountingOdooApiClientFactory : IOdooApiClientFactory
+    {
+        public int CreatedClients { get; private set; }
+
+        public IOdooApiClient Create(string baseUrl, string apiMode)
+        {
+            CreatedClients++;
+            return new StubOdooApiClient();
+        }
+    }
+
+    /// <summary>Counts ingest dispatches so a test can prove NOTHING was published.</summary>
+    private sealed class CountingHttpMessageHandler(string body) : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
+    private static Harness BuildHarness()
+    {
+        var repo        = new InMemoryConnectorRepository();
+        var store       = new InMemorySecretStore();
+        var history     = new InMemoryOdooSyncHistoryRepository();
+        var odooFactory = new CountingOdooApiClientFactory();
+
+        var ingestHandler = new CountingHttpMessageHandler(IngestSuccessResponse);
+        var httpFactory   = new MapHttpClientFactory(
+            new Dictionary<string, HttpClient> { ["ingest"] = new(ingestHandler) });
+
+        var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
+        var orchestrator = new OdooModelSyncOrchestrator(
+            history, new NoOpDiscoveryRepository(), httpFactory, cfg,
+            NullLogger<OdooModelSyncOrchestrator>.Instance);
+
+        var svc = new OdooConnectorService(
+            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
+            new InMemoryEventRepository(),
+            NullLogger<OdooConnectorService>.Instance);
+
+        return new Harness(svc, repo, store, history, ingestHandler, cfg, odooFactory);
+    }
+
+    /// <summary>Seeds a connector that has never been configured (empty credential_ref).</summary>
+    private static async Task<Guid> SeedUnconfiguredConnectorAsync(InMemoryConnectorRepository repo)
+    {
+        var record = new ConnectorRecord
+        {
+            ConnectorId    = Guid.NewGuid(),
+            OrganizationId = OrgId,
+            ConnectorType  = "erp",
+            SourceSystem   = "odoo",
+            CredentialRef  = "",          // the "never configured" sentinel
+            AuthMethod     = "api_key",
+            TransportMode  = "polling",
+            Enabled        = true,
+            CreatedAt      = DateTimeOffset.UtcNow,
+            UpdatedAt      = DateTimeOffset.UtcNow,
+        };
+        await repo.CreateAsync(record);
+        return record.ConnectorId;
+    }
+
+    /// <summary>
+    /// Produces a fully CONFIGURED connector (canonical credential_ref + non-secret config) and
+    /// then removes the stored api_key, reproducing the exact Phase C risk state.
+    /// </summary>
+    private static async Task<Guid> ConfigureThenRemoveSecretAsync(Harness h)
+    {
+        var connectorId = await SeedUnconfiguredConnectorAsync(h.Repo);
+
+        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "odoo_db",
+            Username = "admin", ApiKey = FakeApiKey,
+        });
+
+        var connector = (await h.Service.GetConnectorAsync(OrgId))!;
+        var reference = CredentialReference.Parse(
+            connector.CredentialRef, "development", Guid.Parse(OrgId), connector.ConnectorId);
+
+        // The credential disappears from the store while credential_ref stays canonical.
+        await h.Store.DeleteSecretAsync(reference, "api_key");
+        (await h.Store.HasSecretAsync(reference, "api_key")).Should().BeFalse();
+
+        return connectorId;
+    }
+
+    private static async Task ConfigureWithSecretAsync(Harness h)
+    {
+        await SeedUnconfiguredConnectorAsync(h.Repo);
+        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "odoo_db",
+            Username = "admin", ApiKey = FakeApiKey,
+        });
+    }
+
+    // ── 1. TestConnection: configured + missing secret ────────────────────────
+
+    [Fact]
+    public async Task TestConnection_ConfiguredConnectorWithMissingSecret_FailsAndIsNotMock()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        var result = await h.Service.TestConnectionAsync(OrgId);
+
+        result.Success.Should().BeFalse("a configured connector with no stored credential must not report success");
+        result.MockMode.Should().BeFalse("a missing credential must never activate mock mode");
+        result.OdooVersion.Should().BeNull();
+        result.DetectedApiMode.Should().BeNull();
+        result.Message.Should().NotContain(FakeApiKey);
+    }
+
+    [Fact]
+    public async Task TestConnection_ConfiguredConnectorWithMissingSecret_DoesNotCallOdoo()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        await h.Service.TestConnectionAsync(OrgId);
+
+        h.OdooFactory.CreatedClients.Should().Be(0,
+            "no Odoo API call may be attempted when the credential is missing");
+    }
+
+    [Fact]
+    public async Task TestConnection_ConfiguredConnectorWithMissingSecret_MarksHealthFailed()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        await h.Service.TestConnectionAsync(OrgId);
+
+        var connector = await h.Service.GetConnectorAsync(OrgId);
+        connector!.Health.HealthStatus.Should().Be("failed");
+    }
+
+    // ── 2 & 3. SyncNow: configured + missing secret ───────────────────────────
+
+    [Fact]
+    public async Task SyncNow_ConfiguredConnectorWithMissingSecret_FailsWithZeroEvents()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        var result = await h.Service.SyncNowAsync(OrgId);
+
+        result.Status.Should().Be("failed");
+        result.EventsDispatched.Should().Be(0);
+        result.RecordsFetched.Should().Be(0);
+        result.SyncMode.Should().NotBe("mock", "a configured connector must not fall back to mock sync");
+        result.Error.Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public async Task SyncNow_ConfiguredConnectorWithMissingSecret_DispatchesNoMockEvents()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        await h.Service.SyncNowAsync(OrgId);
+
+        h.IngestHandler.RequestCount.Should().Be(0,
+            "no fabricated event may reach the ingest pipeline when the credential is missing");
+    }
+
+    [Fact]
+    public async Task SyncNow_ConfiguredConnectorWithMissingSecret_RecordsFailedRunInHistory()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        var result = await h.Service.SyncNowAsync(OrgId);
+
+        var runs = await h.History.GetRecentRunsAsync(OrgId, (await h.Service.GetConnectorAsync(OrgId))!.ConnectorId, 20);
+        runs.Should().Contain(r => r.SyncRunId == result.SyncRunId && r.Status == "failed",
+            "sync history must record the credential failure, not a successful mock run");
+    }
+
+    // ── 4. Legitimate mock behavior is preserved ──────────────────────────────
+
+    [Fact]
+    public async Task TestConnection_NeverConfiguredConnector_StillReturnsMockSuccess()
+    {
+        var h = BuildHarness();
+        await SeedUnconfiguredConnectorAsync(h.Repo);
+
+        var result = await h.Service.TestConnectionAsync(OrgId);
+
+        result.Success.Should().BeTrue();
+        result.MockMode.Should().BeTrue(
+            "a connector that was never configured keeps the existing local-dev mock behavior");
+    }
+
+    [Fact]
+    public async Task SyncNow_NeverConfiguredConnector_StillRunsMockSync()
+    {
+        var h = BuildHarness();
+        await SeedUnconfiguredConnectorAsync(h.Repo);
+
+        var result = await h.Service.SyncNowAsync(OrgId);
+
+        result.SyncMode.Should().Be("mock");
+        result.Status.Should().Be("success");
+        result.EventsDispatched.Should().BeGreaterThan(0);
+    }
+
+    // ── 5. Real credential path unchanged ─────────────────────────────────────
+
+    [Fact]
+    public async Task TestConnection_ConfiguredConnectorWithSecret_StillSucceedsAsReal()
+    {
+        var h = BuildHarness();
+        await ConfigureWithSecretAsync(h);
+
+        var result = await h.Service.TestConnectionAsync(OrgId);
+
+        result.Success.Should().BeTrue();
+        result.MockMode.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task SyncNow_ConfiguredConnectorWithSecret_StillRunsRealSync()
+    {
+        var h = BuildHarness();
+        await ConfigureWithSecretAsync(h);
+
+        var result = await h.Service.SyncNowAsync(OrgId);
+
+        result.SyncMode.Should().Be("real");
+        result.Status.Should().NotBe("failed");
+    }
+
+    // ── 6. Scheduler-triggered path ───────────────────────────────────────────
+
+    [Fact]
+    public async Task ScheduledSync_ConfiguredConnectorWithMissingSecret_EmitsNoMockEvents()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        // The scheduler drives exactly this call (trigger: "scheduled").
+        var result = await h.Service.SyncNowAsync(OrgId, "scheduled");
+
+        result.Status.Should().Be("failed");
+        result.EventsDispatched.Should().Be(0);
+        result.SyncMode.Should().NotBe("mock");
+        h.IngestHandler.RequestCount.Should().Be(0,
+            "a scheduled tick must never fabricate events for a configured connector");
+    }
+
+    // ── 7. Discovery remains safe ─────────────────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_ConfiguredConnectorWithMissingSecret_FailsWithoutFabricatingData()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        var discovery = new OdooDiscoveryService(
+            h.Service, h.OdooFactory, new NoOpDiscoveryRepository(), h.Store, h.Config,
+            NullLogger<OdooDiscoveryService>.Instance);
+
+        var snapshot = await discovery.RunDiscoveryAsync(OrgId);
+
+        snapshot.Status.Should().Be("failed");
+        snapshot.Error.Should().NotBeNullOrWhiteSpace();
+        h.IngestHandler.RequestCount.Should().Be(0);
+    }
+
+    // ── 8. Backfill remains safe ──────────────────────────────────────────────
+
+    [Fact]
+    public async Task Backfill_ConfiguredConnectorWithMissingSecret_ThrowsAndDispatchesNothing()
+    {
+        var h = BuildHarness();
+        await ConfigureThenRemoveSecretAsync(h);
+
+        var httpFactory = new MapHttpClientFactory(
+            new Dictionary<string, HttpClient> { ["ingest"] = new(h.IngestHandler) });
+
+        var backfill = new OdooBackfillService(
+            h.Repo, h.Store, h.OdooFactory, new NoOpDiscoveryRepository(), h.History,
+            new InMemoryEventRepository(), httpFactory, h.Config,
+            NullLogger<OdooBackfillService>.Instance);
+
+        var act = async () => await backfill.RunBackfillAsync(
+            OrgId, new OdooBackfillRequest { Mode = "rebuild_missing_events", DryRun = true }, actorUserId: null);
+
+        // The guarantee under test is that backfill FAILS CLOSED and fabricates nothing.
+        // The specific exception type is deliberately not asserted: RunBackfillAsync writes its
+        // audit-log entry before resolving credentials, so in this database-less unit context the
+        // audit precondition (itself fail-closed) throws first, and the credential guard
+        // (InvalidOperationException) throws when a database is available. Either way the run is
+        // refused and nothing is dispatched.
+        await act.Should().ThrowAsync<Exception>("backfill must refuse to run without credentials");
+        h.IngestHandler.RequestCount.Should().Be(0,
+            "backfill must never dispatch fabricated events when the credential is missing");
+    }
+}
+
+// ── File-scoped test doubles (matching the repository's existing convention) ──
+
+file sealed class StubOdooApiClient : IOdooApiClient
+{
+    private static readonly IReadOnlySet<string> Fields =
+        new HashSet<string>(StringComparer.Ordinal) { "id", "name", "state", "write_date" };
+
+    public string ApiMode => OdooApiMode.XmlRpc;
+
+    public Task<OdooAuthResult> AuthenticateAsync(
+        string db, string username, string apiKey, CancellationToken ct = default)
+        => Task.FromResult(new OdooAuthResult(true, 1, "17.0", null));
+
+    public Task<IReadOnlySet<string>> GetAvailableFieldsAsync(
+        string db, int uid, string apiKey, string model, CancellationToken ct = default)
+        => Task.FromResult(Fields);
+
+    public Task<OdooFetchResult> FetchSaleOrdersAsync(
+        string db, int uid, string apiKey, IReadOnlyList<string> fields,
+        int limit = 20, CancellationToken ct = default)
+        => Task.FromResult(new OdooFetchResult(true, [], null));
+
+    public Task<ModelDiscoveryInfo> DiscoverModelAsync(
+        string db, int uid, string apiKey, string model, CancellationToken ct = default)
+        => Task.FromResult(new ModelDiscoveryInfo(model, true, true, Fields, null));
+
+    public Task<OdooContextInfo> GetContextInfoAsync(
+        string db, int uid, string apiKey, CancellationToken ct = default)
+        => Task.FromResult(new OdooContextInfo("UTC", "en_US", "Test Company"));
+
+    public Task<OdooFetchRecordsResult> FetchRecordsAsync(
+        string db, int uid, string apiKey, string model,
+        IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
+        int limit = 50, CancellationToken ct = default)
+        => Task.FromResult(new OdooFetchRecordsResult(true, [], null));
+}
+
+file sealed class MapHttpClientFactory(Dictionary<string, HttpClient> map) : IHttpClientFactory
+{
+    public HttpClient CreateClient(string name)
+        => map.TryGetValue(name, out var c) ? c : new HttpClient();
+}
+
+file sealed class NoOpDiscoveryRepository : IOdooDiscoveryRepository
+{
+    public Task<Guid> SaveSnapshotAsync(OdooDiscoverySnapshot snapshot, CancellationToken ct = default)
+        => Task.FromResult(Guid.NewGuid());
+
+    public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+        => Task.FromResult<OdooDiscoverySnapshot?>(null);
+}

@@ -71,12 +71,13 @@ builder.Services.AddScoped<IMembershipRepository, PostgresMembershipRepository>(
 builder.Services.AddScoped<IConnectorRepository, PostgresConnectorRepository>();
 builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
-// Secret storage — AES-GCM encrypted, PostgreSQL-backed, tenant-isolated.
+// ── Legacy PostgreSQL/AES secret storage (Phase A/B — NO LONGER the runtime ISecretStore) ──
 // Key source: Secrets:EncryptionKey config or ORQENTRA_SECRET_ENCRYPTION_KEY env var.
-// Startup fails fast in every environment (including Development) if no key is configured —
-// there is no fallback key. This is the legacy store; it remains the active ISecretStore through
-// Phase A and Phase B preparation. The Vault-backed store below is built and tested in this
-// phase but is NOT yet wired as the runtime ISecretStore.
+// AesGcmSecretEncryptor fails fast in every environment (including Development) if no key is
+// configured — there is no fallback key. Since the Phase C cutover below, these types are
+// registered as CONCRETE types only: they are retained for the one-time migration utility and for
+// Phase D legacy verification, and are never resolved by the connector runtime. Both are
+// constructed lazily, so a process that never resolves them does not require the AES key.
 builder.Services.Configure<SecretEncryptionOptions>(builder.Configuration.GetSection("Secrets"));
 builder.Services.Configure<SecretEncryptionOptions>(opts =>
 {
@@ -86,12 +87,15 @@ builder.Services.Configure<SecretEncryptionOptions>(opts =>
         opts.EncryptionKey = envKey;
 });
 builder.Services.AddSingleton<ISecretEncryptor, AesGcmSecretEncryptor>();
-builder.Services.AddScoped<ISecretStore, PostgresSecretStore>();
+builder.Services.AddScoped<PostgresSecretStore>();
 
-// ── Vault-backed secret store (Phase A — built and testable, not yet the runtime ISecretStore) ──
+// ── Vault-backed secret store (Phase C — THE runtime ISecretStore) ──
 // AuthMode selects the token source: EnvironmentToken (local dev, ORQENTRA_VAULT_APP_TOKEN) or
 // AgentSinkFile (production preparation — a Vault Agent sidecar manages auth/token rotation;
 // the API only ever reads the current token from the sink file, never performs its own login).
+//
+// There is deliberately NO fallback from Vault to PostgresSecretStore: a Vault failure must fail
+// the affected connector operation closed rather than silently reading a legacy secret.
 builder.Services.Configure<VaultClientOptions>(builder.Configuration.GetSection("Vault"));
 builder.Services.AddSingleton<IVaultTokenProvider>(sp =>
 {
@@ -104,6 +108,7 @@ builder.Services.AddSingleton<IVaultTokenProvider>(sp =>
 });
 builder.Services.AddSingleton<IVaultClient, VaultSharpClient>();
 builder.Services.AddScoped<VaultSecretStore>();
+builder.Services.AddScoped<ISecretStore, VaultSecretStore>();
 
 // Odoo connector — API client factory (singleton; stateless) + scoped services.
 builder.Services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();

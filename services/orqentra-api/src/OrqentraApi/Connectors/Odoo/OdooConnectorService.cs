@@ -26,6 +26,13 @@ public sealed class OdooConnectorService(
         new(2026, 1, 15, 8, 0, 0, TimeSpan.Zero);
     private static readonly string MockWriteDate = "2026-01-15 10:00:00";
 
+    // Surfaced when a CONFIGURED connector's required secret is absent from the secret store.
+    // Deliberately describes the operator action without naming the backing store implementation
+    // (PostgreSQL/Vault) to the caller.
+    private const string MissingCredentialMessage =
+        "Odoo connector credential is missing from the secret store. " +
+        "Reconfigure the connector with a valid API key.";
+
     private static readonly (string Name, string Partner, double Amount, int Id)[] MockOrderData =
     {
         ("SO/2026/01042", "Acme Industries Ltd",      45600.0, 1042),
@@ -128,6 +135,23 @@ public sealed class OdooConnectorService(
         var hasKey    = reference is not null
             && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
+        // A connector that HAS a credential reference is a real, configured connector. If its
+        // required secret is absent from the store, that is a hard credential failure — it must
+        // never be reported as a successful mock connection. Only a connector that was never
+        // configured (no credential reference) may fall back to the local-dev mock result.
+        if (reference is not null && !hasKey)
+        {
+            logger.LogError(
+                "Odoo test connection aborted — credential missing connector_id={ConnectorId} org={OrgId}",
+                connector.ConnectorId, organizationId);
+            await UpdateHealthAsync(connector, organizationId, "failed", ct, MissingCredentialMessage);
+            return new OdooTestResult(
+                Success:   false,
+                Message:   MissingCredentialMessage,
+                CheckedAt: DateTimeOffset.UtcNow,
+                MockMode:  false);
+        }
+
         if (!hasKey || config is null)
             return new OdooTestResult(
                 Success:  true,
@@ -161,7 +185,13 @@ public sealed class OdooConnectorService(
         var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
         var hasKey      = reference is not null
             && await secretStore.HasSecretAsync(reference, "api_key", ct);
-        var syncMode    = hasKey && config is not null ? "real" : "mock";
+
+        // A configured connector (credential reference present) whose secret is missing must FAIL.
+        // It must never silently degrade into a mock sync, because that would fabricate events into
+        // the real pipeline (Kafka -> ClickHouse). The run is still recorded as "real" so sync
+        // history shows a failed real sync rather than a successful mock one.
+        var credentialMissing = reference is not null && !hasKey;
+        var syncMode = credentialMissing || (hasKey && config is not null) ? "real" : "mock";
 
         // Fast in-process guard: if this connector is already syncing, return immediately.
         // The atomic DB claim (TryClaimSyncedRecordAsync) handles cross-instance safety.
@@ -181,7 +211,8 @@ public sealed class OdooConnectorService(
         try
         {
             return await RunSyncAsync(
-                connector, config, connectorId, organizationId, syncMode, trigger, reference, ct);
+                connector, config, connectorId, organizationId, syncMode, trigger, reference,
+                credentialMissing, ct);
         }
         finally
         {
@@ -227,10 +258,31 @@ public sealed class OdooConnectorService(
         string syncMode,
         string trigger,
         CredentialReference? reference,
+        bool credentialMissing,
         CancellationToken ct)
     {
         var syncRunId = await historyRepository.StartRunAsync(
             connectorId, organizationId, syncMode, trigger, ct);
+
+        // ── Configured connector whose credential is missing: fail closed ─────
+        // No Odoo call, no mock records, nothing dispatched to ingest. The run record is finished
+        // as "failed" so sync history reflects the credential failure instead of a mock success.
+        if (credentialMissing)
+        {
+            logger.LogError(
+                "Odoo sync aborted — credential missing connector_id={ConnectorId} org={OrgId} run_id={RunId}",
+                connectorId, organizationId, syncRunId);
+            await UpdateHealthAsync(connector, organizationId, "failed", ct, MissingCredentialMessage);
+            await historyRepository.FinishRunAsync(
+                syncRunId, organizationId, "failed", 0, 0, 0, 0, MissingCredentialMessage, ct);
+            return new OdooSyncResult(
+                SyncRunId:        syncRunId,
+                EventsDispatched: 0,
+                SyncMode:         syncMode,
+                Status:           "failed",
+                CompletedAt:      DateTimeOffset.UtcNow,
+                Error:            MissingCredentialMessage);
+        }
 
         // ── Mock mode: dispatch stable test records, same idempotency design ──
         if (syncMode == "mock")
