@@ -24,8 +24,9 @@
 --   docker exec -i orqentra-postgres \
 --     psql -U orqentra_dev -d orqentra < scripts/dev/seed-local-users.sql
 --
--- Apply locally (host psql):
---   psql "postgresql://orqentra_dev:$POSTGRES_PASSWORD@localhost:5432/orqentra" \
+-- Apply locally (host psql). Use 5433: host port 5432 belongs to the native
+-- Windows PostgreSQL service, which does not hold the orqentra database.
+--   psql "postgresql://orqentra_dev:$POSTGRES_PASSWORD@localhost:5433/orqentra" \
 --     -f scripts/dev/seed-local-users.sql
 -- =============================================================================
 

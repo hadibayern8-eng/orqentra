@@ -10,10 +10,18 @@
 
 services:
 
-  postgres:
-    # Expose a stable local port for IDE database tools (e.g., DataGrip)
-    ports:
-      - "5432:5432"
+  # postgres is deliberately NOT overridden here.
+  #
+  # Host port 5432 is owned by the native Windows PostgreSQL service
+  # (postgresql-x64-16, start type Automatic), which reclaims it on every boot.
+  # Publishing 5432 from Docker as well cannot bind and makes Compose recreate the
+  # postgres container on every run. The base file already publishes
+  # ${POSTGRES_PORT:-5433}:5432, and .env sets POSTGRES_PORT=5433, so IDE tools
+  # should connect to the Orqentra database on:
+  #
+  #     localhost:5433  ->  container 5432
+  #
+  # Do not re-add a 5432:5432 mapping here.
 
   redis:
     # Expose Redis on the standard port for local CLI access

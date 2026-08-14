@@ -19,8 +19,10 @@
 --   docker exec -i orqentra-postgres \
 --     psql -U orqentra_dev -d orqentra < scripts/dev/seed-second-org.sql
 --
--- Apply locally (psql from host — use your mapped POSTGRES_PORT, default 5432):
---   psql "postgresql://orqentra_dev:$POSTGRES_PASSWORD@localhost:5432/orqentra" \
+-- Apply locally (psql from host — use your mapped POSTGRES_PORT, which is 5433;
+-- host port 5432 belongs to the native Windows PostgreSQL service and does not
+-- hold the orqentra database):
+--   psql "postgresql://orqentra_dev:$POSTGRES_PASSWORD@localhost:5433/orqentra" \
 --     -f scripts/dev/seed-second-org.sql
 --
 -- User/db/password/port come from infra/docker/.env (POSTGRES_USER defaults to

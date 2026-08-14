@@ -48,8 +48,9 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 ## Running migrations
 
 ```bash
-# With Flyway CLI
-flyway -url=jdbc:postgresql://localhost:5432/orqentra \
+# With Flyway CLI (host port 5433 — 5432 is the native Windows PostgreSQL service,
+# which does not hold the orqentra database)
+flyway -url=jdbc:postgresql://localhost:5433/orqentra \
        -user=$PGUSER \
        -password=$PGPASSWORD \
        -locations=filesystem:./migrations/postgresql \

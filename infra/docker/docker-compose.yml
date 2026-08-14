@@ -28,7 +28,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-orqentra_dev}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # Host 5432 is commonly held by a native PostgreSQL install, so the fallback
+      # publishes 5433. The container-internal port stays 5432 (postgres:5432).
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
