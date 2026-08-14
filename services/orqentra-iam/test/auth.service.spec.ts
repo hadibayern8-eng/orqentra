@@ -39,6 +39,7 @@ const MOCK_USER: UserEntity = {
   organizationId: ORG_ID,
   email: 'admin@acme.com',
   role: 'admin',
+  platformRole: null,
   passwordHash: null,
   mfaSecret: null,
   deactivatedAt: null,
@@ -374,6 +375,42 @@ describe('AuthService', () => {
         { sub: USER_ID, org: ORG_ID, role: 'admin' },
         expect.objectContaining({ expiresIn: 900 }),
       );
+    });
+
+    // orqentra-iam is the ONLY token issuer. Downstream services (orqentra-api)
+    // consume platform_role from the signed token and never re-derive it.
+    it('omits platform_role entirely for an ordinary user', () => {
+      service.issueAccessToken(MOCK_USER);
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload).not.toHaveProperty('platform_role');
+    });
+
+    it('emits platform_role=super_admin for a platform operator', () => {
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' });
+
+      expect(jwtService.sign).toHaveBeenCalledWith(
+        { sub: USER_ID, org: ORG_ID, role: 'admin', platform_role: 'super_admin' },
+        expect.objectContaining({ expiresIn: 900 }),
+      );
+    });
+
+    it('leaves existing org/sub/role claims unchanged when platform_role is added', () => {
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' });
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload.sub).toBe(USER_ID);
+      expect(payload.org).toBe(ORG_ID);
+      expect(payload.role).toBe('admin');
+    });
+
+    it('does not treat the organization role super_admin as a platform role', () => {
+      // users.role is per-organization; only users.platform_role grants platform access.
+      service.issueAccessToken({ ...MOCK_USER, role: 'super_admin', platformRole: null });
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload.role).toBe('super_admin');
+      expect(payload).not.toHaveProperty('platform_role');
     });
   });
 });

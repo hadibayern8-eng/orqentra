@@ -15,6 +15,15 @@ export type UserRole =
   | 'employee';
 
 /**
+ * Platform-wide role, distinct from the per-organization `role` above.
+ *
+ * Added by migration V029 as `users.platform_role`, constrained to 'super_admin'.
+ * It grants access to operator-level surfaces (for example platform health) and
+ * is NOT an organization role: it must never be used for tenant authorization.
+ */
+export type PlatformRole = 'super_admin';
+
+/**
  * Mirrors the `users` table created by V005 migration.
  * TypeORM is read-only here — Flyway owns all DDL.
  *
@@ -35,6 +44,11 @@ export class UserEntity {
 
   @Column({ type: 'text' })
   role!: UserRole;
+
+  // platform_role (V029): NULL for ordinary users, 'super_admin' for platform
+  // operators. Separate from `role` so organization authorization is unaffected.
+  @Column({ name: 'platform_role', type: 'text', nullable: true })
+  platformRole!: PlatformRole | null;
 
   // select: false — never included in query results unless explicitly requested.
   // This prevents password hashes from being accidentally serialized in logs.

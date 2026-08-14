@@ -7,6 +7,21 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KafkaConsumerService.name);
   private readonly consumer: Consumer;
 
+  // Connection state and processing progress, maintained in-process so /health/ready
+  // is cheap: it reports what the service already knows and never makes a dependency
+  // call per request.
+  private connected = false;
+  private lastProcessedAt: Date | null = null;
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getLastProcessedAt(): Date | null {
+    return this.lastProcessedAt;
+  }
+
+
   constructor(private readonly enrichService: EnrichService) {
     const kafka = new Kafka({
       clientId: process.env.KAFKA_CLIENT_ID ?? 'orqentra-enrich',
@@ -29,11 +44,15 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
     await this.consumer.run({
       eachMessage: async ({ topic: t, message }) => {
         await this.handleMessage(t, message);
+        this.lastProcessedAt = new Date();
       },
     });
+
+    this.connected = true;
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.connected = false;
     await this.consumer.disconnect();
   }
 

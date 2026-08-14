@@ -16,6 +16,7 @@ import { UsersRolesPage } from '@/pages/UsersRolesPage';
 import { OrganizationSettingsPage } from '@/pages/OrganizationSettingsPage';
 import { SecurityCompliancePage } from '@/pages/SecurityCompliancePage';
 import { AuditLogsPage } from '@/pages/AuditLogsPage';
+import { PlatformHealthPage } from '@/pages/PlatformHealthPage';
 import { UsageBillingPage } from '@/pages/UsageBillingPage';
 import { DeveloperPortalPage } from '@/pages/DeveloperPortalPage';
 import { ROUTES } from './routes';
@@ -41,6 +42,7 @@ export const router = createBrowserRouter([
       { path: ROUTES.ORGANIZATION_SETTINGS, element: <OrganizationSettingsPage /> },
       { path: ROUTES.SECURITY_COMPLIANCE,   element: <SecurityCompliancePage /> },
       { path: ROUTES.AUDIT_LOGS,            element: <AuditLogsPage /> },
+      { path: ROUTES.PLATFORM_HEALTH,       element: <PlatformHealthPage /> },
       { path: ROUTES.USAGE_BILLING,         element: <UsageBillingPage /> },
       { path: ROUTES.DEVELOPER_PORTAL,      element: <DeveloperPortalPage /> },
     ],

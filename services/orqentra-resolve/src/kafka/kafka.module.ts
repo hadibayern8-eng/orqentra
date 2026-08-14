@@ -7,6 +7,6 @@ import { ResolutionModule } from '../resolution/resolution.module';
 @Module({
   imports: [ResolutionModule],
   providers: [KafkaProducerService, KafkaConsumerService],
-  exports: [KafkaProducerService],
+  exports: [KafkaProducerService, KafkaConsumerService],
 })
 export class KafkaModule {}

@@ -18,7 +18,8 @@ export type NavItemId =
   | 'security-compliance'
   | 'audit-logs'
   | 'usage-billing'
-  | 'developer-portal';
+  | 'developer-portal'
+  | 'platform-health';
 
 export interface NavItem {
   id: NavItemId;

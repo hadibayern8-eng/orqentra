@@ -19,6 +19,15 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /**
+   * Real connection state from the ioredis client. 'ready' means connected and
+   * authenticated; anything else reports NOT connected, so a failed or unprobed
+   * Redis is never presented as healthy.
+   */
+  isConnected(): boolean {
+    return this.client?.status === 'ready';
+  }
+
   async onModuleDestroy(): Promise<void> {
     await this.client.quit();
   }

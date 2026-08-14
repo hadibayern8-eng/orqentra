@@ -69,6 +69,32 @@ docker compose --profile tools up -d
    reboot. This is how `orqentra-validate` and `orqentra-resolve` stayed silently down
    after a Docker Desktop restart while every other health check stayed green.
 
+### Health endpoints
+
+| Endpoint | Auth | Meaning |
+|---|---|---|
+| `GET /health` | anonymous | **Liveness** — the API process is running. Stays 200 even when PostgreSQL, Vault, ClickHouse or Kafka are down. Never use it to decide whether the API can serve requests. |
+| `GET /health/ready` | anonymous | **Readiness** — 200 ready / 503 not ready. Checks PostgreSQL, Vault (unreachable/uninitialized/**sealed** all fail) and ClickHouse. Kafka and Redis are excluded: the API has no client for either. |
+| `GET /v1/platform/health` | **platform operator** | Infrastructure + pipeline health. Requires the `platform_role=super_admin` claim issued by orqentra-iam; an organization admin without it gets 403. |
+
+Failure responses carry a fixed reason code only (`unreachable`, `timeout`, `auth_failed`,
+`sealed`, `uninitialized`, `query_failed`, `no_active_consumer`, `lag_above_warning`,
+`lag_above_critical`, `service_unhealthy`) — never exception text, hosts, ports,
+connection strings, credentials or Vault paths.
+
+Platform health reports the pipeline in true data-flow order:
+
+```
+ingest -> validate -> resolve -> classify -> enrich -> store
+```
+
+A consumer stage is **down** when its Kafka consumer group has **zero active members**,
+even when lag is 0 — that combination is precisely how `orqentra-validate` and
+`orqentra-resolve` sat dead while every container healthcheck stayed green. `ingest` is an
+HTTP producer with no consumer group, so its consumer metrics are reported as `null`
+rather than a misleading `0`. An idle pipeline (live consumer, no backlog, no new events)
+is **healthy** with `freshness: idle` — a quiet tenant is not a broken one.
+
 ### The script is state-first: startup is not reconciliation
 
 `docker compose up` is a **converge** verb — it compares each container against the current

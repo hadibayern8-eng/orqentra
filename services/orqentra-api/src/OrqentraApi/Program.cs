@@ -3,8 +3,12 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
+using OrqentraApi.Health;
+using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
 using OrqentraApi.Filters;
@@ -151,6 +155,36 @@ builder.Services.Configure<ClickHouseOptions>(opts =>
 builder.Services.AddScoped<IEventRepository, ClickHouseEventRepository>();
 builder.Services.AddScoped<IEventService, EventService>();
 
+// ── Health: liveness, readiness, platform health ──────────────────────────────
+// Readiness covers ONLY what this API itself needs: PostgreSQL, Vault, ClickHouse.
+// Kafka and Redis are deliberately absent - orqentra-api has no client for either
+// (it dispatches events to orqentra-ingest over HTTP), so their outage must not make
+// the API "not ready". Kafka appears in PLATFORM health only.
+builder.Services.Configure<HealthOptions>(builder.Configuration.GetSection("Health"));
+builder.Services.AddScoped<IReadinessProbe, PostgresReadinessProbe>();
+builder.Services.AddScoped<IReadinessProbe, VaultReadinessProbe>();
+builder.Services.AddScoped<IReadinessProbe, ClickHouseReadinessProbe>();
+builder.Services.AddScoped<ReadinessService>();
+
+builder.Services.Configure<PlatformHealthOptions>(opts =>
+{
+    builder.Configuration.GetSection("PlatformHealth").Bind(opts);
+    if (opts.Stages.Count == 0) opts.Stages = PlatformHealthOptions.DefaultStages();
+});
+// Singleton: the Kafka admin/watermark clients are expensive to build and are reused.
+builder.Services.AddSingleton<IKafkaTelemetry, KafkaAdminTelemetry>();
+// Pays the one-off AdminClient construction + first metadata fetch in the background at
+// startup, so it never lands on a request thread and starves the parallel HTTP probes.
+builder.Services.AddHostedService<KafkaTelemetryWarmup>();
+builder.Services.AddScoped<IPipelineServiceProbe, PipelineServiceProbe>();
+builder.Services.AddScoped<IPlatformHealthService, PlatformHealthService>();
+
+// Short-timeout clients so a hung dependency can never hold a health request open for
+// HttpClient's 100-second default.
+builder.Services.AddHttpClient("health-vault",      c => c.Timeout = TimeSpan.FromSeconds(5));
+builder.Services.AddHttpClient("health-clickhouse", c => c.Timeout = TimeSpan.FromSeconds(5));
+builder.Services.AddHttpClient("health-pipeline",   c => c.Timeout = TimeSpan.FromSeconds(5));
+
 // ── JWT Authentication (RS256) ────────────────────────────────────────────────
 // In production the public key is supplied via Jwt__PublicKey env var (PEM).
 // In Development/Test, signature validation may be bypassed via Auth:BypassSignatureValidation.
@@ -217,7 +251,17 @@ builder.Services
         }
     });
 
-builder.Services.AddAuthorization();
+// PlatformAdmin gates /v1/platform/* on the platform_role claim issued by orqentra-iam.
+// It is NOT an organization role: an organization admin without platform_role gets 403.
+builder.Services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy(PlatformAuthorization.PolicyName, policy =>
+    {
+        policy.RequireAuthenticatedUser();
+        policy.AddRequirements(new PlatformAdminRequirement());
+    });
+});
 
 // ── OpenAPI / Swagger ─────────────────────────────────────────────────────────
 builder.Services.AddEndpointsApiExplorer();

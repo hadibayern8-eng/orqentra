@@ -46,3 +46,10 @@ data/
 volumes/
 tmp/
 temp/
+
+# ...but apps/web-dashboard/src/data is application SOURCE, not local data.
+# Git never descends into an ignored directory, so the directory itself must be
+# re-included before anything inside it can be tracked - negating only the files
+# would have no effect. Kept as narrow as possible: this one path, nothing else.
+!apps/web-dashboard/src/data/
+!apps/web-dashboard/src/data/**

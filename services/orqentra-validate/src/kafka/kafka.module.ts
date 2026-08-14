@@ -7,6 +7,6 @@ import { ValidationModule } from '../validation/validation.module';
 @Module({
   imports: [ValidationModule],
   providers: [KafkaProducerService, KafkaConsumerService],
-  exports: [KafkaProducerService],
+  exports: [KafkaProducerService, KafkaConsumerService],
 })
 export class KafkaModule {}

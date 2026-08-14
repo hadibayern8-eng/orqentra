@@ -17,4 +17,5 @@ export const ROUTES = {
   AUDIT_LOGS:              '/audit-logs',
   USAGE_BILLING:           '/usage-billing',
   DEVELOPER_PORTAL:        '/developer-portal',
+  PLATFORM_HEALTH:         '/platform-health',
 } as const;

@@ -7,6 +7,6 @@ import { ClassificationModule } from '../classification/classification.module';
 @Module({
   imports: [ClassificationModule],
   providers: [KafkaProducerService, KafkaConsumerService],
-  exports: [KafkaProducerService],
+  exports: [KafkaProducerService, KafkaConsumerService],
 })
 export class KafkaModule {}

@@ -11,6 +11,7 @@ const MOCK_USER: UserEntity = {
   organizationId: ORG_ID,
   email: 'ali@acme.com',
   role: 'analyst',
+  platformRole: null,
   passwordHash: null,
   mfaSecret: null,
   deactivatedAt: null,

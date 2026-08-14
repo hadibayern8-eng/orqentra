@@ -7,6 +7,6 @@ import { EnrichModule } from '../enrich/enrich.module';
 @Module({
   imports: [EnrichModule],
   providers: [KafkaProducerService, KafkaConsumerService],
-  exports: [KafkaProducerService],
+  exports: [KafkaProducerService, KafkaConsumerService],
 })
 export class KafkaModule {}

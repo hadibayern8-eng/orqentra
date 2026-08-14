@@ -8,5 +8,6 @@ import { ForecastsConsumer } from './forecasts.consumer';
 @Module({
   imports: [StoreModule],
   providers: [NormalizedConsumer, AnomaliesConsumer, CorrelationsConsumer, ForecastsConsumer],
+  exports: [NormalizedConsumer],
 })
 export class KafkaModule {}

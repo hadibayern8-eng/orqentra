@@ -7,6 +7,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Platform-health telemetry ONLY: consumer-group membership and lag.
+         Kafka is never a /health/ready dependency - the API produces events via HTTP
+         to orqentra-ingest and has no Kafka client in its request path. -->
+    <PackageReference Include="Confluent.Kafka" Version="2.*" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.*" />
     <PackageReference Include="Npgsql" Version="8.*" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.*" />

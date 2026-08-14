@@ -48,12 +48,23 @@ export class AuthService {
     private readonly audit: AuditService,
   ) {}
 
+  /**
+   * Single choke point for access-token issuance: both login and refresh call this,
+   * so platform_role is emitted consistently on every path.
+   *
+   * platform_role is included ONLY when the user actually holds it. Ordinary users
+   * get no such claim at all, rather than a falsy value, so a downstream policy can
+   * never be satisfied by an empty or default string.
+   */
   issueAccessToken(user: UserEntity): string {
     const payload: JwtPayload = {
       sub: user.id,
       org: user.organizationId,
       role: user.role,
     };
+    if (user.platformRole === 'super_admin') {
+      payload.platform_role = 'super_admin';
+    }
     return this.jwtService.sign(payload, {
       expiresIn: this.config.get<number>('JWT_EXPIRES_IN', 900),
     });

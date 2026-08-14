@@ -5,6 +5,19 @@ import { NormalizedEventShape } from '../store/interfaces/join-entry.interface';
 
 @Injectable()
 export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
+
+  // Connection state and processing progress, maintained in-process so /health/ready
+  // stays cheap and makes no dependency call per request.
+  private connected = false;
+  private lastProcessedAt: Date | null = null;
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getLastProcessedAt(): Date | null {
+    return this.lastProcessedAt;
+  }
   private readonly logger = new Logger(NormalizedConsumer.name);
   private consumer!: Consumer;
 
@@ -61,13 +74,17 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
             offset: message.offset,
           }),
         );
+        this.lastProcessedAt = new Date();
       },
     });
+
+    this.connected = true;
 
     this.logger.log(`NormalizedConsumer subscribed to ${this.topic}`);
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.connected = false;
     await this.consumer?.disconnect();
   }
 }
