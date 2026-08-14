@@ -44,6 +44,7 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V028 | `organization_memberships` — user↔org membership and organization role |
 | V029 | Add `users.platform_role` (super_admin); backfill `organization_memberships` from legacy `users` |
 | V030 | Row-level security policy for `organization_memberships` |
+| V031 | **Drops** `connector_secrets` (Vault Phase D) - guarded: refuses to drop a non-empty table |
 
 ## Running migrations
 
@@ -102,8 +103,19 @@ All PostgreSQL migrations live in this one shared Flyway stream. There is no sep
   or `ORQENTRA_SECRET_ENCRYPTION_KEY`).
 * The API performs zero SELECT/INSERT/UPDATE/DELETE against this table.
 
-The table is intentionally **still present** pending Phase D Step 3, which will retire it with a
-**new forward migration** (V021 is applied history and is never rewritten).
+The table was **removed by V031**. V021 remains applied history and was never rewritten - a fresh
+install creates the table in V021 and drops it again in V031, which is normal forward-only
+behaviour.
+
+**V031 contains no DELETE.** It is a guarded drop:
+
+* table absent -> deterministic no-op (NOTICE, no error)
+* table present and **empty** -> `DROP TABLE`
+* table present with **>= 1 row** -> `RAISE EXCEPTION`, migration aborts, table and every row left
+  completely untouched
+
+Destroying a credential that was never migrated to Vault would be unrecoverable, so the migration
+refuses and tells the operator to retire rows explicitly first.
 
 ### Upgrading from a pre-Vault installation
 
@@ -123,5 +135,20 @@ compatibility only** — the running API rejects it. The canonical runtime refer
 vault:secret/orqentra/{environment}/organizations/{organization_id}/connectors/{connector_id}
 ```
 
-The Step 3 retirement migration is **guarded**: it must fail with operator guidance if
-unmigrated rows remain, rather than destroying credentials that were never moved to Vault.
+Retirement is performed by the tool, never by a migration:
+
+```
+retire        # dry run - verifies every row against Vault, deletes nothing
+retire --yes  # destructive - deletes ONLY rows proven byte-identical to Vault
+```
+
+For each row it resolves the owning connector, requires a canonical `credential_ref`, decrypts the
+legacy value, reads the corresponding Vault field with the migration identity, and compares the two
+in memory using a fixed-time comparison. It refuses on any mismatch, missing reference, missing
+Vault secret, ownership error or Vault outage, and validates **all** rows before deleting any, so a
+set is never partially retired. No plaintext, ciphertext, key, token or fingerprint is ever printed
+or persisted.
+
+The migration tool, its legacy AES implementation, and the external DPAPI AES recovery artifact are
+**retained for at least one release** as upgrade/recovery assets. They are no longer runtime
+architecture.

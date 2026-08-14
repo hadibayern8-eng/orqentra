@@ -17,6 +17,11 @@ namespace OrqentraTools.ConnectorSecretMigration;
 ///                         writes credential_ref.
 ///   migrate --yes       — Performs the migration. Requires DB, Vault (migration identity), and
 ///                         the AES key. Refuses to run without the explicit --yes guard.
+///   retire              — DRY RUN. Verifies that every legacy connector_secrets row is redundant
+///                         (canonical ref + Vault secret present + byte-identical value). Deletes
+///                         nothing.
+///   retire --yes        — DESTRUCTIVE. Same verification, then deletes ONLY fully verified rows.
+///                         All-or-nothing: one refusal aborts the whole run. Refuses without --yes.
 ///
 /// Environment variables (values never echoed):
 ///   ORQENTRA_MIGRATION_DB_CONNSTRING   operator/migrator PostgreSQL connection (read connector_secrets, update credential_ref)
@@ -59,6 +64,9 @@ internal static class Program
                 case "preflight":
                     return await RunPreflightAsync(legacyRepo, environment!, logger);
 
+                case "retire":
+                    return await RunRetireAsync(legacyRepo, db, environment!, dryRun: !confirmed, logger);
+
                 case "migrate":
                     if (!confirmed)
                     {
@@ -69,7 +77,8 @@ internal static class Program
                     return await RunMigrateAsync(legacyRepo, db, environment!, logger);
 
                 default:
-                    logger.LogError("Unknown mode '{Mode}'. Use 'preflight' or 'migrate --yes'.", mode);
+                    logger.LogError("Unknown mode '{Mode}'. Use 'preflight', 'migrate --yes', " +
+                                    "'retire' (dry run) or 'retire --yes'.", mode);
                     return 2;
             }
         }
@@ -152,6 +161,66 @@ internal static class Program
             MigrationStatus.FailedReferenceUpdate or MigrationStatus.VaultConflict or
             MigrationStatus.InvalidReference);
         return hadFailures ? 1 : 0;
+    }
+
+    /// <summary>
+    /// Phase D Step 3 retirement. Requires the same inputs as migrate (DB, Vault migration
+    /// identity, legacy AES key) because it must decrypt the legacy value and read Vault to prove
+    /// the two match before deleting anything.
+    /// </summary>
+    private static async Task<int> RunRetireAsync(
+        ILegacySecretRepository legacyRepo, string db, string environment, bool dryRun, ILogger logger)
+    {
+        var vaultAddr = Environment.GetEnvironmentVariable("ORQENTRA_MIGRATION_VAULT_ADDR");
+        if (string.IsNullOrWhiteSpace(vaultAddr))
+        {
+            logger.LogError("ORQENTRA_MIGRATION_VAULT_ADDR is not set.");
+            return 2;
+        }
+
+        var encryptionKey = Environment.GetEnvironmentVariable("ORQENTRA_SECRET_ENCRYPTION_KEY");
+        var decryptor = new AesGcmSecretEncryptor(
+            Options.Create(new SecretEncryptionOptions { EncryptionKey = encryptionKey }),
+            new MigrationHostEnvironment(),
+            LoggerFactory.Create(_ => { }).CreateLogger<AesGcmSecretEncryptor>());
+
+        var vaultOptions = Options.Create(new VaultClientOptions
+        {
+            Address                  = vaultAddr,
+            AuthMode                 = VaultAuthMode.EnvironmentToken,
+            EnvironmentTokenVariable = "ORQENTRA_MIGRATION_VAULT_TOKEN",
+            KvMountPoint             = "secret",
+        });
+        var vaultClient = new VaultSharpClient(
+            vaultOptions,
+            new EnvironmentVariableVaultTokenProvider("ORQENTRA_MIGRATION_VAULT_TOKEN"),
+            new SimpleHttpClientFactory());
+        var vaultStore = new VaultSecretStore(vaultClient);
+
+        var retirer = new LegacySecretRetirer(
+            legacyRepo, decryptor, vaultStore, new PostgresLegacySecretDeleter(db), environment, logger);
+
+        var report = await retirer.RunAsync(dryRun);
+
+        Console.WriteLine(dryRun
+            ? "-- legacy connector_secrets RETIREMENT (DRY RUN - nothing deleted) --"
+            : "-- legacy connector_secrets RETIREMENT (DESTRUCTIVE) --");
+        Console.WriteLine($"total_legacy_rows : {report.TotalLegacyRows}");
+        Console.WriteLine($"verified_eligible : {report.EligibleCount}");
+        Console.WriteLine($"retired           : {report.RetiredCount}");
+        Console.WriteLine($"refused           : {report.RefusedCount}");
+        foreach (var o in report.Outcomes)
+            Console.WriteLine($"  org={o.OrganizationId} connector={o.ConnectorId} secret={o.SecretName} status={o.Status}");
+
+        if (dryRun)
+        {
+            Console.WriteLine(report.AllVerified
+                ? "All rows verified. Re-run with 'retire --yes' to delete them."
+                : "One or more rows were REFUSED. Resolve them before retiring.");
+        }
+
+        // Non-zero when anything was refused, so an operator or CI notices.
+        return report.RefusedCount > 0 ? 1 : 0;
     }
 
     // Minimal IHttpClientFactory: a fresh HttpClient per call (VaultSharp configures it on first

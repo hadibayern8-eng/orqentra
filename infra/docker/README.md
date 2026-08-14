@@ -92,9 +92,13 @@ vault:secret/orqentra/{environment}/organizations/{organization_id}/connectors/{
 ```
 
 The legacy Odoo reference shape is **migration-tool compatibility only**; the running API rejects
-it. The legacy `connector_secrets` table and the AES crypto survive only inside the standalone
-operator migration tool (`tools/OrqentraConnectorSecretMigration`), retained for upgrading
-pre-Vault installations. See `migrations/postgresql/README.md`.
+it. The legacy `connector_secrets` table was **removed from the schema by migration V031**, and the
+AES crypto survives only inside the standalone operator migration tool
+(`tools/OrqentraConnectorSecretMigration`), retained for upgrading pre-Vault installations.
+
+V031 is a **guarded** drop: it never deletes credentials and aborts if any legacy row remains. An
+upgrading deployment must retire its rows first with the tool's `retire --yes` mode, which only
+deletes rows proven byte-identical to Vault. See `migrations/postgresql/README.md`.
 
 ### Health endpoints
 
