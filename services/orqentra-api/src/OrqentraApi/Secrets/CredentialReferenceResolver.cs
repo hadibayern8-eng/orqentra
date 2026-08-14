@@ -12,11 +12,10 @@ namespace OrqentraApi.Secrets;
 /// they treat "no secret configured" today — they must not call <see cref="ISecretStore"/> at all
 /// in that case.
 ///
-/// This resolver is READ-ONLY: it never rewrites <c>credential_ref</c>. During Phase A/B it
-/// tolerates the exact legacy Odoo reference shape and returns a legacy-flagged reference so the
-/// active PostgresSecretStore can still locate secrets. Canonical references remain strictly
-/// validated; anything that is neither canonical nor the exact legacy shape is rejected.
-/// VaultSecretStore refuses legacy-flagged references, so this tolerance never reaches Vault.
+/// This resolver is READ-ONLY: it never rewrites <c>credential_ref</c>. Since Phase D it accepts
+/// ONLY the canonical reference shape. The legacy Odoo form is no longer tolerated at runtime -
+/// it fails closed with a CredentialReferenceException. Converting such a row remains the job of
+/// the standalone operator migration tool, not of the running API.
 /// </summary>
 public static class CredentialReferenceResolver
 {
@@ -28,10 +27,6 @@ public static class CredentialReferenceResolver
 
         var environment = VaultEnvironmentSegment.Resolve(configuration);
         var organization = Guid.Parse(organizationId);
-
-        if (CredentialReference.IsLegacyOdooReference(connector.CredentialRef))
-            return CredentialReference.FromLegacyOdooReference(
-                connector.CredentialRef, environment, organization, connector.ConnectorId);
 
         return CredentialReference.Parse(
             connector.CredentialRef, environment, organization, connector.ConnectorId);

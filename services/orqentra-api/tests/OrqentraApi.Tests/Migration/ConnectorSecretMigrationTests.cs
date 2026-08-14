@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using FluentAssertions;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Secrets;
+using OrqentraTools.ConnectorSecretMigration.Legacy;
 using OrqentraTools.ConnectorSecretMigration;
 
 namespace OrqentraApi.Tests.Migration;

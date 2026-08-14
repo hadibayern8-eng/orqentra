@@ -1,8 +1,8 @@
 namespace OrqentraApi.Secrets;
 
 /// <summary>
-/// Vault-backed secret store. Not yet registered as the runtime <see cref="ISecretStore"/> —
-/// Phase A keeps <see cref="PostgresSecretStore"/> active. This class is built, tested, and
+/// Vault-backed secret store - the ONLY <see cref="ISecretStore"/> implementation in the API
+/// since Phase D retired the legacy PostgreSQL/AES path. This class is built, tested, and
 /// exercised against a disposable Vault instance now so the later DI cutover (Phase C) is a
 /// single, low-risk line change.
 ///

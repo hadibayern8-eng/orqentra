@@ -1,4 +1,4 @@
-namespace OrqentraApi.Secrets;
+namespace OrqentraTools.ConnectorSecretMigration.Legacy;
 
 /// <summary>
 /// Symmetric encryption abstraction used by the secret store.

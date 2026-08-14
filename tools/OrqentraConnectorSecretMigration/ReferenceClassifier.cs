@@ -1,4 +1,5 @@
 using OrqentraApi.Secrets;
+using OrqentraTools.ConnectorSecretMigration.Legacy;
 
 namespace OrqentraTools.ConnectorSecretMigration;
 

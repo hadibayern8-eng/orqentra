@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Secrets;
+using OrqentraTools.ConnectorSecretMigration.Legacy;
 
 namespace OrqentraApi.Tests.Secrets;
 

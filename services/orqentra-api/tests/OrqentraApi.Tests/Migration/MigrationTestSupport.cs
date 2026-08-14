@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using OrqentraApi.Secrets;
+using OrqentraTools.ConnectorSecretMigration.Legacy;
 using OrqentraTools.ConnectorSecretMigration;
 
 namespace OrqentraApi.Tests.Migration;

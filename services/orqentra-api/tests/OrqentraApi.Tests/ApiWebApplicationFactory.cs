@@ -110,25 +110,14 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IOdooApiClientFactory>();
             services.AddSingleton<IOdooApiClientFactory, NoOpOdooApiClientFactory>();
 
-            // Replace secret store and encryptor with in-memory test doubles.
+            // Replace the secret store with an in-memory test double. There is no encryptor
+            // to replace: Phase D removed the AES path from the API entirely.
             services.RemoveAll<ISecretStore>();
             services.AddSingleton<ISecretStore, InMemorySecretStore>();
-            services.RemoveAll<ISecretEncryptor>();
-            services.AddSingleton<ISecretEncryptor, NoOpSecretEncryptor>();
         });
 
         return base.CreateHost(builder);
     }
-}
-
-// Passthrough encryptor for integration tests — no real encryption needed.
-file sealed class NoOpSecretEncryptor : ISecretEncryptor
-{
-    public string Encrypt(string plainText) => $"noop:{plainText}";
-    public string Decrypt(string cipherText) =>
-        cipherText.StartsWith("noop:", StringComparison.Ordinal)
-            ? cipherText["noop:".Length..]
-            : cipherText;
 }
 
 // Stub API client factory — never called in integration tests.

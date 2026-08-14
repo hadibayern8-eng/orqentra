@@ -94,19 +94,11 @@ public sealed class OdooConnectorService(
         var environment = VaultEnvironmentSegment.Resolve(configuration);
         var organization = Guid.Parse(organizationId);
 
-        CredentialReference reference;
-        if (CredentialReference.IsLegacyOdooReference(connector.CredentialRef))
-        {
-            reference = CredentialReference.FromLegacyOdooReference(
-                connector.CredentialRef, environment, organization, connector.ConnectorId);
-            // credential_ref intentionally left as-is (legacy preserved during Phase A).
-        }
-        else
-        {
-            reference = CredentialReference.Create(
-                environment, organization, connector.ConnectorId);
-            connector.CredentialRef = reference.ToString();
-        }
+        // Phase D: only the canonical reference is minted or accepted. A row still carrying the
+        // legacy shape must be converted by the operator migration tool, not silently by configure.
+        var reference = CredentialReference.Create(
+            environment, organization, connector.ConnectorId);
+        connector.CredentialRef = reference.ToString();
 
         connector.Enabled        = true;
         connector.Health.HealthStatus        = "healthy";

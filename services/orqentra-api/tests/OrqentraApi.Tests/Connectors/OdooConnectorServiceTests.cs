@@ -329,12 +329,14 @@ public sealed class OdooConnectorServiceTests
     }
 
     [Fact]
-    public async Task Configure_PreservesValidLegacyCredentialRef_DuringPhaseA()
+    public async Task Configure_RewritesLegacyCredentialRefToCanonical_AndWritesVaultOnly()
     {
+        // Phase D: the legacy reference form is no longer honoured at runtime. Configure mints the
+        // canonical reference and writes the secret there. Converting an untouched legacy row
+        // remains the job of the standalone operator migration tool, not of the running API.
         var (svc, repo, store, _) = BuildService();
         var connectorId = await SeedOdooConnectorAsync(repo, OrgId);
 
-        // Simulate a pre-existing connector still on the legacy reference format.
         var legacyRef = $"vault:secret/orqentra/{OrgId}/connectors/odoo";
         var seeded = (await repo.ListByOrgAsync(OrgId)).First(c => c.ConnectorId == connectorId);
         seeded.CredentialRef = legacyRef;
@@ -346,15 +348,14 @@ public sealed class OdooConnectorServiceTests
             Username = "admin", ApiKey = "legacy-key",
         });
 
-        // credential_ref must be preserved (legacy), NOT rewritten to canonical during Phase A.
         var connector = await svc.GetConnectorAsync(OrgId);
-        connector!.CredentialRef.Should().Be(legacyRef,
-            "Phase A must not convert a legacy reference to canonical — that is Phase B's job");
+        connector!.CredentialRef.Should().NotBe(legacyRef, "the legacy shape must no longer be preserved");
+        CredentialReference.IsLegacyOdooReference(connector.CredentialRef)
+            .Should().BeFalse("configure must leave the connector on a canonical reference");
 
-        // The api_key must be retrievable at the legacy-derived reference (org + connector id).
-        var reference = CredentialReference.FromLegacyOdooReference(
-            legacyRef, "development", Guid.Parse(OrgId), connectorId);
-        (await store.GetSecretAsync(reference, "api_key")).Should().Be("legacy-key");
+        var canonical = CredentialReference.Create("development", Guid.Parse(OrgId), connectorId);
+        connector.CredentialRef.Should().Be(canonical.ToString());
+        (await store.GetSecretAsync(canonical, "api_key")).Should().Be("legacy-key");
     }
 
     [Fact]

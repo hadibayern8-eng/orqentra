@@ -39,8 +39,9 @@ public sealed class CredentialReference
     // Exact legacy Odoo reference shape emitted by earlier builds:
     //   vault:secret/orqentra/{organization_id}/connectors/odoo
     // It has no environment segment and a literal "odoo" instead of a connector UUID. This is
-    // tolerated ONLY during Phase A/B and ONLY by PostgresSecretStore (VaultSecretStore rejects
-    // it). Phase B rewrites these to the canonical form; Phase A leaves them untouched.
+    // Since Phase D this shape is NOT accepted by any runtime path. The parsing helpers below
+    // are retained solely for the standalone operator migration tool, which must still recognise
+    // and convert such rows when upgrading a pre-Vault deployment.
     private static readonly Regex LegacyOdooPattern = new(
         @"^vault:secret/orqentra/(?<org>[0-9a-fA-F\-]{36})/connectors/odoo$",
         RegexOptions.Compiled);
@@ -51,8 +52,8 @@ public sealed class CredentialReference
 
     /// <summary>
     /// True when this reference originated from the legacy Odoo <c>credential_ref</c> shape.
-    /// PostgresSecretStore accepts it (it keys by org + connector id, which are still correct);
-    /// VaultSecretStore refuses it. Canonical references are always <c>false</c>.
+    /// No runtime store accepts it - VaultSecretStore refuses it outright. Only the operator
+    /// migration tool constructs legacy-flagged references. Canonical references are always false.
     /// </summary>
     public bool IsLegacy { get; }
 
@@ -128,7 +129,7 @@ public sealed class CredentialReference
         return new CredentialReference(parsedEnv, parsedOrg, parsedConn);
     }
 
-    // ── Legacy Odoo reference compatibility (Phase A/B only) ─────────────────
+    // ── Legacy Odoo reference parsing (OPERATOR MIGRATION TOOL ONLY) ────────
 
     /// <summary>
     /// True only for the exact legacy Odoo shape
@@ -142,8 +143,8 @@ public sealed class CredentialReference
     /// Builds a reference from a legacy Odoo <c>credential_ref</c>. The organization encoded in
     /// the legacy string must match <paramref name="expectedOrganizationId"/> (fail-closed on any
     /// tenant mismatch). The resulting reference carries the connector's real id and the
-    /// server-side environment, is flagged <see cref="IsLegacy"/>, and is intended for
-    /// PostgresSecretStore only. Throws <see cref="CredentialReferenceException"/> on a malformed
+    /// server-side environment and is flagged <see cref="IsLegacy"/>. MIGRATION TOOL ONLY - no
+    /// runtime path calls this. Throws <see cref="CredentialReferenceException"/> on a malformed
     /// legacy string, an unapproved environment, or an organization mismatch.
     /// </summary>
     public static CredentialReference FromLegacyOdooReference(

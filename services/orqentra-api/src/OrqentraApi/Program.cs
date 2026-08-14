@@ -75,30 +75,19 @@ builder.Services.AddScoped<IMembershipRepository, PostgresMembershipRepository>(
 builder.Services.AddScoped<IConnectorRepository, PostgresConnectorRepository>();
 builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
-// ── Legacy PostgreSQL/AES secret storage (Phase A/B — NO LONGER the runtime ISecretStore) ──
-// Key source: Secrets:EncryptionKey config or ORQENTRA_SECRET_ENCRYPTION_KEY env var.
-// AesGcmSecretEncryptor fails fast in every environment (including Development) if no key is
-// configured — there is no fallback key. Since the Phase C cutover below, these types are
-// registered as CONCRETE types only: they are retained for the one-time migration utility and for
-// Phase D legacy verification, and are never resolved by the connector runtime. Both are
-// constructed lazily, so a process that never resolves them does not require the AES key.
-builder.Services.Configure<SecretEncryptionOptions>(builder.Configuration.GetSection("Secrets"));
-builder.Services.Configure<SecretEncryptionOptions>(opts =>
-{
-    // Also check the flat env var ORQENTRA_SECRET_ENCRYPTION_KEY.
-    var envKey = builder.Configuration["ORQENTRA_SECRET_ENCRYPTION_KEY"];
-    if (!string.IsNullOrWhiteSpace(envKey) && string.IsNullOrWhiteSpace(opts.EncryptionKey))
-        opts.EncryptionKey = envKey;
-});
-builder.Services.AddSingleton<ISecretEncryptor, AesGcmSecretEncryptor>();
-builder.Services.AddScoped<PostgresSecretStore>();
+// Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer
+// binds, reads, validates or requires ANY AES key form (Secrets:EncryptionKey,
+// ORQENTRA__SECRETS__ENCRYPTIONKEY, or the flat ORQENTRA_SECRET_ENCRYPTION_KEY), and
+// PostgresSecretStore no longer exists. The AES crypto now lives ONLY inside the standalone
+// operator migration tool (tools/OrqentraConnectorSecretMigration/Legacy), which is never part
+// of this DI graph. Vault is the sole runtime source of connector credentials.
 
-// ── Vault-backed secret store (Phase C — THE runtime ISecretStore) ──
+// ── Vault-backed secret store (THE runtime ISecretStore) ──
 // AuthMode selects the token source: EnvironmentToken (local dev, ORQENTRA_VAULT_APP_TOKEN) or
 // AgentSinkFile (production preparation — a Vault Agent sidecar manages auth/token rotation;
 // the API only ever reads the current token from the sink file, never performs its own login).
 //
-// There is deliberately NO fallback from Vault to PostgresSecretStore: a Vault failure must fail
+// There is deliberately NO fallback to any legacy store: a Vault failure must fail
 // the affected connector operation closed rather than silently reading a legacy secret.
 builder.Services.Configure<VaultClientOptions>(builder.Configuration.GetSection("Vault"));
 builder.Services.AddSingleton<IVaultTokenProvider>(sp =>

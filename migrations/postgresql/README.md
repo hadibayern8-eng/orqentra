@@ -34,7 +34,7 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V018 | **Local dev seed only** — fixed-UUID dev org + Odoo ERP connector (idempotent, `ON CONFLICT DO NOTHING`) |
 | V019 | `odoo_sync_runs` + `odoo_synced_records` — Odoo connector sync-run history |
 | V020 | `updated_at` trigger on `odoo_sync_runs` |
-| V021 | `connector_secrets` — encrypted secret storage at rest, tenant-isolated |
+| V021 | `connector_secrets` — encrypted secret storage at rest, tenant-isolated. **RETIRED at runtime (Vault Phase D)** — see below |
 | V022 | Atomic idempotency-claim function for sync runs |
 | V023 | `odoo_discovery_snapshots` — Odoo model discovery snapshots |
 | V024 | `odoo_sync_run_models` — per-model detail for a sync run |
@@ -89,3 +89,39 @@ All PostgreSQL migrations live in this one shared Flyway stream. There is no sep
 - Future authentication/session schema work (the approved session-family + append-only refresh-token-history model and hardened `auth.*` `SECURITY DEFINER` functions) is **IAM-logical** but remains in this shared stream. It is **approved future work and has not been authored** — no V031/V032 files exist.
 - IAM-logical migrations that grant runtime privileges or create role-scoped RLS policies require the **out-of-band database-role bootstrap** (`orqentra_api`, `orqentra_iam`, `orqentra_auth`, `orqentra_migrator`) to exist first. Roles are created by a privileged operator outside Flyway, before those grants and policies are applied.
 - Do **not** reserve future migration numbers and do **not** create migration files ahead of approved, scoped work.
+
+
+## Retired: `connector_secrets` (Vault Phase D)
+
+`connector_secrets` (V021) stored AES-GCM-encrypted connector credentials in PostgreSQL. It is
+**no longer used by any runtime path**. Since Phase D:
+
+* Connector credentials are read and written **only** through HashiCorp Vault.
+* `orqentra-api` contains no `PostgresSecretStore` and no AES encryptor, and accepts **no** AES
+  key configuration in any form (`Secrets:EncryptionKey`, `ORQENTRA__SECRETS__ENCRYPTIONKEY`,
+  or `ORQENTRA_SECRET_ENCRYPTION_KEY`).
+* The API performs zero SELECT/INSERT/UPDATE/DELETE against this table.
+
+The table is intentionally **still present** pending Phase D Step 3, which will retire it with a
+**new forward migration** (V021 is applied history and is never rewritten).
+
+### Upgrading from a pre-Vault installation
+
+Any deployment whose `connector_secrets` still holds unmigrated rows **must** run the standalone
+operator migration tool before the retirement migration:
+
+```
+tools/OrqentraConnectorSecretMigration
+```
+
+That tool is the only remaining component that decrypts legacy ciphertext, and the only one that
+understands the legacy Odoo reference shape
+`vault:secret/orqentra/{organization_id}/connectors/odoo`. That shape is **migration-tool
+compatibility only** — the running API rejects it. The canonical runtime reference is:
+
+```
+vault:secret/orqentra/{environment}/organizations/{organization_id}/connectors/{connector_id}
+```
+
+The Step 3 retirement migration is **guarded**: it must fail with operator guidance if
+unmigrated rows remain, rather than destroying credentials that were never moved to Vault.

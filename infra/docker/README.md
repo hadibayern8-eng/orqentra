@@ -69,6 +69,33 @@ docker compose --profile tools up -d
    reboot. This is how `orqentra-validate` and `orqentra-resolve` stayed silently down
    after a Docker Desktop restart while every other health check stayed green.
 
+### Connector credentials (Vault only)
+
+Connector credentials live **only in HashiCorp Vault** at runtime. `orqentra-api` has no
+PostgreSQL/AES secret path: there is no `PostgresSecretStore`, no AES encryptor, and no AES key
+configuration is accepted. All three historical forms are ignored and the API starts without
+them:
+
+```
+Secrets:EncryptionKey
+ORQENTRA__SECRETS__ENCRYPTIONKEY
+ORQENTRA_SECRET_ENCRYPTION_KEY
+```
+
+A Vault failure fails the affected connector operation **closed** with
+`503 SECRET_STORE_UNAVAILABLE` - it never falls back to a legacy store.
+
+Canonical credential reference:
+
+```
+vault:secret/orqentra/{environment}/organizations/{organization_id}/connectors/{connector_id}
+```
+
+The legacy Odoo reference shape is **migration-tool compatibility only**; the running API rejects
+it. The legacy `connector_secrets` table and the AES crypto survive only inside the standalone
+operator migration tool (`tools/OrqentraConnectorSecretMigration`), retained for upgrading
+pre-Vault installations. See `migrations/postgresql/README.md`.
+
 ### Health endpoints
 
 | Endpoint | Auth | Meaning |

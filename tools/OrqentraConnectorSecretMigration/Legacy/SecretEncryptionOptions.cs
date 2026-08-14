@@ -1,4 +1,4 @@
-namespace OrqentraApi.Secrets;
+namespace OrqentraTools.ConnectorSecretMigration.Legacy;
 
 public sealed class SecretEncryptionOptions
 {

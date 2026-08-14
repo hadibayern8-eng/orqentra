@@ -48,16 +48,25 @@ public sealed class RuntimeSecretStoreRegistrationTests
     }
 
     [Fact]
-    public void PostgresSecretStore_IsNotBoundAsRuntimeISecretStore()
+    public void PostgresSecretStore_TypeNoLongerExistsInTheApiAssembly()
     {
-        var services = CaptureRealHostServices();
+        // Phase D deleted the legacy store outright. Asserting on the TYPE NAME (rather than a
+        // compile-time reference) is deliberate: it keeps failing if anyone reintroduces it.
+        var apiAssembly = typeof(VaultSecretStore).Assembly;
 
-        services.Any(d =>
-                d.ServiceType == typeof(ISecretStore) &&
-                d.ImplementationType == typeof(PostgresSecretStore))
-            .Should().BeFalse(
-                "PostgresSecretStore must never be resolvable as the runtime ISecretStore after Phase C — " +
-                "there is no fallback from Vault to the legacy store");
+        apiAssembly.GetTypes().Any(t => t.Name == "PostgresSecretStore")
+            .Should().BeFalse("the legacy PostgreSQL secret store must not exist in the API assembly");
+    }
+
+    [Fact]
+    public void NoSecretStoreImplementation_ReadsConnectorSecrets()
+    {
+        var apiAssembly = typeof(VaultSecretStore).Assembly;
+
+        apiAssembly.GetTypes()
+            .Where(t => typeof(ISecretStore).IsAssignableFrom(t) && !t.IsInterface)
+            .Should().OnlyContain(t => t == typeof(VaultSecretStore),
+                "VaultSecretStore must be the only ISecretStore implementation in the API");
     }
 
     [Fact]
@@ -70,14 +79,26 @@ public sealed class RuntimeSecretStoreRegistrationTests
     }
 
     [Fact]
-    public void PostgresSecretStore_IsStillRegisteredAsConcreteType_ForMigrationAndPhaseD()
+    public void NoAesEncryptorTypeRemainsInTheApiAssembly()
     {
+        // The AES crypto now lives only inside the standalone operator migration tool.
+        var apiAssembly = typeof(VaultSecretStore).Assembly;
+        var names = apiAssembly.GetTypes().Select(t => t.Name).ToList();
+
+        names.Should().NotContain("AesGcmSecretEncryptor");
+        names.Should().NotContain("ISecretEncryptor");
+        names.Should().NotContain("SecretEncryptionOptions");
+    }
+
+    [Fact]
+    public void ApiConfiguration_DoesNotBindAnyAesKeyForm()
+    {
+        // None of the three historically supported forms may be inspected by the API.
         var services = CaptureRealHostServices();
 
-        services.Any(d => d.ServiceType == typeof(PostgresSecretStore))
-            .Should().BeTrue(
-                "the legacy store is retained as a concrete registration for migration tooling and " +
-                "Phase D verification — Phase C only removes it from the runtime ISecretStore binding");
+        services.Any(d => d.ServiceType.FullName is not null &&
+                          d.ServiceType.FullName.Contains("SecretEncryptionOptions", StringComparison.Ordinal))
+            .Should().BeFalse("no AES key configuration may be bound by the API host");
     }
 
     [Fact]

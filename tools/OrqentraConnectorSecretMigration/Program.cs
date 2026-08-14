@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Secrets;
+using OrqentraTools.ConnectorSecretMigration.Legacy;
 
 namespace OrqentraTools.ConnectorSecretMigration;
 

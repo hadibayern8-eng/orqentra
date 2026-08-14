@@ -2,7 +2,10 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
 
-namespace OrqentraApi.Secrets;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace OrqentraTools.ConnectorSecretMigration.Legacy;
 
 /// <summary>
 /// AES-256-GCM secret encryptor.
