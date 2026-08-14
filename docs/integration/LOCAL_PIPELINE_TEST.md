@@ -15,14 +15,37 @@ Verified end-to-end path: Odoo ERP mock event → orqentra-ingest → orqentra-v
 
 ## 2. Start the Full Stack
 
-Build and start the full stack (infra + all five pipeline services) from the infra/docker directory:
+Build and start the full stack (infra + all six pipeline services). The canonical script
+resolves its own paths, so it can be run from any directory:
 
 ```powershell
-cd e:\orqentra\infra\docker
-docker compose up -d --build
+# First time only (or after changing pipeline service code): build the images
+docker compose --profile vault-persistent -f <repo>\infra\docker\docker-compose.yml build
+
+# Start and verify the stack
+<repo>\scripts\start-local-stack.ps1
 ```
 
-The `--build` flag compiles the five NestJS services inside Docker. After the first build, subsequent restarts without code changes can use `docker compose up -d`.
+Use the script rather than a bare `docker compose up -d`: a plain `up -d` does not start the
+durable `orqentra-vault-persistent` (it is behind the `vault-persistent` profile and is the
+connector-runtime Vault since the Phase C cutover), and it cannot detect a service left in the
+`created` state — which `restart: unless-stopped` will never recover, because that policy only
+restarts containers that previously ran.
+
+The script is **state-first**: it inspects each container and does the least possible. A
+service that is already running and healthy receives **no** command at all; a `created` or
+stopped container is brought up with `docker start`, preserving its existing configuration;
+only a genuinely absent service is created, via `docker compose up -d --no-recreate`. An
+**unhealthy** container is reported and fails the run — it is never auto-restarted. This
+matters because `docker compose up` is a converge verb that recreates containers whose
+configuration has drifted; using it as a start verb destructively replaced healthy
+infrastructure during testing.
+
+It reports the durable Vault's seal state without ever unsealing it, and never manages the
+disposable dev-mode Vault.
+
+Exit codes: `0` ready · `1` a required service failed or Vault is uninitialized · `2` stack is
+up but Vault is sealed (run the operator unseal workflow).
 
 Wait for all containers to be healthy:
 

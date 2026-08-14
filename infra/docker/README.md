@@ -45,11 +45,11 @@ cp .env.example .env
 # 2. Edit .env — set passwords (placeholder values are fine for local dev)
 #    Never use real production credentials
 
-# 3. Build and start the full stack (infra + pipeline services)
-docker compose up -d --build
+# 3. First time only (or after changing pipeline service code): build the images
+docker compose --profile vault-persistent build
 
-# 4. Verify all services are healthy
-docker compose ps
+# 4. Start and VERIFY the stack — canonical entry point (run from anywhere)
+powershell -ExecutionPolicy Bypass -File ..\..\scripts\start-local-stack.ps1
 
 # 5. (Optional) Start browser UIs
 docker compose --profile tools up -d
@@ -57,8 +57,49 @@ docker compose --profile tools up -d
 #   pgAdmin   → http://localhost:5050
 ```
 
-The first `--build` compiles all six NestJS pipeline services inside Docker.
-Subsequent restarts without code changes can use `docker compose up -d` (no rebuild needed).
+**Use `scripts/start-local-stack.ps1` rather than a bare `docker compose up -d`.** A plain
+`up -d` is not sufficient for two reasons:
+
+1. It does **not** start `orqentra-vault-persistent` — the durable Vault sits behind the
+   `vault-persistent` profile, and since the Phase C cutover it is the connector-runtime
+   Vault. A bare `up -d` starts only the disposable dev-mode `vault`.
+2. Compose can leave a container in the `created` state when a `depends_on` condition is
+   never satisfied. Because `restart: unless-stopped` only restarts containers that
+   previously **ran**, such a container is never recovered — not by a restart and not by a
+   reboot. This is how `orqentra-validate` and `orqentra-resolve` stayed silently down
+   after a Docker Desktop restart while every other health check stayed green.
+
+### The script is state-first: startup is not reconciliation
+
+`docker compose up` is a **converge** verb — it compares each container against the current
+normalized configuration and **recreates** it when they differ. Used as a "start" verb it
+will destructively replace healthy infrastructure. The script therefore inspects state
+first and does the least possible:
+
+| Existing state | Action |
+|---|---|
+| running + healthy | **nothing at all** — no `start`, no `up` |
+| running, no healthcheck | treated as satisfied |
+| running + starting | bounded wait |
+| running + **unhealthy** | **reported and failed — never auto-restarted** |
+| created | `docker start` the existing container (config preserved) |
+| exited / stopped | `docker start` the existing container |
+| absent | `docker compose up -d --no-recreate <service>` |
+
+One-shot init containers (`kafka-init`, `clickhouse-init`) that already ended `exited(0)`
+are left alone.
+
+It never unseals Vault, never manages the disposable dev Vault, and never starts the API or
+frontend.
+
+Exit codes: `0` ready · `1` a required service failed or Vault is uninitialized ·
+`2` stack is up but Vault is sealed (operator unseal required).
+
+> **Never pass `-f docker-compose.yml` to Compose here.** Doing so suppresses automatic
+> discovery of `docker-compose.override.yml`, which changes the normalized configuration and
+> makes Compose recreate `postgres`, `kafka` and `clickhouse` — postgres silently losing the
+> override's extra `5432` publish. Always run Compose from `infra/docker` with no `-f`, which
+> is exactly what the script does.
 
 ---
 
