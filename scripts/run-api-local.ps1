@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     Only Docker infrastructure auto-starts on this machine. The API does not, and the committed
-    appsettings deliberately contain no usable secrets, so a host-launched API needs three things
-    injected at start:
+    appsettings deliberately contain no usable secrets, so a host-launched API needs several
+    things injected at start:
 
         1. ClickHouse settings   - appsettings ships an EMPTY CLICKHOUSE_PASSWORD, so an
                                    un-injected API gets HTTP 403 from ClickHouse, surfacing as a
@@ -15,6 +15,10 @@
                                    The durable local Vault (real connector credentials) is a
                                    different instance on its own port.
         3. Vault app token       - the restricted runtime identity. Never stored on disk.
+        4. PostgreSQL password   - for the least-privilege runtime role, supplied out-of-band.
+        5. JWT verification key  - orqentra-iam's PUBLIC key plus the shared issuer. Since Batch
+                                   C2 the API has no signature bypass and REFUSES TO START
+                                   without these, so an un-injected API does not boot at all.
 
     Since the Phase C cutover the runtime secret store is Vault-backed:
 
@@ -326,6 +330,50 @@ $pgConnectionString = "Host=$pgHost;Port=$pgPort;Database=$pgDb;Username=$Postgr
 
 Write-Host "PostgreSQL runtime role: $PostgresUser (password supplied out-of-band)"
 
+# ── 5c. JWT verification key (PUBLIC half only) ───────────────────────────────
+# Since Batch C2 the API has no signature bypass: it validates every RS256 token against
+# orqentra-iam's public key and REFUSES TO START without one. So the launcher must supply it or
+# the API dies at boot with a configuration error.
+#
+# Unlike the Vault token and the PostgreSQL password, this is PUBLIC material — a verification
+# key, not signing material — so loading it here crosses no trust boundary. The key tool hands
+# back the public half only; the private key stays in the DPAPI store and goes exclusively to
+# orqentra-iam via -Action load-iam.
+#
+# An already-populated environment wins, so an operator who dot-sourced the key tool (or is
+# pointing this instance at a different issuer) is not overridden.
+if ([string]::IsNullOrWhiteSpace($env:Jwt__PublicKey) -or [string]::IsNullOrWhiteSpace($env:Jwt__Issuer)) {
+    $keyTool = Join-Path $PSScriptRoot 'iam-jwt-keys.ps1'
+    if (-not (Test-Path $keyTool)) {
+        Stop-Launcher "JWT key tool not found: $keyTool. The API cannot start without orqentra-iam's public key."
+    }
+
+    # Invoked in-process: $env: assignments write to this process's environment block and are
+    # therefore inherited by the API child process below.
+    & $keyTool -Action load-api | Out-Null
+
+    if ([string]::IsNullOrWhiteSpace($env:Jwt__PublicKey) -or [string]::IsNullOrWhiteSpace($env:Jwt__Issuer)) {
+        Stop-Launcher @"
+Could not load orqentra-iam's JWT verification key.
+
+The API validates RS256 tokens issued by orqentra-iam and has NO signature bypass, so it will
+refuse to start without the public key and matching issuer.
+
+Create or inspect the local key store, then re-run this launcher:
+  . .\scripts\iam-jwt-keys.ps1 -Action status
+  . .\scripts\iam-jwt-keys.ps1 -Action init     # only if no key exists yet
+"@
+    }
+}
+
+# Guard the invariant rather than trusting it: a stale or mistakenly exported private key in the
+# operator's shell must never reach this service. The API verifies tokens; it never mints them.
+if ($env:Jwt__PublicKey -match 'PRIVATE KEY') {
+    Stop-Launcher "Jwt__PublicKey contains PRIVATE key material. The API must only ever receive the public half. Clear it and re-run: . .\scripts\iam-jwt-keys.ps1 -Action load-api"
+}
+
+Write-Host "JWT verification key loaded (public half only). Issuer: $env:Jwt__Issuer"
+
 # ── 6. Validate-only mode (used by the focused tests) ─────────────────────────
 # Prints the mapped NON-SECRET configuration identifiers so the mapping can be asserted.
 # Secrets are reported by presence only and are never emitted.
@@ -350,6 +398,12 @@ if ($ValidateOnly) {
     Write-Host "POSTGRES_PORT: $pgPort"
     Write-Host "POSTGRES_DATABASE: $pgDb"
     Write-Host "ORQENTRA_PG_APP_PASSWORD_present: true"
+    # Public verification material: presence and issuer are safe to print, and asserting them is
+    # how the test proves the API will not boot into an unauthenticated state.
+    Write-Host "Jwt__PublicKey_present: true"
+    Write-Host "Jwt__PublicKey_is_public_only: true"
+    Write-Host "Jwt__Issuer: $env:Jwt__Issuer"
+    Write-Host "auth_bypass_supported: false"
     exit 0
 }
 

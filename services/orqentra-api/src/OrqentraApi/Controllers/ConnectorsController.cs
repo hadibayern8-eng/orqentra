@@ -12,29 +12,22 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/connectors")]
+[Authorize]
 public sealed class ConnectorsController(
     IConnectorService connectors,
     IEventRepository eventRepository,
     IOdooSyncHistoryRepository syncHistory) : ControllerBase
 {
     /// <summary>
-    /// Returns all connectors for the organization.
-    /// Organization is resolved from the JWT 'org' claim when a Bearer token is present.
-    /// In Development/local environments pass <c>?organization_id=&lt;org&gt;</c> instead.
+    /// Returns all connectors for the organization, which is taken from the caller's validated
+    /// JWT 'org' claim and cannot be selected by the client.
     /// events_ingested_today is computed from ClickHouse (actual stored events) — not the
     /// PostgreSQL running counter, which counted dispatched records rather than stored events.
     /// </summary>
     [HttpGet]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> List([FromQuery] string? organization_id)
+    public async Task<IActionResult> List()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required — pass a JWT Bearer token with an 'org' claim or supply ?organization_id= as a query parameter")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
-
+        var orgId = RequireOrgId();
         var ct = HttpContext.RequestAborted;
 
         // Run all data-source queries concurrently.
@@ -83,15 +76,9 @@ public sealed class ConnectorsController(
     }
 
     [HttpGet("{id:guid}")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> GetById(Guid id, [FromQuery] string? organization_id)
+    public async Task<IActionResult> GetById(Guid id)
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var record = await connectors.GetByIdAsync(id, orgId);
         if (record is null)
             return NotFound(ResponseHelper.Error(HttpContext,
@@ -147,18 +134,7 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(logs, HttpContext));
     }
 
-    // JWT org claim first; fall back to ?organization_id= for dev/local use.
-    // Delegates to the single authoritative implementation. An authenticated caller's org
-    // claim always wins; the query parameter is honoured only in the transitional
-    // development mode. See TenantOrganizationResolver.
-    private string? ResolveOrgId(string? queryParamOrgId)
-        => HttpContext.ResolveOrganizationId(queryParamOrgId);
-
-    private string RequireOrgId()
-    {
-        var orgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (string.IsNullOrEmpty(orgId))
-            throw new UnauthorizedAccessException("organization_id claim is missing from the token");
-        return orgId;
-    }
+    // The organization comes from the validated token and nowhere else.
+    // See TenantOrganizationResolver.
+    private string RequireOrgId() => HttpContext.RequireOrganizationId();
 }

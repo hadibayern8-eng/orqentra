@@ -414,15 +414,20 @@ Swagger UI is available at `http://localhost:<port>/swagger` in Development mode
 
 ### 10.2 List recent events
 
+Tenant endpoints require a Bearer token from `orqentra-iam` — in local dev too. There is no
+anonymous read path and no `?organization_id=` parameter; the organization comes from the token's
+`org` claim. Sign in through the dashboard (or call IAM's `/auth/login`) to obtain one.
+
 ```powershell
-# No auth required for GET endpoints in local dev — supply organization_id as query param
-Invoke-RestMethod "http://localhost:5000/v1/events?organization_id=00000000-0000-0000-0000-000000000001&limit=10"
+$headers = @{ Authorization = "Bearer $accessToken" }
+Invoke-RestMethod "http://localhost:5000/v1/events?limit=10" -Headers $headers
 ```
 
 Or with curl:
 
 ```bash
-curl -s "http://localhost:5000/v1/events?organization_id=00000000-0000-0000-0000-000000000001&limit=10" | python -m json.tool
+curl -s -H "Authorization: Bearer $ACCESS_TOKEN" \
+  "http://localhost:5000/v1/events?limit=10" | python -m json.tool
 ```
 
 > **Note:** ClickHouse rows written before the V018 seed migration (when `organization_id` was the string `org-integration-test-001`) will not appear in this query. The UUID `00000000-0000-0000-0000-000000000001` is now the canonical local dev org identifier. Old rows can be found via direct ClickHouse queries filtering on `organization_id = 'org-integration-test-001'`.
@@ -452,7 +457,7 @@ curl -s "http://localhost:5000/v1/events?organization_id=00000000-0000-0000-0000
 
 ```powershell
 $eventId = "8ef1c1d5-0c05-4253-a48b-e7eb3d21fdbf"
-Invoke-RestMethod "http://localhost:5000/v1/events/$eventId?organization_id=00000000-0000-0000-0000-000000000001"
+Invoke-RestMethod "http://localhost:5000/v1/events/$eventId" -Headers $headers
 ```
 
 `payload` and `entities` are returned as parsed JSON objects/arrays, not strings.

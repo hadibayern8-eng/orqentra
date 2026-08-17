@@ -36,58 +36,48 @@ namespace OrqentraApi.Tests.Auth;
 public sealed class IamTokenContractTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
-    private const string Issuer = "orqentra-iam-test";
+    private const string Issuer = ApiWebApplicationFactory.TestIssuer;
     private const string OrgA = "00000000-0000-0000-0000-0000000000a1";
     private const string UserId = "00000000-0000-0000-0000-0000000000u1";
 
-    private static readonly RSA SigningKey = RSA.Create(2048);
+    /// <summary>
+    /// Sentinel meaning "sign with the key the host trusts". Passing <c>null</c> through to the
+    /// factory selects it; a real <see cref="RSA"/> proves the negative.
+    /// </summary>
+    private static readonly RSA? SigningKey = null;
+
     private static readonly RSA WrongKey = RSA.Create(2048);
 
-    /// <summary>The API configured exactly as a protected (non-development) deployment.</summary>
-    private WebApplicationFactory<Program> ProtectedApi() =>
-        factory.WithWebHostBuilder(b =>
-        {
-            b.UseSetting("Auth:BypassSignatureValidation", "false");
-            b.UseSetting("Jwt:PublicKey", SigningKey.ExportSubjectPublicKeyInfoPem());
-            b.UseSetting("Jwt:Issuer", Issuer);
-        });
+    /// <summary>
+    /// The API under test. Since Batch C2 there is only one configuration — the protected one —
+    /// so this is just the shared factory, which already trusts the test signing key and
+    /// validates against <see cref="Issuer"/>.
+    /// </summary>
+    private WebApplicationFactory<Program> ProtectedApi() => factory;
 
     /// <summary>
-    /// Mirrors orqentra-iam's issuance: RS256, issuer from config, and the documented claim
-    /// set. Deliberately not a mock — it produces a real signed token.
+    /// Mirrors orqentra-iam's issuance: RS256, issuer from config, and the documented claim set
+    /// (sub/org/role/jti, optional platform_role). Deliberately not a mock — it produces a real
+    /// signed token, through the same minting path every other endpoint test uses so the contract
+    /// cannot drift between them.
     /// </summary>
     private static string MintIamStyleToken(
-        RSA key,
+        RSA? key,
         string issuer = Issuer,
         string org = OrgA,
         string role = "admin",
         string? platformRole = null,
         DateTime? expires = null,
         bool includeOrg = true)
-    {
-        var claims = new List<System.Security.Claims.Claim>
-        {
-            new("sub", UserId),
-            new("role", role),
-            new("jti", Guid.NewGuid().ToString()),
-        };
-        if (includeOrg) claims.Add(new System.Security.Claims.Claim("org", org));
-        if (platformRole is not null) claims.Add(new System.Security.Claims.Claim("platform_role", platformRole));
-
-        // notBefore must precede expires, including on the deliberately-expired fixture.
-        var exp = expires ?? DateTime.UtcNow.AddMinutes(15);
-        var nbf = exp.AddMinutes(-16);
-
-        var token = new JwtSecurityToken(
+        => ApiWebApplicationFactory.MintToken(
+            org: org,
+            role: role,
+            platformRole: platformRole,
             issuer: issuer,
-            claims: claims,
-            notBefore: nbf,
-            expires: exp,
-            signingCredentials: new SigningCredentials(
-                new RsaSecurityKey(key), SecurityAlgorithms.RsaSha256));
-
-        return new JwtSecurityTokenHandler().WriteToken(token);
-    }
+            key: key,
+            expires: expires,
+            includeOrg: includeOrg,
+            userId: UserId);
 
     private static HttpClient WithToken(HttpClient client, string token)
     {

@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Text.Json;
@@ -85,8 +85,8 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task OrgA_Me_ReturnsIntegrationTestOrg()
     {
-        var client = factory.CreateClient();
-        var resp   = await client.GetAsync($"/v1/organizations/me?organization_id={OrgA}");
+        var client = factory.CreateClientForOrg(OrgA);
+        var resp   = await client.GetAsync("/v1/organizations/me");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -102,8 +102,8 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
     {
         SeedOrgB();
 
-        var client = factory.CreateClient();
-        var resp   = await client.GetAsync($"/v1/organizations/me?organization_id={OrgB}");
+        var client = factory.CreateClientForOrg(OrgB);
+        var resp   = await client.GetAsync("/v1/organizations/me");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -121,18 +121,19 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
     public async Task OrgA_And_OrgB_Me_ReturnDistinctOrganizations()
     {
         SeedOrgB();
-        var client = factory.CreateClient();
 
-        var nameA = await GetOrgNameAsync(client, OrgA);
-        var nameB = await GetOrgNameAsync(client, OrgB);
+        // Two clients, two tokens: "me" follows the token, so distinct organizations require
+        // distinct callers rather than one caller naming each tenant in turn.
+        var nameA = await GetOrgNameAsync(factory.CreateClientForOrg(OrgA));
+        var nameB = await GetOrgNameAsync(factory.CreateClientForOrg(OrgB));
 
         nameA.Should().Be("Integration Test Org");
         nameB.Should().Be("Isolation Test Org");
         nameA.Should().NotBe(nameB);
 
-        static async Task<string?> GetOrgNameAsync(HttpClient c, string orgId)
+        static async Task<string?> GetOrgNameAsync(HttpClient c)
         {
-            var resp = await c.GetAsync($"/v1/organizations/me?organization_id={orgId}");
+            var resp = await c.GetAsync("/v1/organizations/me");
             resp.StatusCode.Should().Be(HttpStatusCode.OK);
             var body = await resp.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(body);
@@ -146,18 +147,17 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
     public async Task OrgB_Connectors_AreEmpty_WhenOnlyOrgAHasConnector()
     {
         // Register a connector for org A only.
-        var authedA = factory.CreateClient();
-        TestJwtBuilder.SetOrg(authedA, OrgA);
+        var authedA = factory.CreateClientForOrg(OrgA);
         var create = await authedA.PostAsJsonAsync("/v1/connectors", ConnectorTestData.ValidPollingRequest());
         create.StatusCode.Should().Be(HttpStatusCode.Created);
 
         // Org B must see zero connectors.
-        var respB = await factory.CreateClient().GetAsync($"/v1/connectors?organization_id={OrgB}");
+        var respB = await factory.CreateClientForOrg(OrgB).GetAsync("/v1/connectors");
         respB.StatusCode.Should().Be(HttpStatusCode.OK);
         (await ReadDataCountAsync(respB)).Should().Be(0, "org B has no connectors of its own");
 
         // Sanity: org A does see its connector.
-        var respA = await factory.CreateClient().GetAsync($"/v1/connectors?organization_id={OrgA}");
+        var respA = await factory.CreateClientForOrg(OrgA).GetAsync("/v1/connectors");
         respA.StatusCode.Should().Be(HttpStatusCode.OK);
         (await ReadDataCountAsync(respA)).Should().BeGreaterThan(0);
     }
@@ -173,7 +173,7 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
             MakeRecord(OrgB, Guid.NewGuid().ToString(), recId),
         ]);
 
-        var resp = await factory.CreateClient().GetAsync($"/v1/events?organization_id={OrgA}&limit=200");
+        var resp = await factory.CreateClientForOrg(OrgA).GetAsync("/v1/events?limit=200");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var orgs = await ReadDataPropAsync(resp, "organization_id");
@@ -190,7 +190,7 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
             MakeRecord(OrgB, Guid.NewGuid().ToString(), recId),
         ]);
 
-        var resp = await factory.CreateClient().GetAsync($"/v1/events?organization_id={OrgB}&limit=200");
+        var resp = await factory.CreateClientForOrg(OrgB).GetAsync("/v1/events?limit=200");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var orgs = await ReadDataPropAsync(resp, "organization_id");
@@ -212,9 +212,9 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
         ]);
 
         var idsA = await ReadDataPropAsync(
-            await factory.CreateClient().GetAsync($"/v1/events?organization_id={OrgA}&limit=200"), "event_id");
+            await factory.CreateClientForOrg(OrgA).GetAsync("/v1/events?limit=200"), "event_id");
         var idsB = await ReadDataPropAsync(
-            await factory.CreateClient().GetAsync($"/v1/events?organization_id={OrgB}&limit=200"), "event_id");
+            await factory.CreateClientForOrg(OrgB).GetAsync("/v1/events?limit=200"), "event_id");
 
         // Each org sees its own event for this shared record id…
         idsA.Should().Contain(eventIdA);
@@ -231,11 +231,11 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
         factory.EventRepository.Seed([MakeRecord(OrgA, eventId.ToString(), $"rec-{Guid.NewGuid():N}")]);
 
         // Org B context must NOT find org A's event.
-        var respB = await factory.CreateClient().GetAsync($"/v1/events/{eventId}?organization_id={OrgB}");
+        var respB = await factory.CreateClientForOrg(OrgB).GetAsync($"/v1/events/{eventId}");
         respB.StatusCode.Should().Be(HttpStatusCode.NotFound);
 
         // Sanity: org A context does find it.
-        var respA = await factory.CreateClient().GetAsync($"/v1/events/{eventId}?organization_id={OrgA}");
+        var respA = await factory.CreateClientForOrg(OrgA).GetAsync($"/v1/events/{eventId}");
         respA.StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
@@ -283,7 +283,7 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
         var client = factory.CreateClient();
 
         // Org B must see zero invitations.
-        var respB = await client.GetAsync($"/v1/invitations?organization_id={OrgB}");
+        var respB = await factory.CreateClientForOrg(OrgB).GetAsync("/v1/invitations");
         respB.StatusCode.Should().Be(HttpStatusCode.OK);
         var bodyB = await respB.Content.ReadAsStringAsync();
         using var docB = JsonDocument.Parse(bodyB);
@@ -291,7 +291,7 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
             .Should().Be(0, "org B must not see org A's invitations");
 
         // Sanity: org A does see its own invitation.
-        var respA = await client.GetAsync($"/v1/invitations?organization_id={OrgA}");
+        var respA = await factory.CreateClientForOrg(OrgA).GetAsync("/v1/invitations");
         respA.StatusCode.Should().Be(HttpStatusCode.OK);
         var bodyA = await respA.Content.ReadAsStringAsync();
         using var docA = JsonDocument.Parse(bodyA);

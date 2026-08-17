@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Focused tests for scripts/run-api-local.ps1. Uses synthetic fixtures and a local stub Vault
     only — no real secret is read, written, or printed, and no real Vault is contacted.
@@ -38,6 +38,11 @@ $SentinelAppToken       = 'SENTINEL-APP-TOKEN-2f7b60da'
 # Fake PostgreSQL runtime password. Not a real credential: it exists so the launcher's output can
 # be asserted to never contain the database password or the assembled connection string.
 $SentinelPgPassword     = 'SENTINEL-PG-PASSWORD-9c41ae5b'
+# A stand-in for orqentra-iam's PUBLIC verification key. Public material, not a secret — but the
+# launcher must still not echo its body, so the sentinel makes that assertable.
+$SentinelPublicKey      = "-----BEGIN PUBLIC KEY-----`nSENTINEL-PUBLIC-KEY-4e9d17c2`n-----END PUBLIC KEY-----"
+# A stand-in for the PRIVATE half. The API must never receive this, in any circumstance.
+$SentinelPrivateKey     = "-----BEGIN PRIVATE KEY-----`nSENTINEL-PRIVATE-KEY-8a2f45db`n-----END PRIVATE KEY-----"
 
 $script:pass = $true
 function Check {
@@ -116,14 +121,23 @@ function Invoke-Wrapper {
         # The PostgreSQL runtime password, supplied out-of-band exactly as the operator does.
         # Defaults to a sentinel so the "secret must NOT appear in output" assertions can detect
         # a leak of the database credential as well as the Vault token.
-        [string]$PgPassword = $SentinelPgPassword
+        [string]$PgPassword = $SentinelPgPassword,
+        # JWT verification configuration. Pre-set by default so these tests never read the
+        # operator's real DPAPI key store — the launcher honours an already-populated environment
+        # and only falls back to the key store when it is empty.
+        [string]$JwtPublicKey = $SentinelPublicKey,
+        [string]$JwtIssuer    = 'orqentra-iam-test-fixture'
     )
     # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
     # token is passed through the child's environment, exactly as the operator workflow does.
-    $prev   = $env:ORQENTRA_VAULT_APP_TOKEN
-    $prevPg = $env:ORQENTRA_PG_APP_PASSWORD
+    $prev      = $env:ORQENTRA_VAULT_APP_TOKEN
+    $prevPg    = $env:ORQENTRA_PG_APP_PASSWORD
+    $prevKey   = $env:Jwt__PublicKey
+    $prevIss   = $env:Jwt__Issuer
     $env:ORQENTRA_VAULT_APP_TOKEN = $AppToken
     $env:ORQENTRA_PG_APP_PASSWORD = $PgPassword
+    $env:Jwt__PublicKey           = $JwtPublicKey
+    $env:Jwt__Issuer              = $JwtIssuer
     try {
         $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript @WrapperArgs 2>&1 | Out-String
         $code = $LASTEXITCODE
@@ -136,6 +150,8 @@ function Invoke-Wrapper {
     finally {
         $env:ORQENTRA_VAULT_APP_TOKEN = $prev
         $env:ORQENTRA_PG_APP_PASSWORD = $prevPg
+        $env:Jwt__PublicKey           = $prevKey
+        $env:Jwt__Issuer             = $prevIss
     }
 }
 
@@ -209,6 +225,24 @@ INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\in
     Check "15d. PG password reported by presence only" ($r.Output -match 'ORQENTRA_PG_APP_PASSWORD_present:\s*true')
     Check "15e. assembled connection string never printed" ($r.Output -notmatch 'Host=.*Password=')
     Check "15f. non-secret PG location taken from .env" (($r.Output -match 'POSTGRES_DATABASE:\s*fixture_pgdb') -and ($r.Output -match 'POSTGRES_PORT:\s*5433'))
+
+    # ── JWT verification configuration (Batch C2) ────────────────────────────
+    # The API has no signature bypass and refuses to start without a public key and issuer, so a
+    # launcher that failed to supply them would produce an API that simply never boots.
+    Check "17a. JWT public key reported by presence only" ($r.Output -match 'Jwt__PublicKey_present:\s*true')
+    Check "17b. issuer reported (not a secret, and both services must agree)" ($r.Output -match 'Jwt__Issuer:\s*orqentra-iam-test-fixture')
+    Check "17c. public key body never echoed" ($r.Output -notmatch 'SENTINEL-PUBLIC-KEY-4e9d17c2')
+    Check "17d. no private key material anywhere in output" ($r.Output -notmatch 'BEGIN PRIVATE KEY|SENTINEL-PRIVATE-KEY')
+    Check "17e. states no bypass is supported" ($r.Output -match 'auth_bypass_supported:\s*false')
+
+    Write-Host "=== 18: PRIVATE signing material is refused — the API verifies, it never mints ==="
+    $r18 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') `
+            -JwtPublicKey $SentinelPrivateKey
+    Check "18a. private key in Jwt__PublicKey exits non-zero" ($r18.ExitCode -ne 0)
+    Check "18b. says the value contains PRIVATE key material" ($r18.Output -match 'contains PRIVATE key material')
+    Check "18c. states the API must only receive the public half" ($r18.Output -match 'only ever receive the public half')
+    Check "18d. private key value never echoed" ($r18.Output -notmatch 'SENTINEL-PRIVATE-KEY-8a2f45db')
+    Check "18e. no API launch attempted" ($r18.Output -notmatch 'Launching Orqentra API')
 
     Write-Host "=== 4: missing / empty ClickHouse password fails closed ==="
     $missingPassEnv = New-FixtureEnv -Name 'missing-password.env' -Content @"

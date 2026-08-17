@@ -1,27 +1,26 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
-using Microsoft.AspNetCore.Mvc.Testing;
 using OrqentraApi.Organizations;
 using OrqentraApi.Tests.Connectors;
 
 namespace OrqentraApi.Tests.Auth;
 
 /// <summary>
-/// Security Batch 0 regression suite.
+/// Regression suite for the unauthenticated tenant-data exposure found in the IAM audit.
 ///
 /// <para>
-/// The audit proved that tenant endpoints were reachable with NO Authorization header at all,
-/// because <c>[AllowAnonymous]</c> combined with a <c>?organization_id=</c> fallback let an
-/// unauthenticated caller name any tenant. RLS did not mitigate it: the API set
-/// <c>app.current_organization_id</c> to the client-supplied value, so PostgreSQL scoped
-/// faithfully to whatever tenant was asked for.
+/// Tenant endpoints were once reachable with NO Authorization header at all: <c>[AllowAnonymous]</c>
+/// combined with a <c>?organization_id=</c> fallback let an unauthenticated caller name any tenant.
+/// RLS did not mitigate it — the API set <c>app.current_organization_id</c> to the client-supplied
+/// value, so PostgreSQL scoped faithfully to whatever tenant was asked for.
 /// </para>
 ///
 /// <para>
-/// These tests pin both halves of the fix: anonymous tenant access is impossible unless the
-/// explicit transitional development mode is active, and an authenticated caller's org claim
-/// can never be overridden by a query parameter.
+/// Security Batch 0 contained it behind an explicit development flag. Batch C2 removed the
+/// capability outright, so these tests now assert the FINAL rule with no environment carve-out:
+/// anonymous request to a tenant endpoint → 401, everywhere; and the query parameter has no
+/// tenant authority for anyone, authenticated or not.
 /// </para>
 /// </summary>
 public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
@@ -30,24 +29,24 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
     private const string OrgA = "00000000-0000-0000-0000-0000000000aa";
     private const string OrgB = "00000000-0000-0000-0000-0000000000bb";
 
-    /// <summary>Every tenant-scoped READ that was previously anonymous.</summary>
-    public static TheoryData<string> AnonymousReadEndpoints()
+    /// <summary>Every tenant-scoped READ that was once anonymous.</summary>
+    public static TheoryData<string> TenantReadEndpoints()
     {
         var data = new TheoryData<string>();
         foreach (var url in new[]
                  {
-                     $"/v1/connectors?organization_id={OrgA}",
-                     $"/v1/users?organization_id={OrgA}",
-                     $"/v1/memberships?organization_id={OrgA}",
-                     $"/v1/invitations?organization_id={OrgA}",
-                     $"/v1/organizations/me?organization_id={OrgA}",
-                     $"/v1/events?organization_id={OrgA}",
-                     $"/v1/events/recent?organization_id={OrgA}",
-                     $"/v1/connectors/odoo/config?organization_id={OrgA}",
-                     $"/v1/connectors/odoo?organization_id={OrgA}",
-                     $"/v1/connectors/odoo/sync-history?organization_id={OrgA}",
-                     $"/v1/connectors/odoo/discovery?organization_id={OrgA}",
-                     $"/v1/connectors/odoo/sync-plan?organization_id={OrgA}",
+                     "/v1/connectors",
+                     "/v1/users",
+                     "/v1/memberships",
+                     "/v1/invitations",
+                     "/v1/organizations/me",
+                     "/v1/events",
+                     "/v1/events/recent",
+                     "/v1/connectors/odoo/config",
+                     "/v1/connectors/odoo",
+                     "/v1/connectors/odoo/sync-history",
+                     "/v1/connectors/odoo/discovery",
+                     "/v1/connectors/odoo/sync-plan",
                  })
         {
             data.Add(url);
@@ -55,54 +54,62 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
         return data;
     }
 
-    /// <summary>Tenant-scoped WRITES that were previously anonymous.</summary>
-    public static TheoryData<string, string> AnonymousWriteEndpoints() =>
+    /// <summary>Tenant-scoped WRITES that were once anonymous.</summary>
+    public static TheoryData<string, string> TenantWriteEndpoints() =>
         new()
         {
-            { "PATCH", $"/v1/organizations/me?organization_id={OrgA}" },
-            { "POST",  $"/v1/connectors/odoo/configure?organization_id={OrgA}" },
-            { "POST",  $"/v1/connectors/odoo/test-connection?organization_id={OrgA}" },
-            { "POST",  $"/v1/connectors/odoo/sync-now?organization_id={OrgA}" },
-            { "POST",  $"/v1/connectors/odoo/discovery/run?organization_id={OrgA}" },
-            { "POST",  $"/v1/connectors/odoo/backfill?organization_id={OrgA}" },
+            { "PATCH", "/v1/organizations/me" },
+            { "POST",  "/v1/connectors/odoo/configure" },
+            { "POST",  "/v1/connectors/odoo/test-connection" },
+            { "POST",  "/v1/connectors/odoo/sync-now" },
+            { "POST",  "/v1/connectors/odoo/discovery/run" },
+            { "POST",  "/v1/connectors/odoo/backfill" },
         };
 
-    /// <summary>
-    /// A factory with the transitional bypass explicitly OFF — i.e. how every non-development
-    /// deployment is configured.
-    /// </summary>
-    private WebApplicationFactory<Program> BypassOff() =>
-        factory.WithWebHostBuilder(b => b.UseSetting("Auth:BypassSignatureValidation", "false"));
-
-    // ── Bypass OFF: anonymous tenant access must be impossible ───────────────
+    // ── Anonymous tenant access is impossible, in every environment ──────────
+    // The default test host runs Development — the one environment that used to allow this. There
+    // is no longer a configuration that changes the outcome, so no "bypass off" variant is needed.
 
     [Theory]
-    [MemberData(nameof(AnonymousReadEndpoints))]
-    public async Task BypassOff_AnonymousRead_Returns401_AndLeaksNoTenantBody(string url)
+    [MemberData(nameof(TenantReadEndpoints))]
+    public async Task AnonymousRead_Returns401_AndLeaksNoTenantBody(string url)
     {
-        var client = BypassOff().CreateClient();
-
-        var response = await client.GetAsync(url);
+        var response = await factory.CreateClient().GetAsync(url);
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
             $"{url} must not serve tenant data to an unauthenticated caller");
 
         var body = await response.Content.ReadAsStringAsync();
-        body.Should().NotContain(OrgA, "a rejected request must not echo tenant identifiers");
         body.Should().NotContain("\"data\"", "no tenant payload may be returned on a 401");
     }
 
+    /// <summary>
+    /// The parameter is gone from every action signature, but a caller can still put it on the
+    /// URL. It must change nothing — an anonymous caller naming a tenant is still anonymous.
+    /// </summary>
     [Theory]
-    [MemberData(nameof(AnonymousWriteEndpoints))]
-    public async Task BypassOff_AnonymousWrite_Returns401_BeforeMutating(string method, string url)
+    [MemberData(nameof(TenantReadEndpoints))]
+    public async Task AnonymousRead_WithOrganizationIdQueryParameter_StillReturns401(string url)
     {
-        var client = BypassOff().CreateClient();
+        var response = await factory.CreateClient().GetAsync($"{url}?organization_id={OrgA}");
 
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "the query parameter carries no tenant authority and cannot substitute for a token");
+
+        var body = await response.Content.ReadAsStringAsync();
+        body.Should().NotContain(OrgA, "a rejected request must not echo tenant identifiers");
+    }
+
+    [Theory]
+    [MemberData(nameof(TenantWriteEndpoints))]
+    public async Task AnonymousWrite_Returns401_BeforeMutating(string method, string url)
+    {
         var request = new HttpRequestMessage(new HttpMethod(method), url)
         {
             Content = JsonContent.Create(new { }),
         };
-        var response = await client.SendAsync(request);
+
+        var response = await factory.CreateClient().SendAsync(request);
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
             $"{method} {url} must be rejected before any tenant write is attempted");
@@ -110,16 +117,14 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
 
     /// <summary>
     /// The fallback policy catches endpoints that carry no authorization attribute at all.
-    /// Before this batch, EventsController had no class-level [Authorize], so its unannotated
-    /// actions were anonymous purely by omission — the exact failure mode the fallback closes.
+    /// EventsController once had no class-level <c>[Authorize]</c>, so its unannotated actions
+    /// were anonymous purely by omission — the exact failure mode the fallback closes.
     /// </summary>
     [Fact]
-    public async Task BypassOff_UnannotatedEndpoint_IsCoveredByFallbackPolicy()
+    public async Task UnannotatedEndpoint_IsCoveredByFallbackPolicy()
     {
-        var client = BypassOff().CreateClient();
-
-        var response = await client.GetAsync(
-            $"/v1/events/{Guid.NewGuid()}/causal-chain?organization_id={OrgA}");
+        var response = await factory.CreateClient()
+            .GetAsync($"/v1/events/{Guid.NewGuid()}/causal-chain");
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
             "an endpoint with no explicit authorization attribute must still require authentication");
@@ -129,35 +134,18 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
     [Theory]
     [InlineData("/health")]
     [InlineData("/health/ready")]
-    public async Task BypassOff_HealthEndpoints_RemainAnonymous(string url)
+    public async Task HealthEndpoints_RemainAnonymous(string url)
     {
-        var client = BypassOff().CreateClient();
-
-        var response = await client.GetAsync(url);
+        var response = await factory.CreateClient().GetAsync(url);
 
         response.StatusCode.Should().NotBe(HttpStatusCode.Unauthorized,
             "liveness and readiness are deliberately anonymous infrastructure endpoints");
     }
 
-    // ── Bypass ON: transitional development behaviour is preserved ───────────
-
-    [Theory]
-    [MemberData(nameof(AnonymousReadEndpoints))]
-    public async Task BypassOn_Development_AnonymousRead_StillWorks(string url)
-    {
-        // The default test host runs Development with the bypass enabled, matching local dev.
-        var client = factory.CreateClient();
-
-        var response = await client.GetAsync(url);
-
-        response.StatusCode.Should().NotBe(HttpStatusCode.Unauthorized,
-            "the dashboard has no login yet and must keep working in explicit development mode");
-    }
-
-    // ── Authenticated org authority beats the query parameter ────────────────
+    // ── The token is the only tenant authority ───────────────────────────────
 
     [Fact]
-    public async Task Authenticated_OrgClaimWins_OverQueryParameter_Organizations()
+    public async Task Authenticated_QueryParameterCannotSwitchTenant_Organizations()
     {
         var client = factory.CreateClient();
         TestJwtBuilder.SetOrg(client, OrgA);
@@ -176,7 +164,7 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task Authenticated_OrgClaimWins_OverQueryParameter_Connectors()
+    public async Task Authenticated_QueryParameterCannotSwitchTenant_Connectors()
     {
         var client = factory.CreateClient();
         TestJwtBuilder.SetOrg(client, OrgA);
@@ -190,7 +178,7 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task Authenticated_OrgClaimWins_OverQueryParameter_Memberships()
+    public async Task Authenticated_QueryParameterCannotSwitchTenant_Memberships()
     {
         var client = factory.CreateClient();
         TestJwtBuilder.SetOrg(client, OrgA);
@@ -204,25 +192,23 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
     }
 
     /// <summary>
-    /// With the bypass OFF and no <c>Jwt:PublicKey</c> configured, Program.cs installs an
-    /// unusable signing key so NOTHING authenticates — an unsigned development token included.
-    ///
-    /// <para>
-    /// This pins genuinely fail-closed behaviour: turning the bypass off does not fall back to
-    /// accepting tokens on trust. It also records an honest limitation of this batch — the real
-    /// IAM-signed path cannot be exercised until a public key is wired up and IAM starts
-    /// emitting the issuer the API expects. That is deliberately out of scope here.
-    /// </para>
+    /// A validly signed token whose <c>org</c> claim is missing must fail closed rather than fall
+    /// back to anything. Any fallback would let a valid token reach an arbitrary tenant, which is
+    /// strictly worse than rejecting the token.
     /// </summary>
     [Fact]
-    public async Task BypassOff_UnsignedDevelopmentToken_IsRejected()
+    public async Task ValidTokenMissingOrgClaim_FailsClosed()
     {
-        var client = BypassOff().CreateClient();
-        TestJwtBuilder.SetOrg(client, OrgA);
+        var client = factory.CreateClientWithToken(
+            ApiWebApplicationFactory.MintToken(includeOrg: false));
 
-        var response = await client.GetAsync("/v1/connectors");
+        var response = await client.GetAsync($"/v1/connectors?organization_id={OrgB}");
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
-            "with signature validation on and no key configured, no token may be accepted");
+            "an authenticated caller without an org claim has no tenant to operate on");
+
+        var body = await response.Content.ReadAsStringAsync();
+        body.Should().NotContain(OrgB,
+            "the query parameter must never supply tenant authority for an authenticated caller");
     }
 }

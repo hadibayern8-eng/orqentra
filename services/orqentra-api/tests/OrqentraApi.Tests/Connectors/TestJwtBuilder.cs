@@ -1,28 +1,28 @@
 using System.Net.Http.Headers;
-using System.Text;
 
 namespace OrqentraApi.Tests.Connectors;
 
 /// <summary>
-/// Builds minimal unsigned JWTs for Development-mode tests.
-/// The app's Development JWT placeholder (SignatureValidator) accepts any well-formed token.
-/// These tokens must NEVER be used outside of test environments.
+/// Builds REAL RS256 tokens for endpoint tests, signed with the test key that
+/// <see cref="ApiWebApplicationFactory"/> configures the host to trust.
+///
+/// <para>
+/// This used to emit unsigned <c>alg:none</c> tokens, which worked only because the API ran with
+/// a development signature bypass. Batch C2 deleted that bypass, so tests now go through the same
+/// signature and issuer validation as production — meaning a regression in that path fails the
+/// suite instead of hiding behind a test-only shortcut.
+/// </para>
+///
+/// <para>
+/// The private key never leaves the test process, and the API host is given only the public half.
+/// </para>
 /// </summary>
 public static class TestJwtBuilder
 {
     public static string CreateToken(string orgId, string role = "admin", string sub = "test-user")
-    {
-        var header  = Base64UrlEncode("""{"alg":"none","typ":"JWT"}""");
-        var payload = Base64UrlEncode(
-            $"{{\"sub\":\"{sub}\",\"org\":\"{orgId}\",\"role\":\"{role}\",\"iat\":1000,\"exp\":9999999999}}");
-        return $"{header}.{payload}.";
-    }
+        => ApiWebApplicationFactory.MintToken(org: orgId, role: role, userId: sub);
 
     public static void SetOrg(HttpClient client, string orgId, string role = "admin")
         => client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", CreateToken(orgId, role));
-
-    private static string Base64UrlEncode(string input)
-        => Convert.ToBase64String(Encoding.UTF8.GetBytes(input))
-            .Replace('+', '-').Replace('/', '_').TrimEnd('=');
 }

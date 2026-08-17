@@ -66,53 +66,42 @@ ordering, PostgreSQL serialization, replay semantics, and attacker analysis. Not
 the *same* successor is not available as a mechanism: only Argon2id verifiers are stored, never a
 recoverable refresh secret.
 
-### Backend legacy compatibility — STILL PRESENT
+### Backend legacy compatibility — REMOVED (Batch C2)
 
-The frontend no longer depends on any of the following, but they have **not** been removed and are scheduled for a separate batch:
+The transitional compatibility layer is gone. Not disabled by default, not gated behind an environment check — **deleted**, so there is no code path left for a configuration mistake to reach:
 
-- `LegacyAnonymousTenantAccess` still exists.
-- The `TenantOrganizationResolver` `?organization_id=` fallback still exists.
-- `Auth:BypassSignatureValidation` is still enabled in the committed Development configuration.
-
-Until those are retired, Development still *permits* anonymous tenant access even though nothing in the dashboard uses it.
+- `LegacyAnonymousTenantAccess` and the `TenantResourceAccess` policy no longer exist.
+- The `TenantOrganizationResolver` `?organization_id=` fallback no longer exists, and no controller action binds an `organization_id` parameter.
+- `Auth:BypassSignatureValidation` is not read anywhere. Setting it has no effect in any environment.
 
 ## Tenant endpoint authentication
 
-Every tenant-scoped API endpoint requires an authenticated caller. Requests without a valid token are rejected with **401 before any tenant database work is performed** — no tenant body, no configuration data, no 404-as-disclosure.
+Every tenant-scoped API endpoint requires an authenticated caller, in **every environment**. Requests without a valid token are rejected with **401 before any tenant database work is performed** — no tenant body, no configuration data, no 404-as-disclosure.
 
-Two structural guarantees back this up in `orqentra-api`:
+Authorization is now the standard ASP.NET model rather than a custom policy:
 
-- **`TenantResourceAccess` policy** — applied to every tenant resource endpoint. It allows authenticated callers, and allows an anonymous caller *only* in the transitional development mode described below.
-- **Fallback authorization policy** — any endpoint carrying no authorization attribute at all still requires an authenticated user. Forgetting an attribute can no longer publish an endpoint anonymously, which is precisely how several tenant endpoints previously became reachable without a token.
+- **`[Authorize]` at controller level** on every tenant controller.
+- **Fallback authorization policy** — any endpoint carrying no authorization attribute at all still requires an authenticated user. Forgetting an attribute cannot publish an endpoint anonymously, which is precisely how several tenant endpoints previously became reachable without a token.
 
-`/health` and `/health/ready` remain deliberately anonymous infrastructure endpoints.
+`/health` and `/health/ready` remain deliberately anonymous infrastructure endpoints, opted out with explicit `[AllowAnonymous]`.
 
 ### Organization authority
 
-The organization is resolved in one place (`TenantOrganizationResolver`) with fixed precedence:
+The organization is resolved in one place (`TenantOrganizationResolver`) from exactly one source: the validated token's `org` claim.
 
-1. **Authenticated caller** → the JWT `org` claim is authoritative. Any client-supplied `?organization_id=` is **ignored**. An authenticated caller can never switch tenants via a query parameter.
-2. **Anonymous caller in transitional development mode** → `?organization_id=` is accepted.
-3. **Anything else** → fail closed.
+- There is **no query parameter, header, or body field** that names a tenant. A client cannot express which organization it wants, so it cannot ask for the wrong one.
+- An authenticated caller whose token carries no usable `org` claim is **rejected with 401**, never defaulted to a tenant. Any fallback would let a valid token reach an arbitrary organization — strictly worse than rejecting the token.
+- `OrganizationContextMiddleware` publishes the resolved value for the log enricher, response envelopes, and the exception filter. It delegates to the resolver rather than re-deriving the claim, so there is only ever one answer to "which tenant is this request".
 
-An authenticated caller presenting a token with no `org` claim is rejected rather than falling through to the query parameter — otherwise any valid token could select an arbitrary tenant.
+### JWT verification — no bypass exists
 
-### Transitional development mode (temporary)
+Tokens are issued exclusively by `orqentra-iam` (RS256) and verified by `orqentra-api` with the matching **public** key. The API never holds private signing material and never mints tokens.
 
-Anonymous tenant access is possible **only** when both conditions hold:
+- `ValidAlgorithms` is pinned to `RS256`. A second algorithm would permit downgrade; `none` would make signatures optional.
+- Issuer validation is on and `ClockSkew` is zero.
+- The API **refuses to start** without `Jwt:PublicKey` and `Jwt:Issuer`, and refuses to start on a malformed PEM. A service that boots without usable authentication configuration is worse than one that will not boot, because it looks healthy while authenticating nobody correctly.
 
-```
-environment is Development or Test
-AND  Auth:BypassSignatureValidation == true
-```
-
-Production cannot satisfy the environment half, so no configuration change alone can enable anonymous tenant access there. Independently, the application **refuses to start** if the bypass flag is set while running in Production. The two guards fail closed separately; neither depends on the other. The decision is resolved once at startup and never re-read per request, so a reloading configuration provider cannot flip it in a live process.
-
-This mode exists for one reason: the web dashboard has **no IAM login yet** and currently calls the API with no `Authorization` header, passing `?organization_id=` instead. **It is transitional and will be removed once frontend IAM integration lands**, at which point the policy collapses to a plain authenticated-user requirement and the query-parameter fallback is deleted.
-
-**The real IAM → API path now works and is proven**: IAM issues an RS256 token carrying `iss`, the API validates signature and issuer with the matching public key, and the `org` claim drives the PostgreSQL RLS context. It is exercised by starting the API with `Jwt:PublicKey` and `Jwt:Issuer` set and the bypass off.
-
-The committed Development configuration still runs with the bypass on, because **frontend authentication does not exist yet** — the dashboard calls the API with no `Authorization` header. Removing the bypass and the query-parameter fallback happens after frontend IAM integration, not before.
+`AuthBypassRemovedTests` asserts this from the outside: it sets the old flag, presents the exact `alg:none` token shape the bypass used to accept, and requires a 401.
 
 ## Membership and role authority
 

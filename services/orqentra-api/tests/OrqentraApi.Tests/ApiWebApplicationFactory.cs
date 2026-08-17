@@ -1,10 +1,16 @@
 using System.ComponentModel.DataAnnotations;
+using System.IdentityModel.Tokens.Jwt;
+using System.Net.Http.Headers;
+using System.Security.Claims;
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.IdentityModel.Tokens;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
@@ -24,6 +30,45 @@ namespace OrqentraApi.Tests;
 
 public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
 {
+    /// <summary>
+    /// The issuer both halves of the test contract agree on. Must match what
+    /// <see cref="MintToken"/> stamps, or every token is rejected — which is the point: issuer
+    /// validation is enforced here exactly as it is in a real deployment.
+    /// </summary>
+    public const string TestIssuer = "orqentra-iam-test";
+
+    /// <summary>Default organization for tests that only need "some tenant".</summary>
+    public const string DefaultOrgId = "00000000-0000-0000-0000-000000000001";
+
+    /// <summary>
+    /// A REAL RSA key pair, generated once per test run and held as PEM.
+    ///
+    /// <para>
+    /// Since Batch C2 the API has no signature bypass — there is no configuration under which it
+    /// accepts an unsigned or unverified token — so tests must sign properly, and in doing so they
+    /// exercise the same validation path production uses instead of a test-only shortcut.
+    /// </para>
+    ///
+    /// <para>
+    /// xUnit runs test classes in parallel and <see cref="RSA"/> instance members are not
+    /// thread-safe, so <see cref="MintToken"/> serialises use of this key through
+    /// <see cref="SignLock"/>. Signing concurrently on one instance produces intermittently
+    /// corrupt signatures that surface as flaky 401s and look like authorization bugs.
+    /// </para>
+    ///
+    /// <para>
+    /// Never disposed: Microsoft.IdentityModel caches signature providers globally by key, so a
+    /// disposed key comes back later as <c>ObjectDisposedException</c> from the cache. It lives
+    /// for the test run, which is exactly as long as it is needed.
+    /// </para>
+    /// </summary>
+    private static readonly RSA TestSigningRsa = RSA.Create(2048);
+
+    private static readonly object SignLock = new();
+
+    /// <summary>The public half, which is all the API host is ever given.</summary>
+    public static readonly string TestPublicKeyPem = TestSigningRsa.ExportSubjectPublicKeyInfoPem();
+
     // Exposed so event endpoint tests can seed data before making HTTP calls.
     public InMemoryEventRepository EventRepository { get; } = new();
 
@@ -44,6 +89,72 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
 
     // Exposed so membership endpoint tests can seed memberships per-org.
     public InMemoryMembershipRepository MembershipRepository { get; } = new();
+
+    /// <summary>
+    /// Supplies the PUBLIC half of the test key and the agreed issuer.
+    ///
+    /// <para>
+    /// Without these the API refuses to boot at all — deliberately, so that a deployment can
+    /// never come up in an unauthenticated state. Applied here rather than in each test class so
+    /// no test can accidentally run against a differently-configured host, and so a later
+    /// <c>WithWebHostBuilder</c> can still override it to prove a negative.
+    /// </para>
+    /// </summary>
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseSetting("Jwt:PublicKey", TestPublicKeyPem);
+        builder.UseSetting("Jwt:Issuer", TestIssuer);
+    }
+
+    /// <summary>
+    /// Mints a token matching orqentra-iam's issuance contract: RS256, the agreed issuer, and the
+    /// sub/org/role/jti (+ optional platform_role) claim set.
+    /// </summary>
+    /// <param name="key">
+    /// Signing key. Defaults to a fresh instance of the trusted test key; pass a different one to
+    /// prove that a valid signature from the wrong key is still rejected.
+    /// </param>
+    public static string MintToken(
+        string org = DefaultOrgId,
+        string role = "admin",
+        string? platformRole = null,
+        string issuer = TestIssuer,
+        RSA? key = null,
+        DateTime? expires = null,
+        bool includeOrg = true,
+        string? userId = null)
+    {
+        var claims = new List<Claim>
+        {
+            new("sub", userId ?? "00000000-0000-0000-0000-0000000000u1"),
+            new("role", role),
+            new("jti", Guid.NewGuid().ToString()),
+        };
+        if (includeOrg) claims.Add(new Claim("org", org));
+        if (platformRole is not null) claims.Add(new Claim("platform_role", platformRole));
+
+        // notBefore must precede expires, including on deliberately-expired fixtures.
+        var exp = expires ?? DateTime.UtcNow.AddMinutes(15);
+        var nbf = exp.AddMinutes(-16);
+
+        string Write(RSA signingRsa)
+        {
+            var token = new JwtSecurityToken(
+                issuer: issuer,
+                claims: claims,
+                notBefore: nbf,
+                expires: exp,
+                signingCredentials: new SigningCredentials(
+                    new RsaSecurityKey(signingRsa), SecurityAlgorithms.RsaSha256));
+
+            return new JwtSecurityTokenHandler().WriteToken(token);
+        }
+
+        // Caller-supplied keys are per-test and used from one thread; the shared key is not, so
+        // only that path needs serialising. See TestSigningRsa.
+        if (key is not null) return Write(key);
+        lock (SignLock) return Write(TestSigningRsa);
+    }
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
@@ -118,6 +229,46 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         });
 
         return base.CreateHost(builder);
+    }
+}
+
+/// <summary>
+/// Client helpers shared by every endpoint test.
+///
+/// <para>
+/// Written as extensions on <see cref="WebApplicationFactory{T}"/> rather than as members of
+/// <see cref="ApiWebApplicationFactory"/> so they also work on the derived factory that
+/// <c>WithWebHostBuilder</c> returns, which is where the negative-path tests live.
+/// </para>
+/// </summary>
+public static class ApiTestClientExtensions
+{
+    /// <summary>
+    /// A client authenticated as a member of <paramref name="org"/>.
+    ///
+    /// <para>
+    /// This is the only way to reach a tenant-scoped endpoint. The organization travels in the
+    /// token and nowhere else — there is no <c>?organization_id=</c> parameter to pass — so a
+    /// test that wants a different tenant must present a different token, exactly as a real
+    /// client would.
+    /// </para>
+    /// </summary>
+    public static HttpClient CreateClientForOrg(
+        this WebApplicationFactory<Program> factory,
+        string org = ApiWebApplicationFactory.DefaultOrgId,
+        string role = "admin",
+        string? platformRole = null)
+        => factory.CreateClientWithToken(
+            ApiWebApplicationFactory.MintToken(org, role, platformRole));
+
+    /// <summary>A client presenting an arbitrary bearer token, valid or not.</summary>
+    public static HttpClient CreateClientWithToken(
+        this WebApplicationFactory<Program> factory,
+        string token)
+    {
+        var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
     }
 }
 

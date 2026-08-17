@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -15,20 +15,15 @@ namespace OrqentraApi.Tests.Connectors;
 public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
-    private HttpClient AuthedClient(string orgId)
-    {
-        var c = factory.CreateClient();
-        TestJwtBuilder.SetOrg(c, orgId);
-        return c;
-    }
+    private HttpClient AuthedClient(string orgId) => factory.CreateClientForOrg(orgId);
 
+    // The target organization comes from the client's token, not the URL.
     private static async Task<HttpResponseMessage> PostBackfillAsync(
-        HttpClient client, string orgId, OdooBackfillRequest request)
+        HttpClient client, OdooBackfillRequest request)
     {
         var json    = JsonSerializer.Serialize(request);
         var content = new StringContent(json, Encoding.UTF8, "application/json");
-        return await client.PostAsync(
-            $"/v1/connectors/odoo/backfill?organization_id={orgId}", content);
+        return await client.PostAsync("/v1/connectors/odoo/backfill", content);
     }
 
     // ── Routing and basic happy path ──────────────────────────────────────────
@@ -39,7 +34,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode   = "rebuild_missing_events",
             DryRun = false,
@@ -64,7 +59,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        await PostBackfillAsync(client, new OdooBackfillRequest());
 
         factory.BackfillService.Calls.Should().ContainSingle(c => c.OrgId == orgId);
     }
@@ -75,7 +70,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode   = "rebuild_missing_events",
             DryRun = true,
@@ -99,7 +94,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode = "force_republish",
         });
@@ -113,7 +108,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode = "reset_sync_state",
         });
@@ -129,7 +124,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode   = "rebuild_missing_events",
             Models = ["sale.order", "account.move"],
@@ -147,7 +142,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode = "rebuild_missing_events",
             From = "2026-01-01",
@@ -170,7 +165,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         factory.BackfillService.NextException =
             new ArgumentException("Unknown backfill mode 'invalid_mode'.");
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode = "invalid_mode",
         });
@@ -189,7 +184,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         factory.BackfillService.NextException =
             new KeyNotFoundException("No Odoo connector registered for organization.");
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest());
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
         var body = await resp.Content.ReadAsStringAsync();
@@ -205,7 +200,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         factory.BackfillService.NextException =
             new InvalidOperationException("Odoo connector is not configured with credentials.");
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest());
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         var body = await resp.Content.ReadAsStringAsync();
@@ -215,18 +210,19 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
     // ── Tenant isolation ──────────────────────────────────────────────────────
 
     [Fact]
-    public async Task Backfill_MissingOrgId_Returns400()
+    public async Task Backfill_Returns401_WhenUnauthenticated()
     {
-        var client = factory.CreateClient();
-        // No auth header — and no org query param
+        // No token, so no organization — and backfill republishes events, so it must be refused
+        // before the service is reached at all.
         var json    = JsonSerializer.Serialize(new OdooBackfillRequest());
         var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-        var resp = await client.PostAsync("/v1/connectors/odoo/backfill", content);
+        var resp = await factory.CreateClient()
+            .PostAsync("/v1/connectors/odoo/backfill", content);
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        var body = await resp.Content.ReadAsStringAsync();
-        body.Should().Contain("MISSING_ORG");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        factory.BackfillService.Calls.Should().NotContain(c => string.IsNullOrEmpty(c.OrgId),
+            "the backfill service must never be invoked without a tenant");
     }
 
     // ── Response shape ────────────────────────────────────────────────────────
@@ -237,7 +233,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest());
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -257,7 +253,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest());
 
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -273,7 +269,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest());
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest());
 
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -296,7 +292,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
             new ArgumentException(
                 "force_republish requires confirm_force_republish = true.");
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode                  = "force_republish",
             ConfirmForceRepublish = false,
@@ -313,7 +309,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         var orgId  = $"{Guid.NewGuid()}";
         var client = AuthedClient(orgId);
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode                  = "force_republish",
             ConfirmForceRepublish = true,
@@ -364,7 +360,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
             ],
         };
 
-        var resp = await PostBackfillAsync(client, orgId, new OdooBackfillRequest
+        var resp = await PostBackfillAsync(client, new OdooBackfillRequest
         {
             Mode = "rebuild_missing_events",
         });

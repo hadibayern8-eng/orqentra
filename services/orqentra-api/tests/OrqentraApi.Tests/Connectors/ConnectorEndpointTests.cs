@@ -7,20 +7,19 @@ namespace OrqentraApi.Tests.Connectors;
 
 /// <summary>
 /// HTTP integration tests for GET /v1/connectors.
-/// Verifies the AllowAnonymous + organization_id query-param path introduced to support
-/// dev/local environments without a full JWT stack, while preserving org isolation.
+///
+/// <para>
+/// These once verified an <c>[AllowAnonymous]</c> + <c>?organization_id=</c> path that existed so
+/// local development could work without a JWT stack. Batch C2 removed it: the organization comes
+/// from the caller's token, so every case below is expressed as "authenticated as org X".
+/// </para>
 /// </summary>
 public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    private HttpClient AuthedClient(string orgId)
-    {
-        var c = factory.CreateClient();
-        TestJwtBuilder.SetOrg(c, orgId);
-        return c;
-    }
+    private HttpClient AuthedClient(string orgId) => factory.CreateClientForOrg(orgId);
 
     private HttpClient AnonClient() => factory.CreateClient();
 
@@ -33,17 +32,16 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         return doc.RootElement.GetProperty("data").GetProperty("connector_id").GetGuid();
     }
 
-    // ── GET /v1/connectors — anonymous path ───────────────────────────────────
+    // ── GET /v1/connectors ────────────────────────────────────────────────────
 
     [Fact]
-    public async Task List_WithQueryParamOrgId_ReturnsConnectors()
+    public async Task List_ReturnsConnectorsForTheTokensOrg()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
-        var authed = AuthedClient(orgId);
-        await RegisterAsync(authed);
+        var client = AuthedClient(orgId);
+        await RegisterAsync(client);
 
-        var anon = AnonClient();
-        var resp = await anon.GetAsync($"/v1/connectors?organization_id={orgId}");
+        var resp = await client.GetAsync("/v1/connectors");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -52,11 +50,12 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task List_WithoutOrgId_Returns400()
+    public async Task List_Returns401_WhenUnauthenticated()
     {
-        var anon = AnonClient();
-        var resp = await anon.GetAsync("/v1/connectors");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().GetAsync("/v1/connectors");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "there is no anonymous access to tenant data in any environment");
     }
 
     [Fact]
@@ -66,13 +65,32 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         var orgB = $"org-{Guid.NewGuid():N}";
         await RegisterAsync(AuthedClient(orgA));
 
-        var anon = AnonClient();
-        var resp = await anon.GetAsync($"/v1/connectors?organization_id={orgB}");
+        var resp = await AuthedClient(orgB).GetAsync("/v1/connectors");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         doc.RootElement.GetProperty("data").EnumerateArray().Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Naming another organization on the URL must not reach it. The parameter is no longer bound
+    /// by the action at all, so this asserts the property from the caller's side.
+    /// </summary>
+    [Fact]
+    public async Task List_QueryParameterCannotSelectAnotherOrg()
+    {
+        var orgA = $"org-{Guid.NewGuid():N}";
+        var orgB = $"org-{Guid.NewGuid():N}";
+        await RegisterAsync(AuthedClient(orgA));
+
+        var resp = await AuthedClient(orgB).GetAsync($"/v1/connectors?organization_id={orgA}");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await resp.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        doc.RootElement.GetProperty("data").EnumerateArray()
+            .Should().BeEmpty("org B must see only its own connectors regardless of the URL");
     }
 
     // ── Credential safety ─────────────────────────────────────────────────────
@@ -81,9 +99,10 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     public async Task List_DoesNotReturnCredentialRef()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
-        await RegisterAsync(AuthedClient(orgId));
+        var client = AuthedClient(orgId);
+        await RegisterAsync(client);
 
-        var resp = await AnonClient().GetAsync($"/v1/connectors?organization_id={orgId}");
+        var resp = await client.GetAsync("/v1/connectors");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var body = await resp.Content.ReadAsStringAsync();
@@ -95,9 +114,10 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     public async Task List_ReturnsCredentialsConfigured_AsBool()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
-        await RegisterAsync(AuthedClient(orgId));
+        var client = AuthedClient(orgId);
+        await RegisterAsync(client);
 
-        var resp = await AnonClient().GetAsync($"/v1/connectors?organization_id={orgId}");
+        var resp = await client.GetAsync("/v1/connectors");
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
 
@@ -106,15 +126,16 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         credProp.ValueKind.Should().Be(JsonValueKind.True);
     }
 
-    // ── GET /v1/connectors/{id} — anonymous path ──────────────────────────────
+    // ── GET /v1/connectors/{id} ───────────────────────────────────────────────
 
     [Fact]
-    public async Task GetById_WithQueryParamOrgId_ReturnsConnector()
+    public async Task GetById_ReturnsConnector_ForTheTokensOrg()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
-        var id = await RegisterAsync(AuthedClient(orgId));
+        var client = AuthedClient(orgId);
+        var id = await RegisterAsync(client);
 
-        var resp = await AnonClient().GetAsync($"/v1/connectors/{id}?organization_id={orgId}");
+        var resp = await client.GetAsync($"/v1/connectors/{id}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -130,8 +151,19 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         var orgB = $"org-{Guid.NewGuid():N}";
         var id = await RegisterAsync(AuthedClient(orgA));
 
-        var resp = await AnonClient().GetAsync($"/v1/connectors/{id}?organization_id={orgB}");
+        // Reported as missing rather than forbidden, so the response cannot confirm it exists.
+        var resp = await AuthedClient(orgB).GetAsync($"/v1/connectors/{id}");
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task GetById_Returns401_WhenUnauthenticated()
+    {
+        var orgId = $"org-{Guid.NewGuid():N}";
+        var id = await RegisterAsync(AuthedClient(orgId));
+
+        var resp = await AnonClient().GetAsync($"/v1/connectors/{id}");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── Response shape ────────────────────────────────────────────────────────
@@ -140,9 +172,10 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     public async Task List_ResponseContainsExpectedFields()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
-        await RegisterAsync(AuthedClient(orgId));
+        var client = AuthedClient(orgId);
+        await RegisterAsync(client);
 
-        var resp = await AnonClient().GetAsync($"/v1/connectors?organization_id={orgId}");
+        var resp = await client.GetAsync("/v1/connectors");
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         var first = doc.RootElement.GetProperty("data").EnumerateArray().First();

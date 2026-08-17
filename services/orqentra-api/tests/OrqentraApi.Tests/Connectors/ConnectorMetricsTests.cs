@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
@@ -14,12 +14,7 @@ namespace OrqentraApi.Tests.Connectors;
 public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
-    private HttpClient AuthedClient(string orgId)
-    {
-        var c = factory.CreateClient();
-        TestJwtBuilder.SetOrg(c, orgId);
-        return c;
-    }
+    private HttpClient AuthedClient(string orgId) => factory.CreateClientForOrg(orgId);
 
     private static async Task<Guid> RegisterConnectorAsync(HttpClient client)
     {
@@ -30,9 +25,11 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
         return doc.RootElement.GetProperty("data").GetProperty("connector_id").GetGuid();
     }
 
-    private static async Task<JsonElement> GetConnectorHealthAsync(HttpClient client, string orgId, Guid connectorId)
+    // No organization on the URL: the caller's token carries it, so this returns the connector's
+    // health as seen by whichever org that client is authenticated as.
+    private static async Task<JsonElement> GetConnectorHealthAsync(HttpClient client, Guid connectorId)
     {
-        var resp = await client.GetAsync($"/v1/connectors?organization_id={orgId}");
+        var resp = await client.GetAsync("/v1/connectors");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -51,7 +48,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
         var connId  = await RegisterConnectorAsync(client);
 
         // No events seeded — factory EventRepository starts empty per-test.
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("events_ingested_today").GetInt32().Should().Be(0);
     }
@@ -66,7 +63,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
         // Seed 3 events stored today for this connector.
         factory.EventRepository.Seed(BuildEvents(orgId, connId.ToString(), count: 3));
 
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("events_ingested_today").GetInt32().Should().Be(3);
     }
@@ -86,7 +83,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
             failedRecords: 0, errorMessage: null);
 
         // No events seeded in ClickHouse — dispatched ≠ stored.
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("events_ingested_today").GetInt32().Should().Be(0,
             "fetched/skipped records must NOT count as stored events");
@@ -105,8 +102,8 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
         // Seed 5 events for Org A only.
         factory.EventRepository.Seed(BuildEvents(orgA, connA.ToString(), count: 5));
 
-        var healthA = await GetConnectorHealthAsync(cliA, orgA, connA);
-        var healthB = await GetConnectorHealthAsync(cliB, orgB, connB);
+        var healthA = await GetConnectorHealthAsync(cliA, connA);
+        var healthB = await GetConnectorHealthAsync(cliB, connB);
 
         healthA.GetProperty("events_ingested_today").GetInt32().Should().Be(5);
         healthB.GetProperty("events_ingested_today").GetInt32().Should().Be(0,
@@ -125,8 +122,8 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
         factory.EventRepository.Seed(BuildEvents(orgId, connA.ToString(), count: 4));
         factory.EventRepository.Seed(BuildEvents(orgId, connB.ToString(), count: 1));
 
-        var healthA = await GetConnectorHealthAsync(client, orgId, connA);
-        var healthB = await GetConnectorHealthAsync(client, orgId, connB);
+        var healthA = await GetConnectorHealthAsync(client, connA);
+        var healthB = await GetConnectorHealthAsync(client, connB);
 
         healthA.GetProperty("events_ingested_today").GetInt32().Should().Be(4);
         healthB.GetProperty("events_ingested_today").GetInt32().Should().Be(1);
@@ -147,7 +144,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
             recordsFetched: 15, eventsDispatched: 5, duplicatesSkipped: 10,
             failedRecords: 0, errorMessage: null);
 
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("records_fetched_today").GetInt32().Should().Be(15);
         health.GetProperty("duplicates_skipped_today").GetInt32().Should().Be(10);
@@ -167,7 +164,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
             recordsFetched: 10, eventsDispatched: 0, duplicatesSkipped: 10,
             failedRecords: 0, errorMessage: null);
 
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("events_ingested_today").GetInt32().Should().Be(0,
             "skipped duplicates must not appear as stored events");
@@ -188,7 +185,7 @@ public sealed class ConnectorMetricsTests(ApiWebApplicationFactory factory)
             recordsFetched: 5, eventsDispatched: 0, duplicatesSkipped: 0,
             failedRecords: 5, errorMessage: "ingest timeout");
 
-        var health = await GetConnectorHealthAsync(client, orgId, connId);
+        var health = await GetConnectorHealthAsync(client, connId);
 
         health.GetProperty("events_ingested_today").GetInt32().Should().Be(0,
             "failed dispatch records must not count as stored events");

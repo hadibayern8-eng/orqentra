@@ -23,7 +23,8 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
     public InvitationEndpointTests(ApiWebApplicationFactory factory)
     {
         _factory = factory;
-        _client  = factory.CreateClient();
+        // The organization travels in the token; there is no query parameter to pass.
+        _client  = factory.CreateClientForOrg(OrgAStr);
         _factory.InvitationRepository.Clear();
     }
 
@@ -65,7 +66,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
     [Fact]
     public async Task ReturnsEmptyList_WhenOrgHasNoInvitations()
     {
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -80,7 +81,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.InvitationRepository.Seed(MakeInvitation(OrgA, "alice@example.com", "admin"));
         _factory.InvitationRepository.Seed(MakeInvitation(OrgA, "bob@example.com",   "analyst"));
 
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -102,7 +103,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.InvitationRepository.Seed(
             MakeInvitation(Guid.Parse(OrgBStr), "orgB-user@example.com"));
 
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -119,7 +120,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.InvitationRepository.Seed(MakeInvitation(OrgA, "accepted@example.com", status: "accepted"));
         _factory.InvitationRepository.Seed(MakeInvitation(OrgA, "expired@example.com",  status: "expired"));
 
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}&status=pending");
+        var resp = await _client.GetAsync("/v1/invitations?status=pending");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -133,24 +134,22 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
     [Fact]
     public async Task Returns400_WhenStatusIsInvalid()
     {
-        var resp = await _client.GetAsync(
-            $"/v1/invitations?organization_id={OrgAStr}&status=supersecret");
+        var resp = await _client.GetAsync("/v1/invitations?status=supersecret");
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         var body = await resp.Content.ReadAsStringAsync();
         body.Should().Contain("INVALID_STATUS");
     }
 
-    // ── 6. Missing organization_id returns 400 ────────────────────────────────
+    // ── 6. Anonymous callers are rejected ─────────────────────────────────────
 
     [Fact]
-    public async Task Returns400_WhenOrganizationIdIsMissing()
+    public async Task Returns401_WhenUnauthenticated()
     {
-        var resp = await _client.GetAsync("/v1/invitations");
+        var resp = await _factory.CreateClient().GetAsync("/v1/invitations");
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        var body = await resp.Content.ReadAsStringAsync();
-        body.Should().Contain("MISSING_ORG");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "there is no anonymous access to tenant data in any environment");
     }
 
     // ── 7. Response never includes token_hash ─────────────────────────────────
@@ -160,7 +159,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
     {
         _factory.InvitationRepository.Seed(MakeInvitation(OrgA, "secret@example.com"));
 
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadAsStringAsync();
@@ -168,12 +167,12 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
             because: "token_hash must never be returned in any API response");
     }
 
-    // ── 8. meta.organization_id matches requested org ─────────────────────────
+    // ── 8. meta.organization_id reflects the token's org ──────────────────────
 
     [Fact]
-    public async Task Meta_OrganizationId_MatchesRequestedOrg()
+    public async Task Meta_OrganizationId_MatchesTokenOrg()
     {
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var meta = await ParseMeta(resp);
@@ -188,7 +187,7 @@ public sealed class InvitationEndpointTests : IClassFixture<ApiWebApplicationFac
         var inv = MakeInvitation(OrgA, "carol@example.com", "manager", "pending");
         _factory.InvitationRepository.Seed(inv);
 
-        var resp = await _client.GetAsync($"/v1/invitations?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/invitations");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);

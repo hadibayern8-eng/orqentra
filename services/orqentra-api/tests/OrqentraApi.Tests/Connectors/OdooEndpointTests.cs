@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
@@ -12,7 +12,15 @@ namespace OrqentraApi.Tests.Connectors;
 public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
-    private HttpClient Client() => factory.CreateClient();
+    private const string OrgId = "00000000-0000-0000-0000-000000000001";
+
+    /// <summary>
+    /// The caller. The organization rides in the token — there is no query parameter to pass —
+    /// so every request below implicitly targets <see cref="OrgId"/>.
+    /// </summary>
+    private HttpClient Client() => factory.CreateClientForOrg(OrgId);
+
+    private HttpClient AnonClient() => factory.CreateClient();
 
     // ── GET /v1/connectors/odoo ───────────────────────────────────────────────
 
@@ -21,15 +29,15 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     {
         // InMemoryOdooConnectorService returns null by default.
         var resp = await Client().GetAsync(
-            "/v1/connectors/odoo?organization_id=00000000-0000-0000-0000-000000000001");
+            "/v1/connectors/odoo");
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     [Fact]
-    public async Task Get_Returns400_WhenMissingOrgId()
+    public async Task Get_Returns401_WhenUnauthenticated()
     {
-        var resp = await Client().GetAsync("/v1/connectors/odoo");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().GetAsync("/v1/connectors/odoo");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── POST /v1/connectors/odoo/configure ────────────────────────────────────
@@ -45,7 +53,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
             api_key = "test-key",
         };
         var resp = await Client().PostAsJsonAsync(
-            "/v1/connectors/odoo/configure?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/configure",
             body);
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
     }
@@ -61,7 +69,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
             api_key = "super-secret-key-xyz",
         };
         var resp = await Client().PostAsJsonAsync(
-            "/v1/connectors/odoo/configure?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/configure",
             body);
         var content = await resp.Content.ReadAsStringAsync();
         content.Should().NotContain("super-secret-key-xyz",
@@ -69,12 +77,14 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task Configure_Returns400_WhenMissingOrgId()
+    public async Task Configure_Returns401_WhenUnauthenticated()
     {
+        // Credential configuration is the highest-value write on this controller: it must be
+        // refused before the body is even considered.
         var body = new { url = "https://odoo.example.com", database = "db",
                          username = "admin", api_key = "key" };
-        var resp = await Client().PostAsJsonAsync("/v1/connectors/odoo/configure", body);
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().PostAsJsonAsync("/v1/connectors/odoo/configure", body);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── POST /v1/connectors/odoo/test-connection ──────────────────────────────
@@ -83,7 +93,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task TestConnection_Returns200()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/test-connection?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/test-connection",
             null);
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
     }
@@ -92,7 +102,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task TestConnection_ResponseContainsMockModeField()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/test-connection?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/test-connection",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -101,10 +111,10 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task TestConnection_Returns400_WhenMissingOrgId()
+    public async Task TestConnection_Returns401_WhenUnauthenticated()
     {
-        var resp = await Client().PostAsync("/v1/connectors/odoo/test-connection", null);
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().PostAsync("/v1/connectors/odoo/test-connection", null);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── POST /v1/connectors/odoo/sync-now ────────────────────────────────────
@@ -113,7 +123,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_Returns200()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
     }
@@ -122,7 +132,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsSyncModeField()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -134,7 +144,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsEventsDispatched()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -146,7 +156,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsRecordsFetched()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -158,7 +168,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsFailedRecords()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -170,7 +180,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsSyncRunId()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -182,7 +192,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsStatus()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -194,7 +204,7 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncNow_ResponseContainsDuplicatesSkipped()
     {
         var resp = await Client().PostAsync(
-            "/v1/connectors/odoo/sync-now?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/sync-now",
             null);
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
@@ -203,10 +213,10 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task SyncNow_Returns400_WhenMissingOrgId()
+    public async Task SyncNow_Returns401_WhenUnauthenticated()
     {
-        var resp = await Client().PostAsync("/v1/connectors/odoo/sync-now", null);
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().PostAsync("/v1/connectors/odoo/sync-now", null);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── GET /v1/connectors/odoo/sync-history ──────────────────────────────────
@@ -215,22 +225,22 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     public async Task SyncHistory_Returns200()
     {
         var resp = await Client().GetAsync(
-            "/v1/connectors/odoo/sync-history?organization_id=00000000-0000-0000-0000-000000000001");
+            "/v1/connectors/odoo/sync-history");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
     [Fact]
-    public async Task SyncHistory_Returns400_WhenMissingOrgId()
+    public async Task SyncHistory_Returns401_WhenUnauthenticated()
     {
-        var resp = await Client().GetAsync("/v1/connectors/odoo/sync-history");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await AnonClient().GetAsync("/v1/connectors/odoo/sync-history");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     [Fact]
     public async Task SyncHistory_ResponseContainsDataArray()
     {
         var resp = await Client().GetAsync(
-            "/v1/connectors/odoo/sync-history?organization_id=00000000-0000-0000-0000-000000000001");
+            "/v1/connectors/odoo/sync-history");
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         doc.RootElement.TryGetProperty("data", out var data).Should().BeTrue();
@@ -245,12 +255,12 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
         var configureBody = new { url = "https://odoo.example.com", database = "db",
                                   username = "admin", api_key = "sensitive-api-key-abc" };
         await Client().PostAsJsonAsync(
-            "/v1/connectors/odoo/configure?organization_id=00000000-0000-0000-0000-000000000001",
+            "/v1/connectors/odoo/configure",
             configureBody);
 
         // Verify GET also does not expose the key.
         var resp = await Client().GetAsync(
-            "/v1/connectors/odoo?organization_id=00000000-0000-0000-0000-000000000001");
+            "/v1/connectors/odoo");
         var content = await resp.Content.ReadAsStringAsync();
         content.Should().NotContain("sensitive-api-key-abc");
         content.Should().NotContain("credential_ref");

@@ -1,6 +1,8 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -20,6 +22,15 @@ public sealed class StubReadinessProbe(string name, string status, string? reaso
 
 public sealed class HealthTestFactory(params IReadinessProbe[] probes) : WebApplicationFactory<Program>
 {
+    // The API refuses to start without JWT verification configuration. Health endpoints are
+    // anonymous, but they still live inside a host that must boot.
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseSetting("Jwt:PublicKey",
+            ApiWebApplicationFactory.TestPublicKeyPem);
+        builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+    }
+
     protected override IHost CreateHost(IHostBuilder builder)
     {
         builder.ConfigureServices(services =>

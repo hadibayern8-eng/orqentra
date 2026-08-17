@@ -12,23 +12,18 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
 
     public void Dispose() => factory.OrganizationRepository.Reset();
 
-    private HttpClient Client() => factory.CreateClient();
+    /// <summary>The default caller: authenticated as the organization under test.</summary>
+    private HttpClient Client() => factory.CreateClientForOrg(DevOrgId.ToString());
 
-    private HttpClient AuthedClient(string orgId)
-    {
-        var c = factory.CreateClient();
-        Connectors.TestJwtBuilder.SetOrg(c, orgId);
-        return c;
-    }
+    private HttpClient AuthedClient(string orgId) => factory.CreateClientForOrg(orgId);
 
     // ── Update name ───────────────────────────────────────────────────────────
 
     [Fact]
     public async Task Patch_UpdatesName_WhenOnlyNameProvided()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={DevOrgId}",
+        var resp = await Client().PatchAsJsonAsync(
+            "/v1/organizations/me",
             new { name = "Renamed Org" });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -48,9 +43,8 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task Patch_UpdatesTimezone_WhenOnlyTimezoneProvided()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={DevOrgId}",
+        var resp = await Client().PatchAsJsonAsync(
+            "/v1/organizations/me",
             new { timezone = "America/New_York" });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -68,9 +62,8 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task Patch_UpdatesBothFields_WhenBothProvided()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={DevOrgId}",
+        var resp = await Client().PatchAsJsonAsync(
+            "/v1/organizations/me",
             new { name = "New Name", timezone = "Europe/Berlin" });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -83,10 +76,15 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
         data.GetProperty("timezone").GetString().Should().Be("Europe/Berlin");
     }
 
-    // ── JWT overrides query param ─────────────────────────────────────────────
+    // ── A write cannot be redirected to another tenant ────────────────────────
 
+    /// <summary>
+    /// The sharpest version of the tenant-authority rule: a WRITE aimed at another organization
+    /// via the query string must land on the caller's own organization and leave the other one
+    /// untouched. Before Batch C2 this parameter could select the target outright.
+    /// </summary>
     [Fact]
-    public async Task Patch_JwtClaimTakesPrecedenceOverQueryParam()
+    public async Task Patch_QueryParameterCannotRedirectTheWriteToAnotherOrg()
     {
         var otherId = Guid.NewGuid();
         factory.OrganizationRepository.Seed(new OrqentraApi.Organizations.OrganizationRecord(
@@ -96,9 +94,7 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
             Timezone: "UTC",
             Region:   "us-east"));
 
-        // JWT says DevOrgId; query param says otherId — JWT must win.
-        var client = AuthedClient(DevOrgId.ToString());
-        var resp = await client.PatchAsJsonAsync(
+        var resp = await Client().PatchAsJsonAsync(
             $"/v1/organizations/me?organization_id={otherId}",
             new { name = "Should Apply To DevOrg" });
 
@@ -109,10 +105,10 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
         var data = doc.RootElement.GetProperty("data");
 
         data.GetProperty("id").GetString().Should().Be(DevOrgId.ToString(),
-            "JWT org must override query param org");
+            "the token's organization is the only writable target");
         data.GetProperty("name").GetString().Should().Be("Should Apply To DevOrg");
 
-        // Other org must be unchanged.
+        // The other org must be untouched.
         var other = await factory.OrganizationRepository.GetByIdAsync(otherId);
         other!.Name.Should().Be("Other Org");
     }
@@ -122,10 +118,7 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task Patch_Returns400_WhenNoFieldsProvided()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={DevOrgId}",
-            new { });
+        var resp = await Client().PatchAsJsonAsync("/v1/organizations/me", new { });
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
 
@@ -141,10 +134,7 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task Patch_Returns400_WhenNameIsBlank()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={DevOrgId}",
-            new { name = "   " });
+        var resp = await Client().PatchAsJsonAsync("/v1/organizations/me", new { name = "   " });
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
 
@@ -159,11 +149,8 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task Patch_Returns404_WhenOrganizationDoesNotExist()
     {
-        var unknownId = Guid.NewGuid();
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            $"/v1/organizations/me?organization_id={unknownId}",
-            new { name = "Ghost Org" });
+        var resp = await AuthedClient(Guid.NewGuid().ToString())
+            .PatchAsJsonAsync("/v1/organizations/me", new { name = "Ghost Org" });
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
 
@@ -173,21 +160,19 @@ public sealed class OrganizationPatchEndpointTests(ApiWebApplicationFactory fact
         errors[0].GetProperty("code").GetString().Should().Be("NOT_FOUND");
     }
 
-    // ── Missing org ID ────────────────────────────────────────────────────────
+    // ── Unauthenticated ───────────────────────────────────────────────────────
 
     [Fact]
-    public async Task Patch_Returns400_WhenNoOrgIdProvided()
+    public async Task Patch_Returns401_WhenUnauthenticated()
     {
-        var client = Client();
-        var resp = await client.PatchAsJsonAsync(
-            "/v1/organizations/me",
-            new { name = "Orphaned" });
+        var resp = await factory.CreateClient()
+            .PatchAsJsonAsync("/v1/organizations/me", new { name = "Orphaned" });
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "an anonymous caller must be rejected before any tenant write is attempted");
 
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        var errors = doc.RootElement.GetProperty("errors").EnumerateArray().ToList();
-        errors[0].GetProperty("code").GetString().Should().Be("MISSING_ORG");
+        // And nothing may have changed.
+        var org = await factory.OrganizationRepository.GetByIdAsync(DevOrgId);
+        org!.Name.Should().Be("Integration Test Org");
     }
 }

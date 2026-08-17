@@ -175,83 +175,72 @@ builder.Services.AddHttpClient("health-clickhouse", c => c.Timeout = TimeSpan.Fr
 builder.Services.AddHttpClient("health-pipeline",   c => c.Timeout = TimeSpan.FromSeconds(5));
 
 // ── JWT Authentication (RS256) ────────────────────────────────────────────────
-// In production the public key is supplied via Jwt__PublicKey env var (PEM).
-// In Development/Test, signature validation may be bypassed via Auth:BypassSignatureValidation.
-// Bypass in Production is a hard startup failure.
+// Tokens are issued exclusively by orqentra-iam and validated here with the matching PUBLIC key.
+// This service never holds private signing material and never mints tokens.
+//
+// There is no signature bypass. The previous Auth:BypassSignatureValidation escape hatch —
+// which accepted any well-formed token, alg:none included — has been removed entirely rather
+// than merely defaulted off, so no configuration value can resurrect it.
 var jwtConfig = builder.Configuration.GetSection("Jwt");
 var publicKeyPem = jwtConfig["PublicKey"];
-var bypassEnabled = builder.Configuration.GetValue<bool>("Auth:BypassSignatureValidation");
+var jwtIssuer = jwtConfig["Issuer"];
 
-// Guard runs at startup, not lazily — must not be inside an options delegate.
-if (bypassEnabled && builder.Environment.IsProduction())
+// Fail closed at STARTUP, not on the first request: an API that boots without usable
+// authentication configuration is worse than one that refuses to boot, because it looks healthy
+// while rejecting (or worse, mis-accepting) every caller.
+if (string.IsNullOrWhiteSpace(publicKeyPem))
     throw new InvalidOperationException(
-        "JWT signature bypass (Auth:BypassSignatureValidation) must never be enabled in Production.");
+        "Jwt:PublicKey is not configured. The API validates RS256 tokens issued by orqentra-iam " +
+        "and cannot start without its PUBLIC key. Supply it via the Jwt__PublicKey environment " +
+        "variable (scripts/run-api-local.ps1 loads it from the local operator key store). " +
+        "There is no signature-bypass fallback.");
 
-var allowBypass = bypassEnabled &&
-    (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Test"));
+if (string.IsNullOrWhiteSpace(jwtIssuer))
+    throw new InvalidOperationException(
+        "Jwt:Issuer is not configured. It must exactly match orqentra-iam's JWT_ISSUER, or every " +
+        "token IAM mints will be rejected.");
+
+// Parse the key at startup so a malformed PEM is a boot failure with a clear message rather than
+// an opaque 401 on every request.
+var signingKey = System.Security.Cryptography.RSA.Create();
+try
+{
+    signingKey.ImportFromPem(publicKeyPem);
+}
+catch (Exception ex)
+{
+    throw new InvalidOperationException(
+        "Jwt:PublicKey is not a valid PEM public key. Note the API requires the PUBLIC half only; " +
+        "private signing material must never be given to this service.", ex);
+}
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
         options.MapInboundClaims = false; // preserve raw claim names, including 'org'
-        if (!string.IsNullOrWhiteSpace(publicKeyPem))
+        options.TokenValidationParameters = new TokenValidationParameters
         {
-            var rsa = System.Security.Cryptography.RSA.Create();
-            rsa.ImportFromPem(publicKeyPem);
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey = new RsaSecurityKey(rsa),
-                ValidateIssuer = true,
-                ValidIssuer = jwtConfig["Issuer"],
-                ValidateAudience = false,
-                ValidateLifetime = true,
-                ClockSkew = TimeSpan.Zero,
-            };
-        }
-        else if (allowBypass)
-        {
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuerSigningKey = false,
-                ValidateIssuer = false,
-                ValidateAudience = false,
-                ValidateLifetime = false,
-                SignatureValidator = (token, _) =>
-                {
-                    var handler = new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler();
-                    return handler.ReadJsonWebToken(token);
-                },
-            };
-        }
-        else
-        {
-            // No public key and bypass not enabled — reject all tokens until properly configured.
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey = new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(
-                    "UNCONFIGURED_NO_REQUESTS_WILL_PASS")),
-                ValidateIssuer = false,
-                ValidateAudience = false,
-                ValidateLifetime = false,
-            };
-        }
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new RsaSecurityKey(signingKey),
+            // Pinned: accepting a second algorithm would permit downgrade, and 'none' would make
+            // signatures optional.
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+            ValidateIssuer = true,
+            ValidIssuer = jwtIssuer,
+            // No approved audience value exists in Orqentra, so audience is not validated rather
+            // than validated against an invented one.
+            ValidateAudience = false,
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.Zero,
+        };
     });
 
 // PlatformAdmin gates /v1/platform/* on the platform_role claim issued by orqentra-iam.
 // It is NOT an organization role: an organization admin without platform_role gets 403.
 builder.Services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
 
-// Transitional anonymous tenant access, resolved ONCE here so it cannot change at runtime.
-// Both halves are required, and Production can never satisfy the environment half — see
-// LegacyAnonymousTenantAccess. The Production startup guard above is the independent second lock.
-var legacyAnonymousTenantAccess =
-    LegacyAnonymousTenantAccess.Resolve(builder.Environment, builder.Configuration);
-builder.Services.AddSingleton(legacyAnonymousTenantAccess);
 builder.Services.AddSingleton<TenantOrganizationResolver>();
-builder.Services.AddSingleton<IAuthorizationHandler, TenantResourceAccessHandler>();
 
 builder.Services.AddAuthorization(options =>
 {
@@ -261,18 +250,22 @@ builder.Services.AddAuthorization(options =>
         policy.AddRequirements(new PlatformAdminRequirement());
     });
 
-    // Tenant resource endpoints. Deliberately does NOT call RequireAuthenticatedUser():
-    // the handler decides, so the transitional anonymous development mode stays possible
-    // while every other configuration fails closed.
-    options.AddPolicy(TenantResourceAuthorization.PolicyName, policy =>
-        policy.AddRequirements(new TenantResourceAccessRequirement()));
-
-    // Safety net: any endpoint carrying no authorization attribute at all requires an
-    // authenticated user. Without this, forgetting an attribute silently publishes an
-    // endpoint anonymously — which is exactly how several tenant endpoints in this service
-    // became reachable without a token. [AllowAnonymous] still opts out explicitly, so the
-    // health endpoints are unaffected.
+    // Every endpoint requires an authenticated user unless it opts out with [AllowAnonymous].
+    //
+    // This replaces the transitional TenantResourceAccess policy, whose only reason to exist was
+    // to permit anonymous tenant access in Development. With that gone the requirement is plain
+    // authentication, so the standard ASP.NET model expresses it — a custom policy and handler
+    // here would be dead complexity that obscures what is actually enforced.
+    //
+    // As a fallback it also covers endpoints carrying no authorization attribute at all, which is
+    // precisely how several tenant endpoints once became anonymous by omission.
     options.FallbackPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .Build();
+
+    // Same requirement, applied explicitly where an action needs to override a controller-level
+    // attribute. Kept as a named policy purely so controllers read consistently.
+    options.DefaultPolicy = new AuthorizationPolicyBuilder()
         .RequireAuthenticatedUser()
         .Build();
 });

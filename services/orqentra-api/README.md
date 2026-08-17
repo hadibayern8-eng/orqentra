@@ -100,24 +100,23 @@ Regions: `me-south` (Bahrain) · `eu-west` (Frankfurt) · `us-east` (Virginia)
 
 **Every tenant endpoint requires authentication**, reads and writes alike. An unauthenticated request is rejected with **401 before any tenant database work happens**. `/health` and `/health/ready` are the only deliberately anonymous endpoints.
 
-The `org` claim in the token is the `organization_id`, and it is **authoritative**: an authenticated caller's `?organization_id=` query parameter is ignored, so a token holder can never switch tenants by editing a URL. Results are filtered to the caller's org, with PostgreSQL RLS enforcing the boundary underneath.
+The `org` claim in the token is the `organization_id`, and it is the **only** source of tenant identity. No endpoint accepts an `?organization_id=` parameter — a token holder cannot switch tenants by editing a URL, because there is nothing in the URL to edit. Results are filtered to the caller's org, with PostgreSQL RLS enforcing the boundary underneath.
 
-### Transitional development mode
+There is **no development mode, environment, or configuration value** that relaxes this. The transitional `Auth:BypassSignatureValidation` escape hatch and the `?organization_id=` fallback were both deleted in IAM Batch C2 rather than defaulted off, so no configuration mistake can bring them back.
 
-Anonymous tenant access with `?organization_id=` is permitted **only** when both hold:
+### JWT verification
 
+Tokens are issued exclusively by **orqentra-iam** (RS256) and verified here with the matching **public** key. This service never holds private signing material and never mints tokens.
+
+The API **refuses to start** without `Jwt:PublicKey` and `Jwt:Issuer` — an API that boots without usable authentication configuration is worse than one that will not boot, because it looks healthy while authenticating nobody correctly.
+
+`scripts/run-api-local.ps1` supplies both from the local operator key store:
+
+```powershell
+. .\scripts\iam-jwt-keys.ps1 -Action status    # inspect (never prints key material)
+. .\scripts\iam-jwt-keys.ps1 -Action init      # only if no key exists yet
+.\scripts\run-api-local.ps1                    # loads the PUBLIC key automatically
 ```
-environment is Development or Test
-AND  Auth:BypassSignatureValidation == true
-```
-
-```
-GET http://localhost:5000/v1/events?organization_id=00000000-0000-0000-0000-000000000001&limit=10
-```
-
-Production cannot satisfy the environment half, and the app refuses to start if the bypass flag is set in Production — two independent locks.
-
-This exists solely because the dashboard has **no IAM login yet**. It is **transitional and will be removed after frontend IAM integration**, together with the query-parameter fallback. Real IAM → API JWT integration is **not** complete: `Jwt:PublicKey` is unset and IAM does not yet emit the issuer the API validates.
 
 ---
 
@@ -164,21 +163,21 @@ Tests use `InMemoryEventRepository` (no ClickHouse connection needed). The `ApiW
 
 ## Example API Calls
 
-**List recent events (no auth, dev mode):**
-```powershell
-Invoke-RestMethod "http://localhost:5000/v1/events?organization_id=org-integration-test-001&limit=10"
-```
+Every example needs a Bearer token from orqentra-iam. The organization comes from that token's
+`org` claim, so no call names a tenant.
 
-**List recent events (JWT Bearer token):**
+**List recent events:**
 ```powershell
-$headers = @{ Authorization = "Bearer <token>" }
+$headers = @{ Authorization = "Bearer <access-token-from-iam>" }
 Invoke-RestMethod "http://localhost:5000/v1/events?limit=10" -Headers $headers
 ```
 
 **Get single event:**
 ```powershell
-Invoke-RestMethod "http://localhost:5000/v1/events/8ef1c1d5-0c05-4253-a48b-e7eb3d21fdbf?organization_id=org-integration-test-001"
+Invoke-RestMethod "http://localhost:5000/v1/events/8ef1c1d5-0c05-4253-a48b-e7eb3d21fdbf" -Headers $headers
 ```
+
+**Without a token** every one of these returns `401` — there is no anonymous read path.
 
 **Example response shape:**
 ```json

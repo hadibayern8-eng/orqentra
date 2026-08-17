@@ -15,12 +15,7 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
 {
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    private HttpClient ClientFor(string orgId)
-    {
-        var c = factory.CreateClient();
-        TestJwtBuilder.SetOrg(c, orgId);
-        return c;
-    }
+    private HttpClient ClientFor(string orgId) => factory.CreateClientForOrg(orgId);
 
     private static async Task<Guid> RegisterAsync(HttpClient client)
     {
@@ -157,22 +152,19 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task List_WithNoOrgId_Returns400()
+    public async Task List_Returns401_WhenUnauthenticated()
     {
-        // GET /v1/connectors is AllowAnonymous; missing org returns 400, not 401.
-        var client = factory.CreateClient();
-        var resp = await client.GetAsync("/v1/connectors");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        // No token, no tenant. There is no anonymous read path any more, in any environment.
+        var resp = await factory.CreateClient().GetAsync("/v1/connectors");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     [Fact]
     public async Task Register_WithNoOrgClaim_Returns401()
     {
-        // POST /v1/connectors still requires a valid JWT with an org claim.
-        var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Authorization =
-            new System.Net.Http.Headers.AuthenticationHeaderValue(
-                "Bearer", TestJwtBuilder.CreateToken(""));
+        // A properly signed token whose org claim is empty carries no tenant to write into, so
+        // registration must fail closed rather than default to one.
+        var client = factory.CreateClientWithToken(TestJwtBuilder.CreateToken(""));
 
         var resp = await client.PostAsJsonAsync("/v1/connectors", ConnectorTestData.ValidPollingRequest());
         resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);

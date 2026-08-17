@@ -2,7 +2,6 @@ using Microsoft.AspNetCore.Authorization;
 using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
-using OrqentraApi.Middleware;
 using OrqentraApi.Organizations;
 using OrqentraApi.Organizations.Dto;
 
@@ -10,29 +9,23 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/organizations")]
+[Authorize]
 public sealed class OrganizationsController(IOrganizationRepository organizations) : ControllerBase
 {
     /// <summary>
-    /// Returns the current organization for the authenticated user.
-    /// In production the organization is resolved from the JWT 'org' claim.
-    /// In local dev, pass ?organization_id= as a query parameter fallback.
+    /// Returns the caller's own organization, resolved from the validated JWT 'org' claim.
+    /// There is no route or query parameter here by design: "me" is whoever the token says,
+    /// so no caller can address another tenant.
     /// </summary>
     [HttpGet("me")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> Me([FromQuery] string? organization_id)
+    public async Task<IActionResult> Me()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG",
-                    "organization_id is required — pass a JWT Bearer token with an 'org' claim " +
-                    "or supply ?organization_id= as a query parameter")));
+        var orgId = RequireOrgId();
 
+        // A non-UUID org claim means IAM issued something this service cannot use. Rejecting as
+        // unauthorized rather than 400 keeps it a credential fault, which is what it is.
         if (!Guid.TryParse(orgId, out var orgGuid))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("INVALID_ORG", "organization_id must be a valid UUID")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+            throw new UnauthorizedAccessException("The 'org' claim is not a valid organization id");
 
         var record = await organizations.GetByIdAsync(orgGuid, HttpContext.RequestAborted);
         if (record is null)
@@ -54,21 +47,12 @@ public sealed class OrganizationsController(IOrganizationRepository organization
     /// slug, region, and plan_id are not tenant-editable.
     /// </summary>
     [HttpPatch("me")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> UpdateMe(
-        [FromBody] UpdateOrganizationRequest body,
-        [FromQuery] string? organization_id)
+    public async Task<IActionResult> UpdateMe([FromBody] UpdateOrganizationRequest body)
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG",
-                    "organization_id is required — pass a JWT Bearer token with an 'org' claim " +
-                    "or supply ?organization_id= as a query parameter")));
+        var orgId = RequireOrgId();
 
         if (!Guid.TryParse(orgId, out var orgGuid))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("INVALID_ORG", "organization_id must be a valid UUID")));
+            throw new UnauthorizedAccessException("The 'org' claim is not a valid organization id");
 
         if (body.Name is null && body.Timezone is null)
             return BadRequest(ResponseHelper.Error(HttpContext,
@@ -81,8 +65,6 @@ public sealed class OrganizationsController(IOrganizationRepository organization
         if (body.Timezone is not null && (body.Timezone.Trim().Length == 0 || body.Timezone.Length > 100))
             return BadRequest(ResponseHelper.Error(HttpContext,
                 new ApiError("INVALID_TIMEZONE", "timezone must be between 1 and 100 characters")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
 
         var current = await organizations.GetByIdAsync(orgGuid, HttpContext.RequestAborted);
         if (current is null)
@@ -109,9 +91,7 @@ public sealed class OrganizationsController(IOrganizationRepository organization
         }, HttpContext));
     }
 
-    // Delegates to the single authoritative implementation. An authenticated caller's org
-    // claim always wins; the query parameter is honoured only in the transitional
-    // development mode. See TenantOrganizationResolver.
-    private string? ResolveOrgId(string? queryParamOrgId)
-        => HttpContext.ResolveOrganizationId(queryParamOrgId);
+    // The organization comes from the validated token and nowhere else.
+    // See TenantOrganizationResolver.
+    private string RequireOrgId() => HttpContext.RequireOrganizationId();
 }

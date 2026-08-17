@@ -27,6 +27,11 @@ public sealed class RuntimeSecretStoreRegistrationTests
             .WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Development");
+                // The real host refuses to start without JWT verification configuration, so it
+                // must be supplied even for a test that only inspects the service collection.
+                builder.UseSetting("Jwt:PublicKey",
+                    ApiWebApplicationFactory.TestPublicKeyPem);
+                builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
                 builder.ConfigureServices(services => captured = [.. services]);
             });
 

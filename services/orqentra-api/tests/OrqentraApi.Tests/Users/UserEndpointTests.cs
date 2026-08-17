@@ -1,7 +1,6 @@
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
-using OrqentraApi.Tests.Connectors;
 using OrqentraApi.Tests.Organizations;
 using OrqentraApi.Users;
 
@@ -11,6 +10,11 @@ namespace OrqentraApi.Tests.Users;
 /// Integration tests for GET /v1/users.
 /// Uses InMemoryUserRepository so no Postgres is required.
 /// Each test seeds its own users to avoid cross-test state.
+///
+/// <para>
+/// The organization is carried by the caller's token, never by a query parameter — so a test that
+/// wants a different tenant authenticates as that tenant.
+/// </para>
 /// </summary>
 public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>, IDisposable
 {
@@ -24,7 +28,7 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
     public UserEndpointTests(ApiWebApplicationFactory factory)
     {
         _factory = factory;
-        _client  = factory.CreateClient();
+        _client  = factory.CreateClientForOrg(OrgAStr);
         // Clear between tests — factory is class-fixture (shared instance).
         _factory.UserRepository.Clear();
     }
@@ -55,15 +59,15 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
         return doc.RootElement.GetProperty("data").Clone();
     }
 
-    // ── 1. Returns users scoped to the requested org ──────────────────────────
+    // ── 1. Returns users scoped to the caller's org ──────────────────────────
 
     [Fact]
-    public async Task List_ReturnsUsersForRequestedOrg_WhenQueryParamProvided()
+    public async Task List_ReturnsUsersForCallersOrg()
     {
         _factory.UserRepository.Seed(MakeUser(OrgA, "admin@orgA.com", "admin"));
         _factory.UserRepository.Seed(MakeUser(OrgA, "analyst@orgA.com", "analyst"));
 
-        var resp = await _client.GetAsync($"/v1/users?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/users");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -85,7 +89,7 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
         _factory.UserRepository.Seed(MakeUser(OrgA, "admin@orgA.com", "admin"));
         // No users seeded for org B.
 
-        var resp = await _client.GetAsync($"/v1/users?organization_id={OrgBStr}");
+        var resp = await _factory.CreateClientForOrg(OrgBStr).GetAsync("/v1/users");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -101,7 +105,7 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
         _factory.UserRepository.Seed(MakeUser(OrgA, "active@orgA.com",   deactivated: false));
         _factory.UserRepository.Seed(MakeUser(OrgA, "inactive@orgA.com", deactivated: true));
 
-        var resp = await _client.GetAsync($"/v1/users?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/users");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -121,8 +125,7 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
         _factory.UserRepository.Seed(MakeUser(OrgA, "active@orgA.com",   deactivated: false));
         _factory.UserRepository.Seed(MakeUser(OrgA, "inactive@orgA.com", deactivated: true));
 
-        var resp = await _client.GetAsync(
-            $"/v1/users?organization_id={OrgAStr}&include_deactivated=true");
+        var resp = await _client.GetAsync("/v1/users?include_deactivated=true");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -143,7 +146,7 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
     {
         _factory.UserRepository.Seed(MakeUser(OrgA, "user@orgA.com"));
 
-        var resp = await _client.GetAsync($"/v1/users?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/users");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -167,19 +170,17 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
             "deactivated_at omitted unless include_deactivated=true");
     }
 
-    // ── 6. JWT org claim takes precedence over query param ────────────────────
+    // ── 6. The token is the only tenant authority ─────────────────────────────
 
     [Fact]
-    public async Task List_JwtClaimTakesPrecedence_OverQueryParam()
+    public async Task List_QueryParameterCannotSelectAnotherOrg()
     {
         _factory.UserRepository.Seed(MakeUser(OrgA, "admin@orgA.com"));
         _factory.UserRepository.Seed(MakeUser(Guid.Parse(OrgBStr), "admin@orgB.com"));
 
-        var client = _factory.CreateClient();
-        TestJwtBuilder.SetOrg(client, OrgAStr);
-
-        // Query param says org B, JWT says org A — JWT must win.
-        var resp = await client.GetAsync($"/v1/users?organization_id={OrgBStr}");
+        // Query param names org B; the token says org A. The parameter has no authority at all —
+        // it is not even bound by the action — so org A's users come back.
+        var resp = await _client.GetAsync($"/v1/users?organization_id={OrgBStr}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -189,22 +190,17 @@ public sealed class UserEndpointTests : IClassFixture<ApiWebApplicationFactory>,
             .ToList();
 
         emails.Should().ContainSingle().Which.Should().Be("admin@orgA.com",
-            "JWT org claim must override query param");
+            "only the token's organization may be served");
     }
 
-    // ── 7. Missing org param returns 400 ──────────────────────────────────────
+    // ── 7. Anonymous callers are rejected ────────────────────────────────────
 
     [Fact]
-    public async Task List_Returns400_WhenNoOrgIdProvided()
+    public async Task List_Returns401_WhenUnauthenticated()
     {
-        var resp = await _client.GetAsync("/v1/users");
+        var resp = await _factory.CreateClient().GetAsync("/v1/users");
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        var errors = doc.RootElement.GetProperty("errors").EnumerateArray().ToList();
-        errors.Should().NotBeEmpty();
-        errors[0].GetProperty("code").GetString().Should().Be("MISSING_ORG");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "there is no anonymous access to tenant data in any environment");
     }
 }

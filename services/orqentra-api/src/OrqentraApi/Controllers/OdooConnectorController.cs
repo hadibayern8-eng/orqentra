@@ -2,20 +2,20 @@ using Microsoft.AspNetCore.Authorization;
 using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
-using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Odoo;
-using OrqentraApi.Middleware;
 
 namespace OrqentraApi.Controllers;
 
 /// <summary>
 /// Odoo-specific connector management endpoints.
-/// All endpoints accept JWT org claim (production) or ?organization_id= query param (local dev).
+/// Every endpoint operates on the organization in the caller's validated JWT 'org' claim; the
+/// client cannot name a different one.
 /// Credentials are never returned in any response body.
 /// </summary>
 [ApiController]
 [Route("v1/connectors/odoo")]
+[Authorize]
 public sealed class OdooConnectorController(
     IOdooConnectorService  odooService,
     IOdooDiscoveryService  discoveryService,
@@ -27,15 +27,9 @@ public sealed class OdooConnectorController(
     /// api_key is never returned.
     /// </summary>
     [HttpGet("config")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> GetConfig([FromQuery] string? organization_id)
+    public async Task<IActionResult> GetConfig()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var config = await odooService.GetConfigAsync(orgId);
         if (config is null)
             return NotFound(ResponseHelper.Error(HttpContext,
@@ -46,15 +40,9 @@ public sealed class OdooConnectorController(
 
     /// <summary>Returns the Odoo connector record for the organization.</summary>
     [HttpGet]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> Get([FromQuery] string? organization_id)
+    public async Task<IActionResult> Get()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var connector = await odooService.GetConnectorAsync(orgId);
         if (connector is null)
             return NotFound(ResponseHelper.Error(HttpContext,
@@ -66,20 +54,12 @@ public sealed class OdooConnectorController(
     /// <summary>
     /// Configures Odoo connection credentials.
     /// Non-secret fields (URL, database, username) are stored on the connector record.
-    /// The API key is kept in-memory only — never written to the database or returned in responses.
+    /// The API key goes to Vault — never written to the database or returned in responses.
     /// </summary>
     [HttpPost("configure")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> Configure(
-        [FromQuery] string? organization_id,
-        [FromBody] OdooConfigureRequest req)
+    public async Task<IActionResult> Configure([FromBody] OdooConfigureRequest req)
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var connector = await odooService.ConfigureAsync(orgId, req);
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(connector), HttpContext));
     }
@@ -89,15 +69,9 @@ public sealed class OdooConnectorController(
     /// Returns mock_mode=true when the connector has not been configured with a real API key.
     /// </summary>
     [HttpPost("test-connection")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> TestConnection([FromQuery] string? organization_id)
+    public async Task<IActionResult> TestConnection()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var result = await odooService.TestConnectionAsync(orgId);
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
@@ -109,15 +83,9 @@ public sealed class OdooConnectorController(
     /// Returns sync_run_id, records_fetched, events_dispatched, duplicates_skipped, failed_records.
     /// </summary>
     [HttpPost("sync-now")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> SyncNow([FromQuery] string? organization_id)
+    public async Task<IActionResult> SyncNow()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var result = await odooService.SyncNowAsync(orgId);
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
@@ -126,15 +94,9 @@ public sealed class OdooConnectorController(
     /// Returns the most recent Odoo sync run history for the organization (up to 20 runs).
     /// </summary>
     [HttpGet("sync-history")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> SyncHistory([FromQuery] string? organization_id)
+    public async Task<IActionResult> SyncHistory()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var runs = await odooService.GetSyncHistoryAsync(orgId);
         return Ok(ResponseHelper.Ok(runs, HttpContext));
     }
@@ -144,15 +106,9 @@ public sealed class OdooConnectorController(
     /// Returns 404 when discovery has never been run.
     /// </summary>
     [HttpGet("discovery")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> GetDiscovery([FromQuery] string? organization_id)
+    public async Task<IActionResult> GetDiscovery()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var snapshot = await discoveryService.GetLatestSnapshotAsync(orgId);
         if (snapshot is null)
             return NotFound(ResponseHelper.Error(HttpContext,
@@ -166,15 +122,9 @@ public sealed class OdooConnectorController(
     /// Authenticates with stored credentials — never exposes the API key in the response.
     /// </summary>
     [HttpPost("discovery/run")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> RunDiscovery([FromQuery] string? organization_id)
+    public async Task<IActionResult> RunDiscovery()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var snapshot = await discoveryService.RunDiscoveryAsync(orgId);
         return Ok(ResponseHelper.Ok(snapshot, HttpContext));
     }
@@ -184,15 +134,9 @@ public sealed class OdooConnectorController(
     /// Returns 404 when discovery has never been run.
     /// </summary>
     [HttpGet("sync-plan")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> GetSyncPlan([FromQuery] string? organization_id)
+    public async Task<IActionResult> GetSyncPlan()
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
         var plan = await discoveryService.GetSyncPlanAsync(orgId);
         if (plan is null)
             return NotFound(ResponseHelper.Error(HttpContext,
@@ -210,17 +154,9 @@ public sealed class OdooConnectorController(
     /// Credentials are never returned. Audit log entry is written before the operation starts.
     /// </summary>
     [HttpPost("backfill")]
-    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
-    public async Task<IActionResult> Backfill(
-        [FromQuery] string? organization_id,
-        [FromBody] OdooBackfillRequest request)
+    public async Task<IActionResult> Backfill([FromBody] OdooBackfillRequest request)
     {
-        var orgId = ResolveOrgId(organization_id);
-        if (string.IsNullOrEmpty(orgId))
-            return BadRequest(ResponseHelper.Error(HttpContext,
-                new ApiError("MISSING_ORG", "organization_id is required")));
-
-        HttpContext.Items[OrganizationContextKeys.OrganizationId] = orgId;
+        var orgId = RequireOrgId();
 
         var actorUserId = HttpContext.User.FindFirst("sub")?.Value;
 
@@ -246,9 +182,7 @@ public sealed class OdooConnectorController(
         }
     }
 
-    // Delegates to the single authoritative implementation. An authenticated caller's org
-    // claim always wins; the query parameter is honoured only in the transitional
-    // development mode. See TenantOrganizationResolver.
-    private string? ResolveOrgId(string? queryParamOrgId)
-        => HttpContext.ResolveOrganizationId(queryParamOrgId);
+    // The organization comes from the validated token and nowhere else.
+    // See TenantOrganizationResolver.
+    private string RequireOrgId() => HttpContext.RequireOrganizationId();
 }

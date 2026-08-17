@@ -10,6 +10,11 @@ namespace OrqentraApi.Tests.Memberships;
 /// Integration tests for GET /v1/memberships and GET /v1/memberships/{id}.
 /// Uses InMemoryMembershipRepository so no Postgres is required.
 /// Each test seeds its own memberships; repository is cleared between tests.
+///
+/// <para>
+/// The organization is carried by the caller's token, never by a query parameter — so a test that
+/// wants a different tenant authenticates as that tenant.
+/// </para>
 /// </summary>
 public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFactory>, IDisposable
 {
@@ -23,13 +28,15 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
     public MembershipEndpointTests(ApiWebApplicationFactory factory)
     {
         _factory = factory;
-        _client  = factory.CreateClient();
+        _client  = factory.CreateClientForOrg(OrgAStr);
         _factory.MembershipRepository.Clear();
     }
 
     public void Dispose() => _factory.MembershipRepository.Clear();
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    private HttpClient OrgBClient() => _factory.CreateClientForOrg(OrgBStr);
 
     private static MembershipRecord MakeMembership(
         Guid   orgId,
@@ -75,7 +82,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "analyst@orgA.com", "analyst"));
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "manager@orgA.com", "manager"));
 
-        var resp = await _client.GetAsync($"/v1/memberships?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/memberships");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -97,7 +104,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.MembershipRepository.Seed(MakeMembership(OrgA,             "admin@orgA.com", "admin"));
         _factory.MembershipRepository.Seed(MakeMembership(Guid.Parse(OrgBStr), "admin@orgB.com", "admin"));
 
-        var resp = await _client.GetAsync($"/v1/memberships?organization_id={OrgBStr}");
+        var resp = await OrgBClient().GetAsync("/v1/memberships");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -114,8 +121,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         var orgBMembership = MakeMembership(Guid.Parse(OrgBStr), "admin@orgB.com", "admin");
         _factory.MembershipRepository.Seed(orgBMembership);
 
-        var resp = await _client.GetAsync(
-            $"/v1/memberships/{orgBMembership.Id}?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync($"/v1/memberships/{orgBMembership.Id}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
@@ -128,8 +134,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         var orgAMembership = MakeMembership(OrgA, "admin@orgA.com", "admin");
         _factory.MembershipRepository.Seed(orgAMembership);
 
-        var resp = await _client.GetAsync(
-            $"/v1/memberships/{orgAMembership.Id}?organization_id={OrgBStr}");
+        var resp = await OrgBClient().GetAsync($"/v1/memberships/{orgAMembership.Id}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
@@ -142,7 +147,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "active@orgA.com",   deactivated: false));
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "inactive@orgA.com", deactivated: true));
 
-        var resp = await _client.GetAsync($"/v1/memberships?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/memberships");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -159,8 +164,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "active@orgA.com",   deactivated: false));
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "inactive@orgA.com", deactivated: true));
 
-        var resp = await _client.GetAsync(
-            $"/v1/memberships?organization_id={OrgAStr}&include_deactivated=true");
+        var resp = await _client.GetAsync("/v1/memberships?include_deactivated=true");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -173,34 +177,33 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
             "deactivated_at must be present when include_deactivated=true");
     }
 
-    // ── 7. Missing organization_id returns 400 ────────────────────────────────
+    // ── 7. Anonymous callers are rejected ─────────────────────────────────────
 
     [Fact]
-    public async Task List_Returns400_WhenNoOrgIdProvided()
+    public async Task List_Returns401_WhenUnauthenticated()
     {
-        var resp = await _client.GetAsync("/v1/memberships");
+        var resp = await _factory.CreateClient().GetAsync("/v1/memberships");
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        var errors = doc.RootElement.GetProperty("errors").EnumerateArray().ToList();
-        errors.Should().NotBeEmpty();
-        errors[0].GetProperty("code").GetString().Should().Be("MISSING_ORG");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "there is no anonymous access to tenant data in any environment");
     }
 
-    // ── 8. Invalid organization_id returns 400 ────────────────────────────────
+    // ── 8. An unusable org claim fails closed ─────────────────────────────────
 
+    /// <summary>
+    /// The organization can only arrive in the token now, so a non-UUID value means IAM issued
+    /// something this service cannot use. That is a credential fault (401), not a bad request —
+    /// and critically it must not fall back to any default tenant.
+    /// </summary>
     [Fact]
-    public async Task List_Returns400_WhenOrgIdIsInvalidUuid()
+    public async Task List_Returns401_WhenOrgClaimIsNotAUuid()
     {
-        var resp = await _client.GetAsync("/v1/memberships?organization_id=not-a-uuid");
+        var client = _factory.CreateClientWithToken(
+            ApiWebApplicationFactory.MintToken(org: "not-a-uuid"));
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        var errors = doc.RootElement.GetProperty("errors").EnumerateArray().ToList();
-        errors.Should().NotBeEmpty();
-        errors[0].GetProperty("code").GetString().Should().Be("INVALID_ORG");
+        var resp = await client.GetAsync("/v1/memberships");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── 9. Invalid membership ID returns 400 ─────────────────────────────────
@@ -208,8 +211,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
     [Fact]
     public async Task GetById_Returns400_WhenMembershipIdIsInvalidUuid()
     {
-        var resp = await _client.GetAsync(
-            $"/v1/memberships/not-a-uuid?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/memberships/not-a-uuid");
 
         resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         var body = await resp.Content.ReadAsStringAsync();
@@ -219,15 +221,14 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         errors[0].GetProperty("code").GetString().Should().Be("INVALID_MEMBERSHIP_ID");
     }
 
-    // ── 10. Unknown membership in selected org returns 404 ────────────────────
+    // ── 10. Unknown membership in the caller's org returns 404 ────────────────
 
     [Fact]
     public async Task GetById_Returns404_WhenMembershipNotFoundInOrg()
     {
         var unknownId = Guid.NewGuid();
 
-        var resp = await _client.GetAsync(
-            $"/v1/memberships/{unknownId}?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync($"/v1/memberships/{unknownId}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
         var body = await resp.Content.ReadAsStringAsync();
@@ -244,7 +245,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
     {
         _factory.MembershipRepository.Seed(MakeMembership(OrgA, "member@orgA.com"));
 
-        var resp = await _client.GetAsync($"/v1/memberships?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/memberships");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataArray(resp);
@@ -277,8 +278,7 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         var membership = MakeMembership(OrgA, "admin@orgA.com", "admin");
         _factory.MembershipRepository.Seed(membership);
 
-        var resp = await _client.GetAsync(
-            $"/v1/memberships/{membership.Id}?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync($"/v1/memberships/{membership.Id}");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var data = await ParseDataObject(resp);
@@ -296,31 +296,25 @@ public sealed class MembershipEndpointTests : IClassFixture<ApiWebApplicationFac
         data.TryGetProperty("token_hash",    out _).Should().BeFalse();
     }
 
-    // ── 13. meta.organization_id matches requested org ────────────────────────
+    // ── 13. meta.organization_id reflects the token's org ─────────────────────
 
     [Fact]
-    public async Task List_Meta_OrganizationId_MatchesRequestedOrg()
+    public async Task List_Meta_OrganizationId_MatchesTokenOrg()
     {
-        var resp = await _client.GetAsync($"/v1/memberships?organization_id={OrgAStr}");
+        var resp = await _client.GetAsync("/v1/memberships");
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var meta = await ParseMeta(resp);
         meta.GetProperty("organization_id").GetString().Should().Be(OrgAStr);
     }
 
-    // ── 14. GetById missing org ID returns 400 ────────────────────────────────
+    // ── 14. GetById is equally closed to anonymous callers ────────────────────
 
     [Fact]
-    public async Task GetById_Returns400_WhenNoOrgIdProvided()
+    public async Task GetById_Returns401_WhenUnauthenticated()
     {
-        var membId = Guid.NewGuid();
-        var resp = await _client.GetAsync($"/v1/memberships/{membId}");
+        var resp = await _factory.CreateClient().GetAsync($"/v1/memberships/{Guid.NewGuid()}");
 
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        var errors = doc.RootElement.GetProperty("errors").EnumerateArray().ToList();
-        errors.Should().NotBeEmpty();
-        errors[0].GetProperty("code").GetString().Should().Be("MISSING_ORG");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 }

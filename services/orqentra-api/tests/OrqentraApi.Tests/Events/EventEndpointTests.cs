@@ -63,28 +63,27 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
         data[0].GetProperty("source_system").GetString().Should().Be("odoo");
     }
 
+    /// <summary>
+    /// This used to be the anonymous <c>?organization_id=</c> read path. It is now the negative:
+    /// naming a tenant on the URL with no token gets nothing.
+    /// </summary>
     [Fact]
-    public async Task GetEvents_ReturnsEvents_ViaQueryParamOrgId()
+    public async Task GetEvents_Returns401_WhenOnlyQueryParamOrgIdIsSupplied()
     {
         var orgId = $"org-{Guid.NewGuid():N}";
         factory.EventRepository.Seed([MakeRecord(orgId)]);
 
-        var client = factory.CreateClient(); // no Authorization header
+        var resp = await factory.CreateClient().GetAsync($"/v1/events?organization_id={orgId}");
 
-        var resp = await client.GetAsync($"/v1/events?organization_id={orgId}");
-        resp.StatusCode.Should().Be(HttpStatusCode.OK);
-
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        doc.RootElement.GetProperty("data").EnumerateArray().Should().NotBeEmpty();
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await resp.Content.ReadAsStringAsync()).Should().NotContain(orgId);
     }
 
     [Fact]
-    public async Task GetEvents_Returns400_WhenNoOrgProvided()
+    public async Task GetEvents_Returns401_WhenUnauthenticated()
     {
-        var client = factory.CreateClient();
-        var resp = await client.GetAsync("/v1/events");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await factory.CreateClient().GetAsync("/v1/events");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     [Fact]
@@ -207,11 +206,10 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task GetEvent_Returns400_WhenNoOrgProvided()
+    public async Task GetEvent_Returns401_WhenUnauthenticated()
     {
-        var client = factory.CreateClient();
-        var resp = await client.GetAsync($"/v1/events/{Guid.NewGuid()}");
-        resp.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var resp = await factory.CreateClient().GetAsync($"/v1/events/{Guid.NewGuid()}");
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // ── JSON parsing ──────────────────────────────────────────────────────────
@@ -418,20 +416,26 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
             .Should().Be(orgId);
     }
 
+    /// <summary>
+    /// The response envelope must report the token's organization, not one the caller asked for.
+    /// A mismatch here would mean the envelope and the data came from different tenants.
+    /// </summary>
     [Fact]
-    public async Task GetEvents_MetaIncludesOrganizationId_ViaQueryParam()
+    public async Task GetEvents_MetaReportsTokenOrg_NotQueryParam()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
-        factory.EventRepository.Seed([MakeRecord(orgId)]);
+        var orgA = $"org-{Guid.NewGuid():N}";
+        var orgB = $"org-{Guid.NewGuid():N}";
+        factory.EventRepository.Seed([MakeRecord(orgA)]);
 
-        var client = factory.CreateClient(); // no JWT
+        var client = factory.CreateClientForOrg(orgA);
 
-        var resp = await client.GetAsync($"/v1/events?organization_id={orgId}");
+        var resp = await client.GetAsync($"/v1/events?organization_id={orgB}");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var body = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         doc.RootElement.GetProperty("meta").GetProperty("organization_id").GetString()
-            .Should().Be(orgId);
+            .Should().Be(orgA);
+        body.Should().NotContain(orgB);
     }
 }
