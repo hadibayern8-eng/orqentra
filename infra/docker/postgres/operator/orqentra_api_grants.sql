@@ -1,0 +1,149 @@
+-- =============================================================================
+-- OPERATOR SCRIPT — least-privilege grants for the orqentra_api runtime role
+-- =============================================================================
+--
+-- THIS IS NOT A FLYWAY MIGRATION AND IT NEVER RUNS AUTOMATICALLY.
+--
+-- It does not live in migrations/postgresql/ and it is not in the sibling
+-- init/ directory (which the Postgres container auto-executes on first
+-- creation). Grants depend on the schema already existing, and per
+-- migrations/postgresql/README.md role bootstrap and role-scoped privileges
+-- are applied out-of-band by a privileged operator, never by Flyway.
+--
+-- Run it by hand against a database that is already migrated:
+--
+--     psql -U <owner> -d <database> -f orqentra_api_grants.sql
+--
+-- Apply it to the disposable RLS test database and to each real database
+-- separately. It is idempotent and declarative: it revokes the role's table
+-- privileges in public first, then grants back exactly the approved matrix, so
+-- re-running it also removes privilege drift.
+--
+-- CONTAINS NO PASSWORD AND NO SECRET. It never creates a role, never changes
+-- ownership, never grants ALL, and never grants BYPASSRLS or SUPERUSER.
+--
+-- The privilege matrix below is derived from, and must stay equal to, the
+-- actual PostgreSQL statements issued by services/orqentra-api. Tables the API
+-- never touches are deliberately absent: granting them would be privilege the
+-- runtime cannot justify.
+-- =============================================================================
+
+\set ON_ERROR_STOP on
+
+-- ── Guard: refuse to run against an unsafe role ──────────────────────────────
+-- A runtime role that is SUPERUSER or has BYPASSRLS is not subject to RLS, so
+-- granting it table privileges would create a silent cross-tenant read path.
+-- Fail loudly instead of quietly hardening nothing.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orqentra_api') THEN
+        RAISE EXCEPTION
+            'Role orqentra_api does not exist. Create it out-of-band first '
+            '(LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE). '
+            'This script never creates roles.';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles
+               WHERE rolname = 'orqentra_api' AND (rolsuper OR rolbypassrls)) THEN
+        RAISE EXCEPTION
+            'Refusing to grant: orqentra_api is SUPERUSER or has BYPASSRLS. '
+            'Row-Level Security would not be enforced for it.';
+    END IF;
+END
+$$;
+
+-- ── Connect + schema ─────────────────────────────────────────────────────────
+-- USAGE lets the role resolve objects in public. CREATE is explicitly revoked:
+-- the runtime must never create objects.
+DO $$
+BEGIN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO orqentra_api', current_database());
+END
+$$;
+
+GRANT USAGE  ON SCHEMA public TO orqentra_api;
+REVOKE CREATE ON SCHEMA public FROM orqentra_api;
+
+-- ── Reset table/sequence privileges so the matrix below is authoritative ─────
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM orqentra_api;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM orqentra_api;
+
+-- ── Approved privilege matrix ────────────────────────────────────────────────
+-- Tenant/organization metadata. organizations is UPDATEd by
+-- PostgresOrganizationRepository (PATCH /v1/organizations/me/settings).
+GRANT SELECT, UPDATE ON organizations            TO orqentra_api;
+
+-- Read-only identity views. orqentra-iam is the sole writer of these tables;
+-- the API must never write identity, membership, or invitation rows.
+GRANT SELECT         ON users                    TO orqentra_api;
+GRANT SELECT         ON organization_memberships TO orqentra_api;
+GRANT SELECT         ON invitations              TO orqentra_api;
+
+-- Connector registry. No DELETE: connectors are disabled, never hard-deleted.
+GRANT SELECT, INSERT, UPDATE ON connectors       TO orqentra_api;
+
+-- Odoo sync history and state.
+-- odoo_sync_runs / odoo_synced_records / odoo_discovery_snapshots need SELECT
+-- both for reads and because their INSERTs use RETURNING, which requires SELECT
+-- on the returned columns.
+GRANT SELECT, INSERT, UPDATE         ON odoo_sync_runs           TO orqentra_api;
+GRANT SELECT, INSERT, UPDATE, DELETE ON odoo_synced_records      TO orqentra_api;
+GRANT SELECT, INSERT, UPDATE, DELETE ON odoo_model_sync_state    TO orqentra_api;
+GRANT SELECT, INSERT                 ON odoo_discovery_snapshots TO orqentra_api;
+
+-- odoo_sync_run_models is written only by INSERT ... ON CONFLICT DO UPDATE with
+-- no RETURNING, so it needs no SELECT.
+GRANT INSERT, UPDATE                 ON odoo_sync_run_models     TO orqentra_api;
+
+-- audit_log is append-only and immutable. INSERT only: no SELECT, no UPDATE,
+-- no DELETE. The API writes audit entries and never reads or alters them.
+GRANT INSERT ON audit_log TO orqentra_api;
+
+-- The only BIGSERIAL sequence the runtime advances.
+GRANT USAGE ON SEQUENCE odoo_sync_run_models_id_seq TO orqentra_api;
+
+-- ── Deliberately NOT granted ─────────────────────────────────────────────────
+--   user_sessions          identity/session writes belong to orqentra-iam
+--   tenant_plans, org_quotas, entity_canonical, entity_aliases,
+--   entity_merge_proposals, alert_rules, forecast_models, incident_reports
+--                          no orqentra-api code path reads or writes these
+--   connector_secrets      dropped by V031 (Vault Phase D); credentials live
+--                          only in Vault and must never return to PostgreSQL
+--
+-- Adding a table here requires a corresponding, reviewed code path. Do not
+-- pre-grant for anticipated work.
+
+-- ── Verification ─────────────────────────────────────────────────────────────
+\echo ''
+\echo '=== role posture (must be f / f) ==='
+SELECT rolname, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolcanlogin
+FROM pg_roles WHERE rolname = 'orqentra_api';
+
+\echo ''
+\echo '=== effective table privileges ==='
+SELECT table_name,
+       string_agg(DISTINCT privilege_type, ',' ORDER BY privilege_type) AS privileges
+FROM information_schema.role_table_grants
+WHERE grantee = 'orqentra_api' AND table_schema = 'public'
+GROUP BY table_name
+ORDER BY table_name;
+
+\echo ''
+\echo '=== schema privileges (usage must be t, create must be f) ==='
+SELECT has_schema_privilege('orqentra_api', 'public', 'USAGE')  AS schema_usage,
+       has_schema_privilege('orqentra_api', 'public', 'CREATE') AS schema_create;
+
+\echo ''
+\echo '=== role memberships (must be empty) ==='
+SELECT r.rolname AS member_of
+FROM pg_auth_members m
+JOIN pg_roles r ON r.oid = m.roleid
+WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = 'orqentra_api');
+
+\echo ''
+\echo '=== tables owned by orqentra_api (must be empty) ==='
+SELECT c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'r'
+  AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = 'orqentra_api');

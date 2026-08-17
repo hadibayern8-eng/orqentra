@@ -77,7 +77,11 @@ These rules apply everywhere with no exceptions:
 
 ## Database Roles (Target Production Model)
 
-PostgreSQL access uses separate, least-privilege roles. These are the **approved target**; the current local database still uses the transitional superuser role `orqentra_dev`, which must not be presented as the production runtime model.
+PostgreSQL access uses separate, least-privilege roles. These are the **approved target**.
+
+**`orqentra_api` is now the live runtime identity for `orqentra-api` on the local database.** The API connects as `orqentra_api` (`SUPERUSER=false`, `BYPASSRLS=false`, `CREATEDB=false`, `CREATEROLE=false`, no role memberships, no table ownership, no `CREATE` on `public`) and is fully subject to Row-Level Security. The transitional superuser role `orqentra_dev` remains the schema owner and migration/operator identity only — it is no longer an application runtime identity.
+
+`orqentra_iam`, `orqentra_auth` and `orqentra_migrator` remain approved-but-not-yet-created; they are required only for the deferred IAM/auth-function work.
 
 | Role | Type | Purpose |
 |------|------|---------|
@@ -87,6 +91,33 @@ PostgreSQL access uses separate, least-privilege roles. These are the **approved
 | `orqentra_migrator` | deployment | Flyway/deployment role only. |
 
 **No service may run with `SUPERUSER` or `BYPASSRLS` in production.** Runtime roles are subject to Row-Level Security; tenant isolation is enforced by RLS, never bypassed.
+
+### Applying the runtime grant model
+
+Role creation and runtime grants are applied **out-of-band by a privileged operator, never by Flyway** (see `migrations/postgresql/README.md`). The versioned grant model for `orqentra_api` is:
+
+```
+infra/docker/postgres/operator/orqentra_api_grants.sql
+```
+
+It is declarative and idempotent: it revokes the role's table privileges in `public`, then grants back exactly the approved matrix, so re-running it also removes privilege drift. It refuses to run if the role is `SUPERUSER` or has `BYPASSRLS`, contains no password or secret, and never grants `ALL`, changes ownership, or creates roles. The runtime password is supplied out-of-band through `ORQENTRA_PG_APP_PASSWORD` and appears in no file in this repository.
+
+Two tables are intentional exceptions worth stating explicitly:
+
+- **`audit_log` is INSERT-only** for `orqentra_api` — no `SELECT`, `UPDATE` or `DELETE`. Audit immutability is enforced by privilege, not convention.
+- **`organizations` has no RLS policy.** This is a deliberate, pinned exception: the only organization routes are `GET /v1/organizations/me` and `PATCH /v1/organizations/me/settings`, which resolve the organization from the authenticated JWT and never from client input. Isolation is enforced at the API resource-authorization layer, and a test pins the exception so it cannot change silently.
+
+### Rollback
+
+If the restricted runtime role must be backed out, the **only** permitted rollback is to temporarily launch the API under the previous privileged development identity:
+
+```
+.\scripts\run-api-local.ps1 -PostgresUser orqentra_dev
+```
+
+(supplying that role's password through `ORQENTRA_PG_APP_PASSWORD`). This is a launch-time change only and leaves the database security model untouched.
+
+Rollback must **never** disable Row-Level Security, grant `BYPASSRLS` or `SUPERUSER`, alter or drop an RLS policy, or transfer table ownership to a runtime role. Any of those would silently remove tenant isolation for every service, not just the one being rolled back. If the restricted role cannot serve a code path, the correct response is to fix the grant matrix for that specific path — with a reviewed code path to justify it — not to re-privilege the runtime.
 
 ---
 

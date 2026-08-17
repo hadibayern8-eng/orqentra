@@ -35,6 +35,9 @@ $SentinelPassword       = 'SENTINEL-CH-PASSWORD-b7d41f9a'
 $SentinelUnrelatedValue = 'SENTINEL-UNRELATED-3c8e20d5'
 $SentinelVaultRootToken = 'SENTINEL-VAULT-ROOT-5a1c93be'
 $SentinelAppToken       = 'SENTINEL-APP-TOKEN-2f7b60da'
+# Fake PostgreSQL runtime password. Not a real credential: it exists so the launcher's output can
+# be asserted to never contain the database password or the assembled connection string.
+$SentinelPgPassword     = 'SENTINEL-PG-PASSWORD-9c41ae5b'
 
 $script:pass = $true
 function Check {
@@ -107,11 +110,20 @@ function Stop-StubVault {
 }
 
 function Invoke-Wrapper {
-    param([string[]]$WrapperArgs, [string]$AppToken = $SentinelAppToken)
+    param(
+        [string[]]$WrapperArgs,
+        [string]$AppToken = $SentinelAppToken,
+        # The PostgreSQL runtime password, supplied out-of-band exactly as the operator does.
+        # Defaults to a sentinel so the "secret must NOT appear in output" assertions can detect
+        # a leak of the database credential as well as the Vault token.
+        [string]$PgPassword = $SentinelPgPassword
+    )
     # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
     # token is passed through the child's environment, exactly as the operator workflow does.
-    $prev = $env:ORQENTRA_VAULT_APP_TOKEN
+    $prev   = $env:ORQENTRA_VAULT_APP_TOKEN
+    $prevPg = $env:ORQENTRA_PG_APP_PASSWORD
     $env:ORQENTRA_VAULT_APP_TOKEN = $AppToken
+    $env:ORQENTRA_PG_APP_PASSWORD = $PgPassword
     try {
         $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript @WrapperArgs 2>&1 | Out-String
         $code = $LASTEXITCODE
@@ -121,7 +133,10 @@ function Invoke-Wrapper {
         $normalized = ($raw -replace '\s+', ' ')
         return [pscustomobject]@{ Output = $normalized; Raw = $raw; ExitCode = $code }
     }
-    finally { $env:ORQENTRA_VAULT_APP_TOKEN = $prev }
+    finally {
+        $env:ORQENTRA_VAULT_APP_TOKEN = $prev
+        $env:ORQENTRA_PG_APP_PASSWORD = $prevPg
+    }
 }
 
 New-Item -ItemType Directory -Path $FixtureRoot -Force | Out-Null
@@ -144,7 +159,15 @@ CLICKHOUSE_USER=fixture_user
 CLICKHOUSE_PASSWORD=$SentinelPassword
 VAULT_PERSISTENT_PORT=8210
 
-# Unrelated variables that must NEVER be imported by the wrapper
+# Non-secret PostgreSQL location. These ARE imported: they carry no credential.
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5433
+POSTGRES_DB=fixture_pgdb
+
+# Unrelated variables that must NEVER be imported by the wrapper.
+# POSTGRES_USER/POSTGRES_PASSWORD are the privileged development credentials: importing them
+# would hand the API a BYPASSRLS identity and silently defeat Row-Level Security.
+POSTGRES_USER=orqentra_dev
 POSTGRES_PASSWORD=$SentinelUnrelatedValue
 PINECONE_API_KEY=$SentinelUnrelatedValue
 VAULT_DEV_ROOT_TOKEN=$SentinelVaultRootToken
@@ -166,7 +189,8 @@ INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\in
     Check "5a. unrelated POSTGRES_PASSWORD not imported" ($r.Output -notmatch 'POSTGRES_PASSWORD')
     Check "5b. unrelated PINECONE_API_KEY not imported" ($r.Output -notmatch 'PINECONE_API_KEY')
     Check "5c. VAULT_DEV_ROOT_TOKEN never imported" ($r.Output -notmatch 'VAULT_DEV_ROOT_TOKEN')
-    Check "5d. only allowlisted keys reported as imported" ($r.Output -match 'imported_keys:\s*CLICKHOUSE_DB,CLICKHOUSE_HOST,CLICKHOUSE_PASSWORD,CLICKHOUSE_PORT,CLICKHOUSE_USER,VAULT_PERSISTENT_PORT')
+    Check "5d. only allowlisted keys reported as imported" ($r.Output -match 'imported_keys:\s*CLICKHOUSE_DB,CLICKHOUSE_HOST,CLICKHOUSE_PASSWORD,CLICKHOUSE_PORT,CLICKHOUSE_USER,POSTGRES_DB,POSTGRES_HOST,POSTGRES_PORT,VAULT_PERSISTENT_PORT')
+    Check "5e. privileged POSTGRES_USER never imported from .env" ($r.Output -notmatch 'imported_keys:[^ ]*POSTGRES_USER')
     Check "7a. ClickHouse password value never printed" ($r.Output -notmatch [regex]::Escape($SentinelPassword))
     Check "7b. unrelated secret values never printed" ($r.Output -notmatch [regex]::Escape($SentinelUnrelatedValue))
     Check "7c. Vault ROOT token value never printed" ($r.Output -notmatch [regex]::Escape($SentinelVaultRootToken))
@@ -178,6 +202,14 @@ INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\in
     Check "14. Vault address taken from parameter, not appsettings 8200" (($r.Output -match 'Vault__Address:\s*' + [regex]::Escape($unsealedVault.Address)) -and ($r.Output -notmatch 'Vault__Address:.*:8200'))
     Check "seal state reported as unsealed" ($r.Output -match 'vault_seal_state:\s*unsealed')
 
+    # ── PostgreSQL least-privilege runtime identity ──────────────────────────
+    Check "15a. defaults to the restricted orqentra_api role" ($r.Output -match 'POSTGRES_USERNAME:\s*orqentra_api')
+    Check "15b. never defaults to the privileged orqentra_dev role" ($r.Output -notmatch 'POSTGRES_USERNAME:\s*orqentra_dev')
+    Check "15c. PG password value never printed" ($r.Output -notmatch [regex]::Escape($SentinelPgPassword))
+    Check "15d. PG password reported by presence only" ($r.Output -match 'ORQENTRA_PG_APP_PASSWORD_present:\s*true')
+    Check "15e. assembled connection string never printed" ($r.Output -notmatch 'Host=.*Password=')
+    Check "15f. non-secret PG location taken from .env" (($r.Output -match 'POSTGRES_DATABASE:\s*fixture_pgdb') -and ($r.Output -match 'POSTGRES_PORT:\s*5433'))
+
     Write-Host "=== 4: missing / empty ClickHouse password fails closed ==="
     $missingPassEnv = New-FixtureEnv -Name 'missing-password.env' -Content @"
 CLICKHOUSE_HOST=localhost
@@ -188,6 +220,14 @@ CLICKHOUSE_USER=fixture_user
     Check "4a. missing password exits non-zero" ($r4.ExitCode -ne 0)
     Check "4b. names the exact missing setting" ($r4.Output -match 'CLICKHOUSE_PASSWORD is missing')
     Check "4c. no API launch attempted" ($r4.Output -notmatch 'Launching Orqentra API')
+
+    Write-Host "=== 16: missing PostgreSQL credential fails closed, never falls back to a privileged role ==="
+    $r16 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -PgPassword ''
+    Check "16a. missing PG password exits non-zero" ($r16.ExitCode -ne 0)
+    Check "16b. names the exact missing variable" ($r16.Output -match 'ORQENTRA_PG_APP_PASSWORD is not set')
+    Check "16c. states it will not fall back to a privileged identity" ($r16.Output -match 'Refusing to fall back to a privileged development identity')
+    Check "16d. explains the BYPASSRLS consequence" ($r16.Output -match 'BYPASSRLS')
+    Check "16e. no API launch attempted" ($r16.Output -notmatch 'Launching Orqentra API')
 
     Write-Host "=== 8: missing Vault app token fails closed and points at operator workflow ==="
     $r8 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -AppToken ''

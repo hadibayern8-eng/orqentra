@@ -99,6 +99,11 @@ param(
 
     [string]$EnvFile,
 
+    # PostgreSQL runtime identity. Defaults to the least-privilege runtime role: non-superuser,
+    # non-BYPASSRLS, subject to Row-Level Security. The privileged development role is NOT the
+    # default and must be requested explicitly (see -PostgresUser usage in the rollback note).
+    [string]$PostgresUser = 'orqentra_api',
+
     [switch]$DisableOdooPolling,
 
     [switch]$SkipBuild,
@@ -120,14 +125,27 @@ $OperatorTokenCommand  = '. .\infra\docker\vault\bootstrap-local.ps1 -Action pol
 
 # Exactly the keys this wrapper may read out of .env. Anything else is ignored — in particular
 # VAULT_DEV_ROOT_TOKEN (the disposable dev Vault's root token) must NEVER be imported here.
+#
+# POSTGRES_USER and POSTGRES_PASSWORD are deliberately ABSENT from this list. Those are the
+# privileged development/superuser credentials for the container; importing them here would hand
+# the API a BYPASSRLS identity and silently defeat Row-Level Security. The API's PostgreSQL
+# password is supplied out-of-band through ORQENTRA_PG_APP_PASSWORD (see below), never from .env.
 $AllowedEnvKeys = @(
     'CLICKHOUSE_HOST',
     'CLICKHOUSE_PORT',
     'CLICKHOUSE_DB',
     'CLICKHOUSE_USER',
     'CLICKHOUSE_PASSWORD',
+    'POSTGRES_HOST',
+    'POSTGRES_PORT',
+    'POSTGRES_DB',
     'VAULT_PERSISTENT_PORT'
 )
+
+# The environment variable the operator uses to supply the runtime role's PostgreSQL password.
+# It is read from the current process environment only: never from .env, never from source,
+# never from appsettings, and it is never printed or logged.
+$PgPasswordVar = 'ORQENTRA_PG_APP_PASSWORD'
 
 <#
     Prints operator guidance and stops with a non-zero exit code.
@@ -238,6 +256,7 @@ if ([string]::IsNullOrWhiteSpace($chDb)) {
 Write-Host "ClickHouse configuration loaded."
 Write-Host "Database configuration present."
 
+
 # ── 4. Vault runtime identity (CONSUMED, never minted here) ───────────────────
 # Issued by the operator workflow, which is the only thing holding the root token.
 if ([string]::IsNullOrWhiteSpace($env:ORQENTRA_VAULT_APP_TOKEN)) {
@@ -269,6 +288,44 @@ switch ($sealState) {
     }
 }
 
+# ── 5b. PostgreSQL runtime identity (least privilege, supplied out-of-band) ───
+# Ordered AFTER the Vault gates on purpose: Vault seal state is the operator's most common
+# stumbling block and its guidance must not be preempted by a credential check.
+#
+# appsettings.Development.json still carries a legacy privileged development connection string.
+# It is superseded here: ConnectionStrings__Postgres is set as a process environment variable,
+# which ASP.NET Core configuration ranks above appsettings, so the child process connects as the
+# restricted runtime role. The password is never written to source, .env, or appsettings.
+$pgHost = if ($envValues['POSTGRES_HOST']) { $envValues['POSTGRES_HOST'] } else { 'localhost' }
+$pgPort = if ($envValues['POSTGRES_PORT']) { $envValues['POSTGRES_PORT'] } else { '5433' }
+$pgDb   = if ($envValues['POSTGRES_DB'])   { $envValues['POSTGRES_DB'] }   else { 'orqentra' }
+
+if ([string]::IsNullOrWhiteSpace($PostgresUser)) {
+    Stop-Launcher "-PostgresUser must not be empty."
+}
+
+$pgPassword = [Environment]::GetEnvironmentVariable($PgPasswordVar, 'Process')
+if ([string]::IsNullOrWhiteSpace($pgPassword)) {
+    Stop-Launcher @"
+Required PostgreSQL credential is missing: $PgPasswordVar is not set.
+
+The API runs as the least-privilege role '$PostgresUser' (non-superuser, non-BYPASSRLS), whose
+password is supplied out-of-band and is deliberately absent from source, .env and appsettings.
+
+Set it for this shell only, then re-run this launcher.
+
+Refusing to fall back to a privileged development identity: doing so would give the API
+BYPASSRLS and silently disable tenant isolation.
+"@
+}
+
+# Npgsql connection string. Assembled here and never echoed. Pooling is left at Npgsql's
+# defaults: connections are reset on return, which is what prevents one tenant's
+# app.current_organization_id from leaking into the next borrower. Do not set NoResetOnClose.
+$pgConnectionString = "Host=$pgHost;Port=$pgPort;Database=$pgDb;Username=$PostgresUser;Password=$pgPassword;"
+
+Write-Host "PostgreSQL runtime role: $PostgresUser (password supplied out-of-band)"
+
 # ── 6. Validate-only mode (used by the focused tests) ─────────────────────────
 # Prints the mapped NON-SECRET configuration identifiers so the mapping can be asserted.
 # Secrets are reported by presence only and are never emitted.
@@ -284,6 +341,15 @@ if ($ValidateOnly) {
     Write-Host "ORQENTRA_VAULT_APP_TOKEN_present: true"
     Write-Host "vault_seal_state: $sealState"
     Write-Host "aes_required: false"
+    # Identity and location only. The password and the assembled connection string are never
+    # printed, in validate mode or anywhere else.
+    # Reported under its real source name (ORQENTRA_PG_APP_PASSWORD), never as POSTGRES_PASSWORD:
+    # that .env key is the privileged development credential and must never appear here at all.
+    Write-Host "POSTGRES_USERNAME: $PostgresUser"
+    Write-Host "POSTGRES_HOST: $pgHost"
+    Write-Host "POSTGRES_PORT: $pgPort"
+    Write-Host "POSTGRES_DATABASE: $pgDb"
+    Write-Host "ORQENTRA_PG_APP_PASSWORD_present: true"
     exit 0
 }
 
@@ -314,6 +380,11 @@ $env:CLICKHOUSE_USERNAME     = $chUser
 $env:CLICKHOUSE_PASSWORD     = $chPass
 $env:CLICKHOUSE_DATABASE     = $chDb
 $env:CLICKHOUSE_EVENTS_TABLE = 'events'
+
+# Overrides the legacy privileged connection string in appsettings.Development.json. Environment
+# configuration outranks appsettings in ASP.NET Core, so the API connects as the restricted
+# runtime role and is fully subject to Row-Level Security.
+$env:ConnectionStrings__Postgres = $pgConnectionString
 
 # Overrides the appsettings value, which targets the disposable test Vault.
 $env:Vault__Address  = $VaultAddress

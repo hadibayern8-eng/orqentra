@@ -50,9 +50,49 @@ internal static class MigrationDb
         await cmd.ExecuteNonQueryAsync();
     }
 
+    /// <summary>
+    /// Recreates the legacy <c>connector_secrets</c> table when it is absent.
+    ///
+    /// <para>
+    /// V031 (Vault Phase D) drops this table, so a disposable database migrated to the current
+    /// schema no longer has it. The migration/retirement tool under test exists precisely to
+    /// upgrade PRE-V031 deployments and is retained for at least one release, so its tests must
+    /// provide the legacy shape themselves rather than depending on the harness database sitting
+    /// at some older schema version. Without this the tests silently bind to whatever version the
+    /// shared RLS test database happens to be at.
+    /// </para>
+    ///
+    /// <para>
+    /// The definition mirrors V021 exactly. No RLS policy and no grant is created: the runtime
+    /// role must never regain access to legacy credential storage, and these fixtures are driven
+    /// entirely through the admin connection.
+    /// </para>
+    /// </summary>
+    public static async Task EnsureLegacySecretsTableAsync(string adminCs)
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            CREATE TABLE IF NOT EXISTS connector_secrets (
+                secret_id          UUID        NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+                organization_id    UUID        NOT NULL,
+                connector_id       UUID        NOT NULL,
+                secret_name        TEXT        NOT NULL,
+                encrypted_value    TEXT        NOT NULL,
+                encryption_version TEXT        NOT NULL DEFAULT 'v1',
+                created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+                CONSTRAINT uq_connector_secret UNIQUE (organization_id, connector_id, secret_name)
+            )";
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     public static async Task SeedConnectorSecretAsync(
         string adminCs, Guid org, Guid connectorId, string secretName, string encryptedValue)
     {
+        await EnsureLegacySecretsTableAsync(adminCs);
+
         await using var conn = new NpgsqlConnection(adminCs);
         await conn.OpenAsync();
         await using var cmd = conn.CreateCommand();
@@ -93,6 +133,10 @@ internal static class MigrationDb
 
     public static async Task CleanupAsync(string adminCs, Guid org, params Guid[] connectorIds)
     {
+        // Cleanup runs in finally blocks, including on paths that never seeded a secret, so the
+        // legacy table may not exist yet on a current-schema (post-V031) database.
+        await EnsureLegacySecretsTableAsync(adminCs);
+
         await using var conn = new NpgsqlConnection(adminCs);
         await conn.OpenAsync();
         foreach (var id in connectorIds)

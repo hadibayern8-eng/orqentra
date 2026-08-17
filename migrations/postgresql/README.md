@@ -89,6 +89,7 @@ All PostgreSQL migrations live in this one shared Flyway stream. There is no sep
 
 - Future authentication/session schema work (the approved session-family + append-only refresh-token-history model and hardened `auth.*` `SECURITY DEFINER` functions) is **IAM-logical** but remains in this shared stream. It is **approved future work and has not been authored** — no V031/V032 files exist.
 - IAM-logical migrations that grant runtime privileges or create role-scoped RLS policies require the **out-of-band database-role bootstrap** (`orqentra_api`, `orqentra_iam`, `orqentra_auth`, `orqentra_migrator`) to exist first. Roles are created by a privileged operator outside Flyway, before those grants and policies are applied.
+- The runtime grant model for `orqentra_api` lives at `infra/docker/postgres/operator/orqentra_api_grants.sql`. It is an **operator script, not a migration**: it is not in this directory, is never run by Flyway, and is applied by hand to an already-migrated database. `orqentra_api` is the live runtime identity for `orqentra-api`; `orqentra_dev` remains the schema owner and migration identity only.
 - Do **not** reserve future migration numbers and do **not** create migration files ahead of approved, scoped work.
 
 
