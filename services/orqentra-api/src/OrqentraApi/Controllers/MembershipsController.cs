@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Memberships;
@@ -9,7 +10,6 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/memberships")]
-[Authorize]
 public sealed class MembershipsController(IMembershipRepository memberships) : ControllerBase
 {
     /// <summary>
@@ -23,7 +23,7 @@ public sealed class MembershipsController(IMembershipRepository memberships) : C
     /// Never returns password_hash, mfa_secret, session tokens, or invitation data.
     /// </summary>
     [HttpGet]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> List(
         [FromQuery] string? organization_id,
         [FromQuery] bool    include_deactivated = false)
@@ -53,7 +53,7 @@ public sealed class MembershipsController(IMembershipRepository memberships) : C
     /// Returns 404 if the membership does not exist in the requested organization.
     /// </summary>
     [HttpGet("{membershipId}")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetById(
         string              membershipId,
         [FromQuery] string? organization_id)
@@ -87,10 +87,9 @@ public sealed class MembershipsController(IMembershipRepository memberships) : C
     }
 
     // JWT org claim first; ?organization_id= query param for local dev.
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 }

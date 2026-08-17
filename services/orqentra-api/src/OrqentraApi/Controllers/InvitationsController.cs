@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Invitations;
@@ -9,7 +10,6 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/invitations")]
-[Authorize]
 public sealed class InvitationsController(IInvitationRepository invitations) : ControllerBase
 {
     private static readonly HashSet<string> ValidStatuses =
@@ -25,7 +25,7 @@ public sealed class InvitationsController(IInvitationRepository invitations) : C
     /// Never returns token_hash. Never returns invited_by_user_id.
     /// </summary>
     [HttpGet]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> List(
         [FromQuery] string? organization_id,
         [FromQuery] string? status = null)
@@ -55,10 +55,9 @@ public sealed class InvitationsController(IInvitationRepository invitations) : C
         return Ok(ResponseHelper.Ok(response, HttpContext));
     }
 
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 }

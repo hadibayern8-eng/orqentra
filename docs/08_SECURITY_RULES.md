@@ -21,6 +21,42 @@ These rules apply everywhere with no exceptions:
 
 ---
 
+## Tenant endpoint authentication
+
+Every tenant-scoped API endpoint requires an authenticated caller. Requests without a valid token are rejected with **401 before any tenant database work is performed** — no tenant body, no configuration data, no 404-as-disclosure.
+
+Two structural guarantees back this up in `orqentra-api`:
+
+- **`TenantResourceAccess` policy** — applied to every tenant resource endpoint. It allows authenticated callers, and allows an anonymous caller *only* in the transitional development mode described below.
+- **Fallback authorization policy** — any endpoint carrying no authorization attribute at all still requires an authenticated user. Forgetting an attribute can no longer publish an endpoint anonymously, which is precisely how several tenant endpoints previously became reachable without a token.
+
+`/health` and `/health/ready` remain deliberately anonymous infrastructure endpoints.
+
+### Organization authority
+
+The organization is resolved in one place (`TenantOrganizationResolver`) with fixed precedence:
+
+1. **Authenticated caller** → the JWT `org` claim is authoritative. Any client-supplied `?organization_id=` is **ignored**. An authenticated caller can never switch tenants via a query parameter.
+2. **Anonymous caller in transitional development mode** → `?organization_id=` is accepted.
+3. **Anything else** → fail closed.
+
+An authenticated caller presenting a token with no `org` claim is rejected rather than falling through to the query parameter — otherwise any valid token could select an arbitrary tenant.
+
+### Transitional development mode (temporary)
+
+Anonymous tenant access is possible **only** when both conditions hold:
+
+```
+environment is Development or Test
+AND  Auth:BypassSignatureValidation == true
+```
+
+Production cannot satisfy the environment half, so no configuration change alone can enable anonymous tenant access there. Independently, the application **refuses to start** if the bypass flag is set while running in Production. The two guards fail closed separately; neither depends on the other. The decision is resolved once at startup and never re-read per request, so a reloading configuration provider cannot flip it in a live process.
+
+This mode exists for one reason: the web dashboard has **no IAM login yet** and currently calls the API with no `Authorization` header, passing `?organization_id=` instead. **It is transitional and will be removed once frontend IAM integration lands**, at which point the policy collapses to a plain authenticated-user requirement and the query-parameter fallback is deleted.
+
+**Real IAM → API JWT integration is not complete.** `Jwt:PublicKey` is unset and IAM does not yet emit the issuer the API validates; wiring that path is separate, later work.
+
 ## Authentication & Authorization
 
 - **JWT RS256** access tokens — 15-minute expiry. Issued only by `orqentra-iam`.

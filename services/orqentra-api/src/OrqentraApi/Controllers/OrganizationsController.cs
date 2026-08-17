@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Middleware;
@@ -9,7 +10,6 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/organizations")]
-[Authorize]
 public sealed class OrganizationsController(IOrganizationRepository organizations) : ControllerBase
 {
     /// <summary>
@@ -18,7 +18,7 @@ public sealed class OrganizationsController(IOrganizationRepository organization
     /// In local dev, pass ?organization_id= as a query parameter fallback.
     /// </summary>
     [HttpGet("me")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> Me([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -54,7 +54,7 @@ public sealed class OrganizationsController(IOrganizationRepository organization
     /// slug, region, and plan_id are not tenant-editable.
     /// </summary>
     [HttpPatch("me")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> UpdateMe(
         [FromBody] UpdateOrganizationRequest body,
         [FromQuery] string? organization_id)
@@ -109,10 +109,9 @@ public sealed class OrganizationsController(IOrganizationRepository organization
         }, HttpContext));
     }
 
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 }

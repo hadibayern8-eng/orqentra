@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -128,8 +129,12 @@ file sealed class NoOpOdooApiClientFactory : IOdooApiClientFactory
             "NoOpOdooApiClientFactory must not be called in integration tests.");
 }
 
+// Test-only fixture for the global exception filter. Explicitly anonymous: it serves no tenant
+// data, and without this it is caught by the API's fallback authorization policy (which requires
+// an authenticated user for any endpoint carrying no authorization attribute).
 [ApiController]
 [Route("test-exceptions")]
+[AllowAnonymous]
 public sealed class TestExceptionsController : ControllerBase
 {
     [HttpGet("validation")]

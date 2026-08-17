@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Events;
@@ -17,7 +18,7 @@ public sealed class EventsController(IEventService events) : ControllerBase
     /// <c>?organization_id=&lt;org&gt;</c> as a query parameter instead.
     /// </summary>
     [HttpGet]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetEvents(
         [FromQuery] string? organization_id,
         [FromQuery] int limit = EventService.DefaultLimit,
@@ -38,7 +39,7 @@ public sealed class EventsController(IEventService events) : ControllerBase
     /// Accepts the same <c>limit</c>, <c>organization_id</c>, and <c>search</c> parameters.
     /// </summary>
     [HttpGet("recent")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public Task<IActionResult> GetRecentEvents(
         [FromQuery] string? organization_id,
         [FromQuery] int limit = EventService.DefaultLimit,
@@ -46,7 +47,7 @@ public sealed class EventsController(IEventService events) : ControllerBase
         => GetEvents(organization_id, limit, search);
 
     [HttpGet("{id:guid}")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetEvent(Guid id, [FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -85,10 +86,9 @@ public sealed class EventsController(IEventService events) : ControllerBase
             ResponseHelper.Error(HttpContext, new ApiError("NOT_IMPLEMENTED", "SSE event stream — coming soon")));
 
     // Try JWT 'org' claim first; fall back to ?organization_id= query param for dev/local use.
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 }

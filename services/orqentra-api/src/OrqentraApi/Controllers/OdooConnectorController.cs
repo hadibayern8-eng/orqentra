@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
@@ -15,7 +16,6 @@ namespace OrqentraApi.Controllers;
 /// </summary>
 [ApiController]
 [Route("v1/connectors/odoo")]
-[Authorize]
 public sealed class OdooConnectorController(
     IOdooConnectorService  odooService,
     IOdooDiscoveryService  discoveryService,
@@ -27,7 +27,7 @@ public sealed class OdooConnectorController(
     /// api_key is never returned.
     /// </summary>
     [HttpGet("config")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetConfig([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -46,7 +46,7 @@ public sealed class OdooConnectorController(
 
     /// <summary>Returns the Odoo connector record for the organization.</summary>
     [HttpGet]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> Get([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -69,7 +69,7 @@ public sealed class OdooConnectorController(
     /// The API key is kept in-memory only — never written to the database or returned in responses.
     /// </summary>
     [HttpPost("configure")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> Configure(
         [FromQuery] string? organization_id,
         [FromBody] OdooConfigureRequest req)
@@ -89,7 +89,7 @@ public sealed class OdooConnectorController(
     /// Returns mock_mode=true when the connector has not been configured with a real API key.
     /// </summary>
     [HttpPost("test-connection")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> TestConnection([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -109,7 +109,7 @@ public sealed class OdooConnectorController(
     /// Returns sync_run_id, records_fetched, events_dispatched, duplicates_skipped, failed_records.
     /// </summary>
     [HttpPost("sync-now")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> SyncNow([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -126,7 +126,7 @@ public sealed class OdooConnectorController(
     /// Returns the most recent Odoo sync run history for the organization (up to 20 runs).
     /// </summary>
     [HttpGet("sync-history")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> SyncHistory([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -144,7 +144,7 @@ public sealed class OdooConnectorController(
     /// Returns 404 when discovery has never been run.
     /// </summary>
     [HttpGet("discovery")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetDiscovery([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -166,7 +166,7 @@ public sealed class OdooConnectorController(
     /// Authenticates with stored credentials — never exposes the API key in the response.
     /// </summary>
     [HttpPost("discovery/run")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> RunDiscovery([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -184,7 +184,7 @@ public sealed class OdooConnectorController(
     /// Returns 404 when discovery has never been run.
     /// </summary>
     [HttpGet("sync-plan")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetSyncPlan([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -210,7 +210,7 @@ public sealed class OdooConnectorController(
     /// Credentials are never returned. Audit log entry is written before the operation starts.
     /// </summary>
     [HttpPost("backfill")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> Backfill(
         [FromQuery] string? organization_id,
         [FromBody] OdooBackfillRequest request)
@@ -246,10 +246,9 @@ public sealed class OdooConnectorController(
         }
     }
 
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 }

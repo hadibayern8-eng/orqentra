@@ -243,6 +243,16 @@ builder.Services
 // PlatformAdmin gates /v1/platform/* on the platform_role claim issued by orqentra-iam.
 // It is NOT an organization role: an organization admin without platform_role gets 403.
 builder.Services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
+
+// Transitional anonymous tenant access, resolved ONCE here so it cannot change at runtime.
+// Both halves are required, and Production can never satisfy the environment half — see
+// LegacyAnonymousTenantAccess. The Production startup guard above is the independent second lock.
+var legacyAnonymousTenantAccess =
+    LegacyAnonymousTenantAccess.Resolve(builder.Environment, builder.Configuration);
+builder.Services.AddSingleton(legacyAnonymousTenantAccess);
+builder.Services.AddSingleton<TenantOrganizationResolver>();
+builder.Services.AddSingleton<IAuthorizationHandler, TenantResourceAccessHandler>();
+
 builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy(PlatformAuthorization.PolicyName, policy =>
@@ -250,6 +260,21 @@ builder.Services.AddAuthorization(options =>
         policy.RequireAuthenticatedUser();
         policy.AddRequirements(new PlatformAdminRequirement());
     });
+
+    // Tenant resource endpoints. Deliberately does NOT call RequireAuthenticatedUser():
+    // the handler decides, so the transitional anonymous development mode stays possible
+    // while every other configuration fails closed.
+    options.AddPolicy(TenantResourceAuthorization.PolicyName, policy =>
+        policy.AddRequirements(new TenantResourceAccessRequirement()));
+
+    // Safety net: any endpoint carrying no authorization attribute at all requires an
+    // authenticated user. Without this, forgetting an attribute silently publishes an
+    // endpoint anonymously — which is exactly how several tenant endpoints in this service
+    // became reachable without a token. [AllowAnonymous] still opts out explicitly, so the
+    // health endpoints are unaffected.
+    options.FallbackPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .Build();
 });
 
 // ── OpenAPI / Swagger ─────────────────────────────────────────────────────────

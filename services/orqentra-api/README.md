@@ -98,15 +98,26 @@ Regions: `me-south` (Bahrain) · `eu-west` (Frankfurt) · `us-east` (Virginia)
 
 ## Auth / Org Isolation
 
-**Production:** JWT RS256 Bearer token required. The `org` claim in the token is the `organization_id`. All events returned are filtered to the caller's org — no cross-org access.
+**Every tenant endpoint requires authentication**, reads and writes alike. An unauthenticated request is rejected with **401 before any tenant database work happens**. `/health` and `/health/ready` are the only deliberately anonymous endpoints.
 
-**Development/local (GET endpoints):** Auth is optional on read-only event endpoints. Supply the org as `?organization_id=<org>` instead:
+The `org` claim in the token is the `organization_id`, and it is **authoritative**: an authenticated caller's `?organization_id=` query parameter is ignored, so a token holder can never switch tenants by editing a URL. Results are filtered to the caller's org, with PostgreSQL RLS enforcing the boundary underneath.
+
+### Transitional development mode
+
+Anonymous tenant access with `?organization_id=` is permitted **only** when both hold:
 
 ```
-GET http://localhost:5000/v1/events?organization_id=org-integration-test-001&limit=10
+environment is Development or Test
+AND  Auth:BypassSignatureValidation == true
 ```
 
-Write endpoints (`PATCH /v1/events/{id}/resolve`) always require a Bearer token.
+```
+GET http://localhost:5000/v1/events?organization_id=00000000-0000-0000-0000-000000000001&limit=10
+```
+
+Production cannot satisfy the environment half, and the app refuses to start if the bypass flag is set in Production — two independent locks.
+
+This exists solely because the dashboard has **no IAM login yet**. It is **transitional and will be removed after frontend IAM integration**, together with the query-parameter fallback. Real IAM → API JWT integration is **not** complete: `Jwt:PublicKey` is unset and IAM does not yet emit the issuer the API validates.
 
 ---
 

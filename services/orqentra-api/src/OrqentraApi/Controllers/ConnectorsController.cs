@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
@@ -11,7 +12,6 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/connectors")]
-[Authorize]
 public sealed class ConnectorsController(
     IConnectorService connectors,
     IEventRepository eventRepository,
@@ -25,7 +25,7 @@ public sealed class ConnectorsController(
     /// PostgreSQL running counter, which counted dispatched records rather than stored events.
     /// </summary>
     [HttpGet]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> List([FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -83,7 +83,7 @@ public sealed class ConnectorsController(
     }
 
     [HttpGet("{id:guid}")]
-    [AllowAnonymous]
+    [Authorize(Policy = TenantResourceAuthorization.PolicyName)]
     public async Task<IActionResult> GetById(Guid id, [FromQuery] string? organization_id)
     {
         var orgId = ResolveOrgId(organization_id);
@@ -148,12 +148,11 @@ public sealed class ConnectorsController(
     }
 
     // JWT org claim first; fall back to ?organization_id= for dev/local use.
+    // Delegates to the single authoritative implementation. An authenticated caller's org
+    // claim always wins; the query parameter is honoured only in the transitional
+    // development mode. See TenantOrganizationResolver.
     private string? ResolveOrgId(string? queryParamOrgId)
-    {
-        var jwtOrgId = HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
-        if (!string.IsNullOrEmpty(jwtOrgId)) return jwtOrgId;
-        return string.IsNullOrEmpty(queryParamOrgId) ? null : queryParamOrgId;
-    }
+        => HttpContext.ResolveOrganizationId(queryParamOrgId);
 
     private string RequireOrgId()
     {
