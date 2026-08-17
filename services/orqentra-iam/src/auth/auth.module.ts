@@ -12,6 +12,7 @@ import { UserSessionEntity } from './entities/user-session.entity.js';
 import { UserSessionsRepository } from './repositories/user-sessions.repository.js';
 import { UsersModule } from '../users/users.module.js';
 import { OrganizationsModule } from '../organizations/organizations.module.js';
+import { MembershipsModule } from '../memberships/memberships.module.js';
 import { AuditModule } from '../audit/audit.module.js';
 
 @Module({
@@ -26,6 +27,9 @@ import { AuditModule } from '../audit/audit.module.js';
         signOptions: {
           algorithm: 'RS256',
           expiresIn: config.get<number>('JWT_EXPIRES_IN', 900),
+          // Emitted so orqentra-api can validate the issuer. getOrThrow, not get: an unset
+          // issuer must stop the service rather than silently produce tokens the API rejects.
+          issuer: config.getOrThrow<string>('JWT_ISSUER'),
         },
       }),
     }),
@@ -34,6 +38,7 @@ import { AuditModule } from '../audit/audit.module.js';
 
     UsersModule,
     OrganizationsModule,
+    MembershipsModule,
     AuditModule,
   ],
   controllers: [AuthController],

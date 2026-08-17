@@ -5,14 +5,17 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import * as argon2 from 'argon2';
 import type { JwtPayload } from './jwt/jwt-payload.interface.js';
 import type { UserEntity } from '../users/entities/user.entity.js';
 import { UsersService } from '../users/users.service.js';
 import { OrganizationsService } from '../organizations/organizations.service.js';
 import { UserSessionsRepository } from './repositories/user-sessions.repository.js';
+import { MembershipsService } from '../memberships/memberships.service.js';
+import type { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
 import { AuditService } from '../audit/audit.service.js';
+import type { AuditAction } from '../audit/audit.service.js';
 import { ErrorCode } from '@orqentra/shared-types';
 import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterOrgAdminDto } from './dto/register-org-admin.dto.js';
@@ -45,29 +48,73 @@ export class AuthService {
     private readonly usersService: UsersService,
     private readonly orgsService: OrganizationsService,
     private readonly sessionsRepo: UserSessionsRepository,
+    private readonly memberships: MembershipsService,
     private readonly audit: AuditService,
   ) {}
 
   /**
-   * Single choke point for access-token issuance: both login and refresh call this,
-   * so platform_role is emitted consistently on every path.
+   * Single choke point for access-token issuance: both login and refresh call this, so the
+   * claim contract cannot drift between the two paths.
    *
-   * platform_role is included ONLY when the user actually holds it. Ordinary users
-   * get no such claim at all, rather than a falsy value, so a downstream policy can
-   * never be satisfied by an empty or default string.
+   * <p>
+   * org and role come from the VERIFIED membership, never from user.organizationId /
+   * user.role. Those columns are transitional compatibility only — still written, no longer
+   * trusted. Requiring the membership as an argument makes it impossible to issue a token
+   * without having first proven membership.
+   * </p>
+   *
+   * <p>
+   * platform_role is included ONLY when the user actually holds it, and is read ONLY from
+   * users.platform_role. Ordinary users get no such claim at all rather than a falsy value,
+   * so a downstream policy can never be satisfied by an empty or default string. An
+   * organization-level 'super_admin' role does NOT produce platform_role.
+   * </p>
    */
-  issueAccessToken(user: UserEntity): string {
+  issueAccessToken(user: UserEntity, membership: OrganizationMembershipEntity): string {
     const payload: JwtPayload = {
       sub: user.id,
-      org: user.organizationId,
-      role: user.role,
+      org: membership.organizationId,
+      role: membership.role,
+      jti: randomUUID(),
     };
     if (user.platformRole === 'super_admin') {
       payload.platform_role = 'super_admin';
     }
+    // issuer comes from JwtModule signOptions so it is identical on every issuance path.
     return this.jwtService.sign(payload, {
       expiresIn: this.config.get<number>('JWT_EXPIRES_IN', 900),
     });
+  }
+
+  /**
+   * Turns a client-supplied organization SELECTOR into proven membership, or fails closed.
+   *
+   * The organizationId on a login request says which organization the caller wants; it is
+   * never evidence that they belong to it. This is the only place that evidence is
+   * established, and both login and refresh go through it.
+   */
+  private async requireActiveMembership(
+    userId: string,
+    organizationId: string,
+    meta: RequestMeta,
+    auditAction: Extract<AuditAction, 'auth.login.failure' | 'auth.token.refresh_denied'>,
+  ): Promise<OrganizationMembershipEntity> {
+    const membership = await this.memberships.findActive(userId, organizationId);
+    if (!membership) {
+      this.audit.write({
+        organizationId,
+        action: auditAction,
+        resourceType: 'user',
+        resourceId: userId,
+        ipAddress: meta.ipAddress,
+        changes: { reason: 'no_active_organization_membership' },
+      });
+      throw new UnauthorizedException({
+        code: ErrorCode.AUTH_TOKEN_INVALID,
+        message: 'Invalid credentials',
+      });
+    }
+    return membership;
   }
 
   async registerOrgAdmin(
@@ -109,6 +156,18 @@ export class AuthService {
       passwordHash,
       role: 'admin',
     });
+
+    // Membership is created immediately after the user, because membership — not
+    // users.organization_id — is what login now requires. Without this the freshly
+    // registered admin would be unable to authenticate.
+    //
+    // Ordering matters: the user must exist before the membership can reference it. If the
+    // membership write fails the user row remains without a membership, so createMembership
+    // is idempotent on (user_id, organization_id) and a retried registration repairs the
+    // state rather than creating a duplicate. A single enclosing transaction is the better
+    // answer and is noted as follow-up work; it needs a shared QueryRunner across
+    // UsersService and MembershipsService, which is a wider refactor than this batch.
+    await this.memberships.createMembership(user.id, dto.organizationId, 'admin');
 
     this.audit.write({
       organizationId: dto.organizationId,
@@ -191,8 +250,18 @@ export class AuthService {
       });
     }
 
-    const accessToken = this.issueAccessToken(user);
-    const { rawToken } = await this.createSession(user, meta);
+    // Password proven. The organization is still only a SELECTOR at this point — membership
+    // is what authorizes the tenant claim, and it is checked after the password so a failed
+    // membership check cannot be used to probe which organizations a user belongs to.
+    const membership = await this.requireActiveMembership(
+      user.id,
+      dto.organizationId,
+      meta,
+      'auth.login.failure',
+    );
+
+    const accessToken = this.issueAccessToken(user, membership);
+    const { rawToken } = await this.createSession(user, membership, meta);
 
     this.audit.write({
       organizationId: dto.organizationId,
@@ -245,12 +314,44 @@ export class AuthService {
       });
     }
 
+    // Re-check authority BEFORE issuing anything. findById does not itself reject a
+    // deactivated account, so refresh previously let a deactivated user keep access
+    // indefinitely — deactivation did not actually end a session. Both conditions below are
+    // re-read from current state on every refresh rather than trusted from the session row.
     const user = await this.usersService.findById(session.userId, session.organizationId);
 
-    // Rotate: revoke old session atomically before issuing new one.
+    if (user.deactivatedAt !== null) {
+      this.audit.write({
+        organizationId: session.organizationId,
+        action: 'auth.token.refresh_denied',
+        resourceType: 'session',
+        resourceId: session.id,
+        actorUserId: user.id,
+        ipAddress: meta.ipAddress,
+        changes: { reason: 'account_deactivated' },
+      });
+      // Revoke the session too: a deactivated account must not retain a usable refresh token.
+      await this.sessionsRepo.revoke(session.id);
+      throw new UnauthorizedException({
+        code: ErrorCode.AUTH_REFRESH_INVALID,
+        message: 'Invalid refresh token',
+      });
+    }
+
+    // Membership may have been revoked, or its role changed, since the token was issued.
+    // Re-reading it here is what makes those changes take effect within one token lifetime
+    // instead of never.
+    const membership = await this.requireActiveMembership(
+      user.id,
+      session.organizationId,
+      meta,
+      'auth.token.refresh_denied',
+    );
+
+    // Rotate: revoke old session before issuing new one.
     await this.sessionsRepo.revoke(session.id);
-    const accessToken = this.issueAccessToken(user);
-    const { rawToken: newRawToken } = await this.createSession(user, meta);
+    const accessToken = this.issueAccessToken(user, membership);
+    const { rawToken: newRawToken } = await this.createSession(user, membership, meta);
 
     this.audit.write({
       organizationId: session.organizationId,
@@ -309,8 +410,14 @@ export class AuthService {
     });
   }
 
+  /**
+   * The session is bound to the VERIFIED membership's organization, not to
+   * user.organizationId, so a session can never outlive or contradict the membership that
+   * authorized it.
+   */
   private async createSession(
     user: UserEntity,
+    membership: OrganizationMembershipEntity,
     meta: RequestMeta,
   ): Promise<{ rawToken: string; sessionId: string }> {
     const rawSecret = randomBytes(32).toString('hex');
@@ -323,7 +430,7 @@ export class AuthService {
 
     const session = await this.sessionsRepo.create({
       userId: user.id,
-      organizationId: user.organizationId,
+      organizationId: membership.organizationId,
       refreshTokenHash,
       expiresAt,
       ipAddress: meta.ipAddress,

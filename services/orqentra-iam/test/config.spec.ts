@@ -15,6 +15,7 @@ const VALID_ENV = {
   REDIS_PASSWORD: 'test_redis',
   JWT_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nMIItest\n-----END RSA PRIVATE KEY-----',
   JWT_PUBLIC_KEY: '-----BEGIN PUBLIC KEY-----\nMIItest\n-----END PUBLIC KEY-----',
+  JWT_ISSUER: 'orqentra-iam-test',
 };
 
 describe('IAM config schema', () => {
@@ -69,6 +70,13 @@ describe('IAM config schema', () => {
     const { JWT_PRIVATE_KEY: _, ...rest } = VALID_ENV;
     const result = iamEnvSchema.safeParse(rest);
     expect(result.success).toBe(false);
+  });
+
+  // The API validates this exact string. An unset issuer must stop the service rather than
+  // let it mint tokens that every downstream service will reject.
+  it('rejects missing JWT_ISSUER', () => {
+    const { JWT_ISSUER: _, ...rest } = VALID_ENV;
+    expect(iamEnvSchema.safeParse(rest).success).toBe(false);
   });
 
   it('rejects missing JWT_PUBLIC_KEY', () => {

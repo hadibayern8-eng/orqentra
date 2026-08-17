@@ -39,7 +39,9 @@ export class UserSessionsRepository {
   async findActiveById(id: string): Promise<UserSessionEntity | null> {
     return this.repo
       .createQueryBuilder('s')
-      .addSelect('s.refresh_token_hash')
+      // Entity PROPERTY name, not the column name — see the same fix in UsersService.
+      // 's.refresh_token_hash' selects nothing, which would make every refresh fail.
+      .addSelect('s.refreshTokenHash')
       .where('s.id = :id AND s.revoked_at IS NULL AND s.expires_at > NOW()', { id })
       .getOne();
   }

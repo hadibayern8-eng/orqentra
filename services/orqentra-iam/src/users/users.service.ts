@@ -115,7 +115,10 @@ export class UsersService {
 
     const user = await this.repo
       .createQueryBuilder('u')
-      .addSelect('u.password_hash')
+      // addSelect takes the ENTITY PROPERTY name, not the database column name. With
+      // 'u.password_hash' TypeORM silently selects nothing, leaving passwordHash undefined —
+      // which made every password login fail as if the account were SSO-only.
+      .addSelect('u.passwordHash')
       .where('u.email = :email AND u.organization_id = :organizationId', {
         email: email.toLowerCase(),
         organizationId,

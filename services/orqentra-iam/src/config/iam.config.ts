@@ -25,6 +25,11 @@ export const iamEnvSchema = baseEnvSchema.extend({
     .min(1)
     .transform((k) => k.replace(/\\n/g, '\n')),
 
+  // Token issuer. The resource API validates this exact string, so the two services must be
+  // configured to the same value. Required rather than defaulted: a silent default here would
+  // let IAM and API drift apart and only fail at runtime, which is the mismatch this replaces.
+  JWT_ISSUER: z.string().min(1),
+
   JWT_EXPIRES_IN: z.coerce.number().int().positive().default(900),
 
   REFRESH_TOKEN_EXPIRES_DAYS: z.coerce.number().int().positive().default(7),

@@ -11,6 +11,8 @@ import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
 import { UserSessionsRepository } from '../src/auth/repositories/user-sessions.repository.js';
 import { AuditService } from '../src/audit/audit.service.js';
+import { MembershipsService } from '../src/memberships/memberships.service.js';
+import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
 import type { UserEntity } from '../src/users/entities/user.entity.js';
 
 const TEST_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
@@ -34,6 +36,7 @@ describe('AuthService', () => {
             () => ({
               JWT_PRIVATE_KEY: TEST_PRIVATE_KEY,
               JWT_PUBLIC_KEY: TEST_PUBLIC_KEY,
+              JWT_ISSUER: 'orqentra-iam-test',
               JWT_EXPIRES_IN: 900,
             }),
           ],
@@ -55,6 +58,7 @@ describe('AuthService', () => {
         { provide: UsersService, useValue: {} },
         { provide: OrganizationsService, useValue: {} },
         { provide: UserSessionsRepository, useValue: {} },
+        { provide: MembershipsService, useValue: { findActive: jest.fn(), createMembership: jest.fn() } },
         { provide: AuditService, useValue: { write: jest.fn() } },
       ],
     }).compile();
@@ -73,8 +77,15 @@ describe('AuthService', () => {
       role: 'analyst',
     } as UserEntity;
 
+    // org and role now come from the membership, not the user row.
+    const membership = {
+      userId: user.id,
+      organizationId: 'c0000000-0000-0000-0000-000000000001',
+      role: 'analyst',
+    } as OrganizationMembershipEntity;
+
     // Non-real RSA key — wiring test only, not cryptographic correctness.
-    expect(() => authService.issueAccessToken(user)).toThrow();
+    expect(() => authService.issueAccessToken(user, membership)).toThrow();
   });
 });
 

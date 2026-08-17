@@ -55,7 +55,40 @@ Production cannot satisfy the environment half, so no configuration change alone
 
 This mode exists for one reason: the web dashboard has **no IAM login yet** and currently calls the API with no `Authorization` header, passing `?organization_id=` instead. **It is transitional and will be removed once frontend IAM integration lands**, at which point the policy collapses to a plain authenticated-user requirement and the query-parameter fallback is deleted.
 
-**Real IAM → API JWT integration is not complete.** `Jwt:PublicKey` is unset and IAM does not yet emit the issuer the API validates; wiring that path is separate, later work.
+**The real IAM → API path now works and is proven**: IAM issues an RS256 token carrying `iss`, the API validates signature and issuer with the matching public key, and the `org` claim drives the PostgreSQL RLS context. It is exercised by starting the API with `Jwt:PublicKey` and `Jwt:Issuer` set and the bypass off.
+
+The committed Development configuration still runs with the bypass on, because **frontend authentication does not exist yet** — the dashboard calls the API with no `Authorization` header. Removing the bypass and the query-parameter fallback happens after frontend IAM integration, not before.
+
+## Membership and role authority
+
+**`organization_memberships` is the authoritative source of organization membership and organization role.** `orqentra-iam` reads it on every login and every refresh, and is its only writer.
+
+- `users.organization_id` and `users.role` are **transitional compatibility fields**. They are still written and still populated, but authentication no longer trusts them. They are not removed.
+- `users.platform_role` remains the only source of the platform role. An organization-level `super_admin` never becomes a platform operator.
+- The `organizationId` on a login request is a **selector, not proof**. A correct password alone is insufficient: an active membership for that organization must exist, or login fails closed with a generic error.
+- **Refresh re-checks current authority** before issuing a new access token: the account must not be deactivated, and the membership must still be active. A deactivated account has its session revoked. A changed membership role appears in the very next refreshed token rather than persisting until re-login.
+
+Still pending, deliberately out of scope here: refresh-token families, append-only refresh history, deterministic concurrent refresh, replay detection, family revocation, and idle expiry. The current model remains a single-hash session.
+
+## JWT contract
+
+| Claim | Source | Notes |
+|---|---|---|
+| `sub` | `users.id` | |
+| `org` | **verified membership** `organization_id` | never `users.organization_id` |
+| `role` | **verified membership** `role` | never `users.role` |
+| `platform_role` | `users.platform_role` | emitted **only** when held; absent otherwise |
+| `iss` | `JWT_ISSUER` (IAM) / `Jwt:Issuer` (API) | must match exactly |
+| `jti` | random UUID per issuance | |
+| `iat`, `exp` | 15-minute access token | |
+
+Signed **RS256**; the algorithm is pinned on both sides and must never be widened. No `aud` claim is emitted: Orqentra has not defined an approved audience value, so the API leaves audience validation disabled rather than validating an invented one. Adopting an audience is a deliberate future decision.
+
+Never place passwords, refresh tokens, MFA secrets, Vault references, or any other secret in a JWT claim.
+
+### Signing keys
+
+IAM holds the RSA **private** key and is the sole issuer. The API receives the **public** key only and never mints tokens. For local development, `scripts/iam-jwt-keys.ps1` generates the pair and stores it DPAPI-encrypted under the user profile, outside the repository; the private PEM is never printed or committed. **That is a development workflow only** — production signing-key custody belongs in a real key manager with rotation and audit.
 
 ## Authentication & Authorization
 

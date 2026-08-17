@@ -5,6 +5,7 @@ import { OrganizationEntity } from '../organizations/entities/organization.entit
 import { UserEntity } from '../users/entities/user.entity.js';
 import { UserSessionEntity } from '../auth/entities/user-session.entity.js';
 import { AuditLogEntity } from '../audit/audit-log.entity.js';
+import { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
 
 /**
  * TypeORM connection to PostgreSQL.
@@ -29,7 +30,7 @@ import { AuditLogEntity } from '../audit/audit-log.entity.js';
           database: config.getOrThrow<string>('POSTGRES_DB'),
           username: config.getOrThrow<string>('POSTGRES_USER'),
           password: config.getOrThrow<string>('POSTGRES_PASSWORD'),
-          entities: [OrganizationEntity, UserEntity, UserSessionEntity, AuditLogEntity],
+          entities: [OrganizationEntity, UserEntity, UserSessionEntity, AuditLogEntity, OrganizationMembershipEntity],
           synchronize: false,
           logging: isProduction ? ['error'] : ['error', 'warn'],
           ssl: isProduction ? { rejectUnauthorized: true } : false,

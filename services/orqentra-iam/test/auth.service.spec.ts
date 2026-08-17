@@ -19,6 +19,8 @@ import { AuditService } from '../src/audit/audit.service.js';
 import type { UserEntity } from '../src/users/entities/user.entity.js';
 import type { UserSessionEntity } from '../src/auth/entities/user-session.entity.js';
 import type { OrganizationEntity } from '../src/organizations/entities/organization.entity.js';
+import { MembershipsService } from '../src/memberships/memberships.service.js';
+import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
 
 const ORG_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
 const USER_ID = 'bbbbbbbb-0000-0000-0000-000000000001';
@@ -51,6 +53,19 @@ const MOCK_USER_WITH_HASH = {
   passwordHash: '$argon2id$v=19$m=65536,t=3,p=1$test-hash',
 };
 
+// Membership is now the authority for org + role. users.organizationId / users.role remain
+// populated but are no longer what the token is built from.
+const MOCK_MEMBERSHIP: OrganizationMembershipEntity = {
+  id: 'eeeeeeee-0000-0000-0000-000000000001',
+  userId: USER_ID,
+  organizationId: ORG_ID,
+  role: 'admin',
+  joinedAt: new Date('2026-01-01T00:00:00Z'),
+  deactivatedAt: null,
+  createdAt: new Date('2026-01-01T00:00:00Z'),
+  updatedAt: new Date('2026-01-01T00:00:00Z'),
+};
+
 const MOCK_SESSION: UserSessionEntity = {
   id: SESSION_ID,
   userId: USER_ID,
@@ -70,6 +85,7 @@ describe('AuthService', () => {
   let usersService: jest.Mocked<UsersService>;
   let orgsService: jest.Mocked<OrganizationsService>;
   let sessionsRepo: jest.Mocked<UserSessionsRepository>;
+  let membershipsService: jest.Mocked<MembershipsService>;
   let auditService: jest.Mocked<AuditService>;
 
   const mockArgon2Hash = argon2.hash as jest.Mock;
@@ -110,6 +126,10 @@ describe('AuthService', () => {
           },
         },
         {
+          provide: MembershipsService,
+          useValue: { findActive: jest.fn(), createMembership: jest.fn() },
+        },
+        {
           provide: AuditService,
           useValue: { write: jest.fn() },
         },
@@ -122,7 +142,12 @@ describe('AuthService', () => {
     usersService = module.get(UsersService);
     orgsService = module.get(OrganizationsService);
     sessionsRepo = module.get(UserSessionsRepository);
+    membershipsService = module.get(MembershipsService);
     auditService = module.get(AuditService);
+
+    // Default: the user has a valid active membership. Tests exercising membership failure
+    // override this explicitly.
+    membershipsService.findActive.mockResolvedValue(MOCK_MEMBERSHIP);
 
     mockArgon2Hash.mockReset();
     mockArgon2Verify.mockReset();
@@ -369,34 +394,39 @@ describe('AuthService', () => {
 
   describe('issueAccessToken', () => {
     it('signs a JWT with sub, org, and role claims', () => {
-      service.issueAccessToken(MOCK_USER);
+      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP);
 
+      // objectContaining, not an exact match: jti is a fresh UUID on every issuance.
       expect(jwtService.sign).toHaveBeenCalledWith(
-        { sub: USER_ID, org: ORG_ID, role: 'admin' },
+        expect.objectContaining({ sub: USER_ID, org: ORG_ID, role: 'admin' }),
         expect.objectContaining({ expiresIn: 900 }),
       );
+      const claims = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(typeof claims.jti).toBe('string');
     });
 
     // orqentra-iam is the ONLY token issuer. Downstream services (orqentra-api)
     // consume platform_role from the signed token and never re-derive it.
     it('omits platform_role entirely for an ordinary user', () => {
-      service.issueAccessToken(MOCK_USER);
+      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP);
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
       expect(payload).not.toHaveProperty('platform_role');
     });
 
     it('emits platform_role=super_admin for a platform operator', () => {
-      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' });
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP);
 
       expect(jwtService.sign).toHaveBeenCalledWith(
-        { sub: USER_ID, org: ORG_ID, role: 'admin', platform_role: 'super_admin' },
+        expect.objectContaining({
+          sub: USER_ID, org: ORG_ID, role: 'admin', platform_role: 'super_admin',
+        }),
         expect.objectContaining({ expiresIn: 900 }),
       );
     });
 
     it('leaves existing org/sub/role claims unchanged when platform_role is added', () => {
-      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' });
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP);
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
       expect(payload.sub).toBe(USER_ID);
@@ -404,13 +434,182 @@ describe('AuthService', () => {
       expect(payload.role).toBe('admin');
     });
 
+    it('sources org and role from the membership, not the legacy user columns', () => {
+      // The user row claims a DIFFERENT organization and role. If either legacy column
+      // leaked into the token this assertion fails.
+      service.issueAccessToken(
+        { ...MOCK_USER, organizationId: 'ffffffff-0000-0000-0000-00000000dead', role: 'employee' },
+        { ...MOCK_MEMBERSHIP, organizationId: ORG_ID, role: 'manager' },
+      );
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload.org).toBe(ORG_ID);
+      expect(payload.role).toBe('manager');
+      expect(payload.org).not.toBe('ffffffff-0000-0000-0000-00000000dead');
+      expect(payload.role).not.toBe('employee');
+    });
+
     it('does not treat the organization role super_admin as a platform role', () => {
-      // users.role is per-organization; only users.platform_role grants platform access.
-      service.issueAccessToken({ ...MOCK_USER, role: 'super_admin', platformRole: null });
+      // The ORGANIZATION role is now carried by the membership; only users.platform_role
+      // grants platform access. An org-level super_admin must not become a platform operator.
+      service.issueAccessToken(
+        { ...MOCK_USER, role: 'super_admin', platformRole: null },
+        { ...MOCK_MEMBERSHIP, role: 'super_admin' },
+      );
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
       expect(payload.role).toBe('super_admin');
       expect(payload).not.toHaveProperty('platform_role');
+    });
+  });
+
+  // ─── Membership authority (IAM Batch A) ───────────────────────────────────
+
+  describe('membership authority', () => {
+    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
+    const LOGIN = { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' };
+
+    const primeValidPassword = () => {
+      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
+      mockArgon2Verify.mockResolvedValue(true);
+      mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
+      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: SESSION_ID });
+    };
+
+    it('logs in when an active membership exists for the selected organization', async () => {
+      primeValidPassword();
+      membershipsService.findActive.mockResolvedValue(MOCK_MEMBERSHIP);
+
+      await expect(service.login(LOGIN, META)).resolves.toMatchObject({
+        accessToken: 'signed.jwt.token',
+      });
+      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, ORG_ID);
+    });
+
+    // The core of this batch: a correct password is NOT sufficient. The organization on the
+    // request is a selector, and only a membership row turns it into authority.
+    it('denies login when the selected organization has no membership', async () => {
+      primeValidPassword();
+      membershipsService.findActive.mockResolvedValue(null);
+
+      await expect(service.login(LOGIN, META)).rejects.toThrow(UnauthorizedException);
+      expect(sessionsRepo.create).not.toHaveBeenCalled();
+      expect(jwtService.sign).not.toHaveBeenCalled();
+    });
+
+    it('treats legacy users.organization_id alone as insufficient', async () => {
+      // The user row still points at ORG_ID, exactly as before this batch. Without a
+      // membership that must no longer authenticate.
+      primeValidPassword();
+      usersService.findByEmailWithCredentials.mockResolvedValue({
+        ...MOCK_USER_WITH_HASH,
+        organizationId: ORG_ID,
+        role: 'admin',
+      });
+      membershipsService.findActive.mockResolvedValue(null);
+
+      await expect(service.login(LOGIN, META)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('issues the membership role when it differs from the legacy users.role', async () => {
+      primeValidPassword();
+      usersService.findByEmailWithCredentials.mockResolvedValue({
+        ...MOCK_USER_WITH_HASH,
+        role: 'employee', // stale legacy value
+      });
+      membershipsService.findActive.mockResolvedValue({ ...MOCK_MEMBERSHIP, role: 'manager' });
+
+      await service.login(LOGIN, META);
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload.role).toBe('manager');
+    });
+
+    it('cannot obtain another organization\'s claims by selecting it at login', async () => {
+      const OTHER_ORG = 'aaaaaaaa-0000-0000-0000-0000000000ff';
+      primeValidPassword();
+      // No membership in the other organization.
+      membershipsService.findActive.mockResolvedValue(null);
+
+      await expect(
+        service.login({ ...LOGIN, organizationId: OTHER_ORG }, META),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(jwtService.sign).not.toHaveBeenCalled();
+    });
+
+    it('creates the membership during org-admin registration', async () => {
+      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      usersService.findAdminByOrg.mockResolvedValue(null);
+      mockArgon2Hash.mockResolvedValue('$argon2id$password-hash');
+      usersService.createUser.mockResolvedValue(MOCK_USER);
+      membershipsService.createMembership.mockResolvedValue(MOCK_MEMBERSHIP);
+
+      await service.registerOrgAdmin({
+        organizationId: ORG_ID,
+        email: 'admin@acme.com',
+        password: 'a-strong-password',
+      });
+
+      // Without this the newly registered admin could never log in.
+      expect(membershipsService.createMembership).toHaveBeenCalledWith(USER_ID, ORG_ID, 'admin');
+    });
+  });
+
+  // ─── Refresh re-checks current authority (IAM Batch A) ────────────────────
+
+  describe('refresh authority re-checks', () => {
+    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
+    const RAW = `${SESSION_ID}.secret-value`;
+
+    const primeValidRefresh = () => {
+      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
+      mockArgon2Verify.mockResolvedValue(true);
+      mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
+      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: SESSION_ID });
+    };
+
+    it('denies refresh for a deactivated user and revokes the session', async () => {
+      // Previously findById did not check deactivatedAt, so deactivating an account did not
+      // actually end its access — the holder could refresh indefinitely.
+      primeValidRefresh();
+      usersService.findById.mockResolvedValue({ ...MOCK_USER, deactivatedAt: new Date() });
+
+      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
+      expect(sessionsRepo.revoke).toHaveBeenCalledWith(SESSION_ID);
+      expect(jwtService.sign).not.toHaveBeenCalled();
+    });
+
+    it('denies refresh when the membership has been removed', async () => {
+      primeValidRefresh();
+      usersService.findById.mockResolvedValue(MOCK_USER);
+      membershipsService.findActive.mockResolvedValue(null);
+
+      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
+      expect(jwtService.sign).not.toHaveBeenCalled();
+    });
+
+    it('reflects a changed membership role in the refreshed token', async () => {
+      primeValidRefresh();
+      usersService.findById.mockResolvedValue(MOCK_USER);
+      membershipsService.findActive.mockResolvedValue({ ...MOCK_MEMBERSHIP, role: 'executive' });
+
+      await service.refresh(RAW, META);
+
+      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload.role).toBe('executive');
+    });
+
+    it('re-checks membership against the session organization, not a substitute', async () => {
+      primeValidRefresh();
+      usersService.findById.mockResolvedValue(MOCK_USER);
+      membershipsService.findActive.mockResolvedValue(MOCK_MEMBERSHIP);
+
+      await service.refresh(RAW, META);
+
+      // The organization must come from the stored session, so a caller cannot influence
+      // which membership is consulted.
+      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, MOCK_SESSION.organizationId);
     });
   });
 });

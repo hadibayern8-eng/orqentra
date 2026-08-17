@@ -6,21 +6,33 @@
  * never mint tokens and never re-query the user table to re-derive claims.
  *
  * sub           — user UUID (standard JWT subject)
- * org           — organization_id for tenant isolation on every downstream service
- * role          — the user's RBAC role WITHIN that organization at time of issuance
- * platform_role — OPTIONAL platform-wide operator role ('super_admin'). Present only
- *                 for platform operators; absent for every ordinary user. It is NOT
- *                 an organization role and must never be used for tenant scoping.
+ * org           — organization_id, sourced from the user's VERIFIED organization_memberships
+ *                 row, never from the transitional users.organization_id column
+ * role          — organization role, sourced from that same verified membership, never from
+ *                 the transitional users.role column
+ * platform_role — OPTIONAL platform-wide operator role ('super_admin'), sourced ONLY from
+ *                 users.platform_role. Present only for platform operators; absent for every
+ *                 ordinary user. It is NOT an organization role and must never be used for
+ *                 tenant scoping. An organization-level super_admin does NOT receive it.
+ * iss           — token issuer, must match the value the resource API validates
+ * jti           — unique token identifier, for correlation and future revocation work
  *
- * Tokens are short-lived (15 min). Role changes take effect on next login or
- * token refresh — no real-time revocation for access tokens. The same applies to
- * platform_role: granting or revoking it takes effect on the next token issuance.
+ * No audience claim is emitted: Orqentra has not defined an approved audience value, so the
+ * API leaves audience validation disabled rather than validating an invented one.
+ *
+ * Never place passwords, refresh tokens, MFA secrets, Vault references or any other secret
+ * in these claims.
+ *
+ * Tokens are short-lived (15 min). Membership and role changes take effect on the next login
+ * or refresh — there is no real-time revocation for an already-issued access token.
  */
 export interface JwtPayload {
   sub: string;
   org: string;
   role: string;
   platform_role?: string;
+  iss?: string;
+  jti?: string;
   iat?: number;
   exp?: number;
 }

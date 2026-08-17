@@ -9,7 +9,12 @@ export type AuditAction =
   | 'auth.login.success'
   | 'auth.login.failure'
   | 'auth.logout'
-  | 'auth.token.refreshed';
+  | 'auth.token.refreshed'
+  // Refresh rejected by a re-check of current authority: the account was deactivated, or the
+  // organization membership was removed or deactivated, after the session was created.
+  // Distinct from 'auth.login.failure' so revocation-driven denials are separable from
+  // credential failures when reviewing the audit trail.
+  | 'auth.token.refresh_denied';
 
 export interface WriteAuditInput {
   organizationId: string;
