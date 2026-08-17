@@ -9,7 +9,7 @@ import { RbacGuard } from '../src/auth/guards/rbac.guard.js';
 import { Reflector } from '@nestjs/core';
 import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
-import { UserSessionsRepository } from '../src/auth/repositories/user-sessions.repository.js';
+import { SessionFamilyRepository } from '../src/auth/repositories/session-family.repository.js';
 import { AuditService } from '../src/audit/audit.service.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
@@ -57,7 +57,7 @@ describe('AuthService', () => {
         Reflector,
         { provide: UsersService, useValue: {} },
         { provide: OrganizationsService, useValue: {} },
-        { provide: UserSessionsRepository, useValue: {} },
+        { provide: SessionFamilyRepository, useValue: {} },
         { provide: MembershipsService, useValue: { findActive: jest.fn(), createMembership: jest.fn() } },
         { provide: AuditService, useValue: { write: jest.fn() } },
       ],

@@ -11,7 +11,7 @@ import type { JwtPayload } from './jwt/jwt-payload.interface.js';
 import type { UserEntity } from '../users/entities/user.entity.js';
 import { UsersService } from '../users/users.service.js';
 import { OrganizationsService } from '../organizations/organizations.service.js';
-import { UserSessionsRepository } from './repositories/user-sessions.repository.js';
+import { SessionFamilyRepository } from './repositories/session-family.repository.js';
 import { MembershipsService } from '../memberships/memberships.service.js';
 import type { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
 import { AuditService } from '../audit/audit.service.js';
@@ -47,7 +47,7 @@ export class AuthService {
     private readonly config: ConfigService,
     private readonly usersService: UsersService,
     private readonly orgsService: OrganizationsService,
-    private readonly sessionsRepo: UserSessionsRepository,
+    private readonly sessionFamily: SessionFamilyRepository,
     private readonly memberships: MembershipsService,
     private readonly audit: AuditService,
   ) {}
@@ -279,180 +279,198 @@ export class AuthService {
     };
   }
 
+
+  /**
+   * Exchanges a refresh token for a new access token, rotating the refresh token.
+   *
+   * All of the security-critical work happens inside one transaction in
+   * SessionFamilyRepository.rotate: locking the token row, replay detection, expiry checks,
+   * secret verification, the account/membership re-check, and appending the successor. The
+   * previous implementation did revoke-then-create as two independent statements, which let two
+   * concurrent refreshes each mint a descendant from the same token.
+   *
+   * Every failure mode returns the same generic 401. The caller learns nothing about whether the
+   * selector existed, whether the family was revoked, or why.
+   */
   async refresh(rawToken: string, meta: RequestMeta): Promise<AuthTokensResponse> {
     const parsed = this.parseRefreshToken(rawToken);
-    if (!parsed) {
-      throw new UnauthorizedException({
-        code: ErrorCode.AUTH_REFRESH_INVALID,
-        message: 'Invalid refresh token',
-      });
+    if (!parsed) throw this.invalidRefresh();
+
+    const { selector, rawSecret } = parsed;
+    const nextSelector = randomUUID();
+    const nextSecret = randomBytes(32).toString('hex');
+    const nextTokenHash = await argon2.hash(nextSecret, ARGON2_OPTIONS);
+
+    // Captured from inside the transaction so the issued token reflects exactly the state the
+    // rotation validated against, not a re-read afterwards.
+    let issuingUser: UserEntity | null = null;
+    let issuingMembership: OrganizationMembershipEntity | null = null;
+
+    const result = await this.sessionFamily.rotate({
+      selector,
+      now: new Date(),
+      idleTimeoutMs: this.idleTimeoutMs(),
+      verifySecret: (storedHash) => argon2.verify(storedHash, rawSecret),
+      authorize: async (family) => {
+        const user = await this.usersService.findById(family.userId, family.organizationId);
+
+        // findById does not itself reject a deactivated account, so this check is what makes
+        // deactivation actually end a session rather than merely block new logins.
+        if (user.deactivatedAt !== null) {
+          return { ok: false as const, reason: 'account_deactivated' as const };
+        }
+
+        const membership = await this.memberships.findActive(user.id, family.organizationId);
+        if (!membership) {
+          return { ok: false as const, reason: 'membership_revoked' as const };
+        }
+
+        issuingUser = user;
+        issuingMembership = membership;
+        return { ok: true as const };
+      },
+      nextSelector,
+      nextTokenHash,
+    });
+
+    if (!result.ok) {
+      // Replay is the one failure that is a security EVENT rather than a rejected request: the
+      // family has already been revoked by rotate(), including the legitimate descendant.
+      const action: AuditAction =
+        result.failure === 'token_replayed' ? 'auth.token.replay_detected' : 'auth.token.refresh_denied';
+
+      // Both ids are required: organizationId is a uuid column, so a placeholder string would
+      // make the INSERT fail and — because audit writes are fire-and-forget — silently discard
+      // the evidence for a replay. Revocation itself does not depend on this succeeding.
+      if (result.sessionId && result.organizationId) {
+        this.audit.write({
+          organizationId: result.organizationId,
+          action,
+          resourceType: 'session',
+          resourceId: result.sessionId,
+          ipAddress: meta.ipAddress,
+          changes: { reason: result.failure },
+        });
+      }
+      throw this.invalidRefresh();
     }
 
-    const { sessionId, rawSecret } = parsed;
+    // Non-null by construction: rotate() only reports success after authorize() succeeded.
+    const user = issuingUser as unknown as UserEntity;
+    const membership = issuingMembership as unknown as OrganizationMembershipEntity;
 
-    const session = await this.sessionsRepo.findActiveById(sessionId);
-    if (!session) {
-      throw new UnauthorizedException({
-        code: ErrorCode.AUTH_REFRESH_INVALID,
-        message: 'Invalid refresh token',
-      });
-    }
-
-    const valid = await argon2.verify(session.refreshTokenHash, rawSecret);
-    if (!valid) {
-      this.audit.write({
-        organizationId: session.organizationId,
-        action: 'auth.login.failure',
-        resourceType: 'session',
-        resourceId: session.id,
-        ipAddress: meta.ipAddress,
-        changes: { reason: 'refresh_token_hash_mismatch' },
-      });
-      throw new UnauthorizedException({
-        code: ErrorCode.AUTH_REFRESH_INVALID,
-        message: 'Invalid refresh token',
-      });
-    }
-
-    // Re-check authority BEFORE issuing anything. findById does not itself reject a
-    // deactivated account, so refresh previously let a deactivated user keep access
-    // indefinitely — deactivation did not actually end a session. Both conditions below are
-    // re-read from current state on every refresh rather than trusted from the session row.
-    const user = await this.usersService.findById(session.userId, session.organizationId);
-
-    if (user.deactivatedAt !== null) {
-      this.audit.write({
-        organizationId: session.organizationId,
-        action: 'auth.token.refresh_denied',
-        resourceType: 'session',
-        resourceId: session.id,
-        actorUserId: user.id,
-        ipAddress: meta.ipAddress,
-        changes: { reason: 'account_deactivated' },
-      });
-      // Revoke the session too: a deactivated account must not retain a usable refresh token.
-      await this.sessionsRepo.revoke(session.id);
-      throw new UnauthorizedException({
-        code: ErrorCode.AUTH_REFRESH_INVALID,
-        message: 'Invalid refresh token',
-      });
-    }
-
-    // Membership may have been revoked, or its role changed, since the token was issued.
-    // Re-reading it here is what makes those changes take effect within one token lifetime
-    // instead of never.
-    const membership = await this.requireActiveMembership(
-      user.id,
-      session.organizationId,
-      meta,
-      'auth.token.refresh_denied',
-    );
-
-    // Rotate: revoke old session before issuing new one.
-    await this.sessionsRepo.revoke(session.id);
     const accessToken = this.issueAccessToken(user, membership);
-    const { rawToken: newRawToken } = await this.createSession(user, membership, meta);
 
     this.audit.write({
-      organizationId: session.organizationId,
+      organizationId: result.family.organizationId,
       action: 'auth.token.refreshed',
       resourceType: 'session',
-      resourceId: session.id,
+      resourceId: result.family.sessionId,
       actorUserId: user.id,
       ipAddress: meta.ipAddress,
     });
 
     return {
       accessToken,
-      refreshToken: newRawToken,
+      refreshToken: `${nextSelector}.${nextSecret}`,
       expiresIn: this.config.get<number>('JWT_EXPIRES_IN', 900),
     };
   }
 
+  /**
+   * Revokes the caller's entire session family.
+   *
+   * Family revocation in the database is what actually ends the session; clearing the browser
+   * cookie alone would leave every issued refresh token usable. History rows are marked, never
+   * deleted, so the family stays auditable.
+   *
+   * Stays silent on every failure path to avoid turning logout into a session-existence oracle.
+   */
   async logout(rawToken: string, organizationId: string): Promise<void> {
     const parsed = this.parseRefreshToken(rawToken);
-    if (!parsed) {
-      return; // Malformed token — silently succeed to avoid oracle
-    }
+    if (!parsed) return;
 
-    const { sessionId, rawSecret } = parsed;
+    const token = await this.sessionFamily.findTokenForLogout(parsed.selector);
+    if (!token) return;
 
-    const session = await this.sessionsRepo.findActiveById(sessionId);
-    if (!session) {
-      return; // Already revoked/expired — silently succeed
-    }
-
-    // Org isolation: prevent cross-tenant session revocation.
-    if (session.organizationId !== organizationId) {
+    // Tenant isolation: a token from another organization must never revoke this one's session.
+    if (token.organizationId !== organizationId) {
       this.audit.write({
         organizationId,
         action: 'auth.login.failure',
         resourceType: 'session',
-        resourceId: sessionId,
+        resourceId: token.sessionId,
         changes: { reason: 'cross_org_logout_attempt' },
       });
-      return; // Silently succeed — don't leak whether the session exists
+      return;
     }
 
-    const valid = await argon2.verify(session.refreshTokenHash, rawSecret);
-    if (!valid) {
-      return; // Hash mismatch — silently succeed
-    }
+    if (!(await argon2.verify(token.tokenHash, parsed.rawSecret))) return;
 
-    await this.sessionsRepo.revoke(session.id);
+    await this.sessionFamily.revokeFamily(token.sessionId, 'logout');
 
     this.audit.write({
       organizationId,
       action: 'auth.logout',
       resourceType: 'session',
-      resourceId: session.id,
-      actorUserId: session.userId,
+      resourceId: token.sessionId,
     });
   }
 
   /**
-   * The session is bound to the VERIFIED membership's organization, not to
-   * user.organizationId, so a session can never outlive or contradict the membership that
-   * authorized it.
+   * Creates a new session family and its first refresh token.
+   *
+   * The family is bound to the VERIFIED membership's organization, never to
+   * user.organizationId, so a session can never contradict the membership that authorized it.
    */
   private async createSession(
     user: UserEntity,
     membership: OrganizationMembershipEntity,
     meta: RequestMeta,
   ): Promise<{ rawToken: string; sessionId: string }> {
+    const selector = randomUUID();
     const rawSecret = randomBytes(32).toString('hex');
-    const refreshTokenHash = await argon2.hash(rawSecret, ARGON2_OPTIONS);
+    const tokenHash = await argon2.hash(rawSecret, ARGON2_OPTIONS);
 
-    const expiresAt = new Date(
-      Date.now() +
-        this.config.get<number>('REFRESH_TOKEN_EXPIRES_DAYS', 7) * 86_400_000,
+    // Absolute ceiling, fixed at login. Refresh advances last_activity_at but never this.
+    const absoluteExpiresAt = new Date(
+      Date.now() + this.config.get<number>('REFRESH_TOKEN_EXPIRES_DAYS', 7) * 86_400_000,
     );
 
-    const session = await this.sessionsRepo.create({
+    const sessionId = await this.sessionFamily.createFamily({
       userId: user.id,
       organizationId: membership.organizationId,
-      refreshTokenHash,
-      expiresAt,
+      selector,
+      tokenHash,
+      absoluteExpiresAt,
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
     });
 
-    // Format: {sessionId}.{rawSecret}
-    // sessionId  = public UUID selector, used for DB lookup
-    // rawSecret  = secret verifier, verified via Argon2id, never stored as-is
-    const rawToken = `${session.id}.${rawSecret}`;
-    return { rawToken, sessionId: session.id };
+    // Format: {selector}.{secret}
+    //   selector = non-secret lookup value for one refresh-token-history row
+    //   secret   = CSPRNG material, stored only as an Argon2id verifier
+    return { rawToken: `${selector}.${rawSecret}`, sessionId };
   }
 
-  private parseRefreshToken(
-    rawToken: string,
-  ): { sessionId: string; rawSecret: string } | null {
+  /** Idle window in milliseconds. See REFRESH_IDLE_TIMEOUT_MINUTES in iam.config.ts. */
+  private idleTimeoutMs(): number {
+    return this.config.get<number>('REFRESH_IDLE_TIMEOUT_MINUTES', 720) * 60_000;
+  }
+
+  /** One shape for every refresh failure, so nothing leaks through the error contract. */
+  private invalidRefresh(): UnauthorizedException {
+    return new UnauthorizedException({
+      code: ErrorCode.AUTH_REFRESH_INVALID,
+      message: 'Invalid refresh token',
+    });
+  }
+
+  private parseRefreshToken(rawToken: string): { selector: string; rawSecret: string } | null {
     const dotIndex = rawToken.indexOf('.');
-    if (dotIndex < 1 || dotIndex === rawToken.length - 1) {
-      return null;
-    }
+    if (dotIndex < 1 || dotIndex === rawToken.length - 1) return null;
     return {
-      sessionId: rawToken.substring(0, dotIndex),
+      selector: rawToken.substring(0, dotIndex),
       rawSecret: rawToken.substring(dotIndex + 1),
     };
   }

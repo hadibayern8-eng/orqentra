@@ -1,5 +1,10 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
+// cookie-parser is CommonJS (`module.exports = cookieParser`). A default import compiles to
+// `cookie_parser_1.default(...)` here, which is undefined because this build does not emit the
+// esModuleInterop helper — so it is required directly, matching the actual CJS emit.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const cookieParser: () => import('express').RequestHandler = require('cookie-parser');
 import { Logger } from 'nestjs-pino';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module.js';
@@ -23,6 +28,34 @@ async function bootstrap(): Promise<void> {
 
   // Apply the standard ApiResponse error envelope globally.
   app.useGlobalFilters(new HttpExceptionFilter());
+
+  // Required so the refresh token can be read from the HttpOnly cookie. It is never accepted
+  // from a body or query parameter, which keeps it out of URLs, proxy logs and referrers.
+  app.use(cookieParser());
+
+  // Credentialed CORS, narrowly scoped.
+  //
+  // An explicit origin allowlist, never '*': a wildcard is rejected by browsers when
+  // credentials are involved, and permitting arbitrary origins would expose the refresh cookie.
+  // Production must supply CORS_ALLOWED_ORIGINS explicitly; the default covers only the local
+  // Vite dev server.
+  const allowedOrigins = env.CORS_ALLOWED_ORIGINS.split(',')
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0);
+
+  app.enableCors({
+    origin: (origin, callback) => {
+      // No Origin header: same-origin or a non-browser client (curl, server-to-server). These
+      // are not subject to CORS and are not what this control protects against.
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      // Fail closed, and do not echo the rejected origin back.
+      return callback(null, false);
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  });
 
   // Global route prefix — all IAM endpoints are under /v1.
   app.setGlobalPrefix('v1');

@@ -9,7 +9,8 @@ import { JwtStrategy } from './jwt/jwt.strategy.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 import { RbacGuard } from './guards/rbac.guard.js';
 import { UserSessionEntity } from './entities/user-session.entity.js';
-import { UserSessionsRepository } from './repositories/user-sessions.repository.js';
+import { SessionFamilyRepository } from './repositories/session-family.repository.js';
+import { SessionRefreshTokenEntity } from './entities/session-refresh-token.entity.js';
 import { UsersModule } from '../users/users.module.js';
 import { OrganizationsModule } from '../organizations/organizations.module.js';
 import { MembershipsModule } from '../memberships/memberships.module.js';
@@ -34,7 +35,7 @@ import { AuditModule } from '../audit/audit.module.js';
       }),
     }),
 
-    TypeOrmModule.forFeature([UserSessionEntity]),
+    TypeOrmModule.forFeature([UserSessionEntity, SessionRefreshTokenEntity]),
 
     UsersModule,
     OrganizationsModule,
@@ -42,7 +43,7 @@ import { AuditModule } from '../audit/audit.module.js';
     AuditModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, JwtAuthGuard, RbacGuard, UserSessionsRepository],
+  providers: [AuthService, JwtStrategy, JwtAuthGuard, RbacGuard, SessionFamilyRepository],
   exports: [AuthService, JwtAuthGuard, RbacGuard, JwtModule],
 })
 export class AuthModule {}

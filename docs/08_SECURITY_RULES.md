@@ -68,7 +68,71 @@ The committed Development configuration still runs with the bypass on, because *
 - The `organizationId` on a login request is a **selector, not proof**. A correct password alone is insufficient: an active membership for that organization must exist, or login fails closed with a generic error.
 - **Refresh re-checks current authority** before issuing a new access token: the account must not be deactivated, and the membership must still be active. A deactivated account has its session revoked. A changed membership role appears in the very next refreshed token rather than persisting until re-login.
 
-Still pending, deliberately out of scope here: refresh-token families, append-only refresh history, deterministic concurrent refresh, replay detection, family revocation, and idle expiry. The current model remains a single-hash session.
+## Refresh session families
+
+The single-hash session model is **retired** (V032). A login now creates a session **family**
+(`user_sessions`) plus an **append-only refresh-token history** (`session_refresh_tokens`).
+
+- **Token format** — `{selector}.{secret}`. The selector is a non-secret lookup value; only an
+  Argon2id verifier of the secret is stored. Plaintext refresh credentials never reach the
+  database or the logs. The selector is independent of the session id, so the token discloses
+  nothing about the session.
+- **Atomic rotation** — locating the token, replay detection, expiry checks, secret
+  verification, the account/membership re-check, and appending the successor all happen in one
+  transaction, with `SELECT … FOR UPDATE` on the token row. Two concurrent refreshes of the same
+  token cannot both succeed: exactly one rotates and the other is classified as a replay. There
+  is no `token A → {B, C}` fan-out.
+- **Replay detection** — history rows are never deleted or overwritten, so an already-consumed
+  token stays recognisable. Presenting one revokes the **entire family**, including the
+  legitimate descendant. That is deliberate: once a token has demonstrably leaked, the attacker
+  may hold the newer one, so ending the session is the only safe outcome.
+- **Idle and absolute expiry** — a refresh advances `last_activity_at` but **never** extends
+  `absolute_expires_at`, so a session cannot be kept alive indefinitely by using it.
+- **Logout** revokes the family in the database. Clearing the browser cookie alone is not
+  logout; every issued token in the family is invalidated.
+
+`user_sessions.refresh_token_hash` is retained nullable and marked legacy for one release. New
+code never reads or writes it. **Migrating to V032 invalidates any pre-existing session** — an
+Argon2id hash cannot be reinterpreted as a family member — so affected users must log in again.
+This was verified safe before application: the table held zero rows.
+
+### Refresh transport
+
+The refresh token is delivered **only** as an HttpOnly cookie (`orqentra_refresh`) and is
+**never** returned in response JSON. Login and refresh return the access token and its expiry;
+the refresh credential is invisible to JavaScript, so an XSS cannot exfiltrate it.
+
+| Attribute | Value |
+|---|---|
+| `HttpOnly` | always |
+| `Secure` | on by default; disabled only by the exact literal `REFRESH_COOKIE_SECURE=false` for a local HTTP dev origin |
+| `SameSite` | `Strict` |
+| `Path` | `/v1/auth` — ordinary resource calls never carry the refresh credential |
+| `Domain` | host-only, never shared with sibling subdomains |
+
+**CSRF.** `SameSite=Strict` is what addresses CSRF on the cookie-authenticated refresh and logout
+endpoints, and it is viable only because Orqentra is same-site: in development the dashboard and
+IAM are both on `localhost` (differing ports do not make a request cross-site), and in production
+Kong is the documented single entry point. **If the deployment ever becomes genuinely cross-site,
+`Strict` stops working and a dedicated CSRF mechanism is required — relaxing this to
+`SameSite=None` without one would reintroduce the exposure.**
+
+CORS uses an explicit origin allowlist with `credentials: true`. A wildcard origin is never used:
+browsers reject it with credentials, and it would expose the refresh cookie to any site.
+
+Still pending, deliberately out of scope: "log out all devices", MFA, invitation acceptance, and
+the `orqentra_iam` least-privilege database role — IAM still connects as the privileged
+development role, so its RLS posture is proven by a disposable restricted-role test rather than
+by its runtime identity.
+
+### Organization identifiers
+
+Organization ids are validated as **PostgreSQL UUID text** (8-4-4-4-12 hex), not as
+RFC-versioned UUIDs. `@IsUUID()` requires a version nibble and therefore rejected established
+seeded identifiers such as `00000000-0000-0000-0000-000000000001`, which are real stored values.
+The shared `IsPostgresUuid` validator accepts them and normal v4 alike while still rejecting
+malformed text. It is a **format** check only: the organization id remains a selector, and an
+active `organization_memberships` row is the only thing that confers authority.
 
 ## JWT contract
 

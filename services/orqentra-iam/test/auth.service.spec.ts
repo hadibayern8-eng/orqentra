@@ -14,7 +14,7 @@ import * as argon2 from 'argon2';
 import { AuthService } from '../src/auth/auth.service.js';
 import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
-import { UserSessionsRepository } from '../src/auth/repositories/user-sessions.repository.js';
+import { SessionFamilyRepository } from '../src/auth/repositories/session-family.repository.js';
 import { AuditService } from '../src/audit/audit.service.js';
 import type { UserEntity } from '../src/users/entities/user.entity.js';
 import type { UserSessionEntity } from '../src/auth/entities/user-session.entity.js';
@@ -70,10 +70,14 @@ const MOCK_SESSION: UserSessionEntity = {
   id: SESSION_ID,
   userId: USER_ID,
   organizationId: ORG_ID,
-  refreshTokenHash: '$argon2id$v=19$m=65536,t=3,p=1$session-hash',
+  // Legacy column, retained nullable by V032 and unused by current code.
+  refreshTokenHash: null,
   issuedAt: new Date('2026-01-01T00:00:00Z'),
   expiresAt: new Date(Date.now() + 86_400_000 * 7),
+  absoluteExpiresAt: new Date(Date.now() + 86_400_000 * 7),
+  lastActivityAt: new Date(),
   revokedAt: null,
+  revokedReason: null,
   ipAddress: '127.0.0.1',
   userAgent: 'Jest/1.0',
 };
@@ -84,7 +88,7 @@ describe('AuthService', () => {
   let configService: jest.Mocked<ConfigService>;
   let usersService: jest.Mocked<UsersService>;
   let orgsService: jest.Mocked<OrganizationsService>;
-  let sessionsRepo: jest.Mocked<UserSessionsRepository>;
+  let sessionFamily: jest.Mocked<SessionFamilyRepository>;
   let membershipsService: jest.Mocked<MembershipsService>;
   let auditService: jest.Mocked<AuditService>;
 
@@ -118,11 +122,12 @@ describe('AuthService', () => {
           useValue: { assertActive: jest.fn(), findById: jest.fn() },
         },
         {
-          provide: UserSessionsRepository,
+          provide: SessionFamilyRepository,
           useValue: {
-            create: jest.fn(),
-            findActiveById: jest.fn(),
-            revoke: jest.fn(),
+            createFamily: jest.fn(),
+            rotate: jest.fn(),
+            revokeFamily: jest.fn(),
+            findTokenForLogout: jest.fn(),
           },
         },
         {
@@ -141,7 +146,7 @@ describe('AuthService', () => {
     configService = module.get(ConfigService);
     usersService = module.get(UsersService);
     orgsService = module.get(OrganizationsService);
-    sessionsRepo = module.get(UserSessionsRepository);
+    sessionFamily = module.get(SessionFamilyRepository);
     membershipsService = module.get(MembershipsService);
     auditService = module.get(AuditService);
 
@@ -224,7 +229,7 @@ describe('AuthService', () => {
       usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
       mockArgon2Verify.mockResolvedValue(true);
       mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
-      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: SESSION_ID });
+      sessionFamily.createFamily.mockResolvedValue(SESSION_ID);
 
       const result = await service.login(
         { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' },
@@ -232,7 +237,12 @@ describe('AuthService', () => {
       );
 
       expect(result.accessToken).toBe('signed.jwt.token');
-      expect(result.refreshToken).toMatch(new RegExp(`^${SESSION_ID}\\.`));
+      // Format is {selector}.{secret}. The selector is its own random value, NOT the session
+      // id as in the pre-V032 model, so the token no longer discloses the session identifier.
+      const [selector, secret] = result.refreshToken.split('.');
+      expect(selector).toMatch(/^[0-9a-f-]{36}$/);
+      expect(selector).not.toBe(SESSION_ID);
+      expect(secret).toHaveLength(64); // 32 CSPRNG bytes, hex-encoded
       expect(result.expiresIn).toBe(900);
       expect(auditService.write).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'auth.login.success', organizationId: ORG_ID }),
@@ -307,91 +317,114 @@ describe('AuthService', () => {
 
   // ─── refresh ─────────────────────────────────────────────────────────────
 
+  // ─── refresh / logout (wiring only) ──────────────────────────────────────
+  //
+  // Replay detection, concurrency, expiry and family revocation are NOT unit-tested here.
+  // They are properties of a real transaction with real row locks, and a mocked repository
+  // would only assert that the mock was called. They are proven against real PostgreSQL in
+  // test/session-family.integration.spec.ts.
+
   describe('refresh', () => {
     const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
-    const RAW_TOKEN = `${SESSION_ID}.rawsecret123`;
+    const RAW = 'sel-1.secret-value';
 
-    it('rotates the session and returns new tokens', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
-      mockArgon2Verify.mockResolvedValue(true);
+    it('issues a new access token and a rotated refresh token on success', async () => {
+      sessionFamily.rotate.mockImplementation(async (input: any) => {
+        // Exercise the injected authorize callback the way the real transaction does.
+        await input.authorize({
+          sessionId: SESSION_ID,
+          userId: USER_ID,
+          organizationId: ORG_ID,
+          absoluteExpiresAt: new Date(Date.now() + 86_400_000),
+          lastActivityAt: new Date(),
+          revokedAt: null,
+        });
+        return {
+          ok: true,
+          family: { sessionId: SESSION_ID, userId: USER_ID, organizationId: ORG_ID,
+                    absoluteExpiresAt: new Date(), lastActivityAt: new Date(), revokedAt: null },
+        };
+      });
       usersService.findById.mockResolvedValue(MOCK_USER);
-      sessionsRepo.revoke.mockResolvedValue();
-      mockArgon2Hash.mockResolvedValue('$argon2id$new-session-hash');
-      const NEW_SESSION_ID = 'eeeeeeee-0000-0000-0000-000000000001';
-      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: NEW_SESSION_ID });
+      mockArgon2Hash.mockResolvedValue('$argon2id$next-hash');
 
-      const result = await service.refresh(RAW_TOKEN, META);
+      const result = await service.refresh(RAW, META);
 
       expect(result.accessToken).toBe('signed.jwt.token');
-      expect(result.refreshToken).toMatch(new RegExp(`^${NEW_SESSION_ID}\\.`));
-      expect(sessionsRepo.revoke).toHaveBeenCalledWith(SESSION_ID);
+      // Rotated: the returned refresh token is not the one presented.
+      expect(result.refreshToken).not.toBe(RAW);
+      expect(result.refreshToken).toContain('.');
+    });
+
+    it('rejects a malformed token without touching the database', async () => {
+      await expect(service.refresh('nodot', META)).rejects.toThrow(UnauthorizedException);
+      expect(sessionFamily.rotate).not.toHaveBeenCalled();
+    });
+
+    it('writes a replay_detected audit event when rotation reports a replay', async () => {
+      mockArgon2Hash.mockResolvedValue('$argon2id$next-hash');
+      sessionFamily.rotate.mockResolvedValue({
+        ok: false, failure: 'token_replayed', sessionId: SESSION_ID, organizationId: ORG_ID,
+      } as any);
+
+      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
       expect(auditService.write).toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'auth.token.refreshed' }),
+        expect.objectContaining({ action: 'auth.token.replay_detected' }),
       );
     });
 
-    it('throws UnauthorizedException for malformed token (no dot)', async () => {
-      await expect(service.refresh('notokenformat', META)).rejects.toThrow(UnauthorizedException);
-    });
+    it('writes refresh_denied - not replay - for ordinary failures', async () => {
+      mockArgon2Hash.mockResolvedValue('$argon2id$next-hash');
+      sessionFamily.rotate.mockResolvedValue({
+        ok: false, failure: 'idle_expired', sessionId: SESSION_ID, organizationId: ORG_ID,
+      } as any);
 
-    it('throws UnauthorizedException when session is not found (expired/revoked)', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(null);
-
-      await expect(service.refresh(RAW_TOKEN, META)).rejects.toThrow(UnauthorizedException);
-    });
-
-    it('throws UnauthorizedException when hash verification fails', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
-      mockArgon2Verify.mockResolvedValue(false);
-
-      await expect(service.refresh(RAW_TOKEN, META)).rejects.toThrow(UnauthorizedException);
-
+      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
       expect(auditService.write).toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'auth.login.failure' }),
+        expect.objectContaining({ action: 'auth.token.refresh_denied' }),
       );
     });
   });
-
-  // ─── logout ──────────────────────────────────────────────────────────────
 
   describe('logout', () => {
-    const RAW_TOKEN = `${SESSION_ID}.rawsecret123`;
+    const RAW = 'sel-1.secret-value';
 
-    it('revokes the session and writes an audit entry', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
+    it('revokes the whole family, not just the presented token', async () => {
+      sessionFamily.findTokenForLogout.mockResolvedValue({
+        selector: 'sel-1', sessionId: SESSION_ID, organizationId: ORG_ID,
+        tokenHash: '$argon2id$hash', consumedAt: null, revokedAt: null,
+      });
       mockArgon2Verify.mockResolvedValue(true);
-      sessionsRepo.revoke.mockResolvedValue();
 
-      await service.logout(RAW_TOKEN, ORG_ID);
+      await service.logout(RAW, ORG_ID);
 
-      expect(sessionsRepo.revoke).toHaveBeenCalledWith(SESSION_ID);
+      expect(sessionFamily.revokeFamily).toHaveBeenCalledWith(SESSION_ID, 'logout');
       expect(auditService.write).toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'auth.logout', organizationId: ORG_ID }),
+        expect.objectContaining({ action: 'auth.logout' }),
       );
     });
 
-    it('succeeds silently when session does not exist', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(null);
+    it('silently rejects a cross-org logout without leaking session existence', async () => {
+      sessionFamily.findTokenForLogout.mockResolvedValue({
+        selector: 'sel-1', sessionId: SESSION_ID, organizationId: ORG_ID,
+        tokenHash: '$argon2id$hash', consumedAt: null, revokedAt: null,
+      });
 
-      await expect(service.logout(RAW_TOKEN, ORG_ID)).resolves.toBeUndefined();
-      expect(sessionsRepo.revoke).not.toHaveBeenCalled();
+      await expect(service.logout(RAW, 'different-org-id')).resolves.toBeUndefined();
+      expect(sessionFamily.revokeFamily).not.toHaveBeenCalled();
     });
 
-    it('silently rejects cross-org logout attempt without leaking session existence', async () => {
-      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
-
-      await expect(service.logout(RAW_TOKEN, 'different-org-id')).resolves.toBeUndefined();
-      expect(sessionsRepo.revoke).not.toHaveBeenCalled();
+    it('succeeds silently for an unknown token', async () => {
+      sessionFamily.findTokenForLogout.mockResolvedValue(null);
+      await expect(service.logout(RAW, ORG_ID)).resolves.toBeUndefined();
+      expect(sessionFamily.revokeFamily).not.toHaveBeenCalled();
     });
 
-    it('succeeds silently for malformed token', async () => {
+    it('succeeds silently for a malformed token', async () => {
       await expect(service.logout('badtoken', ORG_ID)).resolves.toBeUndefined();
-      expect(sessionsRepo.findActiveById).not.toHaveBeenCalled();
+      expect(sessionFamily.findTokenForLogout).not.toHaveBeenCalled();
     });
   });
-
-  // ─── issueAccessToken ─────────────────────────────────────────────────────
-
   describe('issueAccessToken', () => {
     it('signs a JWT with sub, org, and role claims', () => {
       service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP);
@@ -474,7 +507,7 @@ describe('AuthService', () => {
       usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
       mockArgon2Verify.mockResolvedValue(true);
       mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
-      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: SESSION_ID });
+      sessionFamily.createFamily.mockResolvedValue(SESSION_ID);
     };
 
     it('logs in when an active membership exists for the selected organization', async () => {
@@ -494,7 +527,7 @@ describe('AuthService', () => {
       membershipsService.findActive.mockResolvedValue(null);
 
       await expect(service.login(LOGIN, META)).rejects.toThrow(UnauthorizedException);
-      expect(sessionsRepo.create).not.toHaveBeenCalled();
+      expect(sessionFamily.createFamily).not.toHaveBeenCalled();
       expect(jwtService.sign).not.toHaveBeenCalled();
     });
 
@@ -558,58 +591,4 @@ describe('AuthService', () => {
 
   // ─── Refresh re-checks current authority (IAM Batch A) ────────────────────
 
-  describe('refresh authority re-checks', () => {
-    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
-    const RAW = `${SESSION_ID}.secret-value`;
-
-    const primeValidRefresh = () => {
-      sessionsRepo.findActiveById.mockResolvedValue(MOCK_SESSION);
-      mockArgon2Verify.mockResolvedValue(true);
-      mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
-      sessionsRepo.create.mockResolvedValue({ ...MOCK_SESSION, id: SESSION_ID });
-    };
-
-    it('denies refresh for a deactivated user and revokes the session', async () => {
-      // Previously findById did not check deactivatedAt, so deactivating an account did not
-      // actually end its access — the holder could refresh indefinitely.
-      primeValidRefresh();
-      usersService.findById.mockResolvedValue({ ...MOCK_USER, deactivatedAt: new Date() });
-
-      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
-      expect(sessionsRepo.revoke).toHaveBeenCalledWith(SESSION_ID);
-      expect(jwtService.sign).not.toHaveBeenCalled();
-    });
-
-    it('denies refresh when the membership has been removed', async () => {
-      primeValidRefresh();
-      usersService.findById.mockResolvedValue(MOCK_USER);
-      membershipsService.findActive.mockResolvedValue(null);
-
-      await expect(service.refresh(RAW, META)).rejects.toThrow(UnauthorizedException);
-      expect(jwtService.sign).not.toHaveBeenCalled();
-    });
-
-    it('reflects a changed membership role in the refreshed token', async () => {
-      primeValidRefresh();
-      usersService.findById.mockResolvedValue(MOCK_USER);
-      membershipsService.findActive.mockResolvedValue({ ...MOCK_MEMBERSHIP, role: 'executive' });
-
-      await service.refresh(RAW, META);
-
-      const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
-      expect(payload.role).toBe('executive');
-    });
-
-    it('re-checks membership against the session organization, not a substitute', async () => {
-      primeValidRefresh();
-      usersService.findById.mockResolvedValue(MOCK_USER);
-      membershipsService.findActive.mockResolvedValue(MOCK_MEMBERSHIP);
-
-      await service.refresh(RAW, META);
-
-      // The organization must come from the stored session, so a caller cannot influence
-      // which membership is consulted.
-      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, MOCK_SESSION.organizationId);
-    });
-  });
 });

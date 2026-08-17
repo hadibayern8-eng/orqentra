@@ -1,7 +1,8 @@
-import { IsEmail, IsNotEmpty, IsString, IsUUID, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { IsPostgresUuid } from '../../common/validators/is-postgres-uuid.validator.js';
 
 export class RegisterOrgAdminDto {
-  @IsUUID()
+  @IsPostgresUuid()
   organizationId!: string;
 
   @IsEmail()

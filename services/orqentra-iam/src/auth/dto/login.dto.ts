@@ -1,7 +1,8 @@
-import { IsEmail, IsNotEmpty, IsString, IsUUID } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsString, } from 'class-validator';
+import { IsPostgresUuid } from '../../common/validators/is-postgres-uuid.validator.js';
 
 export class LoginDto {
-  @IsUUID()
+  @IsPostgresUuid()
   organizationId!: string;
 
   @IsEmail()

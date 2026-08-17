@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { OrganizationEntity } from '../organizations/entities/organization.entity.js';
 import { UserEntity } from '../users/entities/user.entity.js';
 import { UserSessionEntity } from '../auth/entities/user-session.entity.js';
+import { SessionRefreshTokenEntity } from '../auth/entities/session-refresh-token.entity.js';
 import { AuditLogEntity } from '../audit/audit-log.entity.js';
 import { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
 
@@ -30,7 +31,7 @@ import { OrganizationMembershipEntity } from '../memberships/entities/organizati
           database: config.getOrThrow<string>('POSTGRES_DB'),
           username: config.getOrThrow<string>('POSTGRES_USER'),
           password: config.getOrThrow<string>('POSTGRES_PASSWORD'),
-          entities: [OrganizationEntity, UserEntity, UserSessionEntity, AuditLogEntity, OrganizationMembershipEntity],
+          entities: [OrganizationEntity, UserEntity, UserSessionEntity, AuditLogEntity, OrganizationMembershipEntity, SessionRefreshTokenEntity],
           synchronize: false,
           logging: isProduction ? ['error'] : ['error', 'warn'],
           ssl: isProduction ? { rejectUnauthorized: true } : false,

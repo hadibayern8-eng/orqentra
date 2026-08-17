@@ -13,7 +13,7 @@ All authentication and identity/session writes. `orqentra-iam` is the **sole wri
 - Issues JWT access tokens (RS256, 15-minute expiry)
 - Validates credentials using Argon2id password hashing
 - Manages TOTP multi-factor authentication (mandatory for admin and executive roles)
-- Manages refresh token sessions (7-day sliding, HttpOnly Secure cookie)
+- Manages refresh-token session families with replay detection (HttpOnly Secure cookie)
 - Handles SSO/SAML/OIDC federation (Okta, Azure AD, Google Workspace, any SAML 2.0 / OIDC provider)
 - Provides SCIM 2.0 endpoints for automated user provisioning from enterprise IdPs
 
@@ -31,7 +31,7 @@ POST /v1/auth/logout   → session revoked and refresh cookie cleared
 | Token | Format | Expiry |
 |-------|--------|--------|
 | Access Token | JWT RS256 | 15 minutes |
-| Refresh Token | Opaque `selector.secret`, Argon2id verifier (approved target — not yet implemented) | 7 days sliding |
+| Refresh Token | Opaque `selector.secret`, Argon2id verifier — **implemented (V032)** | 7-day absolute, 12h idle (dev default) |
 | Machine Token | JWT RS256 | 1–730 days |
 | Agent Certificate | X.509 mTLS | 1 year |
 
@@ -58,17 +58,18 @@ POST /v1/auth/logout   → session revoked and refresh cookie cleared
 | **Activation / deactivation endpoints** | **not implemented** — the column exists and login/refresh honour it |
 | **SSO / SAML / OIDC, SCIM** | **not implemented** |
 | **JWKS** | **not implemented** — verification keys are distributed as a static PEM |
-| Refresh token delivery | **JSON response body**, not an HttpOnly cookie (see below) |
+| Refresh session families + append-only history + replay detection | implemented (V032) |
+| Atomic refresh rotation, deterministic under concurrency | implemented |
+| Idle + absolute expiry (absolute never extends) | implemented |
+| Logout revokes the whole family | implemented |
+| Refresh token delivery | **HttpOnly cookie `orqentra_refresh`**, never in response JSON |
 
-Two documented gaps between this README's aspirational sections and the code, kept explicit so they are not mistaken for working features:
+Deviations between this README's aspirational sections and the code, kept explicit so they are not mistaken for working features:
 
-- The Authentication Flow block shows `Set-Cookie: orqentra_refresh`. The implementation returns the refresh token in the JSON body. Moving to an HttpOnly Secure cookie is pending and is a prerequisite for frontend auth.
-- "7-day sliding" describes the target. The implementation uses a fixed 7-day absolute expiry with **no idle expiry**.
+The session-family model described in the Authentication Flow section **is now implemented** (migration V032): a family root in `user_sessions` plus an append-only `session_refresh_tokens` history keyed by a non-secret `selector` with an Argon2id verifier, with atomic rotation, replay detection, family revocation, and both idle and absolute expiry. Refresh tokens travel only as the HttpOnly `orqentra_refresh` cookie.
 
-The current TypeScript scaffold reflects an earlier **single-row `refreshTokenHash`** session design. That model is **superseded** by the approved target: a session family plus an **append-only refresh-token history** keyed by a `selector` with an Argon2id `secret` verifier, with replay detection, idle expiry, and absolute expiry. The approved target is **planned architecture only — not yet implemented**; its schema (a future shared-stream migration) has not been authored. Concurrent refresh is likewise not yet deterministic.
+Remaining deviation from the aspirational sections above: the idle window is a **12-hour development default** (`REFRESH_IDLE_TIMEOUT_MINUTES`), not the "7-day sliding" figure, and the absolute ceiling remains 7 days. Production durations require explicit approval. "Log out all devices" is not implemented.
 
 ### Configuration
 
 `JWT_ISSUER` is **required** and must equal the API's `Jwt:Issuer`. For local development the pair is generated and loaded by `scripts/iam-jwt-keys.ps1`; the private key lives only in a DPAPI-protected file outside the repository and is never printed or committed.
-
-The current TypeScript scaffold reflects an earlier **single-row `refreshTokenHash`** session design. That model is **superseded** by the approved target: a session family plus an **append-only refresh-token history** keyed by a `selector` with an Argon2id `secret` verifier, with replay detection, idle expiry, and absolute expiry. The approved target is **planned architecture only — not yet implemented**; its schema (a future shared-stream migration) has not been authored.

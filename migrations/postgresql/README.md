@@ -45,6 +45,7 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V029 | Add `users.platform_role` (super_admin); backfill `organization_memberships` from legacy `users` |
 | V030 | Row-level security policy for `organization_memberships` |
 | V031 | **Drops** `connector_secrets` (Vault Phase D) - guarded: refuses to drop a non-empty table |
+| V032 | Session families + `session_refresh_tokens` append-only refresh history (RLS + FORCE). Retires the single-hash session model; invalidates pre-existing sessions |
 
 ## Running migrations
 
@@ -87,7 +88,7 @@ docker run --rm \
 
 All PostgreSQL migrations live in this one shared Flyway stream. There is no separate API or IAM migration stream.
 
-- Future authentication/session schema work (the approved session-family + append-only refresh-token-history model and hardened `auth.*` `SECURITY DEFINER` functions) is **IAM-logical** but remains in this shared stream. It is **approved future work and has not been authored** — no V031/V032 files exist.
+- The session-family + append-only refresh-token-history model is **implemented in V032** within this shared stream. Remaining IAM-logical work (hardened `auth.*` `SECURITY DEFINER` functions) is still approved-but-unauthored.
 - IAM-logical migrations that grant runtime privileges or create role-scoped RLS policies require the **out-of-band database-role bootstrap** (`orqentra_api`, `orqentra_iam`, `orqentra_auth`, `orqentra_migrator`) to exist first. Roles are created by a privileged operator outside Flyway, before those grants and policies are applied.
 - The runtime grant model for `orqentra_api` lives at `infra/docker/postgres/operator/orqentra_api_grants.sql`. It is an **operator script, not a migration**: it is not in this directory, is never run by Flyway, and is applied by hand to an already-migrated database. `orqentra_api` is the live runtime identity for `orqentra-api`; `orqentra_dev` remains the schema owner and migration identity only.
 - Do **not** reserve future migration numbers and do **not** create migration files ahead of approved, scoped work.

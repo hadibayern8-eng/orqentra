@@ -14,7 +14,11 @@ export type AuditAction =
   // organization membership was removed or deactivated, after the session was created.
   // Distinct from 'auth.login.failure' so revocation-driven denials are separable from
   // credential failures when reviewing the audit trail.
-  | 'auth.token.refresh_denied';
+  | 'auth.token.refresh_denied'
+  // A refresh token that was already consumed was presented again. The session family is
+  // revoked as a result, including the legitimate descendant. This is a security event, not
+  // an ordinary rejected request, and is kept separate so it is findable in the audit trail.
+  | 'auth.token.replay_detected';
 
 export interface WriteAuditInput {
   organizationId: string;
