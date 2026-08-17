@@ -26,7 +26,7 @@ export function useConnectors(): UseConnectorsResult {
   useEffect(() => {
     if (!organization) return;
     let cancelled = false;
-    fetchConnectors(organization.id)
+    fetchConnectors()
       .then(data => {
         if (!cancelled) { setConnectors(data); setLoading(false); }
       })

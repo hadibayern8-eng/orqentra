@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { Organization } from '@/services/organizationsApi';
 import { fetchCurrentOrganization } from '@/services/organizationsApi';
-import { BOOTSTRAP_ORG_ID } from '@/config/org';
 
 interface OrganizationContextValue {
   organization: Organization | null;
@@ -29,7 +28,10 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetchCurrentOrganization(BOOTSTRAP_ORG_ID)
+    // No organization id is passed: the server resolves the tenant from the authenticated
+    // token. This provider only mounts once AuthGate reports an established session, so the
+    // request is never made anonymously.
+    fetchCurrentOrganization()
       .then(org => {
         if (!cancelled) { setOrganization(org); setLoading(false); }
       })

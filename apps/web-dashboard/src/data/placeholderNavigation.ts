@@ -70,7 +70,9 @@ export const navigationGroups: NavGroup[] = [
       { id: 'developer-portal', label: 'Developer Portal', path: '/developer-portal', icon: CodeRegular, adminOnly: true },
       // Platform operators only. The API enforces this via the PlatformAdmin policy;
       // hiding the nav item is convenience, never the security boundary.
-      { id: 'platform-health', label: 'Platform Health', path: '/platform-health', icon: PulseRegular, adminOnly: true },
+      // platformOnly, not adminOnly: this surface belongs to platform operators
+      // (users.platform_role), never to an organization admin however senior.
+      { id: 'platform-health', label: 'Platform Health', path: '/platform-health', icon: PulseRegular, platformOnly: true },
     ],
   },
 ];

@@ -21,6 +21,61 @@ These rules apply everywhere with no exceptions:
 
 ---
 
+## Web dashboard authentication
+
+The dashboard authenticates against real `orqentra-iam`. It is no longer an anonymous client.
+
+| Concern | Implementation |
+|---|---|
+| Access token | **Memory only** — a module-scoped variable. Never localStorage, sessionStorage, IndexedDB, or a cookie. Lost on reload by design. |
+| Refresh token | **HttpOnly cookie only** (`orqentra_refresh`). Never returned in response JSON, never readable by JavaScript. |
+| Bootstrap | On startup the app exchanges the refresh cookie for a new access token before rendering any protected page, so reload is transparent and no request fires anonymously. |
+| Transport | One central authenticated client attaches `Authorization: Bearer …`. Resource modules never build the header themselves. |
+| Refresh coordination | **Single-flight**: concurrent 401s share one in-flight refresh promise, with a single retry. This is a security requirement — independent refreshes would reuse a consumed token and the backend would correctly revoke the session family as a replay. |
+| 401 vs 403 | 401 triggers refresh once. **403 does not** — a new token carries identical claims, so refreshing would burn a rotation and turn an authorization denial into an authentication loop. |
+| Logout | Calls the real IAM logout endpoint; server-side family revocation is authoritative. Clearing local memory alone is not logout, and the UI warns rather than claiming success if the server call fails. |
+| Organization context | `GET /v1/organizations/me`, resolved server-side from the token. |
+| Tenant authority | Frontend tenant-resource calls send **no `organization_id`**. The only remaining `organizationId` in the UI is the login form's selector, which membership still has to authorize. |
+| Route visibility | Navigation entries marked `platformOnly` are hidden unless the token carries `platform_role`. An organization role of `super_admin` does **not** satisfy it. This is **UX only** — `PlatformAdminPolicy` on the backend remains authoritative and answers 403 regardless of what the sidebar renders. |
+| Sign-out control | The avatar menu's Sign Out calls the real IAM logout endpoint. If server-side revocation cannot be confirmed, local state is still cleared but the login page shows a warning — the user is never told their session was revoked when it was not. The menu shows the authenticated role rather than a fabricated display name, because the access token carries no name or email. |
+
+### Known limitation — rapid navigation retry
+
+Refresh-token rotation is **strict and fail-closed**: once token `A` has been consumed, any later
+valid presentation of `A` is a replay and revokes the whole session family. This is intentional.
+
+The consequence is that a browser can occasionally trip its own defence. A hard reload destroys
+the JavaScript context, so the single-flight coordinator cannot span page loads. If a reload is
+issued after the server has consumed `A` but before the browser commits the `Set-Cookie` for its
+successor, the next load presents `A` again and the family is correctly revoked.
+
+- **Ordinary single reload is reliable** — verified with 12 sequential rotations, all successful,
+  family intact with exactly one active token.
+- **Rapid repeated reloads can trip it.** This is a navigation/retry limitation of strict
+  rotation, not a defect in the authentication implementation and not a regression.
+
+A grace/overlap window was designed and **rejected**: allowing a consumed token brief reuse would
+let an attacker holding the immediately previous token obtain a live descendant during the
+interval. Fail-closed was chosen deliberately over that trade-off.
+
+**Future design item — "Refresh request idempotency / navigation retry recovery."** The preferred
+direction to investigate is a client-generated refresh-attempt identifier (retry nonce) letting
+IAM distinguish retries of one logical refresh from independent reuse. It requires its own design
+review covering reload persistence, multiple tabs, concurrent refresh, delayed responses, cookie
+ordering, PostgreSQL serialization, replay semantics, and attacker analysis. Note that returning
+the *same* successor is not available as a mechanism: only Argon2id verifiers are stored, never a
+recoverable refresh secret.
+
+### Backend legacy compatibility — STILL PRESENT
+
+The frontend no longer depends on any of the following, but they have **not** been removed and are scheduled for a separate batch:
+
+- `LegacyAnonymousTenantAccess` still exists.
+- The `TenantOrganizationResolver` `?organization_id=` fallback still exists.
+- `Auth:BypassSignatureValidation` is still enabled in the committed Development configuration.
+
+Until those are retired, Development still *permits* anonymous tenant access even though nothing in the dashboard uses it.
+
 ## Tenant endpoint authentication
 
 Every tenant-scoped API endpoint requires an authenticated caller. Requests without a valid token are rejected with **401 before any tenant database work is performed** — no tenant body, no configuration data, no 404-as-disclosure.

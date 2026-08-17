@@ -65,7 +65,7 @@ export function useGlobalSearch(): GlobalSearchState {
     let cancelled = false;
 
     const timer = setTimeout(() => {
-      fetchEvents(organization.id, 10, undefined, trimmed)
+      fetchEvents(10, trimmed)
         .then(data => {
           if (!cancelled) { setEvents(data); setLoading(false); }
         })

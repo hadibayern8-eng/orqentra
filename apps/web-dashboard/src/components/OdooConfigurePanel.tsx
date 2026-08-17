@@ -72,7 +72,7 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
   // Pre-fill form with existing config when dialog opens
   useEffect(() => {
     if (!open || !organization) return;
-    getOdooConfig(organization.id).then(cfg => {
+    getOdooConfig().then(cfg => {
       if (cfg) {
         setForm(prev => ({
           ...prev,
@@ -108,7 +108,7 @@ export function OdooConfigurePanel({ onConfigured, credentialsConfigured = false
     setSaving(true);
     setError(null);
     try {
-      await configureOdooConnector(form, organization.id);
+      await configureOdooConnector(form);
       setSuccess(true);
       setForm(prev => ({ ...prev, api_key: '' }));
       onConfigured?.();

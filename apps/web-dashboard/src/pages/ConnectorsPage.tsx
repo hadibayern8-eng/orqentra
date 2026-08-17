@@ -487,14 +487,14 @@ function OdooActionRow({
 
   useEffect(() => {
     if (!organization) return;
-    getSyncHistoryOdoo(organization.id)
+    getSyncHistoryOdoo()
       .then(runs => {
         setSyncHistory(runs);
         if (runs.length > 0) onLatestSync(runs[0].started_at);
       })
       .catch(() => { /* history is non-critical */ });
 
-    getOdooDiscovery(organization.id)
+    getOdooDiscovery()
       .then(snap => setDiscoverySnapshot(snap))
       .catch(() => { /* discovery snapshot is non-critical */ });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -506,7 +506,7 @@ function OdooActionRow({
     setDiscoveryError(null);
     setDiscoveryDrawerOpen(true);
     try {
-      const snap = await runOdooDiscovery(organization.id);
+      const snap = await runOdooDiscovery();
       setDiscoverySnapshot(snap);
     } catch (err) {
       setDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
@@ -520,7 +520,7 @@ function OdooActionRow({
     setOdooState('testing');
     setFeedback(null);
     try {
-      const res = await testOdooConnection(organization.id);
+      const res = await testOdooConnection();
       const mock = res.mock_mode ? ' (mock mode — configure with real credentials for live check)' : '';
       if (res.success) {
         setOdooState('connection-healthy');
@@ -545,7 +545,7 @@ function OdooActionRow({
     setFeedback(null);
     setSyncWarnings([]);
     try {
-      const res = await syncNowOdoo(organization.id);
+      const res = await syncNowOdoo();
       setOdooState('sync-complete');
       const fetched = res.records_fetched != null
         ? `${res.records_fetched} record(s) fetched, ` : '';
@@ -561,7 +561,7 @@ function OdooActionRow({
         setSyncWarnings(res.warnings);
       }
       onRefresh();
-      getSyncHistoryOdoo(organization.id)
+      getSyncHistoryOdoo()
         .then(runs => {
           setSyncHistory(runs);
           if (runs.length > 0) onLatestSync(runs[0].started_at);
@@ -577,7 +577,7 @@ function OdooActionRow({
   const refreshAfterBackfill = useCallback(() => {
     onRefresh();
     if (!organization) return;
-    getSyncHistoryOdoo(organization.id)
+    getSyncHistoryOdoo()
       .then(runs => {
         setSyncHistory(runs);
         if (runs.length > 0) onLatestSync(runs[0].started_at);
@@ -842,7 +842,7 @@ function OdooBackfillDrawer({
         to:   toDate   || undefined,
         models: modelsToSend,
         confirm_force_republish: mode === 'force_republish' ? confirmDestructive : undefined,
-      }, organization.id);
+      });
       setResult(res);
       // Refresh connector metrics + history only after a real (non-dry-run) run
       // changed data. Dry-run previews leave nothing to refresh.

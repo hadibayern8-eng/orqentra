@@ -1,4 +1,4 @@
-const DEFAULT_API_URL = import.meta.env.VITE_ORQENTRA_API_URL ?? 'http://localhost:5000';
+import { apiFetch } from '@/auth/apiClient';
 
 export type HealthState = 'healthy' | 'degraded' | 'down';
 
@@ -42,13 +42,13 @@ export class PlatformAccessDeniedError extends Error {
   }
 }
 
-export async function fetchPlatformHealth(
-  token?: string,
-  apiUrl = DEFAULT_API_URL,
-): Promise<PlatformHealth> {
-  const res = await fetch(`${apiUrl}/v1/platform/health`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-  });
+/**
+ * The bearer token is attached by the shared authenticated client; this module no longer takes
+ * one as a parameter. A 403 here means the token is valid but lacks platform_role, which the
+ * client deliberately does NOT treat as a refresh trigger.
+ */
+export async function fetchPlatformHealth(): Promise<PlatformHealth> {
+  const res = await apiFetch('/v1/platform/health');
 
   // The API is the security boundary; the UI simply reflects its decision.
   if (res.status === 401 || res.status === 403) throw new PlatformAccessDeniedError();

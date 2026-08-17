@@ -841,7 +841,6 @@ describe('Configure panel API key persistence', () => {
     await waitFor(() => {
       expect(connectorsApi.configureOdooConnector).toHaveBeenCalledWith(
         expect.objectContaining({ api_key: '' }),
-        TEST_ORG_ID,
       );
     });
   });
@@ -1106,7 +1105,7 @@ describe('Rebuild Events button and drawer', () => {
     expect(screen.getByTestId('backfill-run-btn')).not.toBeDisabled();
   });
 
-  it('refreshes connector data after a successful non-dry-run backfill, passing organization.id', async () => {
+  it('refreshes connector data after a successful non-dry-run backfill', async () => {
     vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue({
       mode: 'rebuild_missing_events', dry_run: false, models: [],
       total_records_scanned: 0, total_events_missing: 0, total_events_republished: 2,
@@ -1121,9 +1120,9 @@ describe('Rebuild Events button and drawer', () => {
     await userEvent.click(screen.getByTestId('backfill-run-btn'));
 
     await waitFor(() => expect(mockReload).toHaveBeenCalled());
+    // No tenant argument: the org comes from the access token, not the caller.
     expect(connectorsApi.backfillOdoo).toHaveBeenCalledWith(
       expect.objectContaining({ dry_run: false }),
-      TEST_ORG_ID,
     );
   });
 

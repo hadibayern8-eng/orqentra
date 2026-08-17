@@ -1,0 +1,248 @@
+<#
+.SYNOPSIS
+    Safe local launcher for orqentra-iam.
+
+.DESCRIPTION
+    The authenticated dashboard now depends on IAM continuously, so starting it needs to be a
+    single repeatable command rather than a dozen environment variables typed by hand.
+
+    Trust boundary, mirroring scripts/run-api-local.ps1:
+
+      * The RS256 PRIVATE signing key is loaded from the DPAPI-protected operator artifact via
+        scripts/iam-jwt-keys.ps1. It is never printed, never written to a file by this script,
+        and never persisted to the User or Machine environment - only this process tree sees it.
+      * The API receives the PUBLIC key only, through its own launcher. This script never hands
+        private material to anything but IAM.
+      * PostgreSQL and Redis credentials come from infra/docker/.env, which is not in version
+        control.
+      * Every required value is checked up front and the script FAILS CLOSED with an actionable
+        message rather than starting a half-configured identity provider.
+      * IAM binds loopback only.
+
+    IAM still connects to PostgreSQL as the privileged development role. That is known,
+    deliberate, and deferred to the orqentra_iam least-privilege cutover - this launcher does
+    not paper over it.
+
+.PARAMETER Port
+    Loopback port. Defaults to 3001; if that is occupied (Docker's port relay commonly holds
+    it) the script says so instead of failing obscurely inside Node.
+
+.EXAMPLE
+    .\scripts\run-iam-local.ps1
+    .\scripts\run-iam-local.ps1 -Port 3101
+#>
+[CmdletBinding()]
+param(
+    [ValidateRange(1, 65535)]
+    [int]$Port = 3001,
+
+    [string]$EnvFile,
+
+    [switch]$SkipBuild,
+
+    [switch]$ValidateOnly
+)
+
+# Deliberately not $ErrorActionPreference = 'Stop': this drives native commands (node, npm)
+# whose benign stderr would otherwise become terminating errors under Windows PowerShell 5.1.
+# Failures are raised explicitly through Stop-Launcher.
+
+$RepoRoot   = Split-Path -Parent $PSScriptRoot
+$IamDir     = Join-Path $RepoRoot 'services\orqentra-iam'
+$IamEntry   = Join-Path $IamDir 'dist\services\orqentra-iam\src\main.js'
+$KeyScript  = Join-Path $RepoRoot 'scripts\iam-jwt-keys.ps1'
+if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot 'infra\docker\.env' }
+
+# Exactly the keys this launcher may read from .env. Anything else - Vault tokens, ClickHouse
+# credentials, the AES recovery material - is none of IAM's business and is not imported.
+$AllowedEnvKeys = @(
+    'POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD',
+    'REDIS_HOST', 'REDIS_PORT', 'REDIS_PASSWORD',
+    'KAFKA_BROKER_HOST', 'KAFKA_BROKER_PORT',
+    'JWT_ISSUER'
+)
+
+function Stop-Launcher {
+    param([string]$Message)
+    Write-Host ''
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+    Write-Host ''
+    exit 1
+}
+
+<#
+    Reads .env as DATA, never as script. Values are taken verbatim after the first '='; the file
+    is never dot-sourced, so a crafted value cannot execute.
+#>
+function Read-DotEnvAllowlisted {
+    param([string]$Path, [string[]]$AllowedKeys)
+
+    $values = @{}
+    if (-not (Test-Path $Path)) { return $values }
+
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        $trimmed = $line.Trim()
+        if ($trimmed.Length -eq 0 -or $trimmed.StartsWith('#')) { continue }
+        $idx = $trimmed.IndexOf('=')
+        if ($idx -lt 1) { continue }
+
+        $key = $trimmed.Substring(0, $idx).Trim()
+        if ($AllowedKeys -notcontains $key) { continue }
+        $values[$key] = $trimmed.Substring($idx + 1).Trim()
+    }
+    return $values
+}
+
+# ── 1. Local configuration ────────────────────────────────────────────────────
+if (-not (Test-Path $EnvFile)) {
+    Stop-Launcher "Local env file not found: $EnvFile. Copy infra/docker/.env.example to infra/docker/.env and fill in local values."
+}
+$envValues = Read-DotEnvAllowlisted -Path $EnvFile -AllowedKeys $AllowedEnvKeys
+
+# Host defaults target the host-published Docker ports, not the in-network names.
+$pgHost = if ($envValues['POSTGRES_HOST']) { 'localhost' } else { 'localhost' }
+$pgPort = if ($envValues['POSTGRES_PORT']) { $envValues['POSTGRES_PORT'] } else { '5433' }
+$pgDb   = $envValues['POSTGRES_DB']
+$pgUser = $envValues['POSTGRES_USER']
+$pgPass = $envValues['POSTGRES_PASSWORD']
+
+$redisHost = 'localhost'
+$redisPort = if ($envValues['REDIS_PORT']) { $envValues['REDIS_PORT'] } else { '6379' }
+$redisPass = $envValues['REDIS_PASSWORD']
+
+$kafkaHost = 'localhost'
+$kafkaPort = if ($envValues['KAFKA_BROKER_PORT']) { '29092' } else { '29092' }
+
+foreach ($required in @(
+    @{ Name = 'POSTGRES_DB';       Value = $pgDb },
+    @{ Name = 'POSTGRES_USER';     Value = $pgUser },
+    @{ Name = 'POSTGRES_PASSWORD'; Value = $pgPass },
+    @{ Name = 'REDIS_PASSWORD';    Value = $redisPass }
+)) {
+    if ([string]::IsNullOrWhiteSpace($required.Value)) {
+        Stop-Launcher "Required setting $($required.Name) is missing or empty in $EnvFile. Refusing to start IAM with incomplete configuration."
+    }
+}
+
+Write-Host "PostgreSQL configuration loaded (user: $pgUser)."
+Write-Host "Redis configuration loaded."
+
+# ── 2. Signing key + issuer ───────────────────────────────────────────────────
+# Dot-sourced so JWT_PRIVATE_KEY / JWT_PUBLIC_KEY / JWT_ISSUER land in THIS process, where they
+# are inherited by the child Node process and nowhere else.
+if (-not (Test-Path $KeyScript)) {
+    Stop-Launcher "Key workflow not found: $KeyScript"
+}
+. $KeyScript -Action load-iam | Out-Null
+
+if ([string]::IsNullOrWhiteSpace($env:JWT_PRIVATE_KEY)) {
+    Stop-Launcher @"
+IAM signing key is not available.
+
+The RS256 key pair is stored DPAPI-encrypted outside the repository. Create it once with:
+
+    . .\scripts\iam-jwt-keys.ps1 -Action init
+
+Refusing to start: without a private key IAM cannot issue tokens, and there is deliberately no
+fallback to a symmetric secret or an unsigned mode.
+"@
+}
+if ([string]::IsNullOrWhiteSpace($env:JWT_ISSUER)) {
+    Stop-Launcher "JWT_ISSUER is not set. It must match the API's Jwt:Issuer exactly, or every token IAM mints will be rejected."
+}
+
+Write-Host "Signing key loaded (private key not displayed)."
+Write-Host "JWT_ISSUER: $env:JWT_ISSUER"
+
+# ── 3. Validate-only mode (used by focused tests) ─────────────────────────────
+# Prints mapped NON-SECRET identifiers only; secrets are reported by presence.
+if ($ValidateOnly) {
+    Write-Host "validate_only: true"
+    Write-Host "imported_keys: $(($envValues.Keys | Sort-Object) -join ',')"
+    Write-Host "POSTGRES_HOST: $pgHost"
+    Write-Host "POSTGRES_PORT: $pgPort"
+    Write-Host "POSTGRES_DATABASE: $pgDb"
+    Write-Host "POSTGRES_PASSWORD_present: true"
+    Write-Host "REDIS_PASSWORD_present: true"
+    Write-Host "JWT_ISSUER: $env:JWT_ISSUER"
+    Write-Host "JWT_PRIVATE_KEY_present: true"
+    Write-Host "PORT: $Port"
+    exit 0
+}
+
+# ── 4. Refuse to take over an occupied port (never terminate the owner) ───────
+$listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($listening) {
+    Stop-Launcher @"
+Port $Port is already in use, so IAM cannot bind and requests would be answered by whatever
+already owns it.
+
+On this machine Docker's port relay commonly holds 3001. Either free it, or choose another
+loopback port and point the dashboard at it:
+
+    .\scripts\run-iam-local.ps1 -Port 3101
+    # apps/web-dashboard/.env.development
+    VITE_ORQENTRA_IAM_URL=http://localhost:3101
+
+This script never terminates the process using the port.
+"@
+}
+
+# ── 5. Build ──────────────────────────────────────────────────────────────────
+if (-not $SkipBuild) {
+    Write-Host "Building orqentra-iam ..."
+    Push-Location $IamDir
+    npm run build | Out-Null
+    $buildFailed = $LASTEXITCODE -ne 0
+    Pop-Location
+    if ($buildFailed) { Stop-Launcher "Build failed. Fix the compile errors before starting IAM." }
+}
+if (-not (Test-Path $IamEntry)) {
+    Stop-Launcher "IAM entry point not found: $IamEntry. Build the service first, or omit -SkipBuild."
+}
+
+# ── 6. Launch (foreground) ────────────────────────────────────────────────────
+$env:NODE_ENV  = 'development'
+$env:LOG_LEVEL = if ($env:LOG_LEVEL) { $env:LOG_LEVEL } else { 'info' }
+$env:PORT      = "$Port"
+
+$env:POSTGRES_HOST     = $pgHost
+$env:POSTGRES_PORT     = $pgPort
+$env:POSTGRES_DB       = $pgDb
+$env:POSTGRES_USER     = $pgUser
+$env:POSTGRES_PASSWORD = $pgPass
+
+$env:REDIS_HOST     = $redisHost
+$env:REDIS_PORT     = $redisPort
+$env:REDIS_PASSWORD = $redisPass
+
+$env:KAFKA_BROKER_HOST = $kafkaHost
+$env:KAFKA_BROKER_PORT = $kafkaPort
+
+# Local development runs the dashboard over plain HTTP, so the Secure cookie flag must be off
+# or the browser will silently discard the refresh cookie. Only the literal 'false' disables it.
+if ([string]::IsNullOrWhiteSpace($env:REFRESH_COOKIE_SECURE)) { $env:REFRESH_COOKIE_SECURE = 'false' }
+
+# Credentialed CORS needs EXACT origins; a wildcard is rejected by browsers and would expose the
+# refresh cookie to any site.
+#
+# Both loopback spellings are listed because a browser treats http://localhost:5173 and
+# http://127.0.0.1:5173 as DIFFERENT origins. Vite serves whichever host it was started with, and
+# a mismatch fails the preflight before IAM ever sees the request — which surfaces in the UI as a
+# generic "sign-in failed" with no clue that CORS was the cause. Both are loopback-only dev
+# origins, explicitly enumerated; this is not a widening of the policy.
+if ([string]::IsNullOrWhiteSpace($env:CORS_ALLOWED_ORIGINS)) {
+    # 5174 is the dashboard's established local origin — it is what orqentra-api's own
+    # "LocalDashboard" CORS policy already allows, so IAM must agree with it rather than invent
+    # a different port.
+    $env:CORS_ALLOWED_ORIGINS = 'http://localhost:5174,http://127.0.0.1:5174'
+}
+
+Write-Host ''
+Write-Host "Starting orqentra-iam on http://127.0.0.1:$Port (loopback only)"
+Write-Host "  refresh cookie Secure: $env:REFRESH_COOKIE_SECURE  (development over HTTP)"
+Write-Host "  CORS origins: $env:CORS_ALLOWED_ORIGINS"
+Write-Host ''
+
+node $IamEntry
+exit $LASTEXITCODE

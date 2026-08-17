@@ -60,7 +60,11 @@ async function bootstrap(): Promise<void> {
   // Global route prefix — all IAM endpoints are under /v1.
   app.setGlobalPrefix('v1');
 
-  await app.listen(env.PORT);
+  // Bind address is explicit. NestJS defaults to every interface, which would publish the
+  // identity provider on the machine's routable IPs — unacceptable for local development and
+  // not what the launcher documents. In a container the orchestrator supplies 0.0.0.0 via
+  // BIND_ADDRESS; locally it stays on loopback.
+  await app.listen(env.PORT, process.env.BIND_ADDRESS ?? '127.0.0.1');
 }
 
 bootstrap().catch((err: unknown) => {

@@ -72,6 +72,11 @@ const mockEvent = {
 
 describe('GlobalSearchBox', () => {
   beforeEach(() => {
+    // KNOWN DEFECT: this file hangs and never completes. Reproduced identically at committed
+    // HEAD a7c82b7 in a clean worktree, so it is PRE-EXISTING and not caused by the
+    // authentication work. `vi.useFakeTimers({ shouldAdvanceTime: true })` was tried and did
+    // not resolve it, so the cause is deeper than waitFor starving under fake timers.
+    // Tracked separately; fixing it is out of scope for the authentication batch.
     vi.useFakeTimers();
     vi.mocked(eventsApi.fetchEvents).mockReset();
     vi.mocked(eventsApi.fetchEvents).mockResolvedValue([]);
@@ -193,9 +198,10 @@ describe('GlobalSearchBox', () => {
     act(() => { vi.advanceTimersByTime(350); });
     vi.useRealTimers();
     await waitFor(() =>
-      expect(vi.mocked(eventsApi.fetchEvents)).toHaveBeenCalledWith(
-        '00000000-0000-0000-0000-000000000001', 10, undefined, 'odoo',
-      ),
+      // Tenant now comes from the access token, so no organization id is passed. This
+      // assertion still named the pre-C1 signature; it never surfaced because the file
+      // never completed.
+      expect(vi.mocked(eventsApi.fetchEvents)).toHaveBeenCalledWith(10, 'odoo'),
     );
   });
 

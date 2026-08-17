@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   makeStyles,
   tokens,
@@ -25,6 +26,7 @@ import { topBarHeight } from '@/theme/tokens';
 import logoHorizontal from '@/assets/logo-horizontal.svg?url';
 import { GlobalSearchBox } from '@/components/GlobalSearchBox';
 import { useOrganization } from '@/context/OrganizationContext';
+import { useAuth } from '@/context/AuthContext';
 
 interface TopCommandBarProps {
   sidebarCollapsed: boolean;
@@ -103,6 +105,8 @@ const useStyles = makeStyles({
 export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandBarProps) {
   const styles = useStyles();
   const { organization, loading: orgLoading } = useOrganization();
+  const { user, signOut } = useAuth();
+  const [signingOut, setSigningOut] = useState(false);
   const orgName = orgLoading ? '…' : (organization?.name ?? 'Organization');
 
   return (
@@ -182,7 +186,6 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
             >
               <Avatar
                 size={28}
-                name="Admin User"
                 icon={<PersonRegular />}
                 aria-hidden="true"
               />
@@ -190,15 +193,28 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
           </MenuTrigger>
           <MenuPopover>
             <MenuList>
-              <MenuItem icon={<PersonRegular />} disabled>
-                Admin User
+              {/* The access token carries sub/org/role but no display name or email, so the
+                  signed-in identity is shown by role rather than inventing a name. */}
+              <MenuItem icon={<PersonRegular />} disabled data-testid="user-menu-role">
+                {user ? `Signed in as ${user.role}` : 'Not signed in'}
               </MenuItem>
               <MenuDivider />
               <MenuItem icon={<SettingsRegular />} disabled>
                 Profile Settings
               </MenuItem>
-              <MenuItem icon={<SignOutRegular />} disabled>
-                Sign Out
+              {/* Calls the real IAM logout endpoint, which revokes the session family
+                  server-side. Clearing local memory alone would leave every issued refresh
+                  token in the family usable. */}
+              <MenuItem
+                icon={<SignOutRegular />}
+                data-testid="sign-out"
+                disabled={signingOut}
+                onClick={() => {
+                  setSigningOut(true);
+                  void signOut().finally(() => setSigningOut(false));
+                }}
+              >
+                {signingOut ? 'Signing out…' : 'Sign Out'}
               </MenuItem>
             </MenuList>
           </MenuPopover>

@@ -155,7 +155,6 @@ describe('Save', () => {
 
     await waitFor(() =>
       expect(vi.mocked(organizationsApi.updateOrganization)).toHaveBeenCalledWith(
-        TEST_ORG.id,
         { name: 'New Name', timezone: 'UTC' },
       ),
     );

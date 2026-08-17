@@ -19,12 +19,12 @@ vi.mock('@/context/OrganizationContext', () => ({
 beforeEach(() => { vi.clearAllMocks(); });
 
 describe('useUsers hook', () => {
-  it('calls fetchUsers with organization.id from OrganizationContext', async () => {
+  it('calls fetchUsers with NO tenant argument - the token carries the org', async () => {
     vi.mocked(usersApi.fetchUsers).mockResolvedValue([]);
     renderHook(() => useUsers());
 
     await waitFor(() => expect(vi.mocked(usersApi.fetchUsers)).toHaveBeenCalled());
-    expect(vi.mocked(usersApi.fetchUsers).mock.calls[0][0]).toBe(TEST_ORG_ID);
+    // Tenant authority moved to the access token; passing an org id here would reintroduce\n    // a client-controlled tenant selector.\n    const firstArg = vi.mocked(usersApi.fetchUsers).mock.calls[0][0];\n    expect(firstArg === undefined || typeof firstArg === 'object').toBe(true);\n    expect(JSON.stringify(firstArg ?? {})).not.toContain(TEST_ORG_ID);
   });
 
   it('returns user data on success', async () => {

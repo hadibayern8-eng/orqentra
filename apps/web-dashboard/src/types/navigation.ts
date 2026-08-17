@@ -28,6 +28,15 @@ export interface NavItem {
   icon: FluentIcon;
   /** If true, item is only shown in admin/settings sections */
   adminOnly?: boolean;
+  /**
+   * If true, the item is hidden unless the authenticated user holds the PLATFORM role
+   * (`platform_role`), which is distinct from any organization role. An organization-level
+   * `super_admin` must never reveal platform surfaces.
+   *
+   * This is UX only. `PlatformAdminPolicy` on orqentra-api is the actual authority and returns
+   * 403 regardless of what the navigation chooses to render.
+   */
+  platformOnly?: boolean;
 }
 
 export interface NavGroup {

@@ -1,3 +1,5 @@
+import { apiGet, apiSend } from '@/auth/apiClient';
+
 export interface Organization {
   id:       string;
   name:     string;
@@ -11,31 +13,17 @@ export interface UpdateOrganizationPatch {
   timezone?: string;
 }
 
-const DEFAULT_API_URL = import.meta.env.VITE_ORQENTRA_API_URL ?? 'http://localhost:5000';
-
-export async function fetchCurrentOrganization(
-  orgId: string,
-  apiUrl = DEFAULT_API_URL,
-): Promise<Organization> {
-  const url = `${apiUrl}/v1/organizations/me?organization_id=${encodeURIComponent(orgId)}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch organization: ${res.status}`);
-  const json = await res.json() as { data: Organization };
-  return json.data;
+/**
+ * The organization is resolved entirely from the authenticated token's `org` claim on the
+ * server. No organization_id is sent: the client has no say in which tenant it reads, which is
+ * the whole point of retiring the query-parameter fallback.
+ */
+export async function fetchCurrentOrganization(): Promise<Organization> {
+  return apiGet<Organization>('/v1/organizations/me');
 }
 
 export async function updateOrganization(
-  orgId: string,
   patch: UpdateOrganizationPatch,
-  apiUrl = DEFAULT_API_URL,
 ): Promise<Organization> {
-  const url = `${apiUrl}/v1/organizations/me?organization_id=${encodeURIComponent(orgId)}`;
-  const res = await fetch(url, {
-    method:  'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body:    JSON.stringify(patch),
-  });
-  if (!res.ok) throw new Error(`Failed to save organization: ${res.status}`);
-  const json = await res.json() as { data: Organization };
-  return json.data;
+  return apiSend<Organization>('/v1/organizations/me', 'PATCH', patch);
 }

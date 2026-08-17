@@ -95,7 +95,7 @@ export function OrganizationSettingsPage() {
     setSaveError(null);
     setSaveSuccess(false);
     try {
-      await updateOrganization(organization.id, { name, timezone });
+      await updateOrganization({ name, timezone });
       setSaveSuccess(true);
       refresh();
     } catch (err) {

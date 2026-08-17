@@ -22,7 +22,7 @@ export function useEvents(limit = 10): UseEventsReturn {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetchEvents(organization.id, limit)
+    fetchEvents(limit)
       .then(data => {
         if (!cancelled) {
           const sorted = [...data].sort((a, b) =>

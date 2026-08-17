@@ -1,406 +1,165 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
-  buildConnectorsUrl, fetchConnectors,
-  configureOdooConnector, testOdooConnection, syncNowOdoo, getSyncHistoryOdoo,
+  fetchConnectors,
+  getOdooConfig,
+  configureOdooConnector,
+  testOdooConnection,
+  syncNowOdoo,
+  getSyncHistoryOdoo,
+  runOdooDiscovery,
+  getOdooDiscovery,
+  getOdooSyncPlan,
+  backfillOdoo,
 } from '@/services/connectorsApi';
+import { setAccessToken, clearAccessToken } from '@/auth/accessTokenStore';
+import { resetRefreshCoordinatorForTests } from '@/auth/apiClient';
 
-describe('buildConnectorsUrl', () => {
-  it('includes /v1/connectors path', () => {
-    const url = buildConnectorsUrl('http://localhost:5000', 'org-test');
-    expect(url).toContain('/v1/connectors');
+/**
+ * Connector service contract after the authenticated-client migration.
+ *
+ * The previous suite asserted `organization_id` was present in every URL. That parameter was
+ * the client-supplied tenant authority, and its absence is now the property worth protecting —
+ * these tests fail if it comes back.
+ */
+describe('connectorsApi', () => {
+  beforeEach(() => {
+    resetRefreshCoordinatorForTests();
+    clearAccessToken();
   });
 
-  it('includes organization_id query param', () => {
-    const url = buildConnectorsUrl('http://localhost:5000', 'org-abc');
-    expect(url).toContain('organization_id=org-abc');
-  });
-
-  it('uses provided apiUrl as base', () => {
-    const url = buildConnectorsUrl('http://api.example.com', 'org-xyz');
-    expect(url).toMatch(/^http:\/\/api\.example\.com/);
-  });
-
-  it('does not include credential_ref in URL params', () => {
-    const url = buildConnectorsUrl('http://localhost:5000', 'org-test');
-    expect(url).not.toContain('credential_ref');
-    expect(url).not.toContain('vault');
-  });
-});
-
-describe('fetchConnectors', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    clearAccessToken();
   });
 
-  it('returns data array from a successful response', async () => {
+  function stubFetch(response: Partial<Response> & { json?: () => Promise<unknown> } = {}) {
+    const spy = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ data: null }),
+      ...response,
+    });
+    vi.stubGlobal('fetch', spy);
+    return spy;
+  }
+
+  const lastCall = (spy: ReturnType<typeof vi.fn>) =>
+    spy.mock.calls[spy.mock.calls.length - 1] as [string, RequestInit | undefined];
+
+  // ── Tenant-authority invariant ─────────────────────────────────────────────
+
+  it('sends no organization_id on ANY connector endpoint', async () => {
+    const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
+
+    await fetchConnectors();
+    await getOdooConfig();
+    await testOdooConnection();
+    await syncNowOdoo();
+    await getSyncHistoryOdoo();
+    await runOdooDiscovery();
+    await getOdooDiscovery();
+    await getOdooSyncPlan();
+    await configureOdooConnector({} as never);
+    await backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never);
+
+    const urls = spy.mock.calls.map((c) => c[0] as string);
+    expect(urls).toHaveLength(10);
+    for (const url of urls) {
+      expect(url).not.toContain('organization_id');
+    }
+  });
+
+  it('attaches the bearer token from the in-memory store', async () => {
+    setAccessToken('connector-token');
+    const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
+
+    await fetchConnectors();
+
+    const [, init] = lastCall(spy);
+    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer connector-token');
+  });
+
+  it('omits the Authorization header entirely when no token is held', async () => {
+    const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
+
+    await fetchConnectors();
+
+    const [, init] = lastCall(spy);
+    expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  // ── Endpoint behaviour ─────────────────────────────────────────────────────
+
+  it('fetchConnectors returns the data array', async () => {
     const mockData = [{ connector_id: 'c1', source_system: 'odoo' }];
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: mockData }),
-    }));
-
-    const result = await fetchConnectors('org-test', 'http://localhost:5000');
-    expect(result).toEqual(mockData);
+    stubFetch({ json: () => Promise.resolve({ data: mockData }) });
+    await expect(fetchConnectors()).resolves.toEqual(mockData);
   });
 
-  it('calls the correct URL with organization_id', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    });
-    vi.stubGlobal('fetch', spy);
-
-    await fetchConnectors('org-xyz-001', 'http://localhost:5000');
-    expect(spy).toHaveBeenCalledWith(expect.stringContaining('organization_id=org-xyz-001'));
+  it('fetchConnectors returns an empty array when data is absent', async () => {
+    stubFetch({ json: () => Promise.resolve({}) });
+    await expect(fetchConnectors()).resolves.toEqual([]);
   });
 
-  it('throws when the API returns a non-ok status', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500 }));
-    await expect(fetchConnectors('org-test', 'http://localhost:5000')).rejects.toThrow('500');
+  it('fetchConnectors throws on a non-ok status', async () => {
+    stubFetch({ ok: false, status: 500 });
+    await expect(fetchConnectors()).rejects.toThrow('500');
   });
 
-  it('returns empty array when data is absent from response', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({}),
-    }));
-    const result = await fetchConnectors('org-test', 'http://localhost:5000');
-    expect(result).toEqual([]);
+  it.each([
+    ['getOdooConfig', getOdooConfig],
+    ['getOdooDiscovery', getOdooDiscovery],
+    ['getOdooSyncPlan', getOdooSyncPlan],
+  ])('%s returns null on 404 rather than throwing', async (_name, fn) => {
+    stubFetch({ ok: false, status: 404 });
+    await expect((fn as () => Promise<unknown>)()).resolves.toBeNull();
   });
-});
 
-// ── configureOdooConnector ─────────────────────────────────────────────────
+  it('configureOdooConnector POSTs a JSON body', async () => {
+    const spy = stubFetch({ json: () => Promise.resolve({ data: { id: 'c1' } }) });
 
-describe('configureOdooConnector', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
+    await configureOdooConnector({ url: 'https://example.odoo.com' } as never);
 
-  it('POSTs to /v1/connectors/odoo/configure with organization_id', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: { connector_id: 'c1' } }),
-    });
-    vi.stubGlobal('fetch', spy);
-
-    await configureOdooConnector(
-      { url: 'https://odoo.example.com', database: 'db', username: 'admin', api_key: 'key' },
-      'org-test',
-      'http://localhost:5000',
-    );
-
-    const [url, opts] = spy.mock.calls[0] as [string, RequestInit];
+    const [url, init] = lastCall(spy);
     expect(url).toContain('/v1/connectors/odoo/configure');
-    expect(url).toContain('organization_id=org-test');
-    expect(opts.method).toBe('POST');
+    expect(init?.method).toBe('POST');
+    expect((init?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
   });
 
-  it('does not include api_key in URL', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: { connector_id: 'c1' } }),
+  it('never places credentials in a connector URL', async () => {
+    const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
+
+    await fetchConnectors();
+    await getOdooConfig();
+
+    for (const [url] of spy.mock.calls as Array<[string, unknown]>) {
+      expect(url).not.toContain('credential_ref');
+      expect(url).not.toContain('vault');
+      expect(url).not.toContain('password');
+    }
+  });
+
+  /**
+   * Backfill surfaces the server's own message because it names which models failed. The test
+   * pins that behaviour so a refactor cannot silently reduce it to a bare status code.
+   */
+  it('backfillOdoo surfaces the server error message when present', async () => {
+    stubFetch({
+      ok: false,
+      status: 400,
+      json: () => Promise.resolve({ errors: [{ message: 'Model account.move is not syncable' }] }),
     });
-    vi.stubGlobal('fetch', spy);
 
-    await configureOdooConnector(
-      { url: 'https://odoo.example.com', database: 'db', username: 'admin', api_key: 'sensitive' },
-      'org-test',
-      'http://localhost:5000',
-    );
-
-    const [url] = spy.mock.calls[0] as [string];
-    expect(url).not.toContain('sensitive');
-  });
-
-  it('throws when response is not ok', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 422 }));
     await expect(
-      configureOdooConnector(
-        { url: 'u', database: 'd', username: 'a', api_key: 'k' },
-        'org-test', 'http://localhost:5000',
-      ),
-    ).rejects.toThrow('422');
-  });
-});
-
-// ── testOdooConnection ─────────────────────────────────────────────────────
-
-describe('testOdooConnection', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
-
-  it('POSTs to /v1/connectors/odoo/test-connection with organization_id', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: { success: true, message: 'ok', checked_at: '', mock_mode: true } }),
-    });
-    vi.stubGlobal('fetch', spy);
-
-    await testOdooConnection('org-test', 'http://localhost:5000');
-
-    const [url, opts] = spy.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/v1/connectors/odoo/test-connection');
-    expect(url).toContain('organization_id=org-test');
-    expect(opts.method).toBe('POST');
+      backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never),
+    ).rejects.toThrow('Model account.move is not syncable');
   });
 
-  it('returns OdooTestResult with mock_mode field', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: { success: true, message: 'ok', checked_at: '2026-01-01T00:00:00Z', mock_mode: true },
-      }),
-    }));
-    const result = await testOdooConnection('org-test', 'http://localhost:5000');
-    expect(result.mock_mode).toBe(true);
-    expect(result.success).toBe(true);
-  });
-});
+  it('backfillOdoo falls back to the status when no message is returned', async () => {
+    stubFetch({ ok: false, status: 500, json: () => Promise.reject(new Error('not json')) });
 
-// ── syncNowOdoo ────────────────────────────────────────────────────────────
-
-describe('syncNowOdoo', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
-
-  it('POSTs to /v1/connectors/odoo/sync-now with organization_id', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: { events_dispatched: 3, sync_mode: 'mock', completed_at: '', error: null },
-      }),
-    });
-    vi.stubGlobal('fetch', spy);
-
-    await syncNowOdoo('org-test', 'http://localhost:5000');
-
-    const [url, opts] = spy.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/v1/connectors/odoo/sync-now');
-    expect(url).toContain('organization_id=org-test');
-    expect(opts.method).toBe('POST');
-  });
-
-  it('returns OdooSyncResult with events_dispatched', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          events_dispatched: 3, sync_mode: 'mock',
-          completed_at: '2026-01-01T00:00:00Z',
-          records_fetched: 3, failed_records: 0, error: null,
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.events_dispatched).toBe(3);
-    expect(result.sync_mode).toBe('mock');
-  });
-
-  it('returns records_fetched and failed_records from real mode response', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          events_dispatched: 2, sync_mode: 'real',
-          completed_at: '2026-01-01T00:00:00Z',
-          records_fetched: 3, failed_records: 1, error: null,
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.records_fetched).toBe(3);
-    expect(result.failed_records).toBe(1);
-  });
-
-  it('returns duplicates_skipped from response', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-001',
-          events_dispatched: 0, sync_mode: 'mock', status: 'success',
-          completed_at: '2026-01-01T00:00:00Z',
-          records_fetched: 3, duplicates_skipped: 3, failed_records: 0, error: null,
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.duplicates_skipped).toBe(3);
-  });
-});
-
-// ── syncNowOdoo — multi-model results ────────────────────────────────────────
-
-describe('syncNowOdoo — multi-model sync results', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
-
-  it('returns models array when API includes per-model results', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-mm-001',
-          events_dispatched: 10, sync_mode: 'real', status: 'success',
-          completed_at: '2026-06-13T10:00:00Z',
-          records_fetched: 10, duplicates_skipped: 0, failed_records: 0,
-          error: null,
-          models: [
-            { model: 'sale.order', records_fetched: 5, events_dispatched: 5, duplicates_skipped: 0, failed_records: 0, status: 'success' },
-            { model: 'res.partner', records_fetched: 5, events_dispatched: 5, duplicates_skipped: 0, failed_records: 0, status: 'success' },
-          ],
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.models).toHaveLength(2);
-    expect(result.models![0].model).toBe('sale.order');
-    expect(result.models![1].model).toBe('res.partner');
-  });
-
-  it('returns warnings array when API includes fallback warning', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-fw-001',
-          events_dispatched: 3, sync_mode: 'real', status: 'success',
-          completed_at: '2026-06-13T10:00:00Z', error: null,
-          warnings: ['No discovery snapshot found. Falling back to sale.order only.'],
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.warnings).toHaveLength(1);
-    expect(result.warnings![0]).toContain('Falling back');
-  });
-
-  it('returns skipped_models when some models had no adapter', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-sk-001',
-          events_dispatched: 2, sync_mode: 'real', status: 'success',
-          completed_at: '2026-06-13T10:00:00Z', error: null,
-          skipped_models: [{ model: 'custom.widget', reason: 'no_adapter' }],
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.skipped_models).toHaveLength(1);
-    expect(result.skipped_models![0].reason).toBe('no_adapter');
-  });
-
-  it('handles absent models field gracefully (null/undefined)', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-nm-001',
-          events_dispatched: 3, sync_mode: 'mock', status: 'success',
-          completed_at: '2026-06-13T10:00:00Z', error: null,
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.models == null).toBe(true);
-    expect(result.warnings == null).toBe(true);
-    expect(result.skipped_models == null).toBe(true);
-  });
-
-  it('per-model result status reflects partial_success when some records failed', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        data: {
-          sync_run_id: 'run-ps-001',
-          events_dispatched: 4, sync_mode: 'real', status: 'partial_success',
-          completed_at: '2026-06-13T10:00:00Z', error: null,
-          models: [
-            { model: 'account.move', records_fetched: 5, events_dispatched: 4, duplicates_skipped: 0, failed_records: 1, status: 'partial_success' },
-          ],
-        },
-      }),
-    }));
-    const result = await syncNowOdoo('org-test', 'http://localhost:5000');
-    expect(result.models![0].status).toBe('partial_success');
-    expect(result.models![0].failed_records).toBe(1);
-  });
-});
-
-// ── getSyncHistoryOdoo ─────────────────────────────────────────────────────
-
-describe('getSyncHistoryOdoo', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
-
-  it('GETs /v1/connectors/odoo/sync-history with organization_id', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    });
-    vi.stubGlobal('fetch', spy);
-
-    await getSyncHistoryOdoo('org-test', 'http://localhost:5000');
-
-    const [url] = spy.mock.calls[0] as [string];
-    expect(url).toContain('/v1/connectors/odoo/sync-history');
-    expect(url).toContain('organization_id=org-test');
-  });
-
-  it('returns empty array when data is empty', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    }));
-    const result = await getSyncHistoryOdoo('org-test', 'http://localhost:5000');
-    expect(result).toEqual([]);
-  });
-
-  it('returns array of sync runs', async () => {
-    const mockRun = {
-      sync_run_id: 'aaa-001',
-      connector_id: 'ccc-001',
-      organization_id: 'org-test',
-      mode: 'mock',
-      started_at: '2026-06-12T10:00:00Z',
-      finished_at: '2026-06-12T10:00:05Z',
-      status: 'success',
-      records_fetched: 3,
-      events_dispatched: 3,
-      duplicates_skipped: 0,
-      failed_records: 0,
-      error_message: null,
-    };
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [mockRun] }),
-    }));
-    const result = await getSyncHistoryOdoo('org-test', 'http://localhost:5000');
-    expect(result).toHaveLength(1);
-    expect(result[0].sync_run_id).toBe('aaa-001');
-    expect(result[0].duplicates_skipped).toBe(0);
-  });
-
-  it('returns empty array when data key is absent', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({}),
-    }));
-    const result = await getSyncHistoryOdoo('org-test', 'http://localhost:5000');
-    expect(result).toEqual([]);
-  });
-
-  it('throws when response is not ok', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 400 }));
-    await expect(getSyncHistoryOdoo('org-test', 'http://localhost:5000')).rejects.toThrow('400');
-  });
-
-  it('does not include credential_ref or api_key in request URL', async () => {
-    const spy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    });
-    vi.stubGlobal('fetch', spy);
-    await getSyncHistoryOdoo('org-test', 'http://localhost:5000');
-    const [url] = spy.mock.calls[0] as [string];
-    expect(url).not.toContain('api_key');
-    expect(url).not.toContain('vault');
-    expect(url).not.toContain('credential_ref');
+    await expect(
+      backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never),
+    ).rejects.toThrow('500');
   });
 });

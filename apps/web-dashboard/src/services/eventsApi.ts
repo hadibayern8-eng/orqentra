@@ -1,24 +1,16 @@
 import type { OrqentraEvent } from '@/types/event';
+import { apiGet } from '@/auth/apiClient';
 
-const DEFAULT_API_URL = import.meta.env.VITE_ORQENTRA_API_URL ?? 'http://localhost:5000';
-
-export function buildEventsUrl(apiUrl: string, orgId: string, limit: number, search?: string): string {
-  const url = new URL(`${apiUrl}/v1/events`);
-  url.searchParams.set('organization_id', orgId);
-  url.searchParams.set('limit', String(limit));
-  if (search?.trim()) url.searchParams.set('search', search.trim());
-  return url.toString();
+/**
+ * Builds the events query path. organization_id is NOT a parameter: the tenant comes from the
+ * authenticated token's org claim, server-side.
+ */
+export function buildEventsPath(limit: number, search?: string): string {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (search?.trim()) params.set('search', search.trim());
+  return `/v1/events?${params.toString()}`;
 }
 
-export async function fetchEvents(
-  orgId: string,
-  limit  = 10,
-  apiUrl = DEFAULT_API_URL,
-  search?: string,
-): Promise<OrqentraEvent[]> {
-  const url = buildEventsUrl(apiUrl, orgId, limit, search);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch events: ${res.status}`);
-  const json = await res.json() as { data: OrqentraEvent[] };
-  return json.data ?? [];
+export async function fetchEvents(limit = 10, search?: string): Promise<OrqentraEvent[]> {
+  return (await apiGet<OrqentraEvent[]>(buildEventsPath(limit, search))) ?? [];
 }

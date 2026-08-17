@@ -94,7 +94,7 @@ describe('OrganizationProvider', () => {
     expect(url).toContain('/v1/organizations/me');
   });
 
-  it('bootstraps with the local-dev organization UUID, not a slug', async () => {
+  it('resolves the organization from the token, sending no organization_id', async () => {
     vi.mocked(fetch).mockResolvedValue({
       ok: true,
       json: async () => ({ data: mockOrg }),
@@ -105,9 +105,8 @@ describe('OrganizationProvider', () => {
     await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
 
     const url = vi.mocked(fetch).mock.calls[0][0] as string;
-    // The backend requires a UUID; sending the slug ("org-integration-test-001")
-    // would 400 and leave the org context empty.
-    expect(url).toContain('organization_id=00000000-0000-0000-0000-000000000001');
-    expect(url).not.toContain('org-integration-test-001');
+    // The tenant is resolved server-side from the access token. A client-supplied\n    // organization_id here would be exactly the tenant-authority fallback that was removed.
+    expect(url).toContain('/v1/organizations/me');
+    expect(url).not.toContain('organization_id');
   });
 });

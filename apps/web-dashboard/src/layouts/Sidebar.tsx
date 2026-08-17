@@ -1,6 +1,7 @@
 import { makeStyles } from '@fluentui/react-components';
 import { Link, useLocation } from 'react-router-dom';
 import { navigationGroups } from '@/data/placeholderNavigation';
+import { useAuth } from '@/context/AuthContext';
 import { orqentraColors, sidebarWidth, topBarHeight } from '@/theme/tokens';
 import type { NavItem } from '@/types/navigation';
 
@@ -126,6 +127,19 @@ function NavItemRow({ item, collapsed, active }: { item: NavItem; collapsed: boo
 export function Sidebar({ collapsed }: SidebarProps) {
   const styles = useStyles();
   const location = useLocation();
+  const { user } = useAuth();
+
+  /**
+   * Hides platform-operator entries from users without `platform_role`.
+   *
+   * UX ONLY. The backend's PlatformAdminPolicy is the authority and answers 403 no matter what
+   * the sidebar renders, so this never becomes the security control. It exists so an
+   * organization admin is not shown a surface they cannot use — and, importantly, an
+   * organization-level role of `super_admin` does NOT satisfy it: only the separate
+   * platform_role claim does.
+   */
+  const canSee = (item: NavItem): boolean =>
+    !item.platformOnly || user?.platformRole === 'super_admin';
 
   function isActive(path: string) {
     return path === '/' ? location.pathname === '/' : location.pathname.startsWith(path);
@@ -140,7 +154,7 @@ export function Sidebar({ collapsed }: SidebarProps) {
         {navigationGroups.map((group, gIndex) => (
           <div key={group.id} className={styles.group}>
             {!collapsed && <div className={styles.groupLabel}>{group.label}</div>}
-            {group.items.map((item) => (
+            {group.items.filter(canSee).map((item) => (
               <NavItemRow
                 key={item.id}
                 item={item}

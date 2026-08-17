@@ -20,7 +20,7 @@ export function useUsers(): UseUsersResult {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetchUsers(organization.id)
+    fetchUsers()
       .then(data => {
         if (!cancelled) { setUsers(data); setLoading(false); }
       })
