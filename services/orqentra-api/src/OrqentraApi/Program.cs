@@ -52,6 +52,35 @@ builder.Services.Configure<ApiBehaviorOptions>(opts =>
     };
 });
 
+// ── PostgreSQL runtime identity ───────────────────────────────────────────────
+// The API must connect as the least-privilege runtime role (orqentra_api): non-superuser,
+// non-BYPASSRLS, and therefore fully subject to Row-Level Security.
+//
+// There is no committed connection string to fall back to. appsettings previously shipped a
+// WORKING privileged Development credential, so a developer who started the API without
+// scripts/run-api-local.ps1 silently connected as a SUPERUSER + BYPASSRLS role and every tenant
+// boundary in the database quietly stopped applying. Deleting that value is the primary fix; this
+// check is what turns the resulting absence into an immediate, explicable failure instead of an
+// opaque Npgsql error on the first query.
+var postgresConnectionString = builder.Configuration.GetConnectionString("Postgres");
+
+if (string.IsNullOrWhiteSpace(postgresConnectionString))
+    throw new InvalidOperationException(
+        "ConnectionStrings:Postgres is not configured. The API connects as the least-privilege " +
+        "role 'orqentra_api', whose password is supplied out-of-band and is deliberately absent " +
+        "from source and appsettings. Supply it via the ConnectionStrings__Postgres environment " +
+        "variable — scripts/run-api-local.ps1 assembles it from the local operator credential " +
+        "store. There is no development fallback.");
+
+// Belt and braces. The absence of a committed credential is the real control, but a developer
+// can still paste one into their own environment, and connecting as the schema owner would
+// silently disable RLS for the whole process. Naming the role explicitly makes that mistake loud.
+if (postgresConnectionString.Contains("orqentra_dev", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException(
+        "ConnectionStrings:Postgres names the privileged role 'orqentra_dev'. That role is the " +
+        "schema owner and migration identity: it is SUPERUSER and BYPASSRLS, so running the API " +
+        "as it would disable Row-Level Security for every tenant query. Use 'orqentra_api'.");
+
 // ── Services ──────────────────────────────────────────────────────────────────
 // Organization repository — scoped (one DB connection per request).
 // Tests override with InMemoryOrganizationRepository via WebApplicationFactory.

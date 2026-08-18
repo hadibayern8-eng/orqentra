@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Safe local launcher for orqentra-iam.
 
@@ -19,9 +19,14 @@
         message rather than starting a half-configured identity provider.
       * IAM binds loopback only.
 
-    IAM still connects to PostgreSQL as the privileged development role. That is known,
-    deliberate, and deferred to the orqentra_iam least-privilege cutover - this launcher does
-    not paper over it.
+    IAM connects to PostgreSQL as the least-privilege role orqentra_iam: non-superuser,
+    non-BYPASSRLS, and fully subject to Row-Level Security. Its password lives in a SEPARATE
+    DPAPI-protected artifact from the API's, so compromising one service's local credential does
+    not hand over the other's database identity. See scripts/iam-db-credential.ps1.
+
+    POSTGRES_USER / POSTGRES_PASSWORD from infra/docker/.env are the privileged owner credentials
+    used by Flyway and by operator scripts. They are deliberately NOT imported here: handing them
+    to IAM would give it BYPASSRLS and silently disable every tenant policy in the schema.
 
 .PARAMETER Port
     Loopback port. Defaults to 3001; if that is occupied (Docker's port relay commonly holds
@@ -55,12 +60,21 @@ if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot 'infra\docker\.env' }
 
 # Exactly the keys this launcher may read from .env. Anything else - Vault tokens, ClickHouse
 # credentials, the AES recovery material - is none of IAM's business and is not imported.
+#
+# POSTGRES_USER and POSTGRES_PASSWORD are deliberately ABSENT. Those are the privileged schema
+# owner (orqentra_dev: SUPERUSER + BYPASSRLS). Importing them would defeat the entire point of
+# this cutover. IAM's own credential comes from the DPAPI store instead.
 $AllowedEnvKeys = @(
-    'POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD',
+    'POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_DB',
     'REDIS_HOST', 'REDIS_PORT', 'REDIS_PASSWORD',
     'KAFKA_BROKER_HOST', 'KAFKA_BROKER_PORT',
     'JWT_ISSUER'
 )
+
+# The PostgreSQL runtime identity. Fixed, not configurable: a launcher flag to choose the role
+# would be a supported path back to the privileged one.
+$IamPostgresRole = 'orqentra_iam'
+$IamPasswordVar  = 'ORQENTRA_PG_IAM_PASSWORD'
 
 function Stop-Launcher {
     param([string]$Message)
@@ -103,8 +117,16 @@ $envValues = Read-DotEnvAllowlisted -Path $EnvFile -AllowedKeys $AllowedEnvKeys
 $pgHost = if ($envValues['POSTGRES_HOST']) { 'localhost' } else { 'localhost' }
 $pgPort = if ($envValues['POSTGRES_PORT']) { $envValues['POSTGRES_PORT'] } else { '5433' }
 $pgDb   = $envValues['POSTGRES_DB']
-$pgUser = $envValues['POSTGRES_USER']
-$pgPass = $envValues['POSTGRES_PASSWORD']
+$pgUser = $IamPostgresRole
+
+# The restricted role's password comes from its own DPAPI artifact, loaded into THIS process only.
+# An already-populated environment wins so an operator who dot-sourced the credential tool is not
+# overridden.
+if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$IamPasswordVar" -ErrorAction SilentlyContinue).Value)) {
+    $credentialScript = Join-Path $PSScriptRoot 'iam-db-credential.ps1'
+    if (Test-Path $credentialScript) { & $credentialScript -Action load | Out-Null }
+}
+$pgPass = (Get-Item "Env:$IamPasswordVar" -ErrorAction SilentlyContinue).Value
 
 $redisHost = 'localhost'
 $redisPort = if ($envValues['REDIS_PORT']) { $envValues['REDIS_PORT'] } else { '6379' }
@@ -114,17 +136,39 @@ $kafkaHost = 'localhost'
 $kafkaPort = if ($envValues['KAFKA_BROKER_PORT']) { '29092' } else { '29092' }
 
 foreach ($required in @(
-    @{ Name = 'POSTGRES_DB';       Value = $pgDb },
-    @{ Name = 'POSTGRES_USER';     Value = $pgUser },
-    @{ Name = 'POSTGRES_PASSWORD'; Value = $pgPass },
-    @{ Name = 'REDIS_PASSWORD';    Value = $redisPass }
+    @{ Name = 'POSTGRES_DB';    Value = $pgDb },
+    @{ Name = 'REDIS_PASSWORD'; Value = $redisPass }
 )) {
     if ([string]::IsNullOrWhiteSpace($required.Value)) {
         Stop-Launcher "Required setting $($required.Name) is missing or empty in $EnvFile. Refusing to start IAM with incomplete configuration."
     }
 }
 
-Write-Host "PostgreSQL configuration loaded (user: $pgUser)."
+if ([string]::IsNullOrWhiteSpace($pgPass)) {
+    Stop-Launcher @"
+The orqentra_iam database credential is not available.
+
+IAM runs as the least-privilege role 'orqentra_iam' (non-superuser, non-BYPASSRLS), whose
+password is stored DPAPI-encrypted outside the repository. Create it once, set it on the role,
+then re-run this launcher:
+
+    .\scripts\iam-db-credential.ps1 -Action status
+    .\scripts\iam-db-credential.ps1 -Action init
+    `$env:PGPASSWORD = '<owner password>'; .\scripts\iam-db-credential.ps1 -Action apply-role
+
+Refusing to fall back to the privileged development role: orqentra_dev is SUPERUSER and
+BYPASSRLS, so running IAM as it would disable Row-Level Security for every tenant query.
+"@
+}
+
+# Structural guard. The role is fixed above, but an operator can still export POSTGRES_USER into
+# their shell, and Node reads the environment we hand it. Refuse loudly instead of connecting
+# privileged and looking fine.
+if ($pgUser -ne $IamPostgresRole) {
+    Stop-Launcher "Refusing to start: PostgreSQL role must be '$IamPostgresRole', not '$pgUser'."
+}
+
+Write-Host "PostgreSQL runtime role: $IamPostgresRole (password supplied out-of-band)"
 Write-Host "Redis configuration loaded."
 
 # ── 2. Signing key + issuer ───────────────────────────────────────────────────
@@ -162,7 +206,9 @@ if ($ValidateOnly) {
     Write-Host "POSTGRES_HOST: $pgHost"
     Write-Host "POSTGRES_PORT: $pgPort"
     Write-Host "POSTGRES_DATABASE: $pgDb"
-    Write-Host "POSTGRES_PASSWORD_present: true"
+    Write-Host "POSTGRES_USERNAME: $pgUser"
+    Write-Host "ORQENTRA_PG_IAM_PASSWORD_present: true"
+    Write-Host "privileged_role_used: false"
     Write-Host "REDIS_PASSWORD_present: true"
     Write-Host "JWT_ISSUER: $env:JWT_ISSUER"
     Write-Host "JWT_PRIVATE_KEY_present: true"

@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import * as argon2 from 'argon2';
 import { randomUUID, randomBytes } from 'crypto';
 import { SessionFamilyRepository } from '../src/auth/repositories/session-family.repository.js';
+import { TenantContext } from '../src/database/tenant-context.js';
 
 /**
  * Session-family behaviour against REAL PostgreSQL.
@@ -13,8 +14,17 @@ import { SessionFamilyRepository } from '../src/auth/repositories/session-family
  *
  * The connection string is never echoed and no token secret is ever printed.
  */
+// Two connections, deliberately.
+//
+// The repository under test runs as the RESTRICTED runtime role (orqentra_iam): non-superuser,
+// non-BYPASSRLS, so row-level security actually applies to it and these tests prove the real
+// runtime behaviour rather than the owner's. Fixtures and state assertions use a privileged
+// ADMIN connection, because the restricted role deliberately cannot create organizations or read
+// outside a tenant context — and a test that asks "what is really in the table" should look with
+// unrestricted eyes.
 const CONN = process.env.ORQENTRA_IAM_TEST_DB_CONNSTRING;
-const describeIfDb = CONN ? describe : describe.skip;
+const ADMIN_CONN = process.env.ORQENTRA_IAM_TEST_ADMIN_CONNSTRING;
+const describeIfDb = CONN && ADMIN_CONN ? describe : describe.skip;
 
 // Fast Argon2 parameters. These tests exercise session-family LOGIC, not password-hardening
 // cost; production parameters live in AuthService and are unchanged.
@@ -22,7 +32,10 @@ const describeIfDb = CONN ? describe : describe.skip;
 const FAST_ARGON2 = { type: argon2.argon2id, memoryCost: 8192, timeCost: 2, parallelism: 1 } as const;
 
 describeIfDb('session family (real PostgreSQL)', () => {
+  // Privileged: fixtures and assertions about actual table contents.
   let dataSource: DataSource;
+  // Restricted: the identity the repository under test actually runs as.
+  let restricted: DataSource;
   let repo: SessionFamilyRepository;
 
   const ORG = '0a0a0a0a-0000-4000-8000-00000000fa11';
@@ -39,14 +52,22 @@ describeIfDb('session family (real PostgreSQL)', () => {
 
   const createFamily = async () => {
     const t = await mintToken();
-    const sessionId = await repo.createFamily({
-      userId: USER,
-      organizationId: ORG,
-      selector: t.selector,
-      tokenHash: t.hash,
-      absoluteExpiresAt: new Date(Date.now() + 7 * 86_400_000),
-      ipAddress: null,
-      userAgent: null,
+    // Mirrors AuthService.login: createFamily joins the caller's transaction, and that
+    // transaction must already carry the tenant context or RLS WITH CHECK rejects both inserts.
+    const sessionId = await restricted.transaction(async (m) => {
+      await TenantContext.applyTo(m, ORG);
+      return repo.createFamily(
+        {
+          userId: USER,
+          organizationId: ORG,
+          selector: t.selector,
+          tokenHash: t.hash,
+          absoluteExpiresAt: new Date(Date.now() + 7 * 86_400_000),
+          ipAddress: null,
+          userAgent: null,
+        },
+        m,
+      );
     });
     return { sessionId, ...t };
   };
@@ -66,9 +87,13 @@ describeIfDb('session family (real PostgreSQL)', () => {
   };
 
   beforeAll(async () => {
-    dataSource = new DataSource({ type: 'postgres', url: CONN, entities: [], synchronize: false });
+    dataSource = new DataSource({ type: 'postgres', url: ADMIN_CONN, entities: [], synchronize: false });
     await dataSource.initialize();
-    repo = new SessionFamilyRepository(dataSource);
+
+    restricted = new DataSource({ type: 'postgres', url: CONN, entities: [], synchronize: false });
+    await restricted.initialize();
+
+    repo = new SessionFamilyRepository(restricted, new TenantContext(restricted));
 
     await dataSource.query(
       `INSERT INTO organizations (id, name, slug, region, plan_id)
@@ -91,6 +116,7 @@ describeIfDb('session family (real PostgreSQL)', () => {
     await dataSource.query(`DELETE FROM user_sessions WHERE organization_id = $1`, [ORG]);
     await dataSource.query(`DELETE FROM users WHERE organization_id = $1`, [ORG]);
     await dataSource.query(`DELETE FROM organizations WHERE id = $1`, [ORG]);
+    await restricted.destroy();
     await dataSource.destroy();
   });
 
@@ -266,7 +292,10 @@ describeIfDb('session family (real PostgreSQL)', () => {
     const fam = await createFamily();
     const { next: b } = await rotate(fam.selector, fam.secret);
 
-    await repo.revokeFamily(fam.sessionId, 'logout');
+    await restricted.transaction(async (m) => {
+      await TenantContext.applyTo(m, ORG);
+      await repo.revokeFamily(fam.sessionId, 'logout', m);
+    });
 
     // Neither the current token nor the consumed predecessor may rotate again.
     expect((await rotate(b.selector, b.secret)).result.ok).toBe(false);

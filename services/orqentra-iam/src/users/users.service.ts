@@ -5,7 +5,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { QueryFailedError, Repository } from 'typeorm';
+import { EntityManager, QueryFailedError, Repository } from 'typeorm';
 import { UserEntity, UserRole } from './entities/user.entity.js';
 import { assertOrganizationId } from '@orqentra/shared-events';
 import { ErrorCode } from '@orqentra/shared-types';
@@ -24,10 +24,23 @@ export class UsersService {
     private readonly repo: Repository<UserEntity>,
   ) {}
 
-  async findById(id: string, organizationId: string): Promise<UserEntity> {
+  /**
+   * Resolves which repository to use.
+   *
+   * `users` is under FORCED row-level security, so a query only sees rows once
+   * `app.current_organization_id` is set on the very connection it runs on. Callers in the auth
+   * flows therefore pass the EntityManager of the transaction that established that context;
+   * going through `this.repo` instead would take a fresh pooled connection with no context and
+   * silently find nothing. See TenantContext.
+   */
+  private repoFor(manager?: EntityManager): Repository<UserEntity> {
+    return manager ? manager.getRepository(UserEntity) : this.repo;
+  }
+
+  async findById(id: string, organizationId: string, manager?: EntityManager): Promise<UserEntity> {
     assertOrganizationId(organizationId);
 
-    const user = await this.repo.findOne({
+    const user = await this.repoFor(manager).findOne({
       where: { id, organizationId },
     });
 
@@ -45,10 +58,14 @@ export class UsersService {
    * Finds an active user by email within the given organization.
    * Used during authentication — callers must set organization_id first.
    */
-  async findByEmail(email: string, organizationId: string): Promise<UserEntity> {
+  async findByEmail(
+    email: string,
+    organizationId: string,
+    manager?: EntityManager,
+  ): Promise<UserEntity> {
     assertOrganizationId(organizationId);
 
-    const user = await this.repo.findOne({
+    const user = await this.repoFor(manager).findOne({
       where: { email: email.toLowerCase(), organizationId },
     });
 
@@ -70,19 +87,23 @@ export class UsersService {
     return user;
   }
 
-  async findAdminByOrg(organizationId: string): Promise<UserEntity | null> {
+  async findAdminByOrg(
+    organizationId: string,
+    manager?: EntityManager,
+  ): Promise<UserEntity | null> {
     assertOrganizationId(organizationId);
-    return this.repo.findOne({ where: { organizationId, role: 'admin' } });
+    return this.repoFor(manager).findOne({ where: { organizationId, role: 'admin' } });
   }
 
   /**
    * Inserts a new user. Throws ConflictException if the email is already taken
    * (V005 enforces globally unique emails — one account per email across all orgs).
    */
-  async createUser(input: CreateUserInput): Promise<UserEntity> {
+  async createUser(input: CreateUserInput, manager?: EntityManager): Promise<UserEntity> {
     assertOrganizationId(input.organizationId);
 
-    const user = this.repo.create({
+    const repo = this.repoFor(manager);
+    const user = repo.create({
       organizationId: input.organizationId,
       email: input.email.toLowerCase(),
       passwordHash: input.passwordHash,
@@ -90,7 +111,7 @@ export class UsersService {
     });
 
     try {
-      return await this.repo.save(user);
+      return await repo.save(user);
     } catch (err: unknown) {
       // PostgreSQL unique_violation code
       if (err instanceof QueryFailedError && (err as unknown as { code: string }).code === '23505') {
@@ -110,10 +131,11 @@ export class UsersService {
   async findByEmailWithCredentials(
     email: string,
     organizationId: string,
+    manager?: EntityManager,
   ): Promise<UserEntity & { passwordHash: string | null }> {
     assertOrganizationId(organizationId);
 
-    const user = await this.repo
+    const user = await this.repoFor(manager)
       .createQueryBuilder('u')
       // addSelect takes the ENTITY PROPERTY name, not the database column name. With
       // 'u.password_hash' TypeORM silently selects nothing, leaving passwordHash undefined —

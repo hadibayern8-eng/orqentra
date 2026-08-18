@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Security.Cryptography;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
@@ -103,6 +103,7 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
             {
                 b.UseSetting("Jwt:PublicKey", "");
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+        b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
             });
 
         // CreateClient is what triggers host construction and startup.
@@ -122,6 +123,7 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                 b.UseSetting("Jwt:PublicKey",
                     ApiWebApplicationFactory.TestPublicKeyPem);
                 b.UseSetting("Jwt:Issuer", "");
+                b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
             });
 
         var act = () => { _ = noIssuer.CreateClient(); };
@@ -139,6 +141,7 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
             {
                 b.UseSetting("Jwt:PublicKey", "-----BEGIN PUBLIC KEY-----\nnot-a-key\n-----END PUBLIC KEY-----");
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+        b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
             });
 
         var act = () => { _ = badKey.CreateClient(); };
@@ -146,5 +149,50 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
         act.Should().Throw<Exception>()
             .WithMessage("*PEM*",
                 because: "a malformed key must be a boot failure with a clear message, not an opaque 401 per request");
+    }
+
+    // ── Fail-closed database identity ────────────────────────────────────────
+    // appsettings.Development.json used to carry a WORKING privileged connection string
+    // (orqentra_dev, SUPERUSER + BYPASSRLS). Starting the API without scripts/run-api-local.ps1
+    // therefore disabled Row-Level Security for the whole process, silently. The value is gone;
+    // these tests are what keep it gone.
+
+    [Fact]
+    public void ApiRefusesToStart_WithoutAPostgresConnectionString()
+    {
+        using var noDb = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(b =>
+            {
+                b.UseEnvironment("Development");
+                b.UseSetting("Jwt:PublicKey", ApiWebApplicationFactory.TestPublicKeyPem);
+                b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+                b.UseSetting("ConnectionStrings:Postgres", "");
+            });
+
+        var act = () => { _ = noDb.CreateClient(); };
+
+        act.Should().Throw<Exception>()
+            .WithMessage("*ConnectionStrings:Postgres*",
+                because: "no committed credential may stand in for the restricted runtime role");
+    }
+
+    [Fact]
+    public void ApiRefusesToStart_WhenConfiguredWithThePrivilegedSchemaOwner()
+    {
+        using var privileged = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(b =>
+            {
+                b.UseEnvironment("Development");
+                b.UseSetting("Jwt:PublicKey", ApiWebApplicationFactory.TestPublicKeyPem);
+                b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+                b.UseSetting("ConnectionStrings:Postgres",
+                    "Host=localhost;Port=5433;Database=orqentra;Username=orqentra_dev;Password=irrelevant;");
+            });
+
+        var act = () => { _ = privileged.CreateClient(); };
+
+        act.Should().Throw<Exception>()
+            .WithMessage("*orqentra_dev*",
+                because: "orqentra_dev is SUPERUSER and BYPASSRLS, so running the API as it disables tenant isolation");
     }
 }

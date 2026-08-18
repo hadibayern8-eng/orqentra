@@ -7,6 +7,7 @@ import { UserSessionEntity } from '../auth/entities/user-session.entity.js';
 import { SessionRefreshTokenEntity } from '../auth/entities/session-refresh-token.entity.js';
 import { AuditLogEntity } from '../audit/audit-log.entity.js';
 import { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
+import { TenantContext } from './tenant-context.js';
 
 /**
  * TypeORM connection to PostgreSQL.
@@ -39,6 +40,7 @@ import { OrganizationMembershipEntity } from '../memberships/entities/organizati
       },
     }),
   ],
-  exports: [TypeOrmModule],
+  providers: [TenantContext],
+  exports: [TypeOrmModule, TenantContext],
 })
 export class DatabaseModule {}

@@ -56,9 +56,46 @@ Source: Section 12 of `/docs/Orqentra_Master_Documentation.md`.
 - **Legacy / transitional `users` fields.** `users.organization_id` and `users.role` are legacy. They are still in use today but are transitional and will be superseded by `organization_memberships`.
 - **Organization membership & role — target source of truth.** `organization_memberships` (one row per user per organization) is the approved source of truth for organization membership and organization role. `orqentra-iam` owns writes to it.
 - **Platform role.** `users.platform_role` is platform-only and currently permits `super_admin`. It is distinct from organization role.
-- **Approved future session / refresh-token model (not yet applied).** A session family (`user_sessions`) plus an append-only refresh-token history table keyed by a `selector` with an Argon2id `secret` verifier — with replay detection, idle expiry, and absolute expiry. The current schema through V030 stores a single per-session Argon2id hash in `user_sessions.refresh_token_hash`. The new tables/columns are **approved future migration work; not present in the database** and no migration file has been created for them.
+- **Session / refresh-token family model — APPLIED (V032).** A session family (`user_sessions`) plus an append-only refresh-token history table (`session_refresh_tokens`) keyed by a non-secret `selector` with an Argon2id verifier of the secret, with rotation, replay detection, family revocation, idle expiry and absolute expiry. `user_sessions.refresh_token_hash` remains as a nullable legacy column and is no longer used.
 
-All of the above future changes remain in the single shared Flyway stream (`migrations/postgresql/`).
+### refresh_token_tenant_index (V033) — routing only
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `selector` | TEXT PK | FK → `session_refresh_tokens(selector)` ON DELETE CASCADE |
+| `organization_id` | UUID NOT NULL | FK → `organizations` |
+| `created_at` | TIMESTAMPTZ | |
+
+**This table is not authentication authority.** It answers exactly one question — *which RLS context must IAM enter before it may read the real refresh-token row* — and a hit authorizes nothing.
+
+It exists because every tenant table has a FORCED policy of the form `organization_id = current_setting('app.current_organization_id')`, while the refresh flow starts from a bare selector taken out of an HttpOnly cookie that carries no tenant identifier. `SessionFamilyRepository.lockToken()` looks the token up by selector alone, so under RLS it returned zero rows and refresh, rotation, replay detection and logout were impossible for a non-BYPASSRLS role. That was proven against a disposable database before the table was designed.
+
+- **Deliberately no RLS.** It cannot have any: its whole purpose is to be readable before a tenant context exists. That is safe only because of what it holds — a random selector and an organization id, and nothing else. No user id, no session id, no token hash, no secret, no email, no role, no address, no device data.
+- **`session_refresh_tokens` remains the authoritative token record** and `user_sessions` the authoritative family record. The full chain still runs after the lookup: RLS-scoped read → Argon2id verification → family validity → account-active re-check → current membership re-check.
+- **Atomicity by construction.** An `AFTER INSERT` trigger on `session_refresh_tokens` writes the mapping in the same transaction, so a committed token can never lack one, and a rolled-back token leaves no orphan.
+- **Consumed mappings are retained.** Replay detection depends on it: a rotated selector must still resolve so the consumed row can be loaded and recognised as reuse. Retention tracks token-history retention through the cascade.
+- **Narrow access.** `orqentra_iam` holds **no** privilege on the table. Reads go through `resolve_refresh_selector_organization()` (SECURITY DEFINER, returns only `organization_id`); writes happen inside the SECURITY DEFINER trigger. Both are owned by `orqentra_bootstrap_resolver` — NOLOGIN, non-superuser, non-BYPASSRLS, whose only privilege anywhere is SELECT/INSERT on this one table.
+
+All future changes remain in the single shared Flyway stream (`migrations/postgresql/`).
+
+---
+
+## PostgreSQL runtime identities
+
+Neither application service connects as the schema owner.
+
+| Service | Role | SUPERUSER | BYPASSRLS | Notes |
+|---------|------|-----------|-----------|-------|
+| `orqentra-api` | `orqentra_api` | false | false | Resource API. Grants in `infra/docker/postgres/operator/orqentra_api_grants.sql` |
+| `orqentra-iam` | `orqentra_iam` | false | false | Identity. Grants in `infra/docker/postgres/operator/orqentra_iam_grants.sql` |
+| (function owner) | `orqentra_bootstrap_resolver` | false | false | NOLOGIN. Owns the two routing functions only |
+| Flyway / operator | `orqentra_dev` | true | true | Schema owner and migration identity **only** — never an application runtime identity |
+
+`orqentra_iam`'s exact surface: `organizations` SELECT · `users` SELECT,INSERT · `organization_memberships` SELECT,INSERT · `user_sessions` SELECT,INSERT,UPDATE · `session_refresh_tokens` SELECT,INSERT,UPDATE · `audit_log` INSERT only. No DELETE anywhere, no access to `invitations` or any resource table, no CREATE on `public`, no role memberships, owns nothing.
+
+**Both services fail closed without restricted database configuration.** Neither ships a working credential: the API refuses to start without `ConnectionStrings:Postgres` and refuses any string naming `orqentra_dev`; IAM's config schema requires `POSTGRES_PASSWORD` and its launcher fixes the role to `orqentra_iam`. Local passwords live in **separate** DPAPI CurrentUser artifacts outside the repository — `~/.orqentra-pg-iam.xml` (see `scripts/iam-db-credential.ps1`) and the API's own out-of-band `ORQENTRA_PG_APP_PASSWORD`. They are deliberately not shared: compromising one service's local credential must not hand over the other's database identity.
+
+**IAM tenant context.** Because IAM is now subject to RLS, login, registration, refresh and logout each run inside one transaction that sets `app.current_organization_id` transaction-locally, so the value cannot leak across pooled connections. Setting it from the client-supplied organization is not the same as trusting it: RLS context only ever narrows what is visible, and authority still comes from the password plus an active `organization_memberships` row found *inside* that organization.
 
 ### tenant_plans
 

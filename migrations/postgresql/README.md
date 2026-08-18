@@ -1,4 +1,4 @@
-# PostgreSQL Migrations
+﻿# PostgreSQL Migrations
 
 Flyway-compatible versioned migrations for the Orqentra PostgreSQL 16 database.
 
@@ -90,7 +90,8 @@ All PostgreSQL migrations live in this one shared Flyway stream. There is no sep
 
 - The session-family + append-only refresh-token-history model is **implemented in V032** within this shared stream. Remaining IAM-logical work (hardened `auth.*` `SECURITY DEFINER` functions) is still approved-but-unauthored.
 - IAM-logical migrations that grant runtime privileges or create role-scoped RLS policies require the **out-of-band database-role bootstrap** (`orqentra_api`, `orqentra_iam`, `orqentra_auth`, `orqentra_migrator`) to exist first. Roles are created by a privileged operator outside Flyway, before those grants and policies are applied.
-- The runtime grant model for `orqentra_api` lives at `infra/docker/postgres/operator/orqentra_api_grants.sql`. It is an **operator script, not a migration**: it is not in this directory, is never run by Flyway, and is applied by hand to an already-migrated database. `orqentra_api` is the live runtime identity for `orqentra-api`; `orqentra_dev` remains the schema owner and migration identity only.
+- The runtime grant models live at `infra/docker/postgres/operator/orqentra_api_grants.sql` and `infra/docker/postgres/operator/orqentra_iam_grants.sql`. They are **operator scripts, not migrations**: they are not in this directory, are never run by Flyway, and are applied by hand to an already-migrated database. Both are declarative — they revoke the role's privileges first, then grant back exactly the approved matrix, so re-running removes drift — and both refuse to run if the target role is SUPERUSER or BYPASSRLS. `orqentra_api` and `orqentra_iam` are the live runtime identities for their services; `orqentra_dev` remains the schema owner and migration identity only.
+- `orqentra_iam_grants.sql` also creates `orqentra_bootstrap_resolver` (NOLOGIN, non-superuser, non-BYPASSRLS) and transfers ownership of the two V033 routing functions to it, so no SECURITY DEFINER function is owned by a privileged role.
 - Do **not** reserve future migration numbers and do **not** create migration files ahead of approved, scoped work.
 
 

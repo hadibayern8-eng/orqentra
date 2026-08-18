@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager } from 'typeorm';
 import type { SessionRevocationReason } from '../entities/user-session.entity.js';
+import { TenantContext } from '../../database/tenant-context.js';
 
 export interface SessionFamilyRow {
   sessionId: string;
@@ -41,7 +42,10 @@ export type RotationFailure =
  */
 @Injectable()
 export class SessionFamilyRepository {
-  constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
+  constructor(
+    @InjectDataSource() private readonly dataSource: DataSource,
+    private readonly tenantContext: TenantContext,
+  ) {}
 
   /**
    * Loads a refresh token and its family, taking a row lock on the token.
@@ -98,7 +102,7 @@ export class SessionFamilyRepository {
   async revokeFamily(
     sessionId: string,
     reason: SessionRevocationReason,
-    manager?: EntityManager,
+    manager: EntityManager,
   ): Promise<void> {
     const run = async (m: EntityManager): Promise<void> => {
       await m.query(
@@ -116,8 +120,9 @@ export class SessionFamilyRepository {
         [sessionId],
       );
     };
-    if (manager) return run(manager);
-    return this.dataSource.transaction(run);
+    // Always the caller's transaction now: both statements are under RLS, so they must run on the
+    // connection that has already declared the tenant.
+    return run(manager);
   }
 
   /**
@@ -128,8 +133,11 @@ export class SessionFamilyRepository {
    * does NOT treat a consumed token as replay — logout is not an attempt to obtain new
    * credentials, and revoking the family is what the caller asked for anyway.
    */
-  async findTokenForLogout(selector: string): Promise<RefreshTokenRow | null> {
-    const rows: Array<Record<string, unknown>> = await this.dataSource.query(
+  async findTokenForLogout(
+    selector: string,
+    manager: EntityManager,
+  ): Promise<RefreshTokenRow | null> {
+    const rows: Array<Record<string, unknown>> = await manager.query(
       `SELECT selector, session_id, organization_id, token_hash, consumed_at, revoked_at
          FROM session_refresh_tokens
         WHERE selector = $1`,
@@ -147,17 +155,27 @@ export class SessionFamilyRepository {
     };
   }
 
-  /** Creates the family root plus its first refresh token, atomically. */
-  async createFamily(input: {
-    userId: string;
-    organizationId: string;
-    selector: string;
-    tokenHash: string;
-    absoluteExpiresAt: Date;
-    ipAddress: string | null;
-    userAgent: string | null;
-  }): Promise<string> {
-    return this.dataSource.transaction(async (m) => {
+  /**
+   * Creates the family root plus its first refresh token, atomically.
+   *
+   * Takes the caller's EntityManager rather than opening its own transaction: login already runs
+   * inside one that has declared the tenant, and both inserts are under RLS WITH CHECK. The
+   * bootstrap index row is written by an AFTER INSERT trigger on session_refresh_tokens, so it
+   * shares this transaction by construction — a committed token can never lack its mapping.
+   */
+  async createFamily(
+    input: {
+      userId: string;
+      organizationId: string;
+      selector: string;
+      tokenHash: string;
+      absoluteExpiresAt: Date;
+      ipAddress: string | null;
+      userAgent: string | null;
+    },
+    manager: EntityManager,
+  ): Promise<string> {
+    const run = async (m: EntityManager): Promise<string> => {
       const inserted: Array<{ id: string }> = await m.query(
         `INSERT INTO user_sessions
            (user_id, organization_id, expires_at, absolute_expires_at, last_activity_at,
@@ -182,7 +200,9 @@ export class SessionFamilyRepository {
       );
 
       return sessionId;
-    });
+    };
+
+    return run(manager);
   }
 
   /**
@@ -199,14 +219,32 @@ export class SessionFamilyRepository {
     now: Date;
     idleTimeoutMs: number;
     verifySecret: (storedHash: string) => Promise<boolean>;
-    authorize: (family: SessionFamilyRow) => Promise<{ ok: true } | { ok: false; reason: SessionRevocationReason }>;
+    authorize: (
+      family: SessionFamilyRow,
+      manager: EntityManager,
+    ) => Promise<{ ok: true } | { ok: false; reason: SessionRevocationReason }>;
     nextSelector: string;
     nextTokenHash: string;
   }): Promise<
     | { ok: true; family: SessionFamilyRow }
     | { ok: false; failure: RotationFailure; sessionId?: string; organizationId?: string }
   > {
+    // BOOTSTRAP. The refresh cookie carries a selector and nothing else, so the organization must
+    // be resolved before the transaction can declare a tenant — otherwise row-level security hides
+    // the very row this is looking for. Routing only: every check below still runs, and the
+    // resolved value is used solely to choose the RLS context.
+    //
+    // An unknown selector resolves to null and is reported as token_not_found, exactly as a wrong
+    // secret is, so the caller cannot use timing or status to learn which organization a selector
+    // belongs to — or whether it exists at all.
+    const organizationId = await this.tenantContext.resolveSelectorOrganization(input.selector);
+    if (!organizationId) return { ok: false as const, failure: 'token_not_found' as const };
+
     return this.dataSource.transaction(async (m) => {
+      await TenantContext.applyTo(m, organizationId);
+
+      // If the mapping pointed somewhere the token is not, this finds nothing and the request is
+      // denied. The bootstrap value can misdirect the lookup; it can never widen it.
       const found = await this.lockToken(m, input.selector);
       if (!found) return { ok: false as const, failure: 'token_not_found' as const };
 
@@ -244,7 +282,7 @@ export class SessionFamilyRepository {
       }
 
       // Account/membership authority re-check, inside the transaction.
-      const authorized = await input.authorize(family);
+      const authorized = await input.authorize(family, m);
       if (!authorized.ok) {
         await this.revokeFamily(family.sessionId, authorized.reason, m);
         return { ok: false as const, failure: 'session_revoked' as const, sessionId: family.sessionId, organizationId: family.organizationId };

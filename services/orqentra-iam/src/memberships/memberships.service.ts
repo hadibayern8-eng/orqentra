@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, QueryFailedError, Repository } from 'typeorm';
+import { EntityManager, IsNull, QueryFailedError, Repository } from 'typeorm';
 import { OrganizationMembershipEntity } from './entities/organization-membership.entity.js';
 import type { UserRole } from '../users/entities/user.entity.js';
 import { assertOrganizationId } from '@orqentra/shared-events';
@@ -23,6 +23,16 @@ export class MembershipsService {
   ) {}
 
   /**
+   * `organization_memberships` is under FORCED row-level security, so a query only sees rows on a
+   * connection that has already declared its tenant. Auth flows pass the EntityManager of the
+   * transaction holding that context; falling back to `this.repo` would take a fresh pooled
+   * connection with none and find nothing. See TenantContext.
+   */
+  private repoFor(manager?: EntityManager): Repository<OrganizationMembershipEntity> {
+    return manager ? manager.getRepository(OrganizationMembershipEntity) : this.repo;
+  }
+
+  /**
    * Returns the ACTIVE membership linking this user to this organization, or null.
    *
    * Null is the security-relevant answer: the caller supplied an organization identifier as a
@@ -31,10 +41,11 @@ export class MembershipsService {
   async findActive(
     userId: string,
     organizationId: string,
+    manager?: EntityManager,
   ): Promise<OrganizationMembershipEntity | null> {
     assertOrganizationId(organizationId);
 
-    return this.repo.findOne({
+    return this.repoFor(manager).findOne({
       where: {
         userId,
         organizationId,
@@ -54,10 +65,12 @@ export class MembershipsService {
     userId: string,
     organizationId: string,
     role: UserRole,
+    manager?: EntityManager,
   ): Promise<OrganizationMembershipEntity> {
     assertOrganizationId(organizationId);
 
-    const membership = this.repo.create({
+    const repo = this.repoFor(manager);
+    const membership = repo.create({
       userId,
       organizationId,
       role,
@@ -65,11 +78,11 @@ export class MembershipsService {
     });
 
     try {
-      return await this.repo.save(membership);
+      return await repo.save(membership);
     } catch (err: unknown) {
       // PostgreSQL unique_violation — the membership already exists.
       if (err instanceof QueryFailedError && (err as unknown as { code: string }).code === '23505') {
-        const existing = await this.repo.findOne({ where: { userId, organizationId } });
+        const existing = await repo.findOne({ where: { userId, organizationId } });
         if (existing) return existing;
       }
       throw err;

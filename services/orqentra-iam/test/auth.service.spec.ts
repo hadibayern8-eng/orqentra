@@ -16,6 +16,7 @@ import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
 import { SessionFamilyRepository } from '../src/auth/repositories/session-family.repository.js';
 import { AuditService } from '../src/audit/audit.service.js';
+import { TenantContext } from '../src/database/tenant-context.js';
 import type { UserEntity } from '../src/users/entities/user.entity.js';
 import type { UserSessionEntity } from '../src/auth/entities/user-session.entity.js';
 import type { OrganizationEntity } from '../src/organizations/entities/organization.entity.js';
@@ -91,6 +92,7 @@ describe('AuthService', () => {
   let sessionFamily: jest.Mocked<SessionFamilyRepository>;
   let membershipsService: jest.Mocked<MembershipsService>;
   let auditService: jest.Mocked<AuditService>;
+  let tenantContext: jest.Mocked<TenantContext>;
 
   const mockArgon2Hash = argon2.hash as jest.Mock;
   const mockArgon2Verify = argon2.verify as jest.Mock;
@@ -138,6 +140,19 @@ describe('AuthService', () => {
           provide: AuditService,
           useValue: { write: jest.fn() },
         },
+        {
+          // The tenant context is what makes the RLS-scoped work happen on one connection. Here
+          // it simply runs the callback with a stub EntityManager: these are unit tests of
+          // AuthService's decisions, and the real RLS behaviour is proven separately by
+          // scripts/test-iam-rls-harness.ps1 against a restricted PostgreSQL role.
+          provide: TenantContext,
+          useValue: {
+            runInOrganization: jest.fn(
+              async (_org: string, work: (m: unknown) => Promise<unknown>) => work({}),
+            ),
+            resolveSelectorOrganization: jest.fn(),
+          },
+        },
       ],
     }).compile();
 
@@ -149,6 +164,7 @@ describe('AuthService', () => {
     sessionFamily = module.get(SessionFamilyRepository);
     membershipsService = module.get(MembershipsService);
     auditService = module.get(AuditService);
+    tenantContext = module.get(TenantContext);
 
     // Default: the user has a valid active membership. Tests exercising membership failure
     // override this explicitly.
@@ -174,12 +190,17 @@ describe('AuthService', () => {
       });
 
       expect(result).toEqual({ userId: USER_ID, email: 'admin@acme.com' });
-      expect(usersService.createUser).toHaveBeenCalledWith({
-        organizationId: ORG_ID,
-        email: 'admin@acme.com',
-        passwordHash: '$argon2id$hashed-password',
-        role: 'admin',
-      });
+      // Second argument is the transaction's EntityManager: users and organization_memberships
+      // are both under RLS, so registration now runs inside one tenant-scoped transaction.
+      expect(usersService.createUser).toHaveBeenCalledWith(
+        {
+          organizationId: ORG_ID,
+          email: 'admin@acme.com',
+          passwordHash: '$argon2id$hashed-password',
+          role: 'admin',
+        },
+        expect.anything(),
+      );
       expect(auditService.write).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'auth.register.org_admin', organizationId: ORG_ID }),
       );
@@ -389,6 +410,12 @@ describe('AuthService', () => {
   describe('logout', () => {
     const RAW = 'sel-1.secret-value';
 
+    beforeEach(() => {
+      // Logout starts from a bare selector too, so it goes through the same bootstrap resolver
+      // as refresh: no organization, no RLS context, nothing found.
+      tenantContext.resolveSelectorOrganization.mockResolvedValue(ORG_ID);
+    });
+
     it('revokes the whole family, not just the presented token', async () => {
       sessionFamily.findTokenForLogout.mockResolvedValue({
         selector: 'sel-1', sessionId: SESSION_ID, organizationId: ORG_ID,
@@ -398,7 +425,11 @@ describe('AuthService', () => {
 
       await service.logout(RAW, ORG_ID);
 
-      expect(sessionFamily.revokeFamily).toHaveBeenCalledWith(SESSION_ID, 'logout');
+      expect(sessionFamily.revokeFamily).toHaveBeenCalledWith(
+        SESSION_ID,
+        'logout',
+        expect.anything(),
+      );
       expect(auditService.write).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'auth.logout' }),
       );
@@ -517,7 +548,7 @@ describe('AuthService', () => {
       await expect(service.login(LOGIN, META)).resolves.toMatchObject({
         accessToken: 'signed.jwt.token',
       });
-      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, ORG_ID);
+      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, ORG_ID, expect.anything());
     });
 
     // The core of this batch: a correct password is NOT sufficient. The organization on the
@@ -585,7 +616,7 @@ describe('AuthService', () => {
       });
 
       // Without this the newly registered admin could never log in.
-      expect(membershipsService.createMembership).toHaveBeenCalledWith(USER_ID, ORG_ID, 'admin');
+      expect(membershipsService.createMembership).toHaveBeenCalledWith(USER_ID, ORG_ID, 'admin', expect.anything());
     });
   });
 

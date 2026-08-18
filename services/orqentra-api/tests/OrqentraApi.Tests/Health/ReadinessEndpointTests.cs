@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
@@ -29,6 +29,7 @@ public sealed class HealthTestFactory(params IReadinessProbe[] probes) : WebAppl
         builder.UseSetting("Jwt:PublicKey",
             ApiWebApplicationFactory.TestPublicKeyPem);
         builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+        builder.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
     }
 
     protected override IHost CreateHost(IHostBuilder builder)

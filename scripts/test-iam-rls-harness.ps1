@@ -1,0 +1,366 @@
+﻿<#
+.SYNOPSIS
+    Real-PostgreSQL proof that orqentra-iam works under Row-Level Security as a non-superuser,
+    non-BYPASSRLS role — including the refresh bootstrap that RLS would otherwise make impossible.
+
+.DESCRIPTION
+    Everything runs against DISPOSABLE databases created and dropped by this script. Nothing
+    touches the development database, and the throwaway role's password is generated per run and
+    never stored or printed.
+
+    Two migration paths are exercised, because they can diverge:
+
+      * FRESH   V001 -> HEAD on an empty database.
+      * UPGRADE V001 -> V032, seed live session state, then apply V033. This is the one that
+        matters operationally: existing refresh tokens must remain resolvable after the cutover,
+        or every active user is logged out and — worse — a replayed historical selector stops
+        triggering family revocation.
+
+    The probes use orqentra-iam's ACTUAL query shapes, taken from AuthService,
+    SessionFamilyRepository, UsersService and MembershipsService. Mocked repository tests prove
+    nothing about RLS; only a real restricted role does.
+
+.PARAMETER KeepDatabases
+    Leave the disposable databases in place for inspection. They are dropped by default.
+#>
+[CmdletBinding()]
+param(
+    [switch]$KeepDatabases
+)
+
+# Not 'Stop': psql reports RLS and permission denials on stderr, and those denials ARE the
+# expected result for most of these checks.
+$ErrorActionPreference = 'Continue'
+
+$Pg        = 'orqentra-postgres'
+$Owner     = 'orqentra_dev'
+$OwnerPw   = '12345'          # local disposable container credential, same as every other harness
+$RoleName  = 'orqentra_iam'
+$RolePw    = 'harness-' + [guid]::NewGuid().ToString('N')
+$RepoRoot  = Split-Path -Parent $PSScriptRoot
+$GrantFile = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_iam_grants.sql'
+
+$OrgA = '00000000-0000-0000-0000-0000000000a1'
+$OrgB = '00000000-0000-0000-0000-0000000000b2'
+$UsrA = '00000000-0000-0000-0000-000000000011'
+$UsrB = '00000000-0000-0000-0000-000000000022'
+
+$script:failures = 0
+function Check {
+    param([string]$Name, [bool]$Ok)
+    if ($Ok) { Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green }
+    else     { Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red; $script:failures++ }
+}
+
+function Invoke-Psql {
+    param([string]$Database, [string]$Statement, [string]$AsUser = $Owner, [string]$AsPassword = $OwnerPw)
+    $a = @('exec','-e',"PGPASSWORD=$AsPassword",$Pg,'psql','-U',$AsUser,'-d',$Database,'-v','ON_ERROR_STOP=0','-At','-c',$Statement)
+    return (& docker @a 2>&1 | Out-String)
+}
+
+function New-DisposableDatabase {
+    param([string]$Name, [string]$Target)
+    Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $Name;" | Out-Null
+    Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $Name OWNER $Owner;" | Out-Null
+    $flywayArgs = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
+                    'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$Name",
+                    "-user=$Owner","-password=$OwnerPw",'-connectRetries=10')
+    if ($Target) { $flywayArgs += "-target=$Target" }
+    $flywayArgs += 'migrate'
+    $out = & docker @flywayArgs 2>&1 | Out-String
+    return $out
+}
+
+function Add-SeedData {
+    param([string]$Database)
+    $sql = @"
+INSERT INTO organizations (id,name,slug,timezone,region,plan_id)
+SELECT '$OrgA','Harness Org A','harness-a','UTC','eu-west',p.id FROM tenant_plans p WHERE p.plan_code='starter';
+INSERT INTO organizations (id,name,slug,timezone,region,plan_id)
+SELECT '$OrgB','Harness Org B','harness-b','UTC','us-east',p.id FROM tenant_plans p WHERE p.plan_code='starter';
+INSERT INTO users (id,organization_id,email,password_hash,role,mfa_enabled)
+VALUES ('$UsrA','$OrgA','a@harness.local','hash-a','admin',false),
+       ('$UsrB','$OrgB','b@harness.local','hash-b','admin',false);
+INSERT INTO organization_memberships (user_id,organization_id,role)
+VALUES ('$UsrA','$OrgA','admin'), ('$UsrB','$OrgB','admin');
+"@
+    Invoke-Psql -Database $Database -Statement $sql | Out-Null
+}
+
+<# Creates a session family + first refresh token the way IAM's createFamily does. #>
+function Add-SessionFamily {
+    param([string]$Database, [string]$SessionId, [string]$OrgId, [string]$UserId, [string]$Selector)
+    $sql = @"
+INSERT INTO user_sessions (id,user_id,organization_id,expires_at,absolute_expires_at,last_activity_at)
+VALUES ('$SessionId','$UserId','$OrgId', now()+interval '7 days', now()+interval '7 days', now());
+INSERT INTO session_refresh_tokens (selector,session_id,organization_id,token_hash,issued_at)
+VALUES ('$Selector','$SessionId','$OrgId','argon2-verifier', now());
+"@
+    Invoke-Psql -Database $Database -Statement $sql | Out-Null
+}
+
+function Initialize-RestrictedRole {
+    param([string]$Database)
+    Invoke-Psql -Database 'postgres' -Statement "DROP ROLE IF EXISTS $RoleName;" | Out-Null
+    Invoke-Psql -Database 'postgres' -Statement @"
+CREATE ROLE $RoleName LOGIN PASSWORD '$RolePw'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+"@ | Out-Null
+    # The operator grant script, exactly as an operator would run it.
+    $a = @('exec','-e',"PGPASSWORD=$OwnerPw",'-i',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1','-f','-')
+    return (Get-Content -LiteralPath $GrantFile -Raw | & docker @a 2>&1 | Out-String)
+}
+
+function AsIam {
+    param([string]$Database, [string]$Statement)
+    return (Invoke-Psql -Database $Database -Statement $Statement -AsUser $RoleName -AsPassword $RolePw).Trim()
+}
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== A. FRESH MIGRATION CHAIN: V001 -> HEAD ===' -ForegroundColor Cyan
+$freshDb = 'orqentra_iam_harness_fresh'
+$freshOut = New-DisposableDatabase -Name $freshDb
+Check 'fresh chain applied without error' ($freshOut -match 'Successfully applied' -and $freshOut -notmatch '(?m)^ERROR')
+$hasTable = (Invoke-Psql -Database $freshDb -Statement "SELECT count(*) FROM information_schema.tables WHERE table_name='refresh_token_tenant_index';").Trim()
+Check 'refresh_token_tenant_index exists after fresh migrate' ($hasTable -eq '1')
+$rls = (Invoke-Psql -Database $freshDb -Statement "SELECT relrowsecurity FROM pg_class WHERE relname='refresh_token_tenant_index';").Trim()
+Check 'bootstrap index deliberately has NO row-level security' ($rls -eq 'f')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== B. UPGRADE CHAIN: V032 with live sessions -> V033 backfill ===' -ForegroundColor Cyan
+$upDb = 'orqentra_iam_harness_upgrade'
+New-DisposableDatabase -Name $upDb -Target '032' | Out-Null
+Add-SeedData -Database $upDb
+# Two historical tokens in one family (a rotated pair) plus one in another tenant.
+Add-SessionFamily -Database $upDb -SessionId '00000000-0000-0000-0000-000000000051' -OrgId $OrgA -UserId $UsrA -Selector 'legacy-selector-a1'
+Invoke-Psql -Database $upDb -Statement @"
+INSERT INTO session_refresh_tokens (selector,session_id,organization_id,token_hash,issued_at,consumed_at,replaced_by)
+VALUES ('legacy-consumed-a0','00000000-0000-0000-0000-000000000051','$OrgA','argon2-old', now()-interval '1 hour', now()-interval '1 hour','legacy-selector-a1');
+"@ | Out-Null
+Add-SessionFamily -Database $upDb -SessionId '00000000-0000-0000-0000-000000000052' -OrgId $OrgB -UserId $UsrB -Selector 'legacy-selector-b1'
+
+$before = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM session_refresh_tokens;").Trim()
+$flywayArgs = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
+                'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$upDb",
+                "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+$upOut = & docker @flywayArgs 2>&1 | Out-String
+Check 'V033 applied to an existing V032 database' ($upOut -match 'Successfully applied 1 migration' -and $upOut -notmatch '(?m)^ERROR')
+
+$after = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index;").Trim()
+Check "backfill covered every existing token ($before tokens -> $after index rows)" ($before -eq $after -and $before -ne '0')
+
+$consumedMapped = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index WHERE selector='legacy-consumed-a0';").Trim()
+Check 'a CONSUMED historical selector is still mapped (replay detection depends on it)' ($consumedMapped -eq '1')
+
+$cols = (Invoke-Psql -Database $upDb -Statement "SELECT string_agg(column_name,',' ORDER BY column_name) FROM information_schema.columns WHERE table_name='refresh_token_tenant_index';").Trim()
+Check "index holds only routing data (columns: $cols)" ($cols -eq 'created_at,organization_id,selector')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== C. RESTRICTED ROLE + OPERATOR GRANTS ===' -ForegroundColor Cyan
+$grantOut = Initialize-RestrictedRole -Database $upDb
+Check 'operator grant script applied and self-verified' ($grantOut -match 'grants applied and verified' -and $grantOut -notmatch 'ERROR')
+
+$identity = AsIam -Database $upDb -Statement "SELECT current_user||'|'||session_user||'|'||(SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user)||'|'||(SELECT rolbypassrls::text FROM pg_roles WHERE rolname=current_user);"
+Check "identity is orqentra_iam, super=false, bypassrls=false ($identity)" ($identity -eq "$RoleName|$RoleName|false|false")
+
+$ownerFlags = (Invoke-Psql -Database $upDb -Statement "SELECT rolcanlogin::text||'|'||rolsuper::text||'|'||rolbypassrls::text FROM pg_roles WHERE rolname='orqentra_bootstrap_resolver';").Trim()
+Check "resolver owner is NOLOGIN, non-super, non-bypassrls ($ownerFlags)" ($ownerFlags -eq 'false|false|false')
+
+# ── Section 1 catalog invariants: proved from pg_catalog, not from the source file ──
+
+$fk = (Invoke-Psql -Database $upDb -Statement @"
+SELECT c.conrelid::regclass::text||' -> '||c.confrelid::regclass::text||' ON DELETE '||
+       CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
+                          WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END
+  FROM pg_constraint c
+ WHERE c.contype='f' AND c.conrelid='refresh_token_tenant_index'::regclass
+   AND c.confrelid='session_refresh_tokens'::regclass;
+"@).Trim()
+Check "FK direction: index depends on token history, cascading ($fk)" `
+      ($fk -eq 'refresh_token_tenant_index -> session_refresh_tokens ON DELETE CASCADE')
+
+$reverseFk = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM pg_constraint WHERE contype='f' AND conrelid='session_refresh_tokens'::regclass AND confrelid='refresh_token_tenant_index'::regclass;").Trim()
+Check 'no reverse FK: the authoritative table never depends on the routing index' ($reverseFk -eq '0')
+
+foreach ($fn in @('resolve_refresh_selector_organization','refresh_token_tenant_index_sync')) {
+    $meta = (Invoke-Psql -Database $upDb -Statement @"
+SELECT pg_get_userbyid(p.proowner)||'|'||p.prosecdef::text||'|'||coalesce(array_to_string(p.proconfig,','),'(none)')
+  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname='public' AND p.proname='$fn';
+"@).Trim()
+    Check "$fn is SECURITY DEFINER, owned by the resolver role, search_path pinned ($meta)" `
+          ($meta -eq 'orqentra_bootstrap_resolver|true|search_path=pg_catalog')
+}
+
+# A SECURITY DEFINER function is only as safe as what its owner can reach.
+$ownerReach = (Invoke-Psql -Database $upDb -Statement @"
+SELECT coalesce(string_agg(DISTINCT table_name||':'||privilege_type, ',' ORDER BY table_name||':'||privilege_type),'(none)')
+  FROM information_schema.table_privileges
+ WHERE grantee='orqentra_bootstrap_resolver' AND table_schema='public';
+"@).Trim()
+Check "resolver owner reaches ONLY the routing index ($ownerReach)" `
+      ($ownerReach -eq 'refresh_token_tenant_index:INSERT,refresh_token_tenant_index:SELECT')
+
+$dynamicSql = (Invoke-Psql -Database $upDb -Statement @"
+SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname='public'
+   AND p.proname IN ('resolve_refresh_selector_organization','refresh_token_tenant_index_sync')
+   AND (p.prosrc ILIKE '%EXECUTE %' OR p.prosrc ILIKE '%format(%' OR p.prosrc ILIKE '%quote_ident%');
+"@).Trim()
+Check 'neither definer function uses dynamic SQL' ($dynamicSql -eq '0')
+
+$retType = (Invoke-Psql -Database $upDb -Statement "SELECT pg_get_function_result(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname='resolve_refresh_selector_organization';").Trim()
+Check "resolver returns only a uuid ($retType)" ($retType -eq 'uuid')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== D. RLS FAIL-CLOSED WITHOUT TENANT CONTEXT ===' -ForegroundColor Cyan
+$noCtx = AsIam -Database $upDb -Statement "SELECT (SELECT count(*) FROM users)||'|'||(SELECT count(*) FROM organization_memberships)||'|'||(SELECT count(*) FROM user_sessions)||'|'||(SELECT count(*) FROM session_refresh_tokens);"
+Check "no context reveals nothing (users|memberships|sessions|tokens = $noCtx)" ($noCtx -eq '0|0|0|0')
+
+$orgs = AsIam -Database $upDb -Statement "SELECT count(*) FROM organizations;"
+Check "organizations readable without context, so assertActive() still works ($orgs orgs)" ([int]$orgs -ge 2)
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== E. LOGIN PATH ===' -ForegroundColor Cyan
+$loginA = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT (SELECT count(*) FROM users WHERE email='a@harness.local')||'|'||(SELECT count(*) FROM organization_memberships WHERE user_id='$UsrA' AND organization_id='$OrgA' AND deactivated_at IS NULL);"
+Check "org A context finds its user and active membership ($($loginA -split "`n" | Select-Object -Last 1))" (($loginA -split "`n" | Select-Object -Last 1) -eq '1|1')
+
+$crossLogin = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgB',false); SELECT count(*) FROM users WHERE email='a@harness.local';"
+Check 'org A account is invisible when org B context is claimed (selector is not authority)' (($crossLogin -split "`n" | Select-Object -Last 1) -eq '0')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== F. REFRESH BOOTSTRAP ===' -ForegroundColor Cyan
+$rawScan = AsIam -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index;"
+Check 'IAM cannot SELECT the bootstrap table directly (no session directory)' ($rawScan -match 'permission denied')
+
+$resolved = AsIam -Database $upDb -Statement "SELECT public.resolve_refresh_selector_organization('legacy-selector-a1');"
+Check "resolver returns the organization for a known selector ($resolved)" ($resolved -eq $OrgA)
+
+$resolvedMiss = AsIam -Database $upDb -Statement "SELECT coalesce(public.resolve_refresh_selector_organization('no-such-selector')::text,'(null)');"
+Check 'unknown selector resolves to nothing' ($resolvedMiss -eq '(null)')
+
+$tokenNoCtx = AsIam -Database $upDb -Statement "SELECT count(*) FROM session_refresh_tokens t JOIN user_sessions s ON s.id=t.session_id WHERE t.selector='legacy-selector-a1';"
+Check 'the real token row is still invisible before context is set' ($tokenNoCtx -eq '0')
+
+$tokenWithCtx = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM session_refresh_tokens t JOIN user_sessions s ON s.id=t.session_id WHERE t.selector='legacy-selector-a1';"
+Check 'resolved context reveals exactly the right token' (($tokenWithCtx -split "`n" | Select-Object -Last 1) -eq '1')
+
+$wrongCtx = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgB',false); SELECT count(*) FROM session_refresh_tokens WHERE selector='legacy-selector-a1';"
+Check "a misdirected context finds nothing, so the bootstrap value cannot widen access" (($wrongCtx -split "`n" | Select-Object -Last 1) -eq '0')
+
+$crossToken = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM session_refresh_tokens WHERE organization_id='$OrgB';"
+Check 'org A context cannot see org B session tokens' (($crossToken -split "`n" | Select-Object -Last 1) -eq '0')
+
+$crossSession = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM user_sessions WHERE organization_id='$OrgB';"
+Check 'org A context cannot see org B sessions' (($crossSession -split "`n" | Select-Object -Last 1) -eq '0')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== G. ROTATION, REPLAY AND LOGOUT WRITES ===' -ForegroundColor Cyan
+$lockOk = AsIam -Database $upDb -Statement "BEGIN; SELECT set_config('app.current_organization_id','$OrgA',true); SELECT t.selector FROM session_refresh_tokens t JOIN user_sessions s ON s.id=t.session_id WHERE t.selector='legacy-selector-a1' FOR UPDATE OF t; COMMIT;"
+Check 'SELECT ... FOR UPDATE still works under RLS (Batch B serialization intact)' ($lockOk -match 'legacy-selector-a1')
+
+$rotate = AsIam -Database $upDb -Statement @"
+BEGIN;
+SELECT set_config('app.current_organization_id','$OrgA',true);
+INSERT INTO session_refresh_tokens (selector,session_id,organization_id,token_hash,issued_at)
+VALUES ('successor-a2','00000000-0000-0000-0000-000000000051','$OrgA','argon2-next', now());
+UPDATE session_refresh_tokens SET consumed_at=now(), replaced_by='successor-a2' WHERE selector='legacy-selector-a1';
+UPDATE user_sessions SET last_activity_at=now() WHERE id='00000000-0000-0000-0000-000000000051';
+COMMIT;
+"@
+Check 'rotation insert + consume + activity update all succeed' ($rotate -notmatch 'ERROR' -and $rotate -notmatch 'denied')
+
+$autoIndexed = (Invoke-Psql -Database $upDb -Statement "SELECT organization_id::text FROM refresh_token_tenant_index WHERE selector='successor-a2';").Trim()
+Check "the successor was auto-mapped in the same transaction by the trigger ($autoIndexed)" ($autoIndexed -eq $OrgA)
+
+$rollback = AsIam -Database $upDb -Statement @"
+BEGIN;
+SELECT set_config('app.current_organization_id','$OrgA',true);
+INSERT INTO session_refresh_tokens (selector,session_id,organization_id,token_hash,issued_at)
+VALUES ('rolled-back-a3','00000000-0000-0000-0000-000000000051','$OrgA','argon2-x', now());
+ROLLBACK;
+"@
+$orphan = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index WHERE selector='rolled-back-a3';").Trim()
+Check 'a rolled-back token leaves no orphan mapping' ($orphan -eq '0')
+
+$revoke = AsIam -Database $upDb -Statement @"
+BEGIN;
+SELECT set_config('app.current_organization_id','$OrgA',true);
+UPDATE user_sessions SET revoked_at=now(), revoked_reason='refresh_token_replay' WHERE id='00000000-0000-0000-0000-000000000051';
+UPDATE session_refresh_tokens SET revoked_at=now() WHERE session_id='00000000-0000-0000-0000-000000000051' AND revoked_at IS NULL;
+COMMIT;
+"@
+Check 'family revocation (replay response) succeeds under RLS' ($revoke -notmatch 'ERROR' -and $revoke -notmatch 'denied')
+
+$crossRevoke = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',true); UPDATE user_sessions SET revoked_at=now() WHERE organization_id='$OrgB'; SELECT 'rows='||(SELECT count(*) FROM user_sessions WHERE organization_id='$OrgB' AND revoked_at IS NOT NULL);"
+$crossRevokeCount = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM user_sessions WHERE organization_id='$OrgB' AND revoked_at IS NOT NULL;").Trim()
+Check 'org A cannot revoke org B sessions' ($crossRevokeCount -eq '0')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== H. PRIVILEGE BOUNDARIES ===' -ForegroundColor Cyan
+$auditInsert = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); INSERT INTO audit_log (organization_id,action,resource_type,resource_id) VALUES ('$OrgA','auth.login.success','user','$UsrA');"
+Check 'audit_log INSERT permitted' ($auditInsert -notmatch 'denied' -and $auditInsert -notmatch 'ERROR')
+
+$auditUpdate = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE audit_log SET action='tampered';"
+Check 'audit_log UPDATE denied (trail immutable to the service)' ($auditUpdate -match 'permission denied')
+
+$auditDelete = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); DELETE FROM audit_log;"
+Check 'audit_log DELETE denied' ($auditDelete -match 'permission denied')
+
+$auditRead = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM audit_log;"
+Check 'audit_log SELECT denied (IAM never reads the trail)' ($auditRead -match 'permission denied')
+
+$invitations = AsIam -Database $upDb -Statement "SELECT count(*) FROM invitations;"
+Check 'invitations not granted at all' ($invitations -match 'permission denied')
+
+$connectors = AsIam -Database $upDb -Statement "SELECT count(*) FROM connectors;"
+Check 'resource-API tables not granted' ($connectors -match 'permission denied')
+
+$tokenDelete = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); DELETE FROM session_refresh_tokens;"
+Check 'session_refresh_tokens DELETE denied (history is append-only)' ($tokenDelete -match 'permission denied')
+
+$indexDelete = AsIam -Database $upDb -Statement "DELETE FROM refresh_token_tenant_index;"
+Check 'bootstrap index DELETE denied (mappings must outlive consumption)' ($indexDelete -match 'permission denied')
+
+$indexRead = AsIam -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index;"
+Check 'bootstrap index SELECT denied (no enumerable session directory)' ($indexRead -match 'permission denied')
+
+$indexInsert = AsIam -Database $upDb -Statement "INSERT INTO refresh_token_tenant_index (selector,organization_id) VALUES ('forged-selector','$OrgB');"
+Check 'bootstrap index INSERT denied (a mapping cannot be forged)' ($indexInsert -match 'permission denied')
+
+$indexUpdate = AsIam -Database $upDb -Statement "UPDATE refresh_token_tenant_index SET organization_id='$OrgB';"
+Check 'bootstrap index UPDATE denied (a selector cannot be repointed at another tenant)' ($indexUpdate -match 'permission denied')
+
+$createTest = AsIam -Database $upDb -Statement "CREATE TABLE iam_should_not_create (x int);"
+Check 'CREATE on schema public denied' ($createTest -match 'permission denied')
+
+$publicExec = (Invoke-Psql -Database $upDb -Statement "SELECT has_function_privilege('public','resolve_refresh_selector_organization(text)','EXECUTE')::text;").Trim()
+Check 'PUBLIC cannot execute the resolver' ($publicExec -eq 'false')
+
+# =============================================================================
+Write-Host ''
+if (-not $KeepDatabases) {
+    Write-Host '=== cleanup ===' -ForegroundColor Cyan
+    foreach ($db in @($freshDb, $upDb)) {
+        Invoke-Psql -Database $db -Statement "REASSIGN OWNED BY $RoleName TO $Owner; DROP OWNED BY $RoleName;" | Out-Null
+        Invoke-Psql -Database $db -Statement "REASSIGN OWNED BY orqentra_bootstrap_resolver TO $Owner; DROP OWNED BY orqentra_bootstrap_resolver;" | Out-Null
+        Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $db;" | Out-Null
+    }
+    Invoke-Psql -Database 'postgres' -Statement "DROP ROLE IF EXISTS $RoleName;" | Out-Null
+    Invoke-Psql -Database 'postgres' -Statement "DROP ROLE IF EXISTS orqentra_bootstrap_resolver;" | Out-Null
+    Write-Host 'disposable databases and roles removed.'
+} else {
+    Write-Host "kept: $freshDb, $upDb (role $RoleName retained)" -ForegroundColor Yellow
+}
+
+Write-Host ''
+if ($script:failures -eq 0) { Write-Host 'IAM REAL-RLS HARNESS: PASS' -ForegroundColor Green; exit 0 }
+else { Write-Host "IAM REAL-RLS HARNESS: FAIL ($($script:failures) checks)" -ForegroundColor Red; exit 1 }

@@ -69,6 +69,20 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
     /// <summary>The public half, which is all the API host is ever given.</summary>
     public static readonly string TestPublicKeyPem = TestSigningRsa.ExportSubjectPublicKeyInfoPem();
 
+    /// <summary>
+    /// A syntactically valid connection string that is never dialled.
+    ///
+    /// <para>
+    /// The host refuses to start without <c>ConnectionStrings:Postgres</c>, so integration tests
+    /// must supply one even though every repository is replaced by an in-memory fake below. It
+    /// deliberately names <c>orqentra_api</c> rather than the privileged schema owner, both
+    /// because the startup guard rejects the latter and because a fixture should never model a
+    /// configuration the runtime forbids.
+    /// </para>
+    /// </summary>
+    public const string UnusedTestConnectionString =
+        "Host=127.0.0.1;Port=1;Database=orqentra_test_never_dialled;Username=orqentra_api;Password=not-used;";
+
     // Exposed so event endpoint tests can seed data before making HTTP calls.
     public InMemoryEventRepository EventRepository { get; } = new();
 
@@ -104,6 +118,7 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
     {
         builder.UseSetting("Jwt:PublicKey", TestPublicKeyPem);
         builder.UseSetting("Jwt:Issuer", TestIssuer);
+        builder.UseSetting("ConnectionStrings:Postgres", UnusedTestConnectionString);
     }
 
     /// <summary>

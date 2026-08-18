@@ -1,4 +1,4 @@
-using FluentAssertions;
+﻿using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,6 +32,7 @@ public sealed class RuntimeSecretStoreRegistrationTests
                 builder.UseSetting("Jwt:PublicKey",
                     ApiWebApplicationFactory.TestPublicKeyPem);
                 builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
+        builder.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
                 builder.ConfigureServices(services => captured = [.. services]);
             });
 

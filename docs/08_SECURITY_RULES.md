@@ -256,9 +256,11 @@ IAM holds the RSA **private** key and is the sole issuer. The API receives the *
 
 PostgreSQL access uses separate, least-privilege roles. These are the **approved target**.
 
-**`orqentra_api` is now the live runtime identity for `orqentra-api` on the local database.** The API connects as `orqentra_api` (`SUPERUSER=false`, `BYPASSRLS=false`, `CREATEDB=false`, `CREATEROLE=false`, no role memberships, no table ownership, no `CREATE` on `public`) and is fully subject to Row-Level Security. The transitional superuser role `orqentra_dev` remains the schema owner and migration/operator identity only — it is no longer an application runtime identity.
+**Both application services now run as least-privilege roles.** `orqentra-api` connects as `orqentra_api` and `orqentra-iam` as `orqentra_iam` — each `SUPERUSER=false`, `BYPASSRLS=false`, `CREATEDB=false`, `CREATEROLE=false`, no role memberships, no table ownership, no `CREATE` on `public` — and both are fully subject to Row-Level Security. The superuser role `orqentra_dev` remains the schema owner and migration/operator identity only; it is not an application runtime identity for either service.
 
-`orqentra_iam`, `orqentra_auth` and `orqentra_migrator` remain approved-but-not-yet-created; they are required only for the deferred IAM/auth-function work.
+**No committed configuration can put a service back on the privileged role.** Neither ships a working credential, and both fail closed: the API refuses to start without `ConnectionStrings:Postgres` and rejects any connection string naming `orqentra_dev`; IAM's configuration schema requires a database password and its launcher fixes the role to `orqentra_iam`. Local development passwords live in **separate** DPAPI CurrentUser artifacts outside the repository, so compromising one service's local credential does not yield the other's database identity.
+
+`orqentra_bootstrap_resolver` (V033) is a NOLOGIN, non-superuser, non-BYPASSRLS role that exists solely to own the two `SECURITY DEFINER` routing functions for `refresh_token_tenant_index`. Its only privilege anywhere is `SELECT, INSERT` on that one routing table; it can reach no tenant table. `orqentra_auth` and `orqentra_migrator` remain approved-but-not-yet-created.
 
 | Role | Type | Purpose |
 |------|------|---------|
@@ -268,6 +270,24 @@ PostgreSQL access uses separate, least-privilege roles. These are the **approved
 | `orqentra_migrator` | deployment | Flyway/deployment role only. |
 
 **No service may run with `SUPERUSER` or `BYPASSRLS` in production.** Runtime roles are subject to Row-Level Security; tenant isolation is enforced by RLS, never bypassed.
+
+### Refresh bootstrap under RLS
+
+Moving IAM off `BYPASSRLS` exposed one genuine circular dependency. The refresh flow begins with a bare selector from an HttpOnly cookie that carries no tenant identifier, and the organization is a column of the very row RLS is hiding — so `SELECT … WHERE selector = $1` returned nothing and refresh, rotation, replay detection and logout all became impossible.
+
+`refresh_token_tenant_index` (V033) resolves it, and is **routing only**:
+
+```
+selector -> bootstrap organization lookup -> SET app.current_organization_id
+         -> RLS-scoped session_refresh_tokens SELECT ... FOR UPDATE
+         -> Argon2id refresh-secret verification
+         -> session-family validity  -> account-active re-check
+         -> current membership re-check -> refresh / replay / logout
+```
+
+A bootstrap hit authorizes nothing. If the real row is absent under the resolved organization, or the secret fails verification, the request is denied with the same generic response as every other failure — an unknown selector is indistinguishable from a wrong secret, so it cannot be used to probe which tenant a selector belongs to. The table deliberately has no RLS (it must be readable before a tenant context exists) and holds only a random selector plus an organization id: no user id, session id, token hash, secret, email, role, address or device data. `orqentra_iam` holds **no** privilege on it — reads go through a `SECURITY DEFINER` resolver returning only `organization_id`, writes through a `SECURITY DEFINER` trigger — so the service cannot enumerate it, cannot repoint a selector at another tenant, and cannot delete a mapping to defeat replay detection.
+
+Batch B replay semantics are unchanged: `A → B`, replaying `A` revokes the family including the legitimate descendant `B`. Consumed mappings are retained precisely so that remains true.
 
 ### Applying the runtime grant model
 

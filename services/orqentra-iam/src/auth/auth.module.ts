@@ -15,6 +15,7 @@ import { UsersModule } from '../users/users.module.js';
 import { OrganizationsModule } from '../organizations/organizations.module.js';
 import { MembershipsModule } from '../memberships/memberships.module.js';
 import { AuditModule } from '../audit/audit.module.js';
+import { DatabaseModule } from '../database/database.module.js';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { AuditModule } from '../audit/audit.module.js';
 
     TypeOrmModule.forFeature([UserSessionEntity, SessionRefreshTokenEntity]),
 
+    DatabaseModule,
     UsersModule,
     OrganizationsModule,
     MembershipsModule,

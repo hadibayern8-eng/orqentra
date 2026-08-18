@@ -16,6 +16,8 @@ import { MembershipsService } from '../memberships/memberships.service.js';
 import type { OrganizationMembershipEntity } from '../memberships/entities/organization-membership.entity.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuditAction } from '../audit/audit.service.js';
+import { TenantContext } from '../database/tenant-context.js';
+import type { EntityManager } from 'typeorm';
 import { ErrorCode } from '@orqentra/shared-types';
 import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterOrgAdminDto } from './dto/register-org-admin.dto.js';
@@ -50,6 +52,7 @@ export class AuthService {
     private readonly sessionFamily: SessionFamilyRepository,
     private readonly memberships: MembershipsService,
     private readonly audit: AuditService,
+    private readonly tenantContext: TenantContext,
   ) {}
 
   /**
@@ -98,8 +101,9 @@ export class AuthService {
     organizationId: string,
     meta: RequestMeta,
     auditAction: Extract<AuditAction, 'auth.login.failure' | 'auth.token.refresh_denied'>,
+    manager: EntityManager,
   ): Promise<OrganizationMembershipEntity> {
-    const membership = await this.memberships.findActive(userId, organizationId);
+    const membership = await this.memberships.findActive(userId, organizationId, manager);
     if (!membership) {
       this.audit.write({
         organizationId,
@@ -133,41 +137,51 @@ export class AuthService {
       throw err;
     }
 
-    const existingAdmin = await this.usersService.findAdminByOrg(dto.organizationId);
-    if (existingAdmin) {
-      this.audit.write({
-        organizationId: dto.organizationId,
-        action: 'auth.register.failure',
-        resourceType: 'organization',
-        resourceId: dto.organizationId,
-        changes: { reason: 'admin_already_exists' },
-      });
-      throw new ConflictException({
-        code: ErrorCode.IDEMPOTENCY_KEY_CONFLICT,
-        message: 'Organization already has an admin account',
-      });
-    }
-
+    // The password hash is computed outside the transaction on purpose: Argon2id at 64 MiB takes
+    // roughly 300 ms, and holding a database transaction open across it would pin a pooled
+    // connection for the duration under no benefit.
     const passwordHash = await argon2.hash(dto.password, ARGON2_OPTIONS);
 
-    const user = await this.usersService.createUser({
-      organizationId: dto.organizationId,
-      email: dto.email.toLowerCase(),
-      passwordHash,
-      role: 'admin',
-    });
-
-    // Membership is created immediately after the user, because membership — not
-    // users.organization_id — is what login now requires. Without this the freshly
-    // registered admin would be unable to authenticate.
+    // One transaction, one tenant context, both writes.
     //
-    // Ordering matters: the user must exist before the membership can reference it. If the
-    // membership write fails the user row remains without a membership, so createMembership
-    // is idempotent on (user_id, organization_id) and a retried registration repairs the
-    // state rather than creating a duplicate. A single enclosing transaction is the better
-    // answer and is noted as follow-up work; it needs a shared QueryRunner across
-    // UsersService and MembershipsService, which is a wider refactor than this batch.
-    await this.memberships.createMembership(user.id, dto.organizationId, 'admin');
+    // `users` and `organization_memberships` are both under RLS, so they must run on a connection
+    // that has declared its organization. That requirement resolves the split-write debt recorded
+    // in Batch A as a side effect: the admin check, the user insert and the membership insert are
+    // now genuinely atomic, so a failed membership write can no longer leave a user who exists but
+    // cannot authenticate. createMembership stays idempotent on (user_id, organization_id)
+    // regardless, because a retried registration should repair rather than duplicate.
+    const user = await this.tenantContext.runInOrganization(dto.organizationId, async (manager) => {
+      const existingAdmin = await this.usersService.findAdminByOrg(dto.organizationId, manager);
+      if (existingAdmin) {
+        this.audit.write({
+          organizationId: dto.organizationId,
+          action: 'auth.register.failure',
+          resourceType: 'organization',
+          resourceId: dto.organizationId,
+          changes: { reason: 'admin_already_exists' },
+        });
+        throw new ConflictException({
+          code: ErrorCode.IDEMPOTENCY_KEY_CONFLICT,
+          message: 'Organization already has an admin account',
+        });
+      }
+
+      const created = await this.usersService.createUser(
+        {
+          organizationId: dto.organizationId,
+          email: dto.email.toLowerCase(),
+          passwordHash,
+          role: 'admin',
+        },
+        manager,
+      );
+
+      // Membership — not users.organization_id — is what login requires. Without this the freshly
+      // registered admin could not authenticate at all.
+      await this.memberships.createMembership(created.id, dto.organizationId, 'admin', manager);
+
+      return created;
+    });
 
     this.audit.write({
       organizationId: dto.organizationId,
@@ -180,14 +194,41 @@ export class AuthService {
     return { userId: user.id, email: user.email };
   }
 
+  /**
+   * <p>
+   * The whole flow runs inside ONE transaction carrying the tenant context, because every table
+   * it touches is under row-level security and TypeORM would otherwise hand each query a
+   * different pooled connection — one that never declared an organization and therefore sees
+   * nothing. `organizations` is the exception: it has no RLS, so assertActive can run first,
+   * outside.
+   * </p>
+   *
+   * <p>
+   * Setting the context from the client-supplied organizationId is not the same as trusting it.
+   * RLS context only narrows: naming an organization the caller does not belong to makes their
+   * own user and membership rows invisible and the login fails. The database now enforces the
+   * boundary that previously rested solely on the repositories' WHERE clauses.
+   * </p>
+   */
   async login(dto: LoginDto, meta: RequestMeta): Promise<AuthTokensResponse> {
     await this.orgsService.assertActive(dto.organizationId);
 
+    return this.tenantContext.runInOrganization(dto.organizationId, (manager) =>
+      this.loginInTenant(dto, meta, manager),
+    );
+  }
+
+  private async loginInTenant(
+    dto: LoginDto,
+    meta: RequestMeta,
+    manager: EntityManager,
+  ): Promise<AuthTokensResponse> {
     let user: UserEntity & { passwordHash: string | null };
     try {
       user = await this.usersService.findByEmailWithCredentials(
         dto.email,
         dto.organizationId,
+        manager,
       );
     } catch {
       this.audit.write({
@@ -258,10 +299,11 @@ export class AuthService {
       dto.organizationId,
       meta,
       'auth.login.failure',
+      manager,
     );
 
     const accessToken = this.issueAccessToken(user, membership);
-    const { rawToken } = await this.createSession(user, membership, meta);
+    const { rawToken } = await this.createSession(user, membership, meta, manager);
 
     this.audit.write({
       organizationId: dto.organizationId,
@@ -311,8 +353,15 @@ export class AuthService {
       now: new Date(),
       idleTimeoutMs: this.idleTimeoutMs(),
       verifySecret: (storedHash) => argon2.verify(storedHash, rawSecret),
-      authorize: async (family) => {
-        const user = await this.usersService.findById(family.userId, family.organizationId);
+      // Runs inside rotate()'s transaction, which has already entered the resolved organization's
+      // RLS context — so these lookups are tenant-scoped by the database, not merely by their
+      // WHERE clauses.
+      authorize: async (family, manager) => {
+        const user = await this.usersService.findById(
+          family.userId,
+          family.organizationId,
+          manager,
+        );
 
         // findById does not itself reject a deactivated account, so this check is what makes
         // deactivation actually end a session rather than merely block new logins.
@@ -320,7 +369,11 @@ export class AuthService {
           return { ok: false as const, reason: 'account_deactivated' as const };
         }
 
-        const membership = await this.memberships.findActive(user.id, family.organizationId);
+        const membership = await this.memberships.findActive(
+          user.id,
+          family.organizationId,
+          manager,
+        );
         if (!membership) {
           return { ok: false as const, reason: 'membership_revoked' as const };
         }
@@ -390,30 +443,52 @@ export class AuthService {
     const parsed = this.parseRefreshToken(rawToken);
     if (!parsed) return;
 
-    const token = await this.sessionFamily.findTokenForLogout(parsed.selector);
-    if (!token) return;
+    // Same bootstrap as refresh, and deliberately the same resolver: logout also starts from a
+    // bare selector, so it needs the organization before RLS will reveal the token row. A second
+    // mechanism here would be a second thing to get wrong.
+    const resolvedOrg = await this.tenantContext.resolveSelectorOrganization(parsed.selector);
+    if (!resolvedOrg) return;
 
-    // Tenant isolation: a token from another organization must never revoke this one's session.
-    if (token.organizationId !== organizationId) {
+    // Tenant isolation, checked BEFORE entering the context: a token belonging to another
+    // organization must never revoke this caller's session, and the caller's authenticated org
+    // claim — not the bootstrap value — is what decides that.
+    if (resolvedOrg !== organizationId) {
       this.audit.write({
         organizationId,
         action: 'auth.login.failure',
         resourceType: 'session',
-        resourceId: token.sessionId,
+        resourceId: 'cross_org',
         changes: { reason: 'cross_org_logout_attempt' },
       });
       return;
     }
 
-    if (!(await argon2.verify(token.tokenHash, parsed.rawSecret))) return;
+    const revokedSessionId = await this.tenantContext.runInOrganization(
+      organizationId,
+      async (manager) => {
+        const token = await this.sessionFamily.findTokenForLogout(parsed.selector, manager);
+        if (!token) return null;
 
-    await this.sessionFamily.revokeFamily(token.sessionId, 'logout');
+        // Defence in depth: RLS already restricted the read to this organization, so a row from
+        // another tenant cannot appear here. Kept because the check costs nothing and the
+        // consequence of it ever being wrong is one tenant ending another's session.
+        if (token.organizationId !== organizationId) return null;
+
+        if (!(await argon2.verify(token.tokenHash, parsed.rawSecret))) return null;
+
+        await this.sessionFamily.revokeFamily(token.sessionId, 'logout', manager);
+        return token.sessionId;
+      },
+    );
+
+    // Silent on every failure path: logout must not become a session-existence oracle.
+    if (!revokedSessionId) return;
 
     this.audit.write({
       organizationId,
       action: 'auth.logout',
       resourceType: 'session',
-      resourceId: token.sessionId,
+      resourceId: revokedSessionId,
     });
   }
 
@@ -427,6 +502,7 @@ export class AuthService {
     user: UserEntity,
     membership: OrganizationMembershipEntity,
     meta: RequestMeta,
+    manager: EntityManager,
   ): Promise<{ rawToken: string; sessionId: string }> {
     const selector = randomUUID();
     const rawSecret = randomBytes(32).toString('hex');
@@ -437,15 +513,18 @@ export class AuthService {
       Date.now() + this.config.get<number>('REFRESH_TOKEN_EXPIRES_DAYS', 7) * 86_400_000,
     );
 
-    const sessionId = await this.sessionFamily.createFamily({
-      userId: user.id,
-      organizationId: membership.organizationId,
-      selector,
-      tokenHash,
-      absoluteExpiresAt,
-      ipAddress: meta.ipAddress,
-      userAgent: meta.userAgent,
-    });
+    const sessionId = await this.sessionFamily.createFamily(
+      {
+        userId: user.id,
+        organizationId: membership.organizationId,
+        selector,
+        tokenHash,
+        absoluteExpiresAt,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      },
+      manager,
+    );
 
     // Format: {selector}.{secret}
     //   selector = non-secret lookup value for one refresh-token-history row

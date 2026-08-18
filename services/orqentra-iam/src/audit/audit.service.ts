@@ -1,7 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
 import { AuditLogEntity } from './audit-log.entity.js';
+import { TenantContext } from '../database/tenant-context.js';
 
 export type AuditAction =
   | 'auth.register.org_admin'
@@ -34,31 +33,48 @@ export interface WriteAuditInput {
 export class AuditService {
   private readonly logger = new Logger(AuditService.name);
 
-  constructor(
-    @InjectRepository(AuditLogEntity)
-    private readonly repo: Repository<AuditLogEntity>,
-  ) {}
+  constructor(private readonly tenantContext: TenantContext) {}
 
   /**
    * Writes an immutable audit log row.
-   * Failures are logged and swallowed — audit writes must never break the auth flow.
+   *
+   * <p>
+   * Deliberately runs in its OWN transaction rather than joining the caller's. `audit_log` is
+   * under row-level security, so the write needs a tenant context — but most audit events are
+   * written on a path that is about to throw, and enlisting in the caller's transaction would
+   * roll the evidence back along with the failed operation. A login refused for a missing
+   * membership must still leave a record that it was attempted.
+   * </p>
+   *
+   * <p>
+   * Failures are logged and swallowed: an audit write must never break — nor silently pass — the
+   * security action it describes. By the time this runs, the denial or revocation has already
+   * happened.
+   * </p>
    */
   write(input: WriteAuditInput): void {
-    const row = this.repo.create({
-      organizationId: input.organizationId,
-      action: input.action,
-      resourceType: input.resourceType,
-      resourceId: input.resourceId,
-      actorUserId: input.actorUserId ?? null,
-      ipAddress: input.ipAddress ?? null,
-      changes: input.changes ?? null,
-    });
-
-    this.repo.save(row).catch((err: unknown) => {
-      this.logger.error(
-        { action: input.action, organizationId: input.organizationId },
-        `audit write failed: ${String(err)}`,
-      );
-    });
+    this.tenantContext
+      .runInOrganization(input.organizationId, async (manager) => {
+        const repo = manager.getRepository(AuditLogEntity);
+        // create() then save(), not insert(): the jsonb `changes` column is typed as an arbitrary
+        // record, which insert()'s QueryDeepPartialEntity does not accept.
+        await repo.save(
+          repo.create({
+            organizationId: input.organizationId,
+            action: input.action,
+            resourceType: input.resourceType,
+            resourceId: input.resourceId,
+            actorUserId: input.actorUserId ?? null,
+            ipAddress: input.ipAddress ?? null,
+            changes: input.changes ?? null,
+          }),
+        );
+      })
+      .catch((err: unknown) => {
+        this.logger.error(
+          { action: input.action, organizationId: input.organizationId },
+          `audit write failed: ${String(err)}`,
+        );
+      });
   }
 }
