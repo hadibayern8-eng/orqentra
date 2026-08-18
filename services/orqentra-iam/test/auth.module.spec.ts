@@ -15,6 +15,9 @@ import { TenantContext } from '../src/database/tenant-context.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
 import type { UserEntity } from '../src/users/entities/user.entity.js';
+import { MfaService } from '../src/mfa/mfa.service.js';
+import { MfaChallengeService } from '../src/mfa/mfa-challenge.service.js';
+import { RateLimitService } from '../src/redis/rate-limit.service.js';
 
 const TEST_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest
@@ -66,6 +69,11 @@ describe('AuthService', () => {
           provide: TenantContext,
           useValue: { runInOrganization: jest.fn(), resolveSelectorOrganization: jest.fn() },
         },
+        // Login now consults the factor table and the authentication limiters before it can
+        // decide anything, so both are part of AuthService's construction contract.
+        { provide: MfaService, useValue: { findActiveFactor: jest.fn() } },
+        { provide: MfaChallengeService, useValue: { create: jest.fn() } },
+        { provide: RateLimitService, useValue: { enforce: jest.fn(), enforceAll: jest.fn() } },
       ],
     }).compile();
 
@@ -91,7 +99,7 @@ describe('AuthService', () => {
     } as OrganizationMembershipEntity;
 
     // Non-real RSA key — wiring test only, not cryptographic correctness.
-    expect(() => authService.issueAccessToken(user, membership)).toThrow();
+    expect(() => authService.issueAccessToken(user, membership, null)).toThrow();
   });
 });
 

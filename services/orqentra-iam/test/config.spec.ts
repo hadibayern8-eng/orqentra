@@ -16,6 +16,10 @@ const VALID_ENV = {
   JWT_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nMIItest\n-----END RSA PRIVATE KEY-----',
   JWT_PUBLIC_KEY: '-----BEGIN PUBLIC KEY-----\nMIItest\n-----END PUBLIC KEY-----',
   JWT_ISSUER: 'orqentra-iam-test',
+  // MFA seeds are encrypted with Vault Transit, so both are REQUIRED: a service that started
+  // without them would accept enrollment and then be unable to verify anything.
+  VAULT_ADDR: 'http://127.0.0.1:8210',
+  ORQENTRA_VAULT_IAM_TOKEN: 'test-iam-transit-token-not-real',
 };
 
 describe('IAM config schema', () => {

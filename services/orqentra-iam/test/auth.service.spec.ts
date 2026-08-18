@@ -22,6 +22,9 @@ import type { UserSessionEntity } from '../src/auth/entities/user-session.entity
 import type { OrganizationEntity } from '../src/organizations/entities/organization.entity.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
+import { MfaService } from '../src/mfa/mfa.service.js';
+import { MfaChallengeService } from '../src/mfa/mfa-challenge.service.js';
+import { RateLimitService } from '../src/redis/rate-limit.service.js';
 
 const ORG_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
 const USER_ID = 'bbbbbbbb-0000-0000-0000-000000000001';
@@ -73,6 +76,9 @@ const MOCK_SESSION: UserSessionEntity = {
   organizationId: ORG_ID,
   // Legacy column, retained nullable by V032 and unused by current code.
   refreshTokenHash: null,
+  // Password-only session. Explicit rather than defaulted: the type deliberately forces every
+  // construction site to state how the session was authenticated.
+  mfaMethod: null,
   issuedAt: new Date('2026-01-01T00:00:00Z'),
   expiresAt: new Date(Date.now() + 86_400_000 * 7),
   absoluteExpiresAt: new Date(Date.now() + 86_400_000 * 7),
@@ -152,6 +158,23 @@ describe('AuthService', () => {
             ),
             resolveSelectorOrganization: jest.fn(),
           },
+        },
+        {
+          // MFA requirement is read from the FACTOR table. The default here is "no factor", so
+          // every pre-existing test continues to exercise the password-only path; the MFA branch
+          // is opted into explicitly by the tests that mean to.
+          provide: MfaService,
+          useValue: { findActiveFactor: jest.fn().mockResolvedValue(null) },
+        },
+        {
+          provide: MfaChallengeService,
+          useValue: { create: jest.fn() },
+        },
+        {
+          // Real Redis is not in play here; what matters is that login CALLS the limiter, and
+          // with which identities. The bucket arithmetic itself is Redis's job.
+          provide: RateLimitService,
+          useValue: { enforce: jest.fn(), enforceAll: jest.fn(), consume: jest.fn() },
         },
       ],
     }).compile();
@@ -243,7 +266,9 @@ describe('AuthService', () => {
   // ─── login ───────────────────────────────────────────────────────────────
 
   describe('login', () => {
-    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
+    // clientIp is the rate-limit identity and is separate from ipAddress on purpose: one is
+    // descriptive, the other decides whose bucket an attempt is charged to.
+    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0', clientIp: '127.0.0.1' };
 
     it('returns access and refresh tokens on valid credentials', async () => {
       orgsService.assertActive.mockResolvedValue(MOCK_ORG);
@@ -256,6 +281,10 @@ describe('AuthService', () => {
         { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' },
         META,
       );
+
+      // The union must be narrowed before any token field is readable — which is the property
+      // the discriminated result exists to give the compiler.
+      if (result.outcome !== 'authenticated') throw new Error('expected an authenticated login');
 
       expect(result.accessToken).toBe('signed.jwt.token');
       // Format is {selector}.{secret}. The selector is its own random value, NOT the session
@@ -346,7 +375,9 @@ describe('AuthService', () => {
   // test/session-family.integration.spec.ts.
 
   describe('refresh', () => {
-    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
+    // clientIp is the rate-limit identity and is separate from ipAddress on purpose: one is
+    // descriptive, the other decides whose bucket an attempt is charged to.
+    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0', clientIp: '127.0.0.1' };
     const RAW = 'sel-1.secret-value';
 
     it('issues a new access token and a rotated refresh token on success', async () => {
@@ -357,13 +388,16 @@ describe('AuthService', () => {
           userId: USER_ID,
           organizationId: ORG_ID,
           absoluteExpiresAt: new Date(Date.now() + 86_400_000),
+          mfaMethod: null,
           lastActivityAt: new Date(),
           revokedAt: null,
         });
         return {
           ok: true,
           family: { sessionId: SESSION_ID, userId: USER_ID, organizationId: ORG_ID,
-                    absoluteExpiresAt: new Date(), lastActivityAt: new Date(), revokedAt: null },
+                    absoluteExpiresAt: new Date(), lastActivityAt: new Date(), revokedAt: null,
+                    // Password-only session: refresh must not invent MFA assurance for it.
+                    mfaMethod: null },
         };
       });
       usersService.findById.mockResolvedValue(MOCK_USER);
@@ -458,7 +492,7 @@ describe('AuthService', () => {
   });
   describe('issueAccessToken', () => {
     it('signs a JWT with sub, org, and role claims', () => {
-      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP);
+      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
 
       // objectContaining, not an exact match: jti is a fresh UUID on every issuance.
       expect(jwtService.sign).toHaveBeenCalledWith(
@@ -472,14 +506,14 @@ describe('AuthService', () => {
     // orqentra-iam is the ONLY token issuer. Downstream services (orqentra-api)
     // consume platform_role from the signed token and never re-derive it.
     it('omits platform_role entirely for an ordinary user', () => {
-      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP);
+      service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
       expect(payload).not.toHaveProperty('platform_role');
     });
 
     it('emits platform_role=super_admin for a platform operator', () => {
-      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP);
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP, null);
 
       expect(jwtService.sign).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -490,7 +524,7 @@ describe('AuthService', () => {
     });
 
     it('leaves existing org/sub/role claims unchanged when platform_role is added', () => {
-      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP);
+      service.issueAccessToken({ ...MOCK_USER, platformRole: 'super_admin' }, MOCK_MEMBERSHIP, null);
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
       expect(payload.sub).toBe(USER_ID);
@@ -504,6 +538,7 @@ describe('AuthService', () => {
       service.issueAccessToken(
         { ...MOCK_USER, organizationId: 'ffffffff-0000-0000-0000-00000000dead', role: 'employee' },
         { ...MOCK_MEMBERSHIP, organizationId: ORG_ID, role: 'manager' },
+        null,
       );
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
@@ -519,6 +554,7 @@ describe('AuthService', () => {
       service.issueAccessToken(
         { ...MOCK_USER, role: 'super_admin', platformRole: null },
         { ...MOCK_MEMBERSHIP, role: 'super_admin' },
+        null,
       );
 
       const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
@@ -530,7 +566,9 @@ describe('AuthService', () => {
   // ─── Membership authority (IAM Batch A) ───────────────────────────────────
 
   describe('membership authority', () => {
-    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0' };
+    // clientIp is the rate-limit identity and is separate from ipAddress on purpose: one is
+    // descriptive, the other decides whose bucket an attempt is charged to.
+    const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0', clientIp: '127.0.0.1' };
     const LOGIN = { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' };
 
     const primeValidPassword = () => {

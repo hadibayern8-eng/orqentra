@@ -4,6 +4,7 @@ import {
   Entity,
   PrimaryGeneratedColumn,
 } from 'typeorm';
+import type { MfaMethod } from '../../mfa/mfa-assurance.js';
 
 /**
  * Why a session family ended. Mirrors the CHECK constraint added by V032.
@@ -65,6 +66,19 @@ export class UserSessionEntity {
 
   @Column({ name: 'revoked_reason', type: 'text', nullable: true })
   revokedReason!: SessionRevocationReason | null;
+
+  /**
+   * How THIS session was authenticated. Historical state, not a view of the user's current MFA
+   * configuration — a session established with a recovery code stays 'recovery_code' even after
+   * the user's TOTP factor is active again.
+   *
+   * NULL means password only. It is the single source of truth for session assurance: "did MFA
+   * happen" is `mfaMethod !== null`, so there is no second boolean to drift against.
+   *
+   * Set only by IAM after server-side factor verification; never accepted from a client.
+   */
+  @Column({ name: 'mfa_method', type: 'text', nullable: true })
+  mfaMethod!: MfaMethod | null;
 
   @Column({ name: 'ip_address', type: 'text', nullable: true })
   ipAddress!: string | null;

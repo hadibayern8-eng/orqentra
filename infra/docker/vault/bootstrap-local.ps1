@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Operator-only init / unseal / bootstrap workflow for the DURABLE local-development
     Vault (service orqentra-vault-persistent - persistent Raft storage).
@@ -25,6 +25,30 @@
                   once as a security ceremony. Refuses if already initialized.
         unseal    Unseal an initialized-but-sealed Vault. Already-unsealed is a no-op
                   and does NOT touch any privileged material.
+        mfa-transit         Enable/verify the transit/ mount, create/confirm the non-exportable
+                            orqentra-mfa key, write the IAM MFA policy (encrypt/decrypt that key
+                            ONLY), and issue ORQENTRA_VAULT_IAM_TOKEN into THIS session. Idempotent.
+                            Separate trust domain from the connector-secret token below: IAM must
+                            never hold connector capability, and the API must never hold MFA
+                            capability. Refuses to run while Vault is sealed.
+
+        mfa-transit-status  Presence-only report. Needs no privileged token and displays nothing
+                            secret.
+
+        mfa-token-audit     PRIVILEGED. Lists every token carrying the IAM MFA policy, by ACCESSOR
+                            only, marking which one this shell holds. Requires -OperatorApproved.
+
+        mfa-token-revoke    PRIVILEGED. Revokes EXACTLY ONE token by -Accessor. Never by policy and
+                            never by path, either of which would take unrelated tokens with it.
+                            Refuses to revoke the token in the current shell. Requires
+                            -OperatorApproved.
+
+        mfa-token-adopt-current
+                            UNPRIVILEGED. Records the accessor of the token already in this shell
+                            so a future mfa-transit rotation revokes it rather than orphaning it.
+                            Verifies the token's policies are exactly 'default' plus the IAM MFA
+                            policy. Mints nothing, revokes nothing, needs no root token.
+
         policies  Enable/verify the secret/ KV v2 mount and write the runtime + migration
                   policies. Requires a privileged token. Also issues one runtime and one
                   migration token into this session's env vars.
@@ -57,7 +81,8 @@
     root. The application launcher (scripts/run-api-local.ps1) never reads this file.
 #>
 param(
-    [ValidateSet("status", "init", "unseal", "policies", "all")]
+    [ValidateSet("status", "init", "unseal", "policies", "mfa-transit", "mfa-transit-status",
+                 "mfa-token-audit", "mfa-token-revoke", "mfa-token-adopt-current", "all")]
     [string]$Action        = "status",
     [string]$Environment   = "development",
     [string]$ContainerName = "orqentra-vault-persistent",
@@ -65,10 +90,73 @@ param(
     [string]$VaultAddress,
     [string]$InitFile      = "$env:USERPROFILE\.orqentra-vault-init.xml",
     [System.Security.SecureString]$UnsealKey,
-    [System.Security.SecureString]$RootToken
+    [System.Security.SecureString]$RootToken,
+
+    # Operator-presence gate for the privileged MFA actions. See Assert-OperatorPresence.
+    [switch]$OperatorApproved,
+
+    # mfa-token-revoke only: the exact token accessor to revoke.
+    [string]$Accessor
 )
 
 . "$PSScriptRoot\vault-local-lib.ps1"
+
+<#
+    Gate in front of the privileged MFA actions.
+
+    WHAT THIS IS
+      An operational safety boundary. It exists because -Action mfa-transit reaches
+      Resolve-OperatorSecret, which silently decrypts the root token out of the DPAPI operator
+      artifact. That is correct for a deliberate operator workflow and wrong for anything that
+      runs the script incidentally — a script, a CI step, an agent, a mistyped command. Without
+      this gate the two are indistinguishable to the script, and privileged Vault setup can
+      happen by accident. It already did once.
+
+    WHAT THIS IS NOT
+      It is NOT proof that a human is present, and it makes no cryptographic claim about who is
+      running the script. A switch is a switch; anything that can invoke PowerShell can pass it.
+      The confirmation prompt raises the bar a little further — a non-interactive session reads
+      EOF and fails rather than proceeding — but that too is a safety property, not an identity
+      one.
+
+    THE ACTUAL INVARIANT
+      accidental or default execution  ->  stops BEFORE the root token is loaded
+      explicit operator workflow       ->  may use the existing DPAPI artifact, and the root
+                                           value is still never displayed
+
+    -Action policies is deliberately left alone; changing its behaviour is a separate review.
+#>
+function Assert-OperatorPresence {
+    param([Parameter(Mandatory)][string]$ActionName)
+
+    if (-not $OperatorApproved) {
+        Write-Host ""
+        Write-Host "'$ActionName' is a PRIVILEGED operator action." -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "It loads the root token from the DPAPI-protected operator artifact, so it will"
+        Write-Host "not run without explicit operator authorization. Re-run it dot-sourced with:"
+        Write-Host ""
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action $ActionName -OperatorApproved"
+        Write-Host ""
+        Write-Host "Stopping before any privileged material is read."
+        return $false
+    }
+
+    Write-Host ""
+    Write-Host "PRIVILEGED OPERATOR ACTION: $ActionName" -ForegroundColor Yellow
+    Write-Host "This will decrypt the root token from $InitFile to perform Vault administration."
+    Write-Host "The value is never displayed."
+    Write-Host ""
+
+    # A non-interactive host reads EOF here and the comparison fails, which is the intended
+    # outcome: unattended execution must not reach the root token.
+    $answer = Read-Host "Type CONFIRM to proceed"
+    if ($answer -ne 'CONFIRM') {
+        Write-Host "Not confirmed. Stopping before any privileged material is read." -ForegroundColor Yellow
+        return $false
+    }
+    return $true
+}
 
 function Read-SecretValue {
     param([string]$Prompt)
@@ -270,6 +358,328 @@ if ($Action -eq "policies" -or $Action -eq "all") {
     Write-Host "ORQENTRA_VAULT_APP_TOKEN and ORQENTRA_MIGRATION_VAULT_TOKEN are set in THIS session"
     Write-Host "(values not displayed). If this script was not dot-sourced, they were not set -"
     Write-Host "re-run it dot-sourced: . .\infra\docker\vault\bootstrap-local.ps1 -Action policies"
+}
+
+# -- mfa-transit-status (unprivileged: presence only, no token required) -------
+# Reports whether the IAM MFA Transit bootstrap has been done, without needing a
+# privileged token and without decrypting or displaying anything.
+if ($Action -eq "mfa-transit-status") {
+    Write-Host ""
+    Write-Host "IAM MFA Transit bootstrap status" -ForegroundColor Cyan
+    Write-Host "  vault address    : $address"
+    Write-Host "  sealed           : $($state.sealed)"
+    Write-Host "  initialized      : $($state.initialized)"
+
+    $tokenPresent = -not [string]::IsNullOrWhiteSpace($env:ORQENTRA_VAULT_IAM_TOKEN)
+    Write-Host "  ORQENTRA_VAULT_IAM_TOKEN present in this session : $tokenPresent"
+    Write-Host ""
+    Write-Host "  Mount, key and policy state require a privileged token and are"
+    Write-Host "  reported by -Action mfa-transit, which is idempotent and safe to re-run."
+    Write-Host ""
+    return
+}
+
+# -- mfa-transit ---------------------------------------------------------------
+#
+# Local development operator bootstrap for IAM MFA seed encryption.
+#
+# TOTP seeds are stored in PostgreSQL as Vault Transit ciphertext, so the
+# encryption key never leaves Vault. This action prepares that: the transit
+# mount, one non-exportable key, a policy scoped to encrypt/decrypt THAT key
+# only, and a runtime token bound to it.
+#
+# It is idempotent - re-running confirms rather than duplicates - and it touches
+# nothing belonging to the connector-secret (KV) trust domain.
+if ($Action -eq "mfa-transit") {
+    if ($state.sealed) {
+        Write-Host ""
+        Write-Host "Vault is SEALED." -ForegroundColor Red
+        Write-Host ""
+        Write-Host "Unsealing is a separate operator ceremony and this action will not perform it."
+        Write-Host "Run the approved workflow first, dot-sourced, then re-run this action:"
+        Write-Host ""
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action unseal"
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action mfa-transit"
+        Write-Host ""
+        return
+    }
+
+    if (-not (Assert-OperatorPresence -ActionName 'mfa-transit')) { return }
+
+    $RootToken = Resolve-OperatorSecret -Explicit $RootToken -Path $InitFile -PropertyName "RootToken" -Prompt "Root (or privileged) token"
+    if (-not $RootToken -or $RootToken.Length -le 0) { Write-Error "No privileged token provided."; return }
+
+    try {
+        $transitResult = Enable-VaultLocalTransitApi -Address $address -TokenSecure $RootToken
+        Write-Host "Transit mount 'transit/': $transitResult."
+
+        $keyResult = New-VaultLocalTransitKeyApi -Address $address -TokenSecure $RootToken
+        Write-Host "Transit key 'orqentra-mfa': $keyResult (aes256-gcm96, non-exportable, no plaintext backup)."
+
+        $policyName = Write-VaultLocalIamMfaPolicyApi -Address $address -TokenSecure $RootToken -Environment $Environment
+        Write-Host "Wrote policy: $policyName - update on transit/encrypt/orqentra-mfa and transit/decrypt/orqentra-mfa ONLY."
+
+        # A separate identity from the API's connector token on purpose: the two
+        # services must not be able to use each other's Vault capability.
+        $iamTokenSecure = New-VaultLocalTokenApi -Address $address -TokenSecure $RootToken -PolicyName $policyName
+        $env:ORQENTRA_VAULT_IAM_TOKEN = ConvertFrom-VaultLocalSecureString -Secure $iamTokenSecure
+
+        # Record the new token's ACCESSOR so a later run can revoke the one it replaces.
+        # Without this, every re-run leaves the previous token valid and unaccounted for — which
+        # is exactly how an orphan came to exist. The accessor is a revocation handle, not a
+        # credential: it cannot authenticate.
+        $newInfo = Get-VaultLocalTokenSelfInfoApi -Address $address -TokenSecure $iamTokenSecure
+        $priorAccessor = Read-VaultLocalMfaTokenAccessor
+
+        if ($priorAccessor -and $priorAccessor -ne $newInfo.accessor) {
+            $prior = Get-VaultLocalTokenByAccessorApi -Address $address -TokenSecure $RootToken -Accessor $priorAccessor
+            if ($prior) {
+                # Revoke EXACTLY the accessor this workflow issued last time. Never by policy and
+                # never by path: either could take unrelated tokens with it.
+                Revoke-VaultLocalTokenAccessorApi -Address $address -TokenSecure $RootToken -Accessor $priorAccessor | Out-Null
+                Write-Host "Revoked the previous IAM MFA runtime token (accessor $priorAccessor)."
+            }
+        }
+
+        Save-VaultLocalMfaTokenAccessor -Accessor $newInfo.accessor
+        Write-Host "Issued IAM MFA runtime token (accessor $($newInfo.accessor)); value not displayed."
+
+        $iamTokenSecure = $null
+    }
+    finally {
+        # The root token never reaches IAM, and never outlives this block.
+        $RootToken = $null
+    }
+
+    Write-Host ""
+    Write-Host "ORQENTRA_VAULT_IAM_TOKEN is set in THIS session (value not displayed)."
+    Write-Host "It is scoped to MFA Transit encrypt/decrypt only - it is NOT the connector"
+    Write-Host "token, NOT the migration token, and NOT root."
+    Write-Host ""
+    Write-Host "If this script was not dot-sourced the variable was NOT set - re-run it as:"
+    Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action mfa-transit"
+    Write-Host ""
+    Write-Host "Verify the restricted identity with:"
+    Write-Host "    .\infra\docker\vault\test-mfa-transit-policy.ps1"
+}
+
+# -- mfa-token-adopt-current ---------------------------------------------------
+#
+# Brings the token already in this shell under accessor tracking.
+#
+# WHY THIS EXISTS
+#   Accessor tracking was added after the current IAM MFA token had been issued, so
+#   ~/.orqentra-vault-mfa-state.xml may not know about it. The next mfa-transit rotation revokes
+#   "the previously tracked accessor" — and if the current token is not the tracked one, that
+#   rotation would leave it valid and unaccounted for. Exactly the orphan situation this whole
+#   lifecycle exists to prevent, one turn later.
+#
+# DELIBERATELY UNPRIVILEGED
+#   No root token, no Assert-OperatorPresence gate, and no Vault administration. It authenticates
+#   as the token being adopted and asks Vault about itself, which any holder of that token may
+#   already do. It mints nothing, revokes nothing, and never handles the token value beyond the
+#   lookup call.
+if ($Action -eq "mfa-token-adopt-current") {
+    $mfaPolicy = "orqentra-iam-mfa-$Environment"
+
+    if ([string]::IsNullOrWhiteSpace($env:ORQENTRA_VAULT_IAM_TOKEN)) {
+        Write-Host ""
+        Write-Host "ORQENTRA_VAULT_IAM_TOKEN is not set in this shell." -ForegroundColor Red
+        Write-Host "Run this from the shell that holds the current IAM MFA runtime token."
+        Write-Host ""
+        return
+    }
+
+    $currentSecure = ConvertTo-SecureString -String $env:ORQENTRA_VAULT_IAM_TOKEN -AsPlainText -Force
+    try {
+        $selfInfo = Get-VaultLocalTokenSelfInfoApi -Address $address -TokenSecure $currentSecure
+    }
+    catch {
+        Write-Host ""
+        Write-Host "Self-lookup failed: the token in this shell is not valid against $address." -ForegroundColor Red
+        Write-Host "Nothing was written."
+        Write-Host ""
+        return
+    }
+    finally { $currentSecure = $null }
+
+    # Adopt only a token that is exactly what the MFA runtime identity is supposed to be. A token
+    # with extra policies is a different, broader identity, and recording it here would quietly
+    # make that breadth the thing the lifecycle protects.
+    $policies    = @($selfInfo.policies) | Sort-Object
+    $expected    = @('default', $mfaPolicy) | Sort-Object
+    $policiesOk  = ($policies.Count -eq $expected.Count) -and
+                   (-not (Compare-Object -ReferenceObject $policies -DifferenceObject $expected))
+
+    Write-Host ""
+    Write-Host "Current ORQENTRA_VAULT_IAM_TOKEN in this shell:" -ForegroundColor Cyan
+    Write-Host "  accessor : $($selfInfo.accessor)"
+    Write-Host "  policies : $($policies -join ', ')"
+    Write-Host "  issued   : $($selfInfo.creation_time)"
+    Write-Host "  ttl      : $($selfInfo.ttl)"
+
+    if (-not $policiesOk) {
+        Write-Host ""
+        Write-Host "STOP: policies are not exactly 'default' and '$mfaPolicy'." -ForegroundColor Red
+        Write-Host "Refusing to adopt. Nothing was written."
+        Write-Host ""
+        return
+    }
+
+    $priorAccessor = Read-VaultLocalMfaTokenAccessor
+
+    if ($priorAccessor -eq $selfInfo.accessor) {
+        Write-Host ""
+        Write-Host "Already tracked - this accessor is the one recorded in the MFA state file." -ForegroundColor Green
+        Write-Host "No change made."
+        Write-Host ""
+        return
+    }
+
+    if ($priorAccessor) {
+        # Overwriting means the previously tracked token stops being tracked, so it is named here
+        # rather than silently dropped: it may itself need revoking.
+        Write-Host ""
+        Write-Host "WARNING: the MFA state file currently tracks a DIFFERENT accessor:" -ForegroundColor Yellow
+        Write-Host "  previously tracked : $priorAccessor"
+        Write-Host "  adopting instead   : $($selfInfo.accessor)"
+        Write-Host ""
+        Write-Host "After adopting, the previously tracked token is no longer covered by rotation."
+        Write-Host "If it is still valid and unwanted, revoke it explicitly by accessor:"
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action mfa-token-revoke -OperatorApproved -Accessor $priorAccessor"
+    }
+
+    Save-VaultLocalMfaTokenAccessor -Accessor $selfInfo.accessor
+
+    Write-Host ""
+    Write-Host "Adopted. Accessor $($selfInfo.accessor) is now the tracked IAM MFA runtime token." -ForegroundColor Green
+    Write-Host "  state file : $(Get-VaultLocalMfaStatePath)"
+    Write-Host "  the token VALUE was neither displayed nor stored - only its accessor."
+    Write-Host ""
+    Write-Host "A future '-Action mfa-transit' will now revoke exactly this accessor when it"
+    Write-Host "issues a replacement, instead of leaving it orphaned."
+    Write-Host ""
+}
+
+# -- mfa-token-audit -----------------------------------------------------------
+#
+# Builds the candidate table for cleaning up IAM MFA runtime tokens.
+#
+# Reports ACCESSORS ONLY. Vault exposes no API that returns a token value from an accessor, which
+# is what makes this safe to print and safe to act on.
+if ($Action -eq "mfa-token-audit") {
+    $mfaPolicy = "orqentra-iam-mfa-$Environment"
+
+    # Non-privileged first: identify the CURRENT token from the shell, using only itself.
+    $currentAccessor = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:ORQENTRA_VAULT_IAM_TOKEN)) {
+        $currentSecure = ConvertTo-SecureString -String $env:ORQENTRA_VAULT_IAM_TOKEN -AsPlainText -Force
+        try {
+            $selfInfo = Get-VaultLocalTokenSelfInfoApi -Address $address -TokenSecure $currentSecure
+            $currentAccessor = $selfInfo.accessor
+            Write-Host ""
+            Write-Host "Current ORQENTRA_VAULT_IAM_TOKEN in this shell:" -ForegroundColor Cyan
+            Write-Host "  accessor : $($selfInfo.accessor)"
+            Write-Host "  policies : $($selfInfo.policies -join ', ')"
+            Write-Host "  issued   : $($selfInfo.creation_time)"
+            Write-Host "  ttl      : $($selfInfo.ttl)"
+
+            $appPolicies = @($selfInfo.policies | Where-Object { $_ -ne 'default' })
+            if ($appPolicies.Count -ne 1 -or $appPolicies[0] -ne $mfaPolicy) {
+                Write-Host ""
+                Write-Host "STOP: the current token carries unexpected policies." -ForegroundColor Red
+                Write-Host "Expected exactly '$mfaPolicy' (plus Vault's 'default')."
+                return
+            }
+        }
+        finally { $currentSecure = $null }
+    } else {
+        Write-Host ""
+        Write-Host "ORQENTRA_VAULT_IAM_TOKEN is not set in this shell; the table below cannot mark" -ForegroundColor Yellow
+        Write-Host "which accessor is current. Run this from the shell that holds it."
+    }
+
+    if (-not (Assert-OperatorPresence -ActionName 'mfa-token-audit')) { return }
+
+    $RootToken = Resolve-OperatorSecret -Explicit $RootToken -Path $InitFile -PropertyName "RootToken" -Prompt "Root (or privileged) token"
+    if (-not $RootToken -or $RootToken.Length -le 0) { Write-Error "No privileged token provided."; return }
+
+    try {
+        $rows = @()
+        foreach ($acc in (Get-VaultLocalTokenAccessorsApi -Address $address -TokenSecure $RootToken)) {
+            $info = Get-VaultLocalTokenByAccessorApi -Address $address -TokenSecure $RootToken -Accessor $acc
+            if (-not $info) { continue }
+            if (@($info.policies) -notcontains $mfaPolicy) { continue }
+
+            $rows += [pscustomobject]@{
+                Accessor = $acc
+                Issued   = $info.creation_time
+                Policies = (@($info.policies) -join ',')
+                Current  = if ($acc -eq $currentAccessor) { 'YES' } else { 'no' }
+                TTL      = $info.ttl
+            }
+        }
+    }
+    finally { $RootToken = $null }
+
+    Write-Host ""
+    Write-Host "Tokens carrying policy '$mfaPolicy' (accessors only, no token values):" -ForegroundColor Cyan
+    $rows | Sort-Object Issued | Format-Table -AutoSize | Out-String | Write-Host
+
+    Write-Host "Revoke exactly one, by accessor:"
+    Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action mfa-token-revoke -OperatorApproved -Accessor <ACCESSOR>"
+    Write-Host ""
+    Write-Host "Never revoke by policy or by path: either would take unrelated tokens with it."
+}
+
+# -- mfa-token-revoke ----------------------------------------------------------
+#
+# Revokes EXACTLY ONE token, by accessor. Refuses to touch the token in this shell.
+if ($Action -eq "mfa-token-revoke") {
+    if ([string]::IsNullOrWhiteSpace($Accessor)) {
+        Write-Error "-Accessor is required. Run -Action mfa-token-audit first to obtain it."
+        return
+    }
+
+    # Refuse to revoke the shell's own token: that would break the running workflow and is
+    # almost never the intent of a cleanup.
+    if (-not [string]::IsNullOrWhiteSpace($env:ORQENTRA_VAULT_IAM_TOKEN)) {
+        $currentSecure = ConvertTo-SecureString -String $env:ORQENTRA_VAULT_IAM_TOKEN -AsPlainText -Force
+        try {
+            $selfInfo = Get-VaultLocalTokenSelfInfoApi -Address $address -TokenSecure $currentSecure
+            if ($selfInfo.accessor -eq $Accessor) {
+                Write-Host ""
+                Write-Host "Refusing: that accessor is the token in THIS shell." -ForegroundColor Red
+                Write-Host "Revoking it would break the current workflow. Pick the other accessor."
+                return
+            }
+        }
+        finally { $currentSecure = $null }
+    }
+
+    if (-not (Assert-OperatorPresence -ActionName 'mfa-token-revoke')) { return }
+
+    $RootToken = Resolve-OperatorSecret -Explicit $RootToken -Path $InitFile -PropertyName "RootToken" -Prompt "Root (or privileged) token"
+    if (-not $RootToken -or $RootToken.Length -le 0) { Write-Error "No privileged token provided."; return }
+
+    try {
+        $before = Get-VaultLocalTokenByAccessorApi -Address $address -TokenSecure $RootToken -Accessor $Accessor
+        if (-not $before) {
+            Write-Host "Accessor $Accessor is not valid (already revoked or unknown). Nothing to do."
+            return
+        }
+        Write-Host "Revoking accessor $Accessor (policies: $(@($before.policies) -join ','), issued $($before.creation_time))"
+
+        Revoke-VaultLocalTokenAccessorApi -Address $address -TokenSecure $RootToken -Accessor $Accessor | Out-Null
+
+        $after = Get-VaultLocalTokenByAccessorApi -Address $address -TokenSecure $RootToken -Accessor $Accessor
+        if ($after) {
+            Write-Host "FAILED: accessor $Accessor still resolves after revocation." -ForegroundColor Red
+        } else {
+            Write-Host "Revoked. Accessor $Accessor no longer resolves." -ForegroundColor Green
+        }
+    }
+    finally { $RootToken = $null }
 }
 
 $UnsealKey = $null; $RootToken = $null; $freshUnsealKey = $null; $freshRootToken = $null

@@ -65,6 +65,8 @@ describeIfDb('session family (real PostgreSQL)', () => {
           absoluteExpiresAt: new Date(Date.now() + 7 * 86_400_000),
           ipAddress: null,
           userAgent: null,
+          // These fixtures exercise session-family mechanics, not MFA: password-only sessions.
+          mfaMethod: null,
         },
         m,
       );

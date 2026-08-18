@@ -1,3 +1,4 @@
+import type { AuthMethod } from '../../mfa/mfa-assurance.js';
 /**
  * Shape of the RS256 JWT access token payload issued by orqentra-iam.
  *
@@ -31,6 +32,13 @@ export interface JwtPayload {
   org: string;
   role: string;
   platform_role?: string;
+
+  /**
+   * Authentication methods used, per RFC 8176. Omitted entirely for password-only sessions —
+   * absent rather than a minimal value, so a downstream policy can never be satisfied by a
+   * default. See mfa-assurance.ts for the mapping and why a recovery code is not `otp`.
+   */
+  amr?: readonly AuthMethod[];
   iss?: string;
   jti?: string;
   iat?: number;

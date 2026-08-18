@@ -127,15 +127,39 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM orqentra_iam;
 --   no RLS, which is what lets assertActive run before a tenant context exists.
 GRANT SELECT ON organizations TO orqentra_iam;
 
--- users — SELECT, INSERT.
+-- users — SELECT, INSERT, and UPDATE on ONE COLUMN.
 --   SELECT: findById, findByEmail, findByEmailWithCredentials (which also reads
 --           password_hash), findAdminByOrg.
 --   INSERT: createUser, during org-admin registration.
---   No UPDATE: IAM does not currently change user rows. Password change,
---   deactivation and MFA enrolment will need it and must be granted then, not
---   speculatively now.
+--   UPDATE (mfa_enabled) ONLY: the denormalised display flag the resource API
+--           and dashboard read. Column-scoped deliberately — a table-wide UPDATE
+--           would let IAM rewrite password_hash, role, platform_role and
+--           deactivated_at, which is a far larger surface than MFA needs. The
+--           authoritative MFA state lives in user_mfa_factors.
+--   Still no UPDATE on anything else: password change, deactivation and role
+--   changes are separate features and must be granted when they are built.
 --   No DELETE: accounts are deactivated, never deleted.
 GRANT SELECT, INSERT ON users TO orqentra_iam;
+GRANT UPDATE (mfa_enabled) ON users TO orqentra_iam;
+
+-- user_mfa_factors — SELECT, INSERT, UPDATE.
+--   SELECT: does this user have an active factor; load ciphertext for
+--           verification; read last_used_counter for replay prevention.
+--   INSERT: create a pending factor at enrollment.
+--   UPDATE: pending -> active on confirmation, active -> revoked on
+--           replacement or disable, and last_used_at/last_used_counter after a
+--           successful verification.
+--   No DELETE: expiry and cancellation are status transitions to 'revoked', so
+--   the history of every factor a user ever bound stays auditable.
+GRANT SELECT, INSERT, UPDATE ON user_mfa_factors TO orqentra_iam;
+
+-- user_mfa_recovery_codes — SELECT, INSERT, UPDATE.
+--   SELECT: find candidate rows by (user, generation, lookup_digest).
+--   INSERT: issue a generation at enrollment or regeneration.
+--   UPDATE: set used_at, atomically with the verification that consumed it.
+--   No DELETE: a used or superseded code is evidence. Regeneration invalidates
+--   old generations by bumping the generation number, not by deleting rows.
+GRANT SELECT, INSERT, UPDATE ON user_mfa_recovery_codes TO orqentra_iam;
 
 -- organization_memberships — SELECT, INSERT.
 --   SELECT: findActive, the check that turns a client-supplied organization
@@ -201,11 +225,48 @@ BEGIN
             ('organization_memberships','SELECT'), ('organization_memberships','INSERT'),
             ('user_sessions','SELECT'), ('user_sessions','INSERT'), ('user_sessions','UPDATE'),
             ('session_refresh_tokens','SELECT'), ('session_refresh_tokens','INSERT'), ('session_refresh_tokens','UPDATE'),
-            ('audit_log','INSERT')
+            ('audit_log','INSERT'),
+            ('user_mfa_factors','SELECT'), ('user_mfa_factors','INSERT'), ('user_mfa_factors','UPDATE'),
+            ('user_mfa_recovery_codes','SELECT'), ('user_mfa_recovery_codes','INSERT'), ('user_mfa_recovery_codes','UPDATE'),
+            -- Column-scoped UPDATE on users still reports here as a table-level
+            -- row; the dedicated check below is what proves it is narrow.
+            ('users','UPDATE')
        );
 
     IF unexpected IS NOT NULL THEN
         RAISE EXCEPTION 'orqentra_iam holds unexpected privileges: %', unexpected;
+    END IF;
+
+    -- The MFA batch grants UPDATE on users for exactly one column. A table-wide UPDATE would let
+    -- IAM rewrite password_hash, role, platform_role and deactivated_at, so it is checked
+    -- explicitly rather than left to the matrix above — which cannot distinguish the two.
+    IF EXISTS (
+        SELECT 1
+          FROM information_schema.role_table_grants g
+         WHERE g.grantee = 'orqentra_iam' AND g.table_schema = 'public'
+           AND g.table_name = 'users' AND g.privilege_type = 'UPDATE'
+           AND NOT EXISTS (
+               SELECT 1 FROM information_schema.column_privileges c
+                WHERE c.grantee = 'orqentra_iam' AND c.table_schema = 'public'
+                  AND c.table_name = 'users' AND c.privilege_type = 'UPDATE'
+           )
+    ) THEN
+        RAISE EXCEPTION
+            'orqentra_iam holds TABLE-WIDE UPDATE on users. Only UPDATE (mfa_enabled) is approved: '
+            'a table-wide grant would allow rewriting password_hash, role, platform_role and '
+            'deactivated_at.';
+    END IF;
+
+    SELECT string_agg(column_name, ', ' ORDER BY column_name) INTO unexpected
+      FROM information_schema.column_privileges
+     WHERE grantee = 'orqentra_iam' AND table_schema = 'public'
+       AND table_name = 'users' AND privilege_type = 'UPDATE'
+       AND column_name <> 'mfa_enabled';
+
+    IF unexpected IS NOT NULL THEN
+        RAISE EXCEPTION
+            'orqentra_iam holds UPDATE on unapproved users columns: %. Only mfa_enabled is allowed.',
+            unexpected;
     END IF;
 
     IF EXISTS (SELECT 1 FROM information_schema.table_privileges

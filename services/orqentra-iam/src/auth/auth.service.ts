@@ -17,6 +17,11 @@ import type { OrganizationMembershipEntity } from '../memberships/entities/organ
 import { AuditService } from '../audit/audit.service.js';
 import type { AuditAction } from '../audit/audit.service.js';
 import { TenantContext } from '../database/tenant-context.js';
+import { amrFor, amrForSession } from '../mfa/mfa-assurance.js';
+import type { MfaMethod } from '../mfa/mfa-assurance.js';
+import { MfaService } from '../mfa/mfa.service.js';
+import { MfaChallengeService } from '../mfa/mfa-challenge.service.js';
+import { RateLimits, RateLimitService } from '../redis/rate-limit.service.js';
 import type { EntityManager } from 'typeorm';
 import { ErrorCode } from '@orqentra/shared-types';
 import type { LoginDto } from './dto/login.dto.js';
@@ -32,6 +37,41 @@ export interface RequestMeta {
   ipAddress: string | null;
   userAgent: string | null;
 }
+
+/**
+ * Request context for the authentication entry points, which additionally throttle.
+ *
+ * <p>
+ * {@code clientIp} is separate from {@code ipAddress} on purpose. {@code ipAddress} is descriptive
+ * — it is recorded on the session row and in audit rows, and being wrong there is a reporting
+ * defect. {@code clientIp} is a SECURITY IDENTITY: it decides whose rate-limit bucket an attempt
+ * is charged to, and being wrong there means an attacker chooses their own bucket. Keeping them as
+ * two fields means the security-bearing one has a single, auditable origin —
+ * {@link RateLimitService.clientIp}, which reads the socket and ignores every forwarded header.
+ * </p>
+ */
+export interface LoginRequestMeta extends RequestMeta {
+  clientIp: string;
+}
+
+/**
+ * The outcome of a password submission.
+ *
+ * <p>
+ * A discriminated union rather than a nullable-field object, so that "MFA is required" cannot be
+ * confused with "authenticated, with an empty token". The MFA arm has NO token fields at all — not
+ * null ones — which means a caller that forgets to check {@code outcome} fails to compile rather
+ * than serialising {@code accessToken: null} to the client.
+ * </p>
+ */
+export type LoginResult =
+  | { outcome: 'authenticated'; accessToken: string; refreshToken: string; expiresIn: number }
+  | { outcome: 'mfa_required'; challengeToken: string; expiresIn: number };
+
+/** What the password leg decided, before any Redis work happens. */
+type LoginDecision =
+  | { kind: 'authenticated'; tokens: AuthTokensResponse }
+  | { kind: 'mfa_required'; userId: string };
 
 // Argon2id parameters: 64 MiB memory, 3 iterations, 1 thread.
 // Tuned for server-side auth latency (~300 ms on a 2-core VM).
@@ -53,6 +93,9 @@ export class AuthService {
     private readonly memberships: MembershipsService,
     private readonly audit: AuditService,
     private readonly tenantContext: TenantContext,
+    private readonly mfa: MfaService,
+    private readonly challenges: MfaChallengeService,
+    private readonly rateLimits: RateLimitService,
   ) {}
 
   /**
@@ -73,7 +116,21 @@ export class AuthService {
    * organization-level 'super_admin' role does NOT produce platform_role.
    * </p>
    */
-  issueAccessToken(user: UserEntity, membership: OrganizationMembershipEntity): string {
+  issueAccessToken(
+    user: UserEntity,
+    membership: OrganizationMembershipEntity,
+    /**
+     * How the SESSION this token belongs to was authenticated. Required, not optional: a default
+     * here would silently mint password-only assurance for an MFA session, and the compiler
+     * forcing every call site to state it is the point.
+     */
+    mfaMethod: MfaMethod | null,
+    /**
+     * Where mfaMethod came from. 'session' means authoritative persisted state, where an
+     * unrecognised value must fail closed rather than degrade — see amrForSession.
+     */
+    source: 'login' | 'session' = 'login',
+  ): string {
     const payload: JwtPayload = {
       sub: user.id,
       org: membership.organizationId,
@@ -83,6 +140,9 @@ export class AuthService {
     if (user.platformRole === 'super_admin') {
       payload.platform_role = 'super_admin';
     }
+
+    const amr = source === 'session' ? amrForSession(mfaMethod) : amrFor(mfaMethod);
+    if (amr) payload.amr = amr;
     // issuer comes from JwtModule signOptions so it is identical on every issuance path.
     return this.jwtService.sign(payload, {
       expiresIn: this.config.get<number>('JWT_EXPIRES_IN', 900),
@@ -210,19 +270,74 @@ export class AuthService {
    * boundary that previously rested solely on the repositories' WHERE clauses.
    * </p>
    */
-  async login(dto: LoginDto, meta: RequestMeta): Promise<AuthTokensResponse> {
+  async login(dto: LoginDto, meta: LoginRequestMeta): Promise<LoginResult> {
+    // Throttling comes FIRST — before the organization is checked, before the user is looked up,
+    // before Argon2 runs. Two reasons, and the second is the important one:
+    //
+    //   1. Argon2id at 64 MiB is expensive by design. Charging the buckets first means an
+    //      unauthenticated flood cannot make the service do that work an unbounded number of times.
+    //   2. Every attempt is charged to the same bucket whether the organization exists, the user
+    //      exists, or the password was right. Throttling only after proving the account exists
+    //      would make the throttle itself an existence oracle — the very disclosure the generic
+    //      401 elsewhere in this method exists to prevent.
+    //
+    // Both buckets are always charged, so exhausting one cannot suppress the other.
+    await this.rateLimits.enforceAll([
+      {
+        rule: RateLimits.PASSWORD_PER_ACCOUNT,
+        identity: RateLimitService.accountIdentity(dto.organizationId, dto.email),
+      },
+      { rule: RateLimits.PASSWORD_PER_IP, identity: meta.clientIp },
+    ]);
+
     await this.orgsService.assertActive(dto.organizationId);
 
-    return this.tenantContext.runInOrganization(dto.organizationId, (manager) =>
+    const decision = await this.tenantContext.runInOrganization(dto.organizationId, (manager) =>
       this.loginInTenant(dto, meta, manager),
     );
+
+    if (decision.kind === 'authenticated') {
+      return { outcome: 'authenticated', ...decision.tokens };
+    }
+
+    // ── MFA required ──────────────────────────────────────────────────────────────────────────
+    //
+    // The password proved factor ONE. Nothing that constitutes a session is created here: no
+    // user_sessions row, no session_refresh_tokens row, no access JWT, and — because this arm of
+    // the union has no refreshToken — no way for the controller to set a refresh cookie either.
+    // The only artefact is a short-lived pointer to server-side state.
+    //
+    // The challenge is created OUTSIDE the tenant transaction deliberately. Redis is a different
+    // system on the other side of the network; holding a PostgreSQL transaction open across that
+    // round trip would pin a pooled connection to an unrelated dependency's latency.
+    await this.rateLimits.enforce(
+      RateLimits.CHALLENGE_CREATE,
+      RateLimitService.accountIdentity(dto.organizationId, dto.email),
+    );
+
+    const challenge = await this.challenges.create(decision.userId, dto.organizationId);
+
+    this.audit.write({
+      organizationId: dto.organizationId,
+      action: 'auth.mfa.challenge.issued',
+      resourceType: 'user',
+      resourceId: decision.userId,
+      actorUserId: decision.userId,
+      ipAddress: meta.ipAddress,
+    });
+
+    return {
+      outcome: 'mfa_required',
+      challengeToken: challenge.rawToken,
+      expiresIn: challenge.expiresIn,
+    };
   }
 
   private async loginInTenant(
     dto: LoginDto,
     meta: RequestMeta,
     manager: EntityManager,
-  ): Promise<AuthTokensResponse> {
+  ): Promise<LoginDecision> {
     let user: UserEntity & { passwordHash: string | null };
     try {
       user = await this.usersService.findByEmailWithCredentials(
@@ -302,8 +417,20 @@ export class AuthService {
       manager,
     );
 
-    const accessToken = this.issueAccessToken(user, membership);
-    const { rawToken } = await this.createSession(user, membership, meta, manager);
+    // Whether a second factor is required is decided by the FACTOR TABLE, read here inside the
+    // tenant transaction. Not by users.mfa_enabled, which is a denormalised display flag: if the
+    // two ever drifted, trusting the flag would either lock out a user with no factor or — far
+    // worse — skip the second factor for a user who has one.
+    const factor = await this.mfa.findActiveFactor(manager, user.id);
+    if (factor) {
+      // Stop here. No token, no session, no audit 'login.success' — because the login has not
+      // succeeded. The caller creates the challenge; see login().
+      return { kind: 'mfa_required', userId: user.id };
+    }
+
+    // Password-only session: no second factor was presented, so the assurance is explicitly
+    // null rather than defaulted. An account with an active factor never reaches this line.
+    const tokens = await this.issueAuthenticatedSession(user, membership, meta, manager, null);
 
     this.audit.write({
       organizationId: dto.organizationId,
@@ -313,6 +440,37 @@ export class AuthService {
       actorUserId: user.id,
       ipAddress: meta.ipAddress,
     });
+
+    return { kind: 'authenticated', tokens };
+  }
+
+  /**
+   * Mints a complete authenticated session: an access token plus a fresh refresh family.
+   *
+   * <p>
+   * The ONE place a session comes into existence, reached by password-only login and by MFA
+   * completion alike. Both legs therefore agree on expiry, on family construction, and — the part
+   * that matters — on recording how the session was authenticated: {@code mfaMethod} is written to
+   * the session row and stamped into the token's {@code amr} from the same argument, in the same
+   * call, so the two can never disagree.
+   * </p>
+   *
+   * <p>
+   * Must run inside a transaction that has already entered the organization's RLS context, since
+   * both inserts are under FORCE ROW LEVEL SECURITY.
+   * </p>
+   */
+  async issueAuthenticatedSession(
+    user: UserEntity,
+    membership: OrganizationMembershipEntity,
+    meta: RequestMeta,
+    manager: EntityManager,
+    mfaMethod: MfaMethod | null,
+  ): Promise<AuthTokensResponse> {
+    // 'login' — this is a freshly completed authentication, so the assurance is known-good by
+    // construction rather than read back from storage. Refresh uses 'session' instead.
+    const accessToken = this.issueAccessToken(user, membership, mfaMethod, 'login');
+    const { rawToken } = await this.createSession(user, membership, meta, manager, mfaMethod);
 
     return {
       accessToken,
@@ -412,7 +570,15 @@ export class AuthService {
     const user = issuingUser as unknown as UserEntity;
     const membership = issuingMembership as unknown as OrganizationMembershipEntity;
 
-    const accessToken = this.issueAccessToken(user, membership);
+    // Assurance is read from the SESSION, not recomputed from the user's current factor and
+    // never taken from the client. 'session' selects the fail-closed mapper: an unrecognised
+    // persisted value raises rather than quietly downgrading the token to password-only.
+    const accessToken = this.issueAccessToken(
+      user,
+      membership,
+      result.family.mfaMethod,
+      'session',
+    );
 
     this.audit.write({
       organizationId: result.family.organizationId,
@@ -503,6 +669,8 @@ export class AuthService {
     membership: OrganizationMembershipEntity,
     meta: RequestMeta,
     manager: EntityManager,
+    /** How this session was authenticated. No default: every caller states it explicitly. */
+    mfaMethod: MfaMethod | null,
   ): Promise<{ rawToken: string; sessionId: string }> {
     const selector = randomUUID();
     const rawSecret = randomBytes(32).toString('hex');
@@ -522,6 +690,7 @@ export class AuthService {
         absoluteExpiresAt,
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
+        mfaMethod,
       },
       manager,
     );

@@ -7,6 +7,8 @@ import { OrganizationsModule } from './organizations/organizations.module.js';
 import { UsersModule } from './users/users.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { AuditModule } from './audit/audit.module.js';
+import { MfaModule } from './mfa/mfa.module.js';
+import { RedisModule } from './redis/redis.module.js';
 
 @Module({
   imports: [
@@ -46,9 +48,15 @@ import { AuditModule } from './audit/audit.module.js';
     }),
 
     DatabaseModule,
+
+    // Global, and registered before the modules that depend on it. Authentication rate limiting
+    // and the MFA login challenge both live in Redis and both fail closed without it.
+    RedisModule,
+
     HealthModule,
     OrganizationsModule,
     UsersModule,
+    MfaModule,
     AuthModule,
     AuditModule,
   ],

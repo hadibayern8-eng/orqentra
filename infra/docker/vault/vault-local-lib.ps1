@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Shared helpers for the DURABLE local-development Vault (service
     orqentra-vault-persistent). Contains NO secrets and prints none.
@@ -351,4 +351,234 @@ function New-VaultLocalTokenApi {
     $out   = ConvertTo-SecureString -String $plain -AsPlainText -Force
     $plain = $null; $result = $null
     return $out
+}
+
+# ── IAM MFA Transit ───────────────────────────────────────────────────────────
+#
+# TOTP seeds are encrypted with Vault Transit, so the encryption key never leaves
+# Vault and PostgreSQL holds only ciphertext. A database dump alone therefore
+# yields no usable second factors.
+#
+# These helpers are deliberately separate from the connector-secret (KV) helpers
+# above: the API's connector identity and IAM's MFA identity are different trust
+# domains and must not share a policy, a token, or a mount.
+
+<#
+    Enables the Transit secrets engine if it is absent. Idempotent.
+
+    Touches only the 'transit/' mount. The connector KV mount, its policies and
+    Raft storage are untouched.
+#>
+function Enable-VaultLocalTransitApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [string]$MountPoint = "transit"
+    )
+    $mounts   = Invoke-VaultLocalApi -Address $Address -Path 'sys/mounts' -Method Get -TokenSecure $TokenSecure
+    $mountKey = "$MountPoint/"
+
+    $table = if ($mounts.PSObject.Properties.Name -contains 'data') { $mounts.data } else { $mounts }
+    $prop  = $table.PSObject.Properties | Where-Object { $_.Name -eq $mountKey }
+
+    if ($prop) {
+        if ($prop.Value.type -ne "transit") {
+            throw "Mount '$mountKey' exists but is type '$($prop.Value.type)', not 'transit'. Refusing to proceed."
+        }
+        return "confirmed"
+    }
+
+    Invoke-VaultLocalApi -Address $Address -Path "sys/mounts/$MountPoint" -Method Post -TokenSecure $TokenSecure -BodyObject @{
+        type = "transit"
+    } | Out-Null
+    return "enabled"
+}
+
+<#
+    Creates the MFA Transit key if absent. Idempotent.
+
+    exportable = false and allow_plaintext_backup = false are the point: the key
+    material must never be retrievable from Vault, or storing ciphertext in
+    PostgreSQL would buy nothing. Vault refuses to weaken these afterwards, so a
+    key created correctly stays correct.
+#>
+function New-VaultLocalTransitKeyApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [string]$MountPoint = "transit",
+        [string]$KeyName    = "orqentra-mfa"
+    )
+    try {
+        $existing = Invoke-VaultLocalApi -Address $Address -Path "$MountPoint/keys/$KeyName" -Method Get -TokenSecure $TokenSecure
+        if ($existing) {
+            if ($existing.data.exportable -eq $true) {
+                throw "Transit key '$KeyName' is EXPORTABLE. Key material must never be retrievable; refusing to proceed."
+            }
+            return "confirmed"
+        }
+    }
+    catch {
+        # A 404 here simply means the key does not exist yet. Anything else is a
+        # real failure and is rethrown by the create call below.
+        if ($_.Exception.Message -notmatch '404') { throw }
+    }
+
+    Invoke-VaultLocalApi -Address $Address -Path "$MountPoint/keys/$KeyName" -Method Post -TokenSecure $TokenSecure -BodyObject @{
+        type                   = "aes256-gcm96"
+        exportable             = $false
+        allow_plaintext_backup = $false
+    } | Out-Null
+    return "created"
+}
+
+<#
+    The IAM MFA runtime policy: encrypt and decrypt ONE key, and nothing else.
+
+    Deliberately NOT granted, and each omission is load-bearing:
+      * transit/keys/*        - IAM must not create, configure, rotate, export or
+                                delete keys. Key lifecycle is an operator action.
+      * other transit keys    - a compromised IAM must not become a decryption
+                                oracle for unrelated data.
+      * secret/orqentra/*     - connector credentials are the API's domain.
+      * sys/*, auth, policies - no administrative capability whatsoever.
+#>
+function Get-VaultLocalIamMfaPolicyHcl {
+    param(
+        [string]$MountPoint = "transit",
+        [string]$KeyName    = "orqentra-mfa"
+    )
+    return @"
+# orqentra-iam MFA runtime policy.
+# Encrypt and decrypt the MFA Transit key only. No key management, no other
+# keys, no connector secrets, no administrative paths.
+
+path "$MountPoint/encrypt/$KeyName" {
+  capabilities = ["update"]
+}
+
+path "$MountPoint/decrypt/$KeyName" {
+  capabilities = ["update"]
+}
+"@
+}
+
+function Write-VaultLocalIamMfaPolicyApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Environment,
+        [string]$MountPoint = "transit",
+        [string]$KeyName    = "orqentra-mfa"
+    )
+    $name = "orqentra-iam-mfa-$Environment"
+    $hcl  = Get-VaultLocalIamMfaPolicyHcl -MountPoint $MountPoint -KeyName $KeyName
+
+    Invoke-VaultLocalApi -Address $Address -Path "sys/policies/acl/$name" -Method Put -TokenSecure $TokenSecure -BodyObject @{
+        policy = $hcl
+    } | Out-Null
+
+    return $name
+}
+
+# ── Token accessor hygiene ────────────────────────────────────────────────────
+#
+# An accessor is a handle for looking up and revoking a token. It CANNOT be used
+# to authenticate, so unlike a token id it is safe to display in operator output.
+# Everything below therefore works in accessors and never returns a token value.
+
+<#
+    Non-privileged self-lookup: what is this token, according to Vault?
+
+    Uses only the token being asked about, so it needs no operator material. Returns the accessor
+    and metadata; the token id is never part of the response we surface.
+#>
+function Get-VaultLocalTokenSelfInfoApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure
+    )
+    $r = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/lookup-self' -Method Get -TokenSecure $TokenSecure
+    return $r.data
+}
+
+<#
+    Privileged: enumerate token ACCESSORS.
+
+    Returns handles only. Vault has no API that lists token values, which is precisely why
+    accessor-based cleanup is the safe mechanism.
+#>
+function Get-VaultLocalTokenAccessorsApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure
+    )
+    $r = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/accessors?list=true' -Method Get -TokenSecure $TokenSecure
+    if (-not $r -or -not $r.data) { return @() }
+    return @($r.data.keys)
+}
+
+<#
+    Privileged: look up one token by accessor. Returns $null when the accessor is unknown or
+    already revoked, which is what makes it usable as an after-revocation proof.
+#>
+function Get-VaultLocalTokenByAccessorApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Accessor
+    )
+    try {
+        $r = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/lookup-accessor' -Method Post -TokenSecure $TokenSecure -BodyObject @{
+            accessor = $Accessor
+        }
+        return $r.data
+    }
+    catch {
+        return $null
+    }
+}
+
+<#
+    Privileged: revoke EXACTLY ONE token, identified by accessor.
+
+    Deliberately the only revocation helper in this library. Vault's path-mode revocation
+    (`-mode=path auth/token/create`) would revoke every token created through that auth path,
+    including unrelated ones, and must never be used for this kind of targeted cleanup.
+#>
+function Revoke-VaultLocalTokenAccessorApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Accessor
+    )
+    Invoke-VaultLocalApi -Address $Address -Path 'auth/token/revoke-accessor' -Method Post -TokenSecure $TokenSecure -BodyObject @{
+        accessor = $Accessor
+    } | Out-Null
+    return $true
+}
+
+<#
+    Records the accessor of the IAM MFA runtime token most recently issued by the operator
+    bootstrap, so a later run can revoke the one it replaces instead of leaving it valid forever.
+
+    The file holds an ACCESSOR, not a token: it is a revocation handle, not a credential, and it
+    lives outside the repository alongside the other local operator state.
+#>
+function Get-VaultLocalMfaStatePath {
+    return (Join-Path $env:USERPROFILE '.orqentra-vault-mfa-state.xml')
+}
+
+function Save-VaultLocalMfaTokenAccessor {
+    param([Parameter(Mandatory)][string]$Accessor)
+    [pscustomobject]@{
+        Accessor = $Accessor
+        Issued   = (Get-Date).ToString('o')
+    } | Export-Clixml -Path (Get-VaultLocalMfaStatePath) -Force
+}
+
+function Read-VaultLocalMfaTokenAccessor {
+    $path = Get-VaultLocalMfaStatePath
+    if (-not (Test-Path $path)) { return $null }
+    try { return (Import-Clixml -Path $path).Accessor } catch { return $null }
 }

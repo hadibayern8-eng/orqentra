@@ -59,6 +59,26 @@ export const iamEnvSchema = baseEnvSchema.extend({
     .string()
     .optional()
     .transform((v) => v?.trim().toLowerCase() !== 'false'),
+
+  // ── MFA ─────────────────────────────────────────────────────────────────────
+  //
+  // TOTP seeds are encrypted with Vault Transit so the encryption key never leaves Vault. All
+  // three are REQUIRED rather than defaulted: a service that starts without them would accept
+  // enrollment and then be unable to verify anything, which is worse than refusing to boot.
+  //
+  // ORQENTRA_VAULT_IAM_TOKEN is IAM's own restricted identity — scoped to encrypt/decrypt on the
+  // MFA key alone. It is deliberately NOT ORQENTRA_VAULT_APP_TOKEN: the API's connector-secret
+  // capability and IAM's MFA capability are separate trust domains.
+  VAULT_ADDR: z.string().min(1),
+  ORQENTRA_VAULT_IAM_TOKEN: z.string().min(1),
+  VAULT_MFA_KEY_NAME: z.string().min(1).default('orqentra-mfa'),
+
+  // Challenge lifetime between the password leg and the second factor.
+  MFA_CHALLENGE_TTL_SECONDS: z.coerce.number().int().positive().default(300),
+
+  // Failed second-factor attempts permitted per challenge before it is destroyed and the user
+  // must re-authenticate with their password.
+  MFA_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
 });
 
 export type IamEnv = z.infer<typeof iamEnvSchema>;

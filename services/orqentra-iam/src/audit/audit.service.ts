@@ -17,7 +17,29 @@ export type AuditAction =
   // A refresh token that was already consumed was presented again. The session family is
   // revoked as a result, including the legitimate descendant. This is a security event, not
   // an ordinary rejected request, and is kept separate so it is findable in the audit trail.
-  | 'auth.token.replay_detected';
+  | 'auth.token.replay_detected'
+  // ── MFA ───────────────────────────────────────────────────────────────────────────────────
+  //
+  // Enrollment lifecycle. 'started' records that a seed was generated and a pending factor
+  // created; it is NOT evidence that MFA is on. Only 'confirmed' means that.
+  | 'auth.mfa.enroll.started'
+  | 'auth.mfa.enroll.confirmed'
+  | 'auth.mfa.enroll.cancelled'
+  // Login second leg. 'issued' means the password succeeded and a challenge exists — note that
+  // no session, token or cookie exists at that point, so an 'issued' with no later 'succeeded'
+  // is an abandoned or failed login rather than a live session.
+  | 'auth.mfa.challenge.issued'
+  | 'auth.mfa.challenge.succeeded'
+  | 'auth.mfa.challenge.failed'
+  // The per-challenge attempt budget was spent. Separate from 'failed' because a run of
+  // failures ending in a lock is the shape of a guessing attack, and must be findable as such.
+  | 'auth.mfa.challenge.locked'
+  | 'auth.mfa.recovery_code.used'
+  | 'auth.mfa.recovery_codes.regenerated'
+  | 'auth.mfa.disabled'
+  // Every refresh family for the user was revoked because their MFA state changed. Recorded
+  // separately from the change itself so the blast radius of an enroll/disable is auditable.
+  | 'auth.mfa.sessions_revoked';
 
 export interface WriteAuditInput {
   organizationId: string;

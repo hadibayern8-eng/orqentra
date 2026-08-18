@@ -156,4 +156,37 @@ export class UsersService {
 
     return user as UserEntity & { passwordHash: string | null };
   }
+
+  /**
+   * Loads a user BY ID with their password hash, for re-authentication.
+   *
+   * Used by the MFA self-service endpoints, where the caller is already authenticated and the
+   * subject comes from the verified token rather than from a submitted email. Looking the user
+   * up by id closes the gap that an email-keyed lookup would leave: a caller could otherwise
+   * name someone else's address and have their password checked against it.
+   *
+   * Same handling rules as findByEmailWithCredentials — auth flow only, never serialized.
+   */
+  async findByIdWithCredentials(
+    id: string,
+    organizationId: string,
+    manager?: EntityManager,
+  ): Promise<UserEntity & { passwordHash: string | null }> {
+    assertOrganizationId(organizationId);
+
+    const user = await this.repoFor(manager)
+      .createQueryBuilder('u')
+      .addSelect('u.passwordHash')
+      .where('u.id = :id AND u.organization_id = :organizationId', { id, organizationId })
+      .getOne();
+
+    if (!user) {
+      throw new UnauthorizedException({
+        code: ErrorCode.AUTH_TOKEN_INVALID,
+        message: 'Invalid credentials',
+      });
+    }
+
+    return user as UserEntity & { passwordHash: string | null };
+  }
 }

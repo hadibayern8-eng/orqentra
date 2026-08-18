@@ -84,6 +84,99 @@ components:
           type: string
           nullable: true
 
+    AuthenticatedLoginResponse:
+      type: object
+      description: |
+        A completed authentication. The refresh credential is NOT in this body — it is delivered
+        only as the HttpOnly `orqentra_refresh` cookie, so page JavaScript cannot read it.
+      required: [accessToken, expiresIn]
+      additionalProperties: false
+      properties:
+        accessToken:
+          type: string
+          description: RS256 JWT. Carries `amr` when a second factor was used.
+        expiresIn:
+          type: integer
+          example: 900
+
+    MfaChallengeResponse:
+      type: object
+      description: |
+        The password was correct, but the account has an active second factor. This is NOT an
+        authenticated session: no session row, no refresh token and no access token exist at this
+        point, and no `Set-Cookie` accompanies this response.
+
+        `accessToken` is ABSENT from this schema rather than present-and-null. A client must
+        discriminate on `mfaRequired`, never on the truthiness of a token field.
+
+        Exchange `challengeToken` at POST /auth/mfa/verify to complete the login.
+      required: [mfaRequired, challengeToken, expiresIn]
+      additionalProperties: false
+      properties:
+        mfaRequired:
+          type: boolean
+          enum: [true]
+        challengeToken:
+          type: string
+          description: Opaque, single-use, server-backed. 43-character base64url.
+        expiresIn:
+          type: integer
+          description: Challenge lifetime in seconds.
+          example: 300
+
+    MfaStatusResponse:
+      type: object
+      description: |
+        Current MFA configuration. `factorType` is ABSENT when MFA is off rather than null or a
+        default, so nothing downstream can mistake an unset value for a configured one.
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+          description: Whether an ACTIVE factor exists for this user.
+        factorType:
+          type: string
+          enum: [totp]
+          description: Present only when enabled is true.
+
+    MfaEnrollmentResponse:
+      type: object
+      description: |
+        Provisioning material, returned EXACTLY ONCE. There is no endpoint that re-reads it: a
+        user who loses it restarts enrollment, which supersedes the pending factor and generates a
+        new seed. `otpauthUri` and `manualKey` are the same secret in two encodings — never log,
+        cache or persist either.
+      required: [enrollmentId, otpauthUri, manualKey, expiresAt]
+      properties:
+        enrollmentId:
+          type: string
+          format: uuid
+          description: Identifies the pending factor; must be echoed to /auth/mfa/enroll/confirm.
+        otpauthUri:
+          type: string
+          description: RFC-compatible otpauth:// URI for QR display.
+        manualKey:
+          type: string
+          description: Base32 seed, for authenticators entered by hand.
+        expiresAt:
+          type: string
+          format: date-time
+
+    MfaRecoveryCodesResponse:
+      type: object
+      description: |
+        Recovery codes, returned EXACTLY ONCE. Only hashes are stored, so these cannot be shown
+        again. Confirming enrollment also revokes every refresh session family for the user —
+        including the caller's own — and issues no replacement token or cookie.
+      required: [recoveryCodes]
+      properties:
+        recoveryCodes:
+          type: array
+          items:
+            type: string
+          example: ["A1B2-C3D4-E5F6-G7H8"]
+
 tags:
   - name: Auth
     description: Authentication — 14 endpoints. Login, logout, token refresh, MFA, password management.
@@ -126,8 +219,22 @@ paths:
 
   /auth/login:
     post:
-      summary: Login and obtain access token
-      description: Validates credentials, issues JWT access token, sets HttpOnly refresh cookie.
+      summary: Submit a password
+      description: |
+        Verifies the password against an active membership in the selected organization.
+
+        This endpoint does NOT accept a TOTP code. A single-request login carrying both factors
+        was removed: it forced the client to know in advance whether MFA was required, which is
+        itself an account-existence oracle, and it left no place to bound second-factor guesses.
+        MFA is a second request against a server-backed challenge — see /auth/mfa/verify.
+
+        Two possible 200 outcomes:
+
+          * no active second factor — an authenticated session, plus the refresh cookie;
+          * an active second factor — a challenge, and NOTHING else. No session row, no refresh
+            token, no access token, and no `Set-Cookie`.
+
+        Discriminate on `mfaRequired`.
       security: []
       tags: [Auth]
       requestBody:
@@ -136,46 +243,236 @@ paths:
           application/json:
             schema:
               type: object
-              required: [email, password]
+              required: [organizationId, email, password]
+              additionalProperties: false
               properties:
+                organizationId:
+                  type: string
+                  format: uuid
+                  description: |
+                    A SELECTOR, not authority. Naming an organization proves nothing; an active
+                    organization_memberships row is what authorizes the tenant claim.
                 email:
                   type: string
                   format: email
                 password:
                   type: string
                   format: password
-                totp_code:
-                  type: string
-                  description: Required if MFA is enabled for this account
       responses:
         "200":
-          description: Login successful
+          description: |
+            Either an authenticated session or an MFA challenge. `Set-Cookie` is present only in
+            the first case.
           headers:
             Set-Cookie:
-              description: HttpOnly Secure orqentra_refresh cookie (7-day sliding)
+              description: |
+                HttpOnly Secure SameSite=Strict orqentra_refresh cookie, scoped to /v1/auth.
+                Sent ONLY with AuthenticatedLoginResponse; never with MfaChallengeResponse.
               schema:
                 type: string
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      access_token:
-                        type: string
-                      expires_in:
-                        type: integer
-                        example: 900
-                  meta:
-                    $ref: "#/components/schemas/StandardMeta"
-                  errors:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/ApiError"
+                oneOf:
+                  - $ref: "#/components/schemas/AuthenticatedLoginResponse"
+                  - $ref: "#/components/schemas/MfaChallengeResponse"
         "401":
-          description: Invalid credentials or MFA required
+          description: |
+            Invalid credentials. Identical for an unknown organization, an unknown user, a wrong
+            password, a deactivated account and a missing membership — the distinctions exist in
+            the audit log, not in the response.
+        "429":
+          description: |
+            Too many attempts. Charged per account and per client address before the account is
+            looked up, so being throttled does not reveal whether the account exists.
+
+  /auth/mfa/verify:
+    post:
+      summary: Complete login with a second factor
+      description: |
+        Second leg of login. Deliberately unauthenticated: the opaque challenge issued by
+        /auth/login is the credential, and it carries the identity server-side.
+
+        `code` is either a six-digit TOTP or a recovery code; the shape is inferred and the method
+        that actually verified is what gets recorded on the session. The client does not declare
+        which factor it is using.
+
+        Each challenge permits 5 failed attempts before it is destroyed and the password must be
+        submitted again. A successful verification consumes the challenge atomically, so it can
+        produce at most one session.
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challengeToken, code]
+              additionalProperties: false
+              properties:
+                challengeToken:
+                  type: string
+                code:
+                  type: string
+                  description: Six-digit TOTP, or a recovery code (grouping characters accepted).
+      responses:
+        "200":
+          description: Authenticated. Sets the same refresh cookie as password-only login.
+          headers:
+            Set-Cookie:
+              description: HttpOnly Secure orqentra_refresh cookie.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthenticatedLoginResponse"
+        "401":
+          description: |
+            Invalid credentials. Identical for a wrong code, an expired challenge, an
+            already-consumed challenge, a replayed code, a revoked factor and a revoked
+            membership.
+        "503":
+          description: |
+            An authentication dependency is unavailable. Never reported as a credential failure,
+            and never consumes one of the challenge's attempts.
+
+  /auth/mfa/status:
+    get:
+      summary: Current MFA configuration for the caller
+      description: |
+        What Settings → Security needs to decide between "Enable" and "Disable", and nothing more.
+
+        Read from the ACTIVE `user_mfa_factors` row, which is the authority. Deliberately NOT
+        derived from the access token's `amr` claim or from `user_sessions.mfa_method`: both
+        describe how a particular session authenticated in the past, and neither tracks a factor
+        added or removed since. A session that authenticated with TOTP keeps saying so after the
+        user disables MFA.
+
+        `users.mfa_enabled` is a denormalised display flag and is not consulted here either, so
+        there is no second opinion to drift.
+
+        Scoped to the token subject; it takes no parameters and cannot be asked about another user.
+      tags: [Auth]
+      responses:
+        "200":
+          description: Current configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MfaStatusResponse"
+        "401":
+          description: Missing or invalid access token.
+
+  /auth/mfa/enroll:
+    post:
+      summary: Begin TOTP enrollment
+      description: |
+        Requires an access token AND the account password. The token proves who the caller is; it
+        does not prove the person at the keyboard is them, and changing the second factor demands
+        fresh proof.
+
+        Creates a PENDING factor and returns the provisioning material once. MFA is not active
+        until /auth/mfa/enroll/confirm succeeds.
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword]
+              additionalProperties: false
+              properties:
+                currentPassword:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Pending factor created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MfaEnrollmentResponse"
+        "401":
+          description: Invalid credentials.
+        "503":
+          description: Seed encryption is unavailable; no factor was created.
+
+  /auth/mfa/enroll/confirm:
+    post:
+      summary: Activate the pending factor
+      description: |
+        Proves the authenticator was provisioned correctly, then activates the factor, replaces
+        any previous one, issues recovery codes and revokes every refresh session family for the
+        user — including the caller's own.
+
+        Returns NO new access token and sets NO new cookie. Enabling MFA raises the account's
+        assurance level, and the requesting session was established with a password alone; the
+        user signs in again and receives a session whose recorded assurance is truthful.
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollmentId, code]
+              additionalProperties: false
+              properties:
+                enrollmentId:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+                  description: Six digits.
+      responses:
+        "200":
+          description: MFA is now active. Recovery codes are shown once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MfaRecoveryCodesResponse"
+        "401":
+          description: Invalid or expired enrollment, or a wrong code.
+        "429":
+          description: Too many confirmation attempts.
+
+  /auth/mfa/disable:
+    post:
+      summary: Disable MFA (self-service)
+      description: |
+        Requires the password AND a working second factor. If the password alone could remove MFA,
+        MFA would protect nothing the password does not already protect.
+
+        Revokes the active factor, invalidates all recovery codes and revokes every refresh
+        session family. Nothing is deleted — rows are marked, so the history stays auditable.
+
+        There is no administrator reset in this release.
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, code]
+              additionalProperties: false
+              properties:
+                currentPassword:
+                  type: string
+                  format: password
+                code:
+                  type: string
+                  description: Six-digit TOTP, or a recovery code.
+      responses:
+        "204":
+          description: MFA disabled.
+        "401":
+          description: Invalid credentials.
+        "429":
+          description: Too many attempts.
 
   /auth/refresh:
     post:

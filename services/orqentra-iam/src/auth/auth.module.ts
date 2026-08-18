@@ -5,6 +5,8 @@ import { PassportModule } from '@nestjs/passport';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthService } from './auth.service.js';
 import { AuthController } from './auth.controller.js';
+import { MfaAuthService } from './mfa-auth.service.js';
+import { MfaController } from './mfa.controller.js';
 import { JwtStrategy } from './jwt/jwt.strategy.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 import { RbacGuard } from './guards/rbac.guard.js';
@@ -16,6 +18,8 @@ import { OrganizationsModule } from '../organizations/organizations.module.js';
 import { MembershipsModule } from '../memberships/memberships.module.js';
 import { AuditModule } from '../audit/audit.module.js';
 import { DatabaseModule } from '../database/database.module.js';
+import { MfaModule } from '../mfa/mfa.module.js';
+import { RedisModule } from '../redis/redis.module.js';
 
 @Module({
   imports: [
@@ -43,9 +47,25 @@ import { DatabaseModule } from '../database/database.module.js';
     OrganizationsModule,
     MembershipsModule,
     AuditModule,
+
+    // The MFA primitives. This edge runs one way only — MfaModule knows nothing about
+    // authentication — which is what keeps the graph acyclic without a forwardRef.
+    MfaModule,
+
+    // Redis is @Global, so REDIS_CLIENT and RateLimitService would resolve anyway. Imported
+    // explicitly because authentication FAILS CLOSED without it: the dependency is real and
+    // should be visible in this module's declaration rather than inherited invisibly.
+    RedisModule,
   ],
-  controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, JwtAuthGuard, RbacGuard, SessionFamilyRepository],
+  controllers: [AuthController, MfaController],
+  providers: [
+    AuthService,
+    MfaAuthService,
+    JwtStrategy,
+    JwtAuthGuard,
+    RbacGuard,
+    SessionFamilyRepository,
+  ],
   exports: [AuthService, JwtAuthGuard, RbacGuard, JwtModule],
 })
 export class AuthModule {}

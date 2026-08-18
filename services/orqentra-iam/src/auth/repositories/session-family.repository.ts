@@ -3,6 +3,7 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager } from 'typeorm';
 import type { SessionRevocationReason } from '../entities/user-session.entity.js';
 import { TenantContext } from '../../database/tenant-context.js';
+import type { MfaMethod } from '../../mfa/mfa-assurance.js';
 
 export interface SessionFamilyRow {
   sessionId: string;
@@ -11,6 +12,11 @@ export interface SessionFamilyRow {
   absoluteExpiresAt: Date;
   lastActivityAt: Date;
   revokedAt: Date | null;
+  /**
+   * How this session was ORIGINALLY authenticated. Read from the session row so refresh reports
+   * truthful assurance rather than recomputing it from the user's current factor.
+   */
+  mfaMethod: MfaMethod | null;
 }
 
 export interface RefreshTokenRow {
@@ -62,7 +68,7 @@ export class SessionFamilyRepository {
       `SELECT t.selector, t.session_id, t.organization_id, t.token_hash,
               t.consumed_at, t.revoked_at,
               s.user_id, s.absolute_expires_at, s.last_activity_at,
-              s.revoked_at AS session_revoked_at
+              s.mfa_method, s.revoked_at AS session_revoked_at
          FROM session_refresh_tokens t
          JOIN user_sessions s ON s.id = t.session_id
         WHERE t.selector = $1
@@ -87,6 +93,7 @@ export class SessionFamilyRepository {
         organizationId: r.organization_id as string,
         absoluteExpiresAt: r.absolute_expires_at as Date,
         lastActivityAt: r.last_activity_at as Date,
+        mfaMethod: (r.mfa_method as MfaMethod | null) ?? null,
         revokedAt: (r.session_revoked_at as Date | null) ?? null,
       },
     };
@@ -172,6 +179,12 @@ export class SessionFamilyRepository {
       absoluteExpiresAt: Date;
       ipAddress: string | null;
       userAgent: string | null;
+      /**
+       * How this session was authenticated. REQUIRED and not optional: an implicit default would
+       * let a new call site silently record an MFA session as password-only, and the resulting
+       * token would understate assurance for the whole life of the family.
+       */
+      mfaMethod: MfaMethod | null;
     },
     manager: EntityManager,
   ): Promise<string> {
@@ -179,8 +192,8 @@ export class SessionFamilyRepository {
       const inserted: Array<{ id: string }> = await m.query(
         `INSERT INTO user_sessions
            (user_id, organization_id, expires_at, absolute_expires_at, last_activity_at,
-            ip_address, user_agent)
-         VALUES ($1, $2, $3, $3, now(), $4, $5)
+            ip_address, user_agent, mfa_method)
+         VALUES ($1, $2, $3, $3, now(), $4, $5, $6)
          RETURNING id`,
         [
           input.userId,
@@ -188,6 +201,7 @@ export class SessionFamilyRepository {
           input.absoluteExpiresAt,
           input.ipAddress,
           input.userAgent,
+          input.mfaMethod,
         ],
       );
       const sessionId = inserted[0].id;

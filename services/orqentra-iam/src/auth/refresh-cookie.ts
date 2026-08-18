@@ -25,6 +25,17 @@ export function isSecureEnabled(config: ConfigService): boolean {
   return String(raw ?? 'true').trim().toLowerCase() !== 'false';
 }
 
+/**
+ * Cookie lifetime, tracking the session's absolute ceiling.
+ *
+ * Lives here rather than on a controller so that every endpoint which sets the cookie — password
+ * login, refresh, and MFA completion — derives it from one place. Three controllers each reading
+ * the config key themselves is three chances for one of them to drift.
+ */
+export function refreshCookieMaxAgeMs(config: ConfigService): number {
+  return config.get<number>('REFRESH_TOKEN_EXPIRES_DAYS', 7) * 86_400_000;
+}
+
 export function refreshCookieOptions(config: ConfigService, maxAgeMs: number): CookieOptions {
   return {
     httpOnly: true,

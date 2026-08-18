@@ -35,7 +35,18 @@ $ErrorActionPreference = 'Continue'
 $Pg        = 'orqentra-postgres'
 $Owner     = 'orqentra_dev'
 $OwnerPw   = '12345'          # local disposable container credential, same as every other harness
-$RoleName  = 'orqentra_iam'
+# A DISPOSABLE role name, not the live runtime role.
+#
+# This used to be 'orqentra_iam' itself, which was harmless while that role was hypothetical and
+# became a hazard the moment the runtime cutover made it real. PostgreSQL roles are CLUSTER-wide,
+# not per-database, so `DROP ROLE orqentra_iam` here would revoke the development service's
+# database identity — and today it simply fails instead, because the role owns grants in the
+# development database, leaving the harness authenticating with a password it never managed to
+# set. Either way the harness stopped being re-runnable.
+#
+# The grant file is applied with the grantee substituted, so the privilege set under test is still
+# the real one, statement for statement.
+$RoleName  = 'orqentra_iam_rls_harness'
 $RolePw    = 'harness-' + [guid]::NewGuid().ToString('N')
 $RepoRoot  = Split-Path -Parent $PSScriptRoot
 $GrantFile = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_iam_grants.sql'
@@ -106,9 +117,12 @@ function Initialize-RestrictedRole {
 CREATE ROLE $RoleName LOGIN PASSWORD '$RolePw'
     NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
 "@ | Out-Null
-    # The operator grant script, exactly as an operator would run it.
+    # The operator grant script as an operator would run it, with only the GRANTEE renamed so the
+    # live runtime role is never touched. Every statement, table and privilege is otherwise the
+    # file's own.
+    $grantSql = (Get-Content -LiteralPath $GrantFile -Raw) -replace 'orqentra_iam\b', $RoleName
     $a = @('exec','-e',"PGPASSWORD=$OwnerPw",'-i',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1','-f','-')
-    return (Get-Content -LiteralPath $GrantFile -Raw | & docker @a 2>&1 | Out-String)
+    return ($grantSql | & docker @a 2>&1 | Out-String)
 }
 
 function AsIam {
@@ -145,11 +159,53 @@ $before = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM session_
 $flywayArgs = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
                 'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$upDb",
                 "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
-$upOut = & docker @flywayArgs 2>&1 | Out-String
+# Stepwise on purpose. Applying V033 alone proves the bootstrap-index backfill against real
+# pre-existing token history; V034 then lands on top, which is the actual upgrade path a
+# deployed database takes. Migrating straight to HEAD would conflate the two.
+$flywayArgs033 = $flywayArgs[0..($flywayArgs.Length - 2)] + @('-target=033', 'migrate')
+$upOut = & docker @flywayArgs033 2>&1 | Out-String
 Check 'V033 applied to an existing V032 database' ($upOut -match 'Successfully applied 1 migration' -and $upOut -notmatch '(?m)^ERROR')
 
 $after = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index;").Trim()
 Check "backfill covered every existing token ($before tokens -> $after index rows)" ($before -eq $after -and $before -ne '0')
+
+$up034 = & docker @flywayArgs 2>&1 | Out-String
+Check 'V034 applied on top of V033' ($up034 -match 'Successfully applied 1 migration' -and $up034 -notmatch '(?m)^ERROR')
+
+$v034Shape = (Invoke-Psql -Database $upDb -Statement @"
+SELECT (SELECT count(*) FROM information_schema.tables WHERE table_name IN ('user_mfa_factors','user_mfa_recovery_codes'))
+       ||'|'|| (SELECT count(*) FROM information_schema.columns WHERE table_name='user_sessions' AND column_name='mfa_method')
+       ||'|'|| (SELECT (position('mfa_state_changed' in pg_get_constraintdef(oid))>0)::text FROM pg_constraint WHERE conname='user_sessions_revoked_reason_check');
+"@).Trim()
+Check "V034 shape on the upgrade path (tables|mfa_method|reason = $v034Shape)" ($v034Shape -eq '2|1|true')
+
+# Pre-existing sessions must survive the upgrade with the new column defaulted, not be rewritten.
+# Pre-existing sessions must migrate to NULL: they were not MFA-authenticated, and NULL is the
+# honest description rather than a fabricated method.
+$preExisting = (Invoke-Psql -Database $upDb -Statement "SELECT count(*)||'|'||bool_and(mfa_method IS NULL)::text FROM user_sessions;").Trim()
+Check "existing sessions survived with mfa_method NULL ($preExisting)" ($preExisting -like '*|true')
+
+# The CHECK is what stops an invalid method reaching a JWT: an unrecognised value would have no
+# amr mapping, and silently defaulting one would misreport how a session was authenticated.
+$methodCheck = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM pg_constraint WHERE conname='user_sessions_mfa_method_check';").Trim()
+Check 'mfa_method CHECK constraint exists' ($methodCheck -eq '1')
+
+$badMethod = Invoke-Psql -Database $upDb -Statement @"
+INSERT INTO user_sessions (user_id,organization_id,expires_at,absolute_expires_at,last_activity_at,mfa_method)
+VALUES ('$UsrA','$OrgA',now()+interval '1 day',now()+interval '1 day',now(),'sms');
+"@
+Check 'an unapproved mfa_method value is rejected' ($badMethod -match 'user_sessions_mfa_method_check')
+
+foreach ($m in @('totp','recovery_code')) {
+    $ok = Invoke-Psql -Database $upDb -Statement @"
+INSERT INTO user_sessions (user_id,organization_id,expires_at,absolute_expires_at,last_activity_at,mfa_method)
+VALUES ('$UsrA','$OrgA',now()+interval '1 day',now()+interval '1 day',now(),'$m');
+"@
+    Check "mfa_method '$m' accepted" ($ok -notmatch 'ERROR')
+}
+
+$mfaSatisfiedGone = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM information_schema.columns WHERE table_name='user_sessions' AND column_name='mfa_satisfied';").Trim()
+Check 'the redundant mfa_satisfied boolean was not created' ($mfaSatisfiedGone -eq '0')
 
 $consumedMapped = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index WHERE selector='legacy-consumed-a0';").Trim()
 Check 'a CONSUMED historical selector is still mapped (replay detection depends on it)' ($consumedMapped -eq '1')
@@ -344,6 +400,85 @@ Check 'CREATE on schema public denied' ($createTest -match 'permission denied')
 
 $publicExec = (Invoke-Psql -Database $upDb -Statement "SELECT has_function_privilege('public','resolve_refresh_selector_organization(text)','EXECUTE')::text;").Trim()
 Check 'PUBLIC cannot execute the resolver' ($publicExec -eq 'false')
+
+# =============================================================================
+Write-Host ''
+Write-Host '=== I. MFA FACTORS AND RECOVERY CODES (V034) ===' -ForegroundColor Cyan
+
+# Seed one factor + one recovery code per org, as the owner, so the restricted role's own reads
+# are tested against rows it did not create.
+Invoke-Psql -Database $upDb -Statement @"
+INSERT INTO user_mfa_factors (id,user_id,organization_id,secret_ciphertext,secret_key_ref,status,confirmed_at)
+VALUES ('00000000-0000-0000-0000-0000000000f1','$UsrA','$OrgA','vault:v1:orgA','orqentra-mfa','active',now()),
+       ('00000000-0000-0000-0000-0000000000f2','$UsrB','$OrgB','vault:v1:orgB','orqentra-mfa','active',now());
+INSERT INTO user_mfa_recovery_codes (id,user_id,organization_id,code_hash,lookup_digest,generation)
+VALUES ('00000000-0000-0000-0000-0000000000c1','$UsrA','$OrgA','argon2-a','aaaa',1),
+       ('00000000-0000-0000-0000-0000000000c2','$UsrB','$OrgB','argon2-b','bbbb',1);
+"@ | Out-Null
+
+Write-Host '--- own tenant: permitted operations' -ForegroundColor Yellow
+$fSel = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM user_mfa_factors;"
+Check 'factor SELECT permitted in own tenant' (($fSel -split "`n" | Select-Object -Last 1) -eq '1')
+
+$fIns = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); INSERT INTO user_mfa_factors (user_id,organization_id,secret_ciphertext,secret_key_ref,status,expires_at) VALUES ('$UsrA','$OrgA','vault:v1:pending','orqentra-mfa','pending',now()+interval '15 min');"
+Check 'factor INSERT permitted (pending enrollment)' ($fIns -notmatch 'denied' -and $fIns -notmatch 'ERROR')
+
+$fUpd = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE user_mfa_factors SET last_used_counter=100, last_used_at=now() WHERE id='00000000-0000-0000-0000-0000000000f1';"
+Check 'factor UPDATE permitted (replay counter)' ($fUpd -notmatch 'denied' -and $fUpd -notmatch 'ERROR')
+
+$rSel = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM user_mfa_recovery_codes;"
+Check 'recovery SELECT permitted in own tenant' (($rSel -split "`n" | Select-Object -Last 1) -eq '1')
+
+$rIns = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); INSERT INTO user_mfa_recovery_codes (user_id,organization_id,code_hash,lookup_digest,generation) VALUES ('$UsrA','$OrgA','argon2-new','cccc',2);"
+Check 'recovery INSERT permitted (new generation)' ($rIns -notmatch 'denied' -and $rIns -notmatch 'ERROR')
+
+$rUpd = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE user_mfa_recovery_codes SET used_at=now() WHERE id='00000000-0000-0000-0000-0000000000c1';"
+Check 'recovery UPDATE permitted (single-use consumption)' ($rUpd -notmatch 'denied' -and $rUpd -notmatch 'ERROR')
+
+$mfaFlag = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE users SET mfa_enabled=true WHERE id='$UsrA';"
+Check 'users.mfa_enabled UPDATE permitted (display flag)' ($mfaFlag -notmatch 'denied' -and $mfaFlag -notmatch 'ERROR')
+
+Write-Host '--- the columns IAM must never write' -ForegroundColor Yellow
+foreach ($col in @(
+    @{ Name='password_hash';  Sql="UPDATE users SET password_hash='attacker' WHERE id='$UsrA';" },
+    @{ Name='role';           Sql="UPDATE users SET role='super_admin' WHERE id='$UsrA';" },
+    @{ Name='platform_role';  Sql="UPDATE users SET platform_role='super_admin' WHERE id='$UsrA';" },
+    @{ Name='deactivated_at'; Sql="UPDATE users SET deactivated_at=NULL WHERE id='$UsrA';" }
+)) {
+    $r = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); $($col.Sql)"
+    Check "users.$($col.Name) UPDATE denied" ($r -match 'permission denied')
+}
+
+Write-Host '--- no DELETE anywhere: revocation is a status change, evidence is kept' -ForegroundColor Yellow
+$fDel = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); DELETE FROM user_mfa_factors;"
+Check 'factor DELETE denied' ($fDel -match 'permission denied')
+$rDel = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); DELETE FROM user_mfa_recovery_codes;"
+Check 'recovery DELETE denied' ($rDel -match 'permission denied')
+
+Write-Host '--- tenant isolation' -ForegroundColor Yellow
+$fCross = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM user_mfa_factors WHERE organization_id='$OrgB';"
+Check 'org A cannot SEE org B factors' (($fCross -split "`n" | Select-Object -Last 1) -eq '0')
+
+$rCross = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); SELECT count(*) FROM user_mfa_recovery_codes WHERE organization_id='$OrgB';"
+Check 'org A cannot SEE org B recovery codes' (($rCross -split "`n" | Select-Object -Last 1) -eq '0')
+
+# A blocked UPDATE reports zero rows rather than an error, so the check is that org B's row is
+# untouched — an attacker learns nothing and changes nothing.
+AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE user_mfa_factors SET status='revoked', revoked_at=now() WHERE organization_id='$OrgB';" | Out-Null
+$bStill = (Invoke-Psql -Database $upDb -Statement "SELECT status FROM user_mfa_factors WHERE id='00000000-0000-0000-0000-0000000000f2';").Trim()
+Check "org A cannot REVOKE org B's factor (still $bStill)" ($bStill -eq 'active')
+
+AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); UPDATE user_mfa_recovery_codes SET used_at=now() WHERE organization_id='$OrgB';" | Out-Null
+$bUnused = (Invoke-Psql -Database $upDb -Statement "SELECT used_at IS NULL FROM user_mfa_recovery_codes WHERE id='00000000-0000-0000-0000-0000000000c2';").Trim()
+Check "org A cannot CONSUME org B's recovery code" ($bUnused -eq 't')
+
+# Cross-tenant INSERT is refused by WITH CHECK, not merely filtered.
+$fCrossIns = AsIam -Database $upDb -Statement "SELECT set_config('app.current_organization_id','$OrgA',false); INSERT INTO user_mfa_factors (user_id,organization_id,secret_ciphertext,secret_key_ref,status,confirmed_at) VALUES ('$UsrB','$OrgB','vault:v1:x','orqentra-mfa','active',now());"
+Check 'org A cannot INSERT a factor into org B (WITH CHECK)' ($fCrossIns -match 'row-level security')
+
+Write-Host '--- no tenant context: fail closed' -ForegroundColor Yellow
+$noCtxMfa = AsIam -Database $upDb -Statement "SELECT (SELECT count(*) FROM user_mfa_factors)||'|'||(SELECT count(*) FROM user_mfa_recovery_codes);"
+Check "no context reveals no MFA rows (factors|codes = $noCtxMfa)" ($noCtxMfa -eq '0|0')
 
 # =============================================================================
 Write-Host ''
