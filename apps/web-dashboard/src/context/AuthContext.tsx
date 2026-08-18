@@ -15,6 +15,7 @@ import {
 } from '@/auth/accessTokenStore';
 import * as authApi from '@/auth/authApi';
 import { AuthError } from '@/auth/authApi';
+import { isMfaRequired, verifyMfaChallenge } from '@/auth/mfaApi';
 import { refreshAccessTokenSingleFlight } from '@/auth/apiClient';
 
 /**
@@ -34,21 +35,47 @@ export interface AuthenticatedUser {
 
 export type AuthStatus = 'bootstrapping' | 'authenticated' | 'unauthenticated';
 
+/**
+ * What a password submission produced.
+ *
+ * A discriminated result rather than a boolean, so a caller cannot accidentally treat "a
+ * challenge was issued" as "signed in". The challenge arm carries the token the caller must hold
+ * IN MEMORY for the second leg — it is never stored by this context, and never persisted.
+ */
+export type SignInResult =
+  | { authenticated: true }
+  | { authenticated: false; challengeToken: string; expiresIn: number };
+
 interface AuthContextValue {
   status: AuthStatus;
   user: AuthenticatedUser | null;
-  signIn: (credentials: authApi.LoginCredentials) => Promise<void>;
+  signIn: (credentials: authApi.LoginCredentials) => Promise<SignInResult>;
+  /** Second login leg: exchanges a challenge plus a second factor for a session. */
+  completeMfaChallenge: (challengeToken: string, code: string) => Promise<void>;
   signOut: () => Promise<void>;
+  /**
+   * Ends the session LOCALLY after a change that the server has already acted on.
+   *
+   * Used after enabling or disabling MFA, where the backend has revoked every refresh family
+   * itself. It deliberately does NOT call the logout endpoint: there is nothing left to revoke,
+   * and pretending otherwise would misreport what happened.
+   */
+  endSessionAfterSecurityChange: (notice: string) => void;
   /** Set when server-side sign-out could not be confirmed. Local state is cleared regardless. */
   signOutWarning: string | null;
+  /** Shown on the sign-in page after a deliberate, successful security change. */
+  sessionNotice: string | null;
 }
 
 const AuthContext = createContext<AuthContextValue>({
   status: 'bootstrapping',
   user: null,
-  signIn: async () => {},
+  signIn: async () => ({ authenticated: true }),
+  completeMfaChallenge: async () => {},
   signOut: async () => {},
+  endSessionAfterSecurityChange: () => {},
   signOutWarning: null,
+  sessionNotice: null,
 });
 
 /**
@@ -86,6 +113,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('bootstrapping');
   const [user, setUser] = useState<AuthenticatedUser | null>(null);
   const [signOutWarning, setSignOutWarning] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
   const applyToken = useCallback((token: string) => {
     setAccessToken(token);
@@ -155,12 +183,67 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => setOnAccessTokenCleared(null);
   }, []);
 
+  /**
+   * Submits a password.
+   *
+   * Discriminates on `mfaRequired`, NOT on whether a token came back. When MFA is required the
+   * response has no token property at all, nothing is applied, and the caller stays
+   * unauthenticated holding only a short-lived challenge.
+   */
   const signIn = useCallback(
-    async (credentials: authApi.LoginCredentials) => {
-      const { accessToken } = await authApi.login(credentials);
+    async (credentials: authApi.LoginCredentials): Promise<SignInResult> => {
+      setSessionNotice(null);
+      const outcome = await authApi.login(credentials);
+
+      if (isMfaRequired(outcome)) {
+        // Deliberately applies NOTHING: no token, no user, no status change. The password proved
+        // one factor and the session does not exist yet.
+        return {
+          authenticated: false,
+          challengeToken: outcome.challengeToken,
+          expiresIn: outcome.expiresIn,
+        };
+      }
+
+      applyToken(outcome.accessToken);
+      return { authenticated: true };
+    },
+    [applyToken],
+  );
+
+  /**
+   * Second login leg.
+   *
+   * The refresh cookie arrives on this response, exactly as it would on a password-only login, so
+   * from here the session is indistinguishable from any other — including for bootstrap on the
+   * next reload.
+   */
+  const completeMfaChallenge = useCallback(
+    async (challengeToken: string, code: string) => {
+      const { accessToken } = await verifyMfaChallenge(challengeToken, code);
       applyToken(accessToken);
     },
     [applyToken],
+  );
+
+  /**
+   * Ends the local session after enabling or disabling MFA.
+   *
+   * <p>
+   * The backend has already revoked every refresh family, so the cookie is dead. The ACCESS token
+   * is a different matter: it is stateless and stays cryptographically valid until it expires,
+   * which is precisely why this clears it from memory immediately rather than leaving it usable
+   * for the remainder of its lifetime. What this cannot do — and must not claim — is revoke it
+   * server-side; that would need introspection or a denylist, which Orqentra does not have.
+   * </p>
+   */
+  const endSessionAfterSecurityChange = useCallback(
+    (notice: string) => {
+      setSignOutWarning(null);
+      setSessionNotice(notice);
+      clearLocalAuth();
+    },
+    [clearLocalAuth],
   );
 
   const signOut = useCallback(async () => {
@@ -182,8 +265,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearLocalAuth]);
 
   const value = useMemo(
-    () => ({ status, user, signIn, signOut, signOutWarning }),
-    [status, user, signIn, signOut, signOutWarning],
+    () => ({
+      status,
+      user,
+      signIn,
+      completeMfaChallenge,
+      signOut,
+      endSessionAfterSecurityChange,
+      signOutWarning,
+      sessionNotice,
+    }),
+    [
+      status,
+      user,
+      signIn,
+      completeMfaChallenge,
+      signOut,
+      endSessionAfterSecurityChange,
+      signOutWarning,
+      sessionNotice,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

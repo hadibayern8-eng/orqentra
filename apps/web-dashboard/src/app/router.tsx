@@ -15,6 +15,7 @@ import { AlertsPage } from '@/pages/AlertsPage';
 import { UsersRolesPage } from '@/pages/UsersRolesPage';
 import { OrganizationSettingsPage } from '@/pages/OrganizationSettingsPage';
 import { SecurityCompliancePage } from '@/pages/SecurityCompliancePage';
+import { SecurityPage } from '@/pages/SecurityPage';
 import { AuditLogsPage } from '@/pages/AuditLogsPage';
 import { PlatformHealthPage } from '@/pages/PlatformHealthPage';
 import { UsageBillingPage } from '@/pages/UsageBillingPage';
@@ -41,6 +42,8 @@ export const router = createBrowserRouter([
       { path: ROUTES.USERS_ROLES,           element: <UsersRolesPage /> },
       { path: ROUTES.ORGANIZATION_SETTINGS, element: <OrganizationSettingsPage /> },
       { path: ROUTES.SECURITY_COMPLIANCE,   element: <SecurityCompliancePage /> },
+      // The signed-in user's OWN account security, distinct from organization-wide policy above.
+      { path: ROUTES.ACCOUNT_SECURITY,      element: <SecurityPage /> },
       { path: ROUTES.AUDIT_LOGS,            element: <AuditLogsPage /> },
       { path: ROUTES.PLATFORM_HEALTH,       element: <PlatformHealthPage /> },
       { path: ROUTES.USAGE_BILLING,         element: <UsageBillingPage /> },

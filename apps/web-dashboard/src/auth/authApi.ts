@@ -10,6 +10,8 @@
  * response body.
  */
 
+import type { LoginOutcome } from './mfaApi';
+
 const DEFAULT_IAM_URL = import.meta.env.VITE_ORQENTRA_IAM_URL ?? 'http://localhost:3001';
 
 export interface AccessTokenResponse {
@@ -34,14 +36,31 @@ export class AuthError extends Error {
   }
 }
 
-function iamUrl(path: string): string {
+/** Shared by authApi and mfaApi so there is exactly one IAM base URL in the client. */
+export function iamUrl(path: string): string {
   return `${DEFAULT_IAM_URL}/v1/auth${path}`;
 }
 
+/**
+ * Submits a password.
+ *
+ * <p>
+ * Returns EITHER an authenticated session OR an MFA challenge — see {@link LoginOutcome}. The
+ * caller MUST discriminate on `mfaRequired`. Checking whether `accessToken` is truthy is the
+ * wrong test and a dangerous habit: on the challenge response the property is genuinely absent
+ * rather than null, so any code that treats "no token yet" as a transient condition rather than
+ * as "not authenticated" would be reading a shape that does not exist.
+ * </p>
+ *
+ * <p>
+ * A challenge response is NOT authentication. No session, no refresh cookie and no access token
+ * exist at that point; the password proved only the first factor.
+ * </p>
+ */
 export async function login(
   credentials: LoginCredentials,
   signal?: AbortSignal,
-): Promise<AccessTokenResponse> {
+): Promise<LoginOutcome> {
   const res = await fetch(iamUrl('/login'), {
     method: 'POST',
     credentials: 'include',
@@ -56,7 +75,7 @@ export async function login(
     throw new AuthError('Sign-in failed', res.status);
   }
 
-  return (await res.json()) as AccessTokenResponse;
+  return (await res.json()) as LoginOutcome;
 }
 
 /**

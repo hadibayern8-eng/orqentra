@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   makeStyles,
   tokens,
@@ -21,12 +22,14 @@ import {
   PersonRegular,
   SignOutRegular,
   SettingsRegular,
+  ShieldKeyholeRegular,
 } from '@fluentui/react-icons';
 import { topBarHeight } from '@/theme/tokens';
 import logoHorizontal from '@/assets/logo-horizontal.svg?url';
 import { GlobalSearchBox } from '@/components/GlobalSearchBox';
 import { useOrganization } from '@/context/OrganizationContext';
 import { useAuth } from '@/context/AuthContext';
+import { ROUTES } from '@/app/routes';
 
 interface TopCommandBarProps {
   sidebarCollapsed: boolean;
@@ -106,6 +109,7 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
   const styles = useStyles();
   const { organization, loading: orgLoading } = useOrganization();
   const { user, signOut } = useAuth();
+  const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
   const orgName = orgLoading ? '…' : (organization?.name ?? 'Organization');
 
@@ -199,6 +203,15 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
                 {user ? `Signed in as ${user.role}` : 'Not signed in'}
               </MenuItem>
               <MenuDivider />
+              {/* The user's own account security — distinct from the organization-wide policy
+                  page, which is an administrator surface. */}
+              <MenuItem
+                icon={<ShieldKeyholeRegular />}
+                data-testid="account-security"
+                onClick={() => navigate(ROUTES.ACCOUNT_SECURITY)}
+              >
+                Security
+              </MenuItem>
               <MenuItem icon={<SettingsRegular />} disabled>
                 Profile Settings
               </MenuItem>

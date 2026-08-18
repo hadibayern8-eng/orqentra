@@ -14,6 +14,7 @@ export const ROUTES = {
   USERS_ROLES:             '/users-roles',
   ORGANIZATION_SETTINGS:   '/organization-settings',
   SECURITY_COMPLIANCE:     '/security-compliance',
+  ACCOUNT_SECURITY:        '/account/security',
   AUDIT_LOGS:              '/audit-logs',
   USAGE_BILLING:           '/usage-billing',
   DEVELOPER_PORTAL:        '/developer-portal',

@@ -12,6 +12,7 @@ import {
   tokens,
 } from '@fluentui/react-components';
 import { useAuth } from '@/context/AuthContext';
+import { MfaChallengeCard } from '@/components/mfa/MfaChallengeCard';
 
 const useStyles = makeStyles({
   page: {
@@ -45,7 +46,7 @@ const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 export function LoginPage() {
   const styles = useStyles();
-  const { signIn, signOutWarning } = useAuth();
+  const { signIn, signOutWarning, sessionNotice } = useAuth();
 
   const [organizationId, setOrganizationId] = useState('');
   const [email, setEmail] = useState('');
@@ -53,6 +54,17 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<{ organizationId?: string; email?: string; password?: string }>({});
+
+  /**
+   * The live MFA challenge, held in component state ONLY.
+   *
+   * Not in localStorage, not in sessionStorage, not in the URL. It is a short-lived credential
+   * that completes an authentication, so persisting it would put a live auth secret somewhere an
+   * XSS could read — to save the user one password entry after a reload. Losing it on reload is
+   * the intended behaviour; see MfaChallengeCard.
+   */
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [challengeNotice, setChallengeNotice] = useState<string | null>(null);
 
   function validate(): boolean {
     const next: typeof fieldErrors = {};
@@ -71,7 +83,18 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
-      await signIn({ organizationId: organizationId.trim(), email: email.trim(), password });
+      const result = await signIn({ organizationId: organizationId.trim(), email: email.trim(), password });
+
+      if (!result.authenticated) {
+        // A correct password on an MFA account. This is NOT a sign-in: no session exists yet, and
+        // auth status is deliberately unchanged. Hold the challenge and show the second step.
+        setChallengeToken(result.challengeToken);
+        setChallengeNotice(null);
+        // The password has done its job; drop it rather than leaving it in state behind the
+        // second-factor screen.
+        setPassword('');
+        return;
+      }
       // No navigation call: the router renders the dashboard as soon as auth status flips.
     } catch {
       // One generic message for every failure. Distinguishing "no such user" from "wrong
@@ -82,6 +105,26 @@ export function LoginPage() {
     }
   }
 
+  /** Returns to the password step and discards the challenge. */
+  function restartSignIn(notice?: string): void {
+    setChallengeToken(null);
+    setChallengeNotice(notice ?? null);
+    setPassword('');
+    setError(null);
+  }
+
+  // The second factor replaces the whole card body: the password step is finished and showing
+  // both at once would invite the user to re-submit credentials that are already spent.
+  if (challengeToken) {
+    return (
+      <div className={styles.page}>
+        <div className={styles.card}>
+          <MfaChallengeCard challengeToken={challengeToken} onRestart={restartSignIn} />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={styles.page}>
       <div className={styles.card}>
@@ -89,6 +132,21 @@ export function LoginPage() {
           <Title2>Sign in to Orqentra</Title2>
           <Body1 className={styles.subtitle}>Organizational intelligence platform</Body1>
         </div>
+
+        {/* Confirms a deliberate security change the user just made, so landing back on the
+            sign-in page reads as the expected next step rather than as a failure. */}
+        {sessionNotice && !error && (
+          <MessageBar intent="success" role="status" data-testid="session-notice">
+            <MessageBarBody>{sessionNotice}</MessageBarBody>
+          </MessageBar>
+        )}
+
+        {/* An abandoned or exhausted MFA challenge. Deliberately vague about why. */}
+        {challengeNotice && !error && (
+          <MessageBar intent="warning" role="status" data-testid="challenge-notice">
+            <MessageBarBody>{challengeNotice}</MessageBarBody>
+          </MessageBar>
+        )}
 
         {/* Surfaced here because this is where a signed-out user lands. Local state was cleared
             either way, but the user must not be told the server revoked their session when it
