@@ -54,6 +54,7 @@ These rules govern every code change Claude makes to the Orqentra platform.
 - Every API endpoint must include validation tests.
 - Every connector must include mock-source tests.
 - Do not mark work complete until tests pass.
+- **Privilege-sensitive SQL must be proven against real PostgreSQL under the actual least-privilege runtime role.** Any security-sensitive behaviour involving `RETURNING`, `ON CONFLICT`, affected-row interpretation, `FOR UPDATE`, concurrency, RLS, tenant context, `SECURITY DEFINER` functions, triggers, or column-level grants requires a real PostgreSQL integration test run as the real restricted role. Mocks may supplement that proof but never replace it — a mock cannot model a privilege boundary or a driver's return shape, and both have already produced defects that passed review with a fully green suite. See **`docs/09_TESTING_RULES.md` → "Privilege-Sensitive SQL Must Be Proven Against Real PostgreSQL"** for the full rule, the triggering cases, and what the test must assert.
 
 ---
 

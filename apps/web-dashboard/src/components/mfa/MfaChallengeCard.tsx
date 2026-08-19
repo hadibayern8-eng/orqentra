@@ -106,7 +106,7 @@ export function MfaChallengeCard({ challengeToken, onRestart }: MfaChallengeCard
       </div>
 
       {error && (
-        <MessageBar intent="error" role="alert">
+        <MessageBar intent="error" role="alert" layout="multiline" data-testid="mfa-challenge-error">
           <MessageBarBody>{error}</MessageBarBody>
         </MessageBar>
       )}

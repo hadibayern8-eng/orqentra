@@ -144,7 +144,7 @@ describe('AuthService', () => {
         },
         {
           provide: AuditService,
-          useValue: { write: jest.fn() },
+          useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) },
         },
         {
           // The tenant context is what makes the RLS-scoped work happen on one connection. Here
@@ -294,7 +294,9 @@ describe('AuthService', () => {
       expect(selector).not.toBe(SESSION_ID);
       expect(secret).toHaveLength(64); // 32 CSPRNG bytes, hex-encoded
       expect(result.expiresIn).toBe(900);
-      expect(auditService.write).toHaveBeenCalledWith(
+      // Mandatory and in-transaction since the fail-closed audit policy.
+      expect(auditService.writeInTransaction).toHaveBeenCalledWith(
+        expect.anything(),
         expect.objectContaining({ action: 'auth.login.success', organizationId: ORG_ID }),
       );
     });

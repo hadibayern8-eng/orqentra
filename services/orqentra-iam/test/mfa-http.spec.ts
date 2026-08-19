@@ -20,6 +20,7 @@ import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
 import { SessionFamilyRepository } from '../src/auth/repositories/session-family.repository.js';
 import { AuditService } from '../src/audit/audit.service.js';
+import type { WriteAuditInput } from '../src/audit/audit.service.js';
 import { TenantContext } from '../src/database/tenant-context.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import { MfaService } from '../src/mfa/mfa.service.js';
@@ -163,7 +164,7 @@ describe('MFA HTTP integration', () => {
           provide: MembershipsService,
           useValue: { findActive: jest.fn().mockResolvedValue(MOCK_MEMBERSHIP) },
         },
-        { provide: AuditService, useValue: { write: jest.fn() } },
+        { provide: AuditService, useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) } },
         {
           provide: TenantContext,
           useValue: {
@@ -232,6 +233,20 @@ describe('MFA HTTP integration', () => {
     mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
     mockArgon2Verify.mockResolvedValue(true);
   });
+
+
+  /**
+   * Every audit event the code emitted, from BOTH paths.
+   *
+   * Success events for security-state changes are written with writeInTransaction() so they
+   * commit with the state they describe; failure events stay on the fire-and-forget write().
+   * A test that reads only one mock would miss half the trail.
+   */
+  const auditEvents = (): WriteAuditInput[] => [
+    ...auditService.write.mock.calls.map((c) => c[0]),
+    ...auditService.writeInTransaction.mock.calls.map((c) => c[1]),
+  ];
+  const auditActions = (): string[] => auditEvents().map((e) => e.action);
 
   /** A live challenge that resolves to the mock user, and a claim that succeeds. */
   const primeLiveChallenge = (): void => {
@@ -396,7 +411,7 @@ describe('MFA HTTP integration', () => {
 
       await mfaAuth.completeChallenge({ challengeToken: CHALLENGE_TOKEN, code: '123456' }, META);
 
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).toContain('auth.login.success');
       expect(actions).toContain('auth.mfa.challenge.succeeded');
       // Exactly one, not one per audit helper.
@@ -412,9 +427,7 @@ describe('MFA HTTP integration', () => {
         META,
       );
 
-      const success = auditService.write.mock.calls
-        .map((c) => c[0])
-        .find((e) => e.action === 'auth.login.success');
+      const success = auditEvents().find((e) => e.action === 'auth.login.success');
       expect(success?.changes).toEqual({ second_factor: 'recovery_code' });
 
       const audited = JSON.stringify(auditService.write.mock.calls);
@@ -430,7 +443,7 @@ describe('MFA HTTP integration', () => {
         mfaAuth.completeChallenge({ challengeToken: CHALLENGE_TOKEN, code: '000000' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).not.toContain('auth.login.success');
     });
   });
@@ -683,7 +696,7 @@ describe('MFA HTTP integration', () => {
         META,
       );
 
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).toContain('auth.mfa.recovery_code.used');
       expect(actions).toContain('auth.mfa.challenge.succeeded');
     });
@@ -739,7 +752,7 @@ describe('MFA HTTP integration', () => {
         mfaAuth.completeChallenge({ challengeToken: CHALLENGE_TOKEN, code: '000000' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).toContain('auth.mfa.challenge.locked');
     });
 
@@ -948,20 +961,26 @@ describe('MFA HTTP integration', () => {
 
       await mfaAuth.confirmEnrollment(ACTOR, { enrollmentId: ENROLLMENT_ID, code: '123456' }, META);
 
-      expect(mfaService.confirmEnrollment).toHaveBeenCalledWith({
-        userId: USER_ID,
-        organizationId: ORG_ID,
-        enrollmentId: ENROLLMENT_ID,
-        code: '123456',
-      });
+      expect(mfaService.confirmEnrollment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: USER_ID,
+          organizationId: ORG_ID,
+          enrollmentId: ENROLLMENT_ID,
+          code: '123456',
+        }),
+      );
     });
 
     it('S3. audits confirmation, code regeneration and the session revocation blast radius', async () => {
-      mfaService.confirmEnrollment.mockResolvedValue({ ok: true, recoveryCodes: ['A1B2-C3D4-E5F6-G7H8'] });
+      // Runs the caller's audit hook the way the real service does, inside its transaction.
+      mfaService.confirmEnrollment.mockImplementation(async (input) => {
+        await input.auditInTransaction?.({} as never);
+        return { ok: true, recoveryCodes: ['A1B2-C3D4-E5F6-G7H8'] };
+      });
 
       await mfaAuth.confirmEnrollment(ACTOR, { enrollmentId: ENROLLMENT_ID, code: '123456' }, META);
 
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).toEqual(
         expect.arrayContaining([
           'auth.mfa.enroll.confirmed',
@@ -970,7 +989,7 @@ describe('MFA HTTP integration', () => {
         ]),
       );
       // The codes themselves are shown once, in the response, and never written to the audit log.
-      expect(JSON.stringify(auditService.write.mock.calls)).not.toContain('A1B2-C3D4-E5F6-G7H8');
+      expect(JSON.stringify(auditEvents())).not.toContain('A1B2-C3D4-E5F6-G7H8');
     });
 
     it('S4. throttles confirmation attempts, which also submit TOTP codes', async () => {
@@ -1021,14 +1040,16 @@ describe('MFA HTTP integration', () => {
 
     it('T2. disables and audits when both factors are presented', async () => {
       mfaService.verifyFactor.mockResolvedValue({ ok: true, method: 'totp' });
+      mfaService.disable.mockImplementation(async (input) => {
+        await input.auditInTransaction?.({} as never);
+      });
 
       await mfaAuth.disable(ACTOR, { currentPassword: 'correct', code: '123456' }, META);
 
-      expect(mfaService.disable).toHaveBeenCalledWith({
-        userId: USER_ID,
-        organizationId: ORG_ID,
-      });
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      expect(mfaService.disable).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: USER_ID, organizationId: ORG_ID }),
+      );
+      const actions = auditActions();
       expect(actions).toEqual(
         expect.arrayContaining(['auth.mfa.disabled', 'auth.mfa.sessions_revoked']),
       );
@@ -1264,7 +1285,7 @@ describe('MFA HTTP integration', () => {
       );
 
       expect(mfaService.disable).toHaveBeenCalled();
-      const actions = auditService.write.mock.calls.map((c) => c[0].action);
+      const actions = auditActions();
       expect(actions).toContain('auth.mfa.recovery_code.used');
     });
   });

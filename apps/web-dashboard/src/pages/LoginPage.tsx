@@ -136,14 +136,14 @@ export function LoginPage() {
         {/* Confirms a deliberate security change the user just made, so landing back on the
             sign-in page reads as the expected next step rather than as a failure. */}
         {sessionNotice && !error && (
-          <MessageBar intent="success" role="status" data-testid="session-notice">
+          <MessageBar intent="success" role="status" layout="multiline" data-testid="session-notice">
             <MessageBarBody>{sessionNotice}</MessageBarBody>
           </MessageBar>
         )}
 
         {/* An abandoned or exhausted MFA challenge. Deliberately vague about why. */}
         {challengeNotice && !error && (
-          <MessageBar intent="warning" role="status" data-testid="challenge-notice">
+          <MessageBar intent="warning" role="status" layout="multiline" data-testid="challenge-notice">
             <MessageBarBody>{challengeNotice}</MessageBarBody>
           </MessageBar>
         )}
@@ -152,13 +152,13 @@ export function LoginPage() {
             either way, but the user must not be told the server revoked their session when it
             did not — their other devices may still hold a live one. */}
         {signOutWarning && !error && (
-          <MessageBar intent="warning" role="status" data-testid="signout-warning">
+          <MessageBar intent="warning" role="status" layout="multiline" data-testid="signout-warning">
             <MessageBarBody>{signOutWarning}</MessageBarBody>
           </MessageBar>
         )}
 
         {error && (
-          <MessageBar intent="error" role="alert">
+          <MessageBar intent="error" role="alert" layout="multiline" data-testid="login-error">
             <MessageBarBody>{error}</MessageBarBody>
           </MessageBar>
         )}

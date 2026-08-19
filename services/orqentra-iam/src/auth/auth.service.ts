@@ -432,7 +432,13 @@ export class AuthService {
     // null rather than defaulted. An account with an active factor never reaches this line.
     const tokens = await this.issueAuthenticatedSession(user, membership, meta, manager, null);
 
-    this.audit.write({
+    // MANDATORY, and inside the SAME transaction as the session it describes.
+    //
+    // A successful authentication that leaves no evidence is not an acceptable outcome: it is
+    // precisely the event an investigation needs, and an audit outage must not be able to mint
+    // untraceable sessions. If this INSERT fails the whole transaction rolls back and no session
+    // exists — the user sees an error and retries, which is the safe direction.
+    await this.audit.writeInTransaction(manager, {
       organizationId: dto.organizationId,
       action: 'auth.login.success',
       resourceType: 'user',

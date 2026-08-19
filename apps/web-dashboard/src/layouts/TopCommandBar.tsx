@@ -224,7 +224,18 @@ export function TopCommandBar({ sidebarCollapsed, onToggleSidebar }: TopCommandB
                 disabled={signingOut}
                 onClick={() => {
                   setSigningOut(true);
-                  void signOut().finally(() => setSigningOut(false));
+                  void signOut().finally(() => {
+                    setSigningOut(false);
+                    // An EXPLICIT sign-out navigates, so the address bar stops showing the
+                    // protected page the user just left. `replace` keeps that page out of
+                    // history: pressing Back must not make a location the user can no longer
+                    // reach the current route again.
+                    //
+                    // No returnTo is carried. Signing out is a statement of intent to leave, not
+                    // an interrupted journey to resume — that distinction is why RequireAuth
+                    // attaches returnTo and this does not.
+                    navigate(ROUTES.LOGIN, { replace: true });
+                  });
                 }}
               >
                 {signingOut ? 'Signing out…' : 'Sign Out'}

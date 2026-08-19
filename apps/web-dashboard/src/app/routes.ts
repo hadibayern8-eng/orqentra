@@ -1,4 +1,5 @@
 export const ROUTES = {
+  LOGIN:                   '/login',
   OVERVIEW:                '/',
   LIVE_DASHBOARD:          '/live-dashboard',
   EVENTS:                  '/events',

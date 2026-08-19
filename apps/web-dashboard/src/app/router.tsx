@@ -1,4 +1,6 @@
 import { createBrowserRouter } from 'react-router-dom';
+import { RequireAuth } from '@/app/RequireAuth';
+import { LoginRoute } from '@/app/LoginRoute';
 import { AppShell } from '@/layouts/AppShell';
 import { OverviewPage } from '@/pages/OverviewPage';
 import { LiveDashboardPage } from '@/pages/LiveDashboardPage';
@@ -23,10 +25,19 @@ import { DeveloperPortalPage } from '@/pages/DeveloperPortalPage';
 import { ROUTES } from './routes';
 
 export const router = createBrowserRouter([
+  // Public. Rendered at its own URL so signing out is a real navigation rather than a swap of
+  // what the page happens to show.
+  { path: ROUTES.LOGIN, element: <LoginRoute /> },
   {
     path: '/',
-    element: <AppShell />,
+    // The authentication gate is a ROUTE, not a wrapper around the router. That is what makes an
+    // unauthenticated visit to a protected URL redirect instead of rendering the sign-in form
+    // while the address bar still reads the protected path.
+    element: <RequireAuth />,
     children: [
+      {
+        element: <AppShell />,
+        children: [
       { index: true, element: <OverviewPage /> },
       { path: ROUTES.LIVE_DASHBOARD,        element: <LiveDashboardPage /> },
       { path: ROUTES.EVENTS,                element: <EventsPage /> },
@@ -48,6 +59,8 @@ export const router = createBrowserRouter([
       { path: ROUTES.PLATFORM_HEALTH,       element: <PlatformHealthPage /> },
       { path: ROUTES.USAGE_BILLING,         element: <UsageBillingPage /> },
       { path: ROUTES.DEVELOPER_PORTAL,      element: <DeveloperPortalPage /> },
+        ],
+      },
     ],
   },
 ]);

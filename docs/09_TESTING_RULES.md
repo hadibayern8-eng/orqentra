@@ -98,6 +98,56 @@ it('should not return data from a different organization', async () => {
 
 ---
 
+## Privilege-Sensitive SQL Must Be Proven Against Real PostgreSQL
+
+**Any security-sensitive PostgreSQL behaviour MUST have a real PostgreSQL integration test executed under the ACTUAL least-privilege runtime role.** Mocked or unit tests may supplement that proof; they can never replace it.
+
+This applies whenever behaviour depends on the database or its driver rather than on application logic alone:
+
+| Trigger | What must be proven against real PostgreSQL |
+|---------|---------------------------------------------|
+| `RETURNING` | That the runtime role holds the privileges the clause needs. `RETURNING` requires `SELECT` on every column it names — an `INSERT`-only role is refused. |
+| `ON CONFLICT` | That the conflict path succeeds under the runtime role. `ON CONFLICT` requires `SELECT` on the conflict target. |
+| Affected-row interpretation | The driver's ACTUAL return shape for the statement type, not the shape its API name implies. |
+| `SELECT … FOR UPDATE` | That the lock is acquired under RLS and serialises concurrent callers as intended. |
+| Concurrency | That two simultaneous requests produce exactly the intended number of winners. |
+| RLS / tenant context | That policies apply to the runtime role, and that a missing context fails closed. |
+| `SECURITY DEFINER` functions | The definer's reachable privileges, the pinned `search_path`, and the exact return type. |
+| Triggers | That the trigger's own writes succeed under the invoking role's privileges. |
+| Column-level grants | That granted columns are writable and non-granted columns are refused. |
+
+### Why this rule exists
+
+Two defects reached the codebase and survived review, typechecking and a full green test suite. Both were invisible to mocks by construction, and both were found only by running real SQL as the real restricted role:
+
+1. **`UPDATE … RETURNING` affected-row check.** TypeORM's PostgreSQL driver returns rows for a `SELECT` or `INSERT`, but `[rows, rowCount]` for an `UPDATE` or `DELETE` — a two-element tuple **whether or not anything matched**. The guard `Array.isArray(result) && result.length > 0` was therefore always true, silently disabling a TOTP replay counter and recovery-code single-use. A mock returned whatever the author expected; only two concurrent logins against real PostgreSQL exposed it.
+
+2. **Audit writes under an `INSERT`-only role.** An ORM `save()` emitted `INSERT … RETURNING "id","created_at"` to hydrate the returned entity. `RETURNING` requires `SELECT`, which the runtime role deliberately does not hold, so every audit write failed — and the failure was swallowed. Audit logging was dead for an entire batch before a database inspection revealed it.
+
+The common shape: **the application code read correctly, and the database disagreed.** A mock cannot model a privilege boundary or a driver's return shape, so a passing mocked test is not evidence about either.
+
+### What the test must do
+
+- Run against a **disposable** database — never development, staging or production.
+- Connect as the **actual runtime role** (non-superuser, non-`BYPASSRLS`), not as the schema owner. A test that passes as the owner proves nothing about the runtime.
+- Assert the **real behaviour and the real privileges**: the row actually landed, the update actually applied to zero or one row, the denial actually occurred.
+- Where the generated SQL matters, **capture and assert the SQL** rather than trusting an API name. `insert()` is not guaranteed to omit `RETURNING` merely because it is called `insert()`.
+- Where privilege posture is the point, assert both halves: the permitted operation **succeeds** and the withheld operation **is refused**.
+
+### Manual smoke databases are operator-reserved
+
+**A database reserved for manual, operator-driven browser testing MUST NOT be a target for a mutation-capable automated integration suite.** Automated integration database != manual smoke database.
+
+Integration suites reset fixture state and overwrite fixture passwords in `beforeEach`. That is correct against a disposable database of their own and destructive to a hand-driven session: an operator mid-way through a manual proof meets an unexplained login failure, and the environment has to be rebuilt.
+
+Enforce it structurally rather than by convention. Ask PostgreSQL `current_database()` and refuse when the name matches the manual-smoke naming convention — see `test/support/manual-smoke-guard.ts`. **Fail hard, never skip:** a skipped suite reports green and tells the operator nothing, while pointing an automated suite at a manual database is a configuration mistake that should stop the run. The failure message carries the database NAME only, never a connection string or credential.
+
+### Interpreting affected rows
+
+Never infer that a conditional write applied from the truthiness or length of a raw driver result. Route every mutating statement whose outcome is checked through a single shared helper that normalises the driver's shapes, and cover that helper with tests for each shape the driver actually produces.
+
+---
+
 ## Load Testing (Build Step 27)
 
 Load testing is required before Enterprise Release 1.0.

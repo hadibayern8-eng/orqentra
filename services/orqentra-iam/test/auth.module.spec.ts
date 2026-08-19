@@ -63,7 +63,7 @@ describe('AuthService', () => {
         { provide: OrganizationsService, useValue: {} },
         { provide: SessionFamilyRepository, useValue: {} },
         { provide: MembershipsService, useValue: { findActive: jest.fn(), createMembership: jest.fn() } },
-        { provide: AuditService, useValue: { write: jest.fn() } },
+        { provide: AuditService, useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) } },
         // AuthService now depends on the RLS tenant context; this module test only checks wiring.
         {
           provide: TenantContext,

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AuditLogEntity } from './audit-log.entity.js';
+import type { EntityManager } from 'typeorm';
 import { TenantContext } from '../database/tenant-context.js';
 
 export type AuditAction =
@@ -51,52 +51,150 @@ export interface WriteAuditInput {
   changes?: Record<string, unknown> | null;
 }
 
+/**
+ * The INSERT the audit trail is written with.
+ *
+ * <p>
+ * Hand-written and parameterised, NOT `repository.save()`, and the reason is a defect that
+ * reached production behaviour and hid for an entire batch.
+ * </p>
+ *
+ * <p>
+ * `AuditLogEntity` carries {@code @PrimaryGeneratedColumn('uuid')} and {@code @CreateDateColumn},
+ * so TypeORM's `save()` emits {@code INSERT ... RETURNING "id", "created_at"} in order to hydrate
+ * the entity it returns. In PostgreSQL a RETURNING clause requires SELECT privilege on the
+ * columns it names — and `orqentra_iam` deliberately holds INSERT and nothing else on
+ * `audit_log`, because the service must never be able to read the trail it writes. So every
+ * audit write failed with "permission denied for table audit_log" from the moment the
+ * least-privilege runtime role went live, and the failure was swallowed by a catch().
+ * </p>
+ *
+ * <p>
+ * No RETURNING appears below, and none is wanted: nothing needs the generated id back. The
+ * database fills `id` and `created_at` from its own defaults, which is where that responsibility
+ * belongs for an append-only trail.
+ * </p>
+ *
+ * <p>
+ * `$7::jsonb` is an explicit cast over a JSON string rather than a bare parameter. It keeps the
+ * jsonb typing that made `save()` attractive in the first place, without depending on the
+ * driver's inference for an arbitrary record.
+ * </p>
+ */
+const INSERT_AUDIT_ROW = `
+  INSERT INTO audit_log
+    (organization_id, actor_user_id, action, resource_type, resource_id, ip_address, changes)
+  VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+`;
+
 @Injectable()
 export class AuditService {
   private readonly logger = new Logger(AuditService.name);
 
-  constructor(private readonly tenantContext: TenantContext) {}
-
   /**
-   * Writes an immutable audit log row.
+   * Count of audit writes that FAILED to persist.
    *
    * <p>
-   * Deliberately runs in its OWN transaction rather than joining the caller's. `audit_log` is
-   * under row-level security, so the write needs a tenant context — but most audit events are
-   * written on a path that is about to throw, and enlisting in the caller's transaction would
-   * roll the evidence back along with the failed operation. A login refused for a missing
-   * membership must still leave a record that it was attempted.
+   * Exists because the previous failure mode was not merely a bug but an invisible one. A
+   * swallowed exception left the service believing it had an audit trail while writing nothing,
+   * and only a database inspection during smoke testing revealed it. A counter makes the
+   * condition observable to a test, a health surface, or an operator, rather than depending on
+   * someone happening to read a log line.
+   * </p>
+   */
+  private failedWrites = 0;
+
+  constructor(private readonly tenantContext: TenantContext) {}
+
+  /** How many audit writes have failed to persist since start-up. Never resets on its own. */
+  get failedWriteCount(): number {
+    return this.failedWrites;
+  }
+
+  /** The parameter row for one audit INSERT. */
+  private static params(input: WriteAuditInput): unknown[] {
+    return [
+      input.organizationId,
+      input.actorUserId ?? null,
+      input.action,
+      input.resourceType,
+      input.resourceId,
+      input.ipAddress ?? null,
+      // Serialised here so the ::jsonb cast has a string to work on. `null` stays null rather
+      // than becoming the JSON literal "null".
+      input.changes ? JSON.stringify(input.changes) : null,
+    ];
+  }
+
+  /**
+   * MANDATORY audit write that joins the CALLER'S transaction.
+   *
+   * <p>
+   * Used for successful security-state changes, where the approved policy is fail-closed: the
+   * evidence and the state change commit together or neither does. If this INSERT fails the
+   * caller's transaction rolls back, so there is no authenticated session, no advanced replay
+   * counter and no consumed recovery code left behind without a record of why.
    * </p>
    *
    * <p>
-   * Failures are logged and swallowed: an audit write must never break — nor silently pass — the
-   * security action it describes. By the time this runs, the denial or revocation has already
-   * happened.
+   * The caller's transaction must already have entered the organization's RLS context — every
+   * such call site is inside {@code runInOrganization}, which does exactly that.
+   * </p>
+   *
+   * <p>
+   * This is deliberately NOT how failure events are written. A denial that has already happened
+   * must stay denied even if its audit row cannot be stored; enlisting those in a transaction
+   * would let an audit outage roll back a rejection into a success. See {@link write}.
+   * </p>
+   */
+  async writeInTransaction(manager: EntityManager, input: WriteAuditInput): Promise<void> {
+    await manager.query(INSERT_AUDIT_ROW, AuditService.params(input));
+  }
+
+  /**
+   * Writes an immutable audit log row in its OWN transaction, awaiting the result.
+   *
+   * <p>
+   * Independent of the caller's transaction on purpose: most audit events are written on a path
+   * that is about to throw, and enlisting there would roll the evidence back along with the
+   * failed operation. A login refused for a missing membership must still leave a record that it
+   * was attempted.
+   * </p>
+   *
+   * <p>
+   * Throws on failure. {@link write} is the fire-and-forget wrapper.
+   * </p>
+   */
+  async writeAndWait(input: WriteAuditInput): Promise<void> {
+    await this.tenantContext.runInOrganization(input.organizationId, async (manager) => {
+      await this.writeInTransaction(manager, input);
+    });
+  }
+
+  /**
+   * Fire-and-forget audit write.
+   *
+   * <p>
+   * A failure does not break the security action it describes — by the time this runs, the
+   * denial or revocation has already happened, and throwing here would turn a completed logout
+   * into an error response. But it is no longer SILENT: the failure is counted and logged at
+   * error level with a fixed, greppable marker so the condition is discoverable without reading
+   * the database.
+   * </p>
+   *
+   * <p>
+   * The log line carries the action name, the organization and the error TYPE only. Never the
+   * changes payload, never a resource identifier that might be an email, and never the error's
+   * message text, which for a database error can echo statement content.
    * </p>
    */
   write(input: WriteAuditInput): void {
-    this.tenantContext
-      .runInOrganization(input.organizationId, async (manager) => {
-        const repo = manager.getRepository(AuditLogEntity);
-        // create() then save(), not insert(): the jsonb `changes` column is typed as an arbitrary
-        // record, which insert()'s QueryDeepPartialEntity does not accept.
-        await repo.save(
-          repo.create({
-            organizationId: input.organizationId,
-            action: input.action,
-            resourceType: input.resourceType,
-            resourceId: input.resourceId,
-            actorUserId: input.actorUserId ?? null,
-            ipAddress: input.ipAddress ?? null,
-            changes: input.changes ?? null,
-          }),
-        );
-      })
-      .catch((err: unknown) => {
-        this.logger.error(
-          { action: input.action, organizationId: input.organizationId },
-          `audit write failed: ${String(err)}`,
-        );
-      });
+    this.writeAndWait(input).catch((err: unknown) => {
+      this.failedWrites += 1;
+      this.logger.error(
+        `AUDIT_WRITE_FAILED action=${input.action} organization=${input.organizationId} ` +
+          `error=${(err as Error)?.name ?? 'Error'} totalFailures=${this.failedWrites}`,
+      );
+    });
   }
 }

@@ -177,6 +177,15 @@ export class MfaService {
      */
     enrollmentId: string;
     code: string;
+    /**
+     * MANDATORY audit rows, written INSIDE the activation transaction.
+     *
+     * Enabling MFA is a security-state change, so the approved policy is fail-closed: if the
+     * audit INSERT fails, the factor activation, the recovery-code generation and the session
+     * revocation all roll back with it. Passing a hook rather than writing afterwards is what
+     * makes that single transaction possible without this service depending on AuditService.
+     */
+    auditInTransaction?: (manager: EntityManager) => Promise<void>;
   }): Promise<{ ok: true; recoveryCodes: string[] } | { ok: false; failure: FactorFailure }> {
     // Read the pending factor and decrypt OUTSIDE any row lock: the Vault call can take seconds
     // and holding a lock across it would serialise unrelated enrollments.
@@ -250,6 +259,9 @@ export class MfaService {
       );
 
       await this.revokeAllSessions(manager, input.userId);
+
+      // Last inside the transaction: a failure here rolls back the activation itself.
+      await input.auditInTransaction?.(manager);
 
       return { ok: true as const, recoveryCodes: codes };
     });
@@ -440,7 +452,12 @@ export class MfaService {
    * Self-service disable. The caller must already have re-authenticated the password AND
    * presented a valid second factor.
    */
-  async disable(input: { userId: string; organizationId: string }): Promise<void> {
+  async disable(input: {
+    userId: string;
+    organizationId: string;
+    /** MANDATORY audit rows inside the same transaction; see confirmEnrollment. */
+    auditInTransaction?: (manager: EntityManager) => Promise<void>;
+  }): Promise<void> {
     await this.tenantContext.runInOrganization(input.organizationId, async (manager) => {
       await manager.query(
         `UPDATE user_mfa_factors
@@ -453,6 +470,9 @@ export class MfaService {
 
       await this.recoveryCodes.invalidateAll(manager, input.userId, input.organizationId);
       await this.revokeAllSessions(manager, input.userId);
+
+      // Fail-closed: if the audit INSERT fails, MFA is NOT disabled.
+      await input.auditInTransaction?.(manager);
     });
   }
 

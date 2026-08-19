@@ -1,5 +1,6 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import * as argon2 from 'argon2';
+import type { EntityManager } from 'typeorm';
 import { ErrorCode } from '@orqentra/shared-types';
 import { AuditService } from '../audit/audit.service.js';
 import { TenantContext } from '../database/tenant-context.js';
@@ -211,6 +212,28 @@ export class MfaAuthService {
           // and never re-inferred from the submitted string.
           commit.method,
         );
+
+        // MANDATORY audit, in the SAME transaction as the credential mutation and the session.
+        //
+        // All three commit together or none does. If an audit INSERT fails here the rollback
+        // takes the TOTP counter advancement or the consumed recovery code with it, so the
+        // user's credential is NOT spent on an authentication that left no record. The challenge
+        // stays claimed — that is the previously approved cross-system behaviour and is
+        // deliberately unchanged.
+        if (commit.method === 'recovery_code') {
+          await this.auditInTransaction(manager, challenge, 'auth.mfa.recovery_code.used', meta);
+        }
+        await this.auditInTransaction(manager, challenge, 'auth.mfa.challenge.succeeded', meta);
+        await this.audit.writeInTransaction(manager, {
+          organizationId: challenge.organizationId,
+          action: 'auth.login.success',
+          resourceType: 'user',
+          resourceId: challenge.userId,
+          actorUserId: challenge.userId,
+          ipAddress: meta.ipAddress,
+          changes: { second_factor: commit.method },
+        });
+
         return { ok: true as const, tokens, method: commit.method };
       },
     );
@@ -223,23 +246,8 @@ export class MfaAuthService {
       throw this.invalidCredentials();
     }
 
-    if (outcome.method === 'recovery_code') {
-      this.writeChallengeAudit(challenge, 'auth.mfa.recovery_code.used', meta);
-    }
-    this.writeChallengeAudit(challenge, 'auth.mfa.challenge.succeeded', meta);
-
-    // The completed login. Password success alone was only factor one and produced no such event;
-    // this is the point at which a session actually exists.
-    this.audit.write({
-      organizationId: challenge.organizationId,
-      action: 'auth.login.success',
-      resourceType: 'user',
-      resourceId: challenge.userId,
-      actorUserId: challenge.userId,
-      ipAddress: meta.ipAddress,
-      changes: { second_factor: outcome.method },
-    });
-
+    // The success audit rows were written inside the transaction above, so reaching here means
+    // they are committed alongside the session.
     return outcome.tokens;
   }
 
@@ -306,6 +314,35 @@ export class MfaAuthService {
    *
    * `reason` is a fixed vocabulary term, never the submitted code, the challenge token, or any
    * part of either.
+   */
+  /**
+   * MANDATORY challenge audit inside the caller's transaction.
+   *
+   * The fail-closed counterpart to {@link writeChallengeAudit}: used only for SUCCESS events,
+   * where the row must commit with the state change or the whole operation must roll back.
+   */
+  private async auditInTransaction(
+    manager: EntityManager,
+    challenge: MfaChallenge,
+    action: 'auth.mfa.challenge.succeeded' | 'auth.mfa.recovery_code.used',
+    meta: RequestMeta,
+  ): Promise<void> {
+    await this.audit.writeInTransaction(manager, {
+      organizationId: challenge.organizationId,
+      action,
+      resourceType: 'user',
+      resourceId: challenge.userId,
+      actorUserId: challenge.userId,
+      ipAddress: meta.ipAddress,
+    });
+  }
+
+  /**
+   * Fire-and-forget challenge audit, for FAILURE events only.
+   *
+   * A denial that has already happened stays denied even if its audit row cannot be written —
+   * enlisting these in a transaction would let an audit outage roll a rejection back into a
+   * success, which is strictly worse than a missing failure record.
    */
   private writeChallengeAudit(
     challenge: MfaChallenge,
@@ -488,6 +525,23 @@ export class MfaAuthService {
       organizationId: actor.org,
       enrollmentId: dto.enrollmentId,
       code: dto.code,
+      // MANDATORY and in-transaction: enabling MFA is a security-state change, so if any of
+      // these rows cannot be written the activation itself rolls back and MFA stays off.
+      auditInTransaction: async (manager) => {
+        for (const entry of [
+          { action: 'auth.mfa.enroll.confirmed' as const, resourceType: 'mfa_factor', resourceId: dto.enrollmentId },
+          { action: 'auth.mfa.recovery_codes.regenerated' as const, resourceType: 'user', resourceId: actor.sub },
+          { action: 'auth.mfa.sessions_revoked' as const, resourceType: 'user', resourceId: actor.sub,
+            changes: { reason: 'mfa_state_changed' } },
+        ]) {
+          await this.audit.writeInTransaction(manager, {
+            organizationId: actor.org,
+            actorUserId: actor.sub,
+            ipAddress: meta.ipAddress,
+            ...entry,
+          });
+        }
+      },
     });
 
     if (!result.ok) {
@@ -503,32 +557,7 @@ export class MfaAuthService {
       throw this.invalidCredentials();
     }
 
-    this.audit.write({
-      organizationId: actor.org,
-      action: 'auth.mfa.enroll.confirmed',
-      resourceType: 'mfa_factor',
-      resourceId: dto.enrollmentId,
-      actorUserId: actor.sub,
-      ipAddress: meta.ipAddress,
-    });
-    this.audit.write({
-      organizationId: actor.org,
-      action: 'auth.mfa.recovery_codes.regenerated',
-      resourceType: 'user',
-      resourceId: actor.sub,
-      actorUserId: actor.sub,
-      ipAddress: meta.ipAddress,
-    });
-    this.audit.write({
-      organizationId: actor.org,
-      action: 'auth.mfa.sessions_revoked',
-      resourceType: 'user',
-      resourceId: actor.sub,
-      actorUserId: actor.sub,
-      ipAddress: meta.ipAddress,
-      changes: { reason: 'mfa_state_changed' },
-    });
-
+    // The success rows were written inside the activation transaction above.
     return { recoveryCodes: result.recoveryCodes };
   }
 
@@ -598,24 +627,25 @@ export class MfaAuthService {
       });
     }
 
-    await this.mfa.disable({ userId: user.id, organizationId: actor.org });
-
-    this.audit.write({
+    await this.mfa.disable({
+      userId: user.id,
       organizationId: actor.org,
-      action: 'auth.mfa.disabled',
-      resourceType: 'user',
-      resourceId: user.id,
-      actorUserId: user.id,
-      ipAddress: meta.ipAddress,
-    });
-    this.audit.write({
-      organizationId: actor.org,
-      action: 'auth.mfa.sessions_revoked',
-      resourceType: 'user',
-      resourceId: user.id,
-      actorUserId: user.id,
-      ipAddress: meta.ipAddress,
-      changes: { reason: 'mfa_state_changed' },
+      // Fail-closed: if these rows cannot be written, MFA is NOT disabled.
+      auditInTransaction: async (manager) => {
+        for (const entry of [
+          { action: 'auth.mfa.disabled' as const, changes: null },
+          { action: 'auth.mfa.sessions_revoked' as const, changes: { reason: 'mfa_state_changed' } },
+        ]) {
+          await this.audit.writeInTransaction(manager, {
+            organizationId: actor.org,
+            resourceType: 'user',
+            resourceId: user.id,
+            actorUserId: user.id,
+            ipAddress: meta.ipAddress,
+            ...entry,
+          });
+        }
+      },
     });
   }
 }

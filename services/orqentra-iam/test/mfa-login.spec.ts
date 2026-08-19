@@ -137,7 +137,7 @@ describe('login — MFA branch', () => {
           },
         },
         { provide: MembershipsService, useValue: { findActive: jest.fn(), createMembership: jest.fn() } },
-        { provide: AuditService, useValue: { write: jest.fn() } },
+        { provide: AuditService, useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) } },
         {
           provide: TenantContext,
           useValue: {
@@ -196,7 +196,10 @@ describe('login — MFA branch', () => {
     expect(result.accessToken).toBe('signed.jwt.token');
     expect(result.refreshToken).toContain('.');
     expect(sessionFamily.createFamily).toHaveBeenCalledTimes(1);
-    expect(auditService.write).toHaveBeenCalledWith(
+    // login.success is now written INSIDE the session transaction: fail-closed, so an audit
+    // failure rolls the session back rather than minting an untraceable one.
+    expect(auditService.writeInTransaction).toHaveBeenCalledWith(
+      expect.anything(),
       expect.objectContaining({ action: 'auth.login.success' }),
     );
   });
@@ -263,7 +266,10 @@ describe('login — MFA branch', () => {
 
     await service.login(LOGIN, META);
 
-    const actions = auditService.write.mock.calls.map((c) => c[0].action);
+    const actions = [
+      ...auditService.write.mock.calls.map((c) => c[0].action),
+      ...auditService.writeInTransaction.mock.calls.map((c) => c[1].action),
+    ];
     expect(actions).toContain('auth.mfa.challenge.issued');
     expect(actions).not.toContain('auth.login.success');
   });
@@ -391,7 +397,7 @@ describe('refresh — session assurance', () => {
         { provide: OrganizationsService, useValue: { assertActive: jest.fn() } },
         { provide: SessionFamilyRepository, useValue: { rotate: jest.fn(), createFamily: jest.fn() } },
         { provide: MembershipsService, useValue: { findActive: jest.fn().mockResolvedValue(MOCK_MEMBERSHIP) } },
-        { provide: AuditService, useValue: { write: jest.fn() } },
+        { provide: AuditService, useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) } },
         {
           provide: TenantContext,
           useValue: {

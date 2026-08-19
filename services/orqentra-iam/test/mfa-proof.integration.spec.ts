@@ -31,6 +31,7 @@ import { UserMfaFactorEntity } from '../src/mfa/entities/user-mfa-factor.entity.
 import { UserMfaRecoveryCodeEntity } from '../src/mfa/entities/user-mfa-recovery-code.entity.js';
 import { VaultStub } from './support/vault-stub.js';
 import type { JwtPayload } from '../src/auth/jwt/jwt-payload.interface.js';
+import { assertNotManualSmokeDatabase } from './support/manual-smoke-guard.js';
 
 /**
  * STAGE B ADVERSARIAL PROOFS — real PostgreSQL, real Redis, stubbed Vault.
@@ -92,7 +93,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
   let rateLimits: RateLimitService;
   let recoveryCodes: RecoveryCodeService;
   let jwtService: JwtService;
-  let audit: { write: jest.Mock };
+  let audit: { write: jest.Mock; writeInTransaction: jest.Mock; writeAndWait: jest.Mock };
 
   const META = { ipAddress: '198.51.100.7', userAgent: 'Proof/1.0', clientIp: '198.51.100.7' };
   const ACTOR: JwtPayload = { sub: USER, org: ORG, role: 'admin' };
@@ -191,7 +192,13 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
     const cfg = config(vaultConfigValues);
 
     tenantContext = new TenantContext(restricted);
-    audit = { write: jest.fn() };
+    // writeInTransaction is now MANDATORY on the success paths — the fail-closed audit policy
+    // means a missing implementation here would throw and roll back every authentication.
+    audit = {
+      write: jest.fn(),
+      writeInTransaction: jest.fn().mockResolvedValue(undefined),
+      writeAndWait: jest.fn().mockResolvedValue(undefined),
+    };
 
     const secrets = new MfaSecretService(cfg);
     recoveryCodes = new RecoveryCodeService();
@@ -232,6 +239,13 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       challenges,
       rateLimits,
     );
+
+
+    // Structural refusal: these suites reset MFA state and overwrite fixture passwords, which
+    // would destroy an operator's hand-driven browser session. Asks PostgreSQL what it is
+    // actually attached to rather than trusting the connection string.
+    await assertNotManualSmokeDatabase(admin);
+    await assertNotManualSmokeDatabase(restricted);
 
     mfaAuth = new MfaAuthService(
       authService,

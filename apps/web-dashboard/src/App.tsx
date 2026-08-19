@@ -3,28 +3,31 @@ import { RouterProvider } from 'react-router-dom';
 import { orqentraLightTheme } from '@/theme/fluentTheme';
 import { router } from '@/app/router';
 import { AuthProvider } from '@/context/AuthContext';
-import { AuthGate } from '@/app/AuthGate';
-import { OrganizationProvider } from '@/context/OrganizationContext';
 
 /**
  * Provider order is deliberate:
  *
- *   AuthProvider  — establishes the session (bootstrap refresh) before anything else runs
- *   AuthGate      — renders login / splash until that settles
- *   Organization  — only mounts once authenticated, so it never fetches anonymously
+ *   AuthProvider — establishes the session (bootstrap refresh) before anything else runs
+ *   Router       — ALWAYS mounted, so authentication state is expressed as navigation
  *
- * OrganizationProvider sitting inside AuthGate is what removes the old anonymous bootstrap
- * fetch: the organization now comes from the authenticated identity, not a configured id.
+ * <p>
+ * The router used to sit inside an AuthGate that rendered the sign-in page instead of it when
+ * signed out. Nothing was insecure about that — the backend rejects unauthenticated requests
+ * regardless — but it meant the URL took no part in the decision: signing out at `/connectors`
+ * left the address bar reading `/connectors`, and a protected URL opened while signed out
+ * rendered the login form at that URL. With no router mounted, no redirect was possible.
+ * </p>
+ *
+ * <p>
+ * The gate now lives inside the router as RequireAuth, and OrganizationProvider moved in with it
+ * so it still mounts only once authenticated and never fetches anonymously.
+ * </p>
  */
 export function App() {
   return (
     <FluentProvider theme={orqentraLightTheme}>
       <AuthProvider>
-        <AuthGate>
-          <OrganizationProvider>
-            <RouterProvider router={router} />
-          </OrganizationProvider>
-        </AuthGate>
+        <RouterProvider router={router} />
       </AuthProvider>
     </FluentProvider>
   );
