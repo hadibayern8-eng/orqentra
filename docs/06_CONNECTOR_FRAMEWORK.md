@@ -137,6 +137,97 @@ Events of types not in this list are rejected by `orqentra-validate` with `CONNE
 
 ---
 
+## Generic Execution Contract (Phase A — implemented)
+
+The framework fields above describe what a connector *is*. This section describes what a connector
+can be *asked to do*, independent of source system. Implemented in
+`services/orqentra-api/src/OrqentraApi/Connectors/Framework/`.
+
+```
+IConnectorAdapter                      generic execution surface
+        ↑
+OdooConnectorAdapter                   thin translation layer (reference adapter)
+        │
+        ├── OdooConnectorService       test connection, sync, config, history
+        ├── OdooDiscoveryService       discovery, sync plan
+        └── OdooBackfillService        backfill / rebuild events
+```
+
+### Adapter responsibility
+
+An adapter exposes five operations — `TestConnectionAsync`, `DiscoverAsync`, `SyncAsync`,
+`BackfillAsync`, `GetHealthAsync` — and declares which of them it genuinely implements. It owns
+translation between the generic contract and its source system, and nothing else. It does not own
+persistence, transport, or UES mapping.
+
+### Capabilities
+
+`ConnectorCapabilities` is a declared set, not an aspiration: `TestConnection`, `Discovery`, `Sync`,
+`IncrementalSync`, `Backfill`, `Polling`, `Webhook`, `GrpcStreaming`. An operation whose capability
+is not declared throws `ConnectorOperationNotSupportedException`. It never returns an empty success,
+because a silent no-op is indistinguishable from "there was nothing to do".
+
+A capability declared but not implemented also throws, naming the adapter — that combination is a
+wiring bug, not a source-system limitation, and is reported as such.
+
+Health is not capability-gated. Every connector has health.
+
+### Adapter resolution
+
+Identity is `connectors.source_system`, matched **exactly** (ordinal, case-sensitive). This is not a
+new identity model — it is the one `OdooConnectorService`, `OdooBackfillService` and
+`OdooSchedulerService` already dispatch on with `SourceSystem == "odoo"`.
+
+- Unknown source system → `ConnectorAdapterNotFoundException`. There is no default adapter.
+- Two adapters claiming one identity → `ConnectorAdapterRegistrationException`, so dispatch never
+  depends on DI ordering.
+- The registry holds adapters only. It holds no tenant data.
+
+> **Known gap, recorded not worked around.** `source_system` is free text: no PostgreSQL CHECK
+> constraint, and only `[Required][MinLength(1)]` on `RegisterConnectorRequest`, unlike
+> `connector_type` / `auth_method` / `transport_mode` which carry `[AllowedValues]`. A registration
+> storing `"Odoo"` or `"odoo "` would therefore match no adapter. Resolution fails explicitly rather
+> than guessing; constraining registration against the registered adapter identities is Phase B work.
+
+### Tenant context
+
+Every operation takes a `ConnectorExecutionContext` carrying `OrganizationId`. That value must come
+from an already-trusted source — a validated JWT `org` claim via `HttpContext.RequireOrganizationId()`,
+or a trusted internal execution context. It must never be model-bound from a request body; the type
+carries no binding attributes and is not part of any public request DTO. An empty organization throws.
+
+There is no all-tenant execution path, and the framework offers no route around the cross-tenant
+scheduler fence on `ListAllEnabledBySourceSystemAsync`.
+
+### Credential boundary
+
+Adapters receive tenant and connector identity — never credentials. Secrets are resolved inside the
+adapter's own services through `connectors.credential_ref` → `ISecretStore` → Vault. No generic
+contract carries a plaintext credential field, enforced by reflection in
+`ConnectorContractSafetyTests`.
+
+### Raw-event invariant
+
+Unchanged and non-negotiable: adapters publish through the orqentra-ingest raw-event API. No adapter
+produces to Kafka directly, writes ClickHouse, or bypasses UES validation. The Odoo adapter's only
+constructor dependencies are the three Odoo services, so it has no independent path to either.
+
+### Phase A limitations — what this does NOT yet provide
+
+- **No generic persistence.** The `odoo_*` state/sync/discovery tables are unchanged and still
+  Odoo-specific. Generic connector state comes after the abstraction is proven.
+- **No generic API routes.** `/v1/connectors/odoo/*` remains the only connector surface and still
+  returns the rich Odoo DTOs by calling the Odoo services directly, bypassing the adapter entirely.
+- **No generic frontend.** The dashboard's connector screens remain Odoo-specific.
+- **No data-driven mapping.** `event_type_definitions` and `ues_mapping` remain metadata/contracts;
+  Odoo mapping stays code-driven. There is no DSL or interpreter.
+- **No second connector.** The contract is proven against Odoo alone.
+- **No cursor/checkpoint and no sync time range.** Deliberately omitted: the only existing adapter
+  dedups on `(record id, write_date)` rather than a cursor, and takes no time range on sync. Backfill
+  does take a time range, because that is genuinely supported.
+
+---
+
 ## UES Field Mapping Example (Odoo)
 
 ```json

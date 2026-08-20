@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authorization;
 using OrqentraApi.Auth;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
@@ -152,6 +153,15 @@ builder.Services.AddScoped<IOdooDiscoveryRepository, PostgresOdooDiscoveryReposi
 builder.Services.AddScoped<IOdooDiscoveryService, OdooDiscoveryService>();
 
 builder.Services.AddScoped<IOdooBackfillService, OdooBackfillService>();
+
+// ── Generic connector framework (Phase A — execution contracts) ──
+// Adapters are SCOPED because they delegate to the scoped Odoo services above; a singleton would
+// capture one request's database connection. The resolver is scoped for the same reason — it holds
+// adapters, never tenant data, so sharing it per-request is safe.
+// Registering a second IConnectorAdapter for a source system already claimed makes
+// ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
+builder.Services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
+builder.Services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
 
 // Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.
 builder.Services.Configure<OdooPollingOptions>(builder.Configuration.GetSection("Odoo"));

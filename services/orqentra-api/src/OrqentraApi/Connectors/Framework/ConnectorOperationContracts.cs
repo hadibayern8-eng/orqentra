@@ -1,0 +1,161 @@
+namespace OrqentraApi.Connectors.Framework;
+
+/// <summary>
+/// Generic, source-independent request and result contracts for connector execution.
+///
+/// NO CREDENTIAL EVER APPEARS HERE. Adapters receive tenant identity and resolve credentials
+/// themselves through connectors.credential_ref -> ISecretStore (Vault). A plaintext secret must
+/// never become part of a generic contract, because generic contracts are the types most likely to
+/// be logged, serialized, or surfaced to a caller. ConnectorContractSafetyTests enforces this by
+/// reflecting over every type in this namespace.
+///
+/// NO Dictionary&lt;string, object&gt; PRIMARY PAYLOAD. Every field below is strongly typed and
+/// stable across source systems. Source-specific richness (Odoo's per-model breakdowns, api_mode
+/// detection, mock_mode, sync plans) is deliberately NOT projected here — it keeps flowing through
+/// the existing Odoo-specific routes and DTOs, which Phase A leaves untouched.
+///
+/// DELIBERATE OMISSIONS (not oversights): there is no cursor/checkpoint field and no time range on
+/// sync. The roadmap allows both concepts "only where supported by the current architecture", and
+/// the only existing adapter uses idempotency dedup rather than cursors, and takes no time range on
+/// its sync path. Adding either now would be speculation. Backfill DOES take a time range, because
+/// the existing implementation genuinely supports one.
+/// </summary>
+public enum ConnectorOperationStatus
+{
+    Succeeded,
+    PartiallySucceeded,
+    Failed,
+
+    /// <summary>Nothing was done because an equivalent run was already in progress.</summary>
+    Skipped,
+}
+
+public enum ConnectorSyncTrigger
+{
+    /// <summary>A user asked for it.</summary>
+    Manual,
+
+    /// <summary>A timer/scheduler asked for it.</summary>
+    Scheduled,
+}
+
+public enum ConnectorBackfillMode
+{
+    /// <summary>Publish only what is verifiably missing downstream. The safe default.</summary>
+    RebuildMissing,
+
+    /// <summary>Publish regardless of downstream state. Requires explicit confirmation.</summary>
+    ForceRepublish,
+
+    /// <summary>Clear dedup state so the next sync re-ingests. Publishes nothing itself.</summary>
+    ResetSyncState,
+}
+
+/// <summary>Fields common to every generic operation outcome.</summary>
+public abstract record ConnectorOperationOutcome
+{
+    public required ConnectorOperation Operation { get; init; }
+    public required ConnectorOperationStatus Status { get; init; }
+    public required DateTimeOffset StartedAt { get; init; }
+    public required DateTimeOffset CompletedAt { get; init; }
+
+    /// <summary>Human-readable summary or failure reason. Never contains credential material.</summary>
+    public string? Message { get; init; }
+
+    /// <summary>Non-fatal diagnostics. Empty when there is nothing to report.</summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+}
+
+public sealed record ConnectorTestOutcome : ConnectorOperationOutcome
+{
+    /// <summary>Version reported by the source system, when it reports one.</summary>
+    public string? SourceVersion { get; init; }
+}
+
+/// <summary>
+/// One thing discovered on the tenant's source instance. "Entity" is deliberately source-neutral:
+/// an Odoo model, a database table, an API object, or a stream all map onto it.
+/// </summary>
+public sealed record ConnectorDiscoveredEntity
+{
+    public required string Name { get; init; }
+    public bool Available { get; init; }
+    public bool Accessible { get; init; }
+    public bool RecommendedForSync { get; init; }
+
+    /// <summary>Optional grouping the source reports (e.g. a functional domain). Null when ungrouped.</summary>
+    public string? Group { get; init; }
+
+    public int FieldCount { get; init; }
+}
+
+public sealed record ConnectorDiscoveryOutcome : ConnectorOperationOutcome
+{
+    public IReadOnlyList<ConnectorDiscoveredEntity> Entities { get; init; } = [];
+    public int EntitiesDiscovered { get; init; }
+    public int EntitiesRecommendedForSync { get; init; }
+    public string? SourceVersion { get; init; }
+}
+
+public sealed record ConnectorSyncRequest
+{
+    public ConnectorSyncTrigger Trigger { get; init; } = ConnectorSyncTrigger.Manual;
+}
+
+public sealed record ConnectorSyncOutcome : ConnectorOperationOutcome
+{
+    /// <summary>Identifier of the recorded run, for correlating with sync history.</summary>
+    public Guid RunId { get; init; }
+
+    public int RecordsFetched { get; init; }
+
+    /// <summary>Events handed to the ingest boundary. Never a direct Kafka/ClickHouse write.</summary>
+    public int EventsPublished { get; init; }
+
+    public int DuplicatesSkipped { get; init; }
+    public int FailedRecords { get; init; }
+}
+
+public sealed record ConnectorBackfillRequest
+{
+    public ConnectorBackfillMode Mode { get; init; } = ConnectorBackfillMode.RebuildMissing;
+
+    /// <summary>Entities to target. Null/empty means "let the adapter decide from its own plan".</summary>
+    public IReadOnlyList<string>? Entities { get; init; }
+
+    public DateTimeOffset? From { get; init; }
+    public DateTimeOffset? To { get; init; }
+
+    /// <summary>Report what would happen without publishing anything.</summary>
+    public bool DryRun { get; init; }
+
+    /// <summary>
+    /// Explicit opt-in required by <see cref="ConnectorBackfillMode.ForceRepublish"/>. Kept in the
+    /// generic contract because "a destructive/expensive mode needs deliberate confirmation" is a
+    /// framework-level safety property, not an Odoo quirk.
+    /// </summary>
+    public bool ConfirmForceRepublish { get; init; }
+}
+
+public sealed record ConnectorBackfillOutcome : ConnectorOperationOutcome
+{
+    public ConnectorBackfillMode Mode { get; init; }
+    public bool DryRun { get; init; }
+    public int RecordsScanned { get; init; }
+    public int EventsMissing { get; init; }
+    public int EventsPublished { get; init; }
+    public int EventsAlreadyPresent { get; init; }
+    public int FailedRecords { get; init; }
+}
+
+public sealed record ConnectorHealthSnapshot : ConnectorOperationOutcome
+{
+    /// <summary>healthy | degraded | failed | disabled — the values connectors.health_status allows.</summary>
+    public required string HealthStatus { get; init; }
+
+    public DateTimeOffset? LastSuccessfulSyncAt { get; init; }
+    public string? LastErrorMessage { get; init; }
+    public DateTimeOffset? LastErrorAt { get; init; }
+    public int ConsecutiveFailures { get; init; }
+    public int EventsIngestedToday { get; init; }
+}

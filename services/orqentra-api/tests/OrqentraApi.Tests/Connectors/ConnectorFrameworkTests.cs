@@ -1,0 +1,453 @@
+using FluentAssertions;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// Phase A — generic connector execution contracts.
+///
+/// These prove the abstraction is REAL rather than a dead interface: that the Odoo adapter declares
+/// only what Odoo implements, that resolution is deterministic and fails explicitly, and that every
+/// operation genuinely reaches the existing Odoo service with the tenant intact.
+///
+/// Delegation is asserted against recording test doubles rather than a real database on purpose:
+/// nothing here depends on RLS, row counts, RETURNING semantics or concurrency — it depends only on
+/// "was the underlying service called with the right arguments, and was its result projected
+/// faithfully". A real-PostgreSQL test would be slower and would prove nothing extra. The behaviour
+/// that DOES depend on the database is already covered by the existing Odoo suites, which this
+/// phase leaves untouched.
+/// </summary>
+public sealed class ConnectorFrameworkTests
+{
+    private const string OrgA = "00000000-0000-0000-0000-000000000001";
+
+    // ── 1. Capabilities are honest ────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void OdooAdapter_DeclaresOnlyCapabilitiesOdooActuallyImplements()
+    {
+        var adapter = BuildAdapter();
+
+        adapter.Descriptor.SourceSystem.Should().Be("odoo");
+        adapter.Descriptor.ConnectorType.Should().Be("erp");
+
+        adapter.Descriptor.Supports(ConnectorCapabilities.TestConnection).Should().BeTrue();
+        adapter.Descriptor.Supports(ConnectorCapabilities.Discovery).Should().BeTrue();
+        adapter.Descriptor.Supports(ConnectorCapabilities.Sync).Should().BeTrue();
+        adapter.Descriptor.Supports(ConnectorCapabilities.IncrementalSync).Should().BeTrue();
+        adapter.Descriptor.Supports(ConnectorCapabilities.Backfill).Should().BeTrue();
+        adapter.Descriptor.Supports(ConnectorCapabilities.Polling).Should().BeTrue();
+
+        // Odoo has no webhook receiver and no streaming transport here. Declaring either would be
+        // a claim the implementation cannot honour.
+        adapter.Descriptor.Supports(ConnectorCapabilities.Webhook).Should().BeFalse();
+        adapter.Descriptor.Supports(ConnectorCapabilities.GrpcStreaming).Should().BeFalse();
+    }
+
+    [Fact]
+    public void UndeclaredCapability_ThrowsExplicitly_RatherThanReturningEmptySuccess()
+    {
+        var adapter = new CapabilityStarvedAdapter();
+
+        var act = () => adapter.SyncAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+
+        act.Should().ThrowAsync<ConnectorOperationNotSupportedException>();
+    }
+
+    [Fact]
+    public void DeclaredButUnimplementedCapability_FailsLoudly_AsAWiringError()
+    {
+        // Declares Backfill but never overrides BackfillCoreAsync — the drift the base class exists
+        // to make impossible to ship silently.
+        var adapter = new DeclaresBackfillButDoesNotImplementItAdapter();
+
+        var act = async () => await adapter.BackfillAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorBackfillRequest());
+
+        act.Should().ThrowAsync<ConnectorOperationNotSupportedException>()
+            .WithMessage("*declares the Backfill capability but does not implement it*");
+    }
+
+    // ── 2/3/4. Resolution ─────────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void Resolver_ReturnsOdooAdapter_ForTheCanonicalPersistedIdentity()
+    {
+        var adapter = BuildAdapter();
+        var resolver = new ConnectorAdapterResolver([adapter]);
+
+        resolver.Resolve("odoo").Should().BeSameAs(adapter);
+
+        // And via the persisted record, which is how real callers will reach it.
+        var record = new ConnectorRecord { OrganizationId = OrgA, SourceSystem = "odoo" };
+        resolver.ResolveFor(record).Should().BeSameAs(adapter);
+    }
+
+    [Theory]
+    [InlineData("sap")]
+    [InlineData("")]
+    [InlineData("  ")]
+    // Exact ordinal matching: these are NOT silently coerced to "odoo". A looser match would
+    // resolve an adapter for a record that OdooConnectorService/OdooBackfillService/
+    // OdooSchedulerService would then fail to find, since all three use == "odoo".
+    [InlineData("Odoo")]
+    [InlineData("ODOO")]
+    [InlineData("odoo ")]
+    public void Resolver_FailsExplicitly_ForAnythingThatIsNotTheExactIdentity(string sourceSystem)
+    {
+        var resolver = new ConnectorAdapterResolver([BuildAdapter()]);
+
+        var act = () => resolver.Resolve(sourceSystem);
+
+        act.Should().Throw<ConnectorAdapterNotFoundException>();
+        resolver.TryResolve(sourceSystem, out var adapter).Should().BeFalse();
+        adapter.Should().BeNull();
+    }
+
+    [Fact]
+    public void Resolver_NeverFallsBackToADefaultAdapter()
+    {
+        var resolver = new ConnectorAdapterResolver([BuildAdapter()]);
+
+        // Exactly one adapter is registered, so a naive implementation might "helpfully" return it.
+        var act = () => resolver.Resolve("some_other_erp");
+
+        act.Should().Throw<ConnectorAdapterNotFoundException>();
+    }
+
+    [Fact]
+    public void DuplicateAdapterIdentities_FailDeterministically()
+    {
+        var act = () => new ConnectorAdapterResolver([BuildAdapter(), BuildAdapter()]);
+
+        act.Should().Throw<ConnectorAdapterRegistrationException>()
+            .WithMessage("*claim source system 'odoo'*");
+    }
+
+    [Fact]
+    public void AdapterWithEmptyIdentity_IsRejectedAtRegistration()
+    {
+        var act = () => new ConnectorAdapterResolver([new EmptyIdentityAdapter()]);
+
+        act.Should().Throw<ConnectorAdapterRegistrationException>()
+            .WithMessage("*empty SourceSystem*");
+    }
+
+    [Fact]
+    public void Registry_ExposesDescriptors_AndHoldsNoTenantState()
+    {
+        var resolver = new ConnectorAdapterResolver([BuildAdapter()]);
+
+        resolver.RegisteredAdapters.Should().ContainSingle()
+            .Which.SourceSystem.Should().Be("odoo");
+
+        // Nothing on the registry surface is tenant-shaped: the organization only ever arrives
+        // per-call in a ConnectorExecutionContext.
+        typeof(IConnectorAdapterResolver).GetProperties()
+            .Should().NotContain(p => p.Name.Contains("Organization", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // ── 6. Tenant context ─────────────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void ExecutionContext_FailsClosed_WithoutAnOrganization(string? organizationId)
+    {
+        var act = () => ConnectorExecutionContext.ForOrganization(organizationId!);
+
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task OrganizationContext_FlowsIntoEveryDelegatedOperation()
+    {
+        var odoo = new RecordingOdooConnectorService();
+        var discovery = new RecordingOdooDiscoveryService();
+        var backfill = new RecordingOdooBackfillService();
+        var adapter = new OdooConnectorAdapter(odoo, discovery, backfill);
+        var context = ConnectorExecutionContext.ForOrganization(OrgA);
+
+        await adapter.TestConnectionAsync(context);
+        await adapter.DiscoverAsync(context);
+        await adapter.SyncAsync(context, new ConnectorSyncRequest());
+        await adapter.BackfillAsync(context, new ConnectorBackfillRequest());
+        await adapter.GetHealthAsync(context);
+
+        odoo.TestConnectionOrgs.Should().Equal(OrgA);
+        odoo.SyncCalls.Should().ContainSingle().Which.OrgId.Should().Be(OrgA);
+        odoo.GetConnectorOrgs.Should().Equal(OrgA);
+        discovery.RunDiscoveryOrgs.Should().Equal(OrgA);
+        backfill.Calls.Should().ContainSingle().Which.OrgId.Should().Be(OrgA);
+    }
+
+    [Fact]
+    public async Task ActorUserId_IsPassedThroughForAuditableOperations()
+    {
+        var backfill = new RecordingOdooBackfillService();
+        var adapter = new OdooConnectorAdapter(
+            new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), backfill);
+
+        var context = ConnectorExecutionContext.ForOrganization(OrgA, actorUserId: "user-123");
+        await adapter.BackfillAsync(context, new ConnectorBackfillRequest());
+
+        backfill.Calls.Should().ContainSingle().Which.ActorUserId.Should().Be("user-123");
+    }
+
+    // ── 7–11. Delegation and faithful projection ──────────────────────────────────────────────
+
+    [Fact]
+    public async Task TestConnection_DelegatesAndProjects_IncludingMockModeAsAWarning()
+    {
+        var odoo = new RecordingOdooConnectorService
+        {
+            TestResult = new OdooTestResult(
+                Success: true, Message: "Connection successful",
+                CheckedAt: DateTimeOffset.UtcNow, MockMode: true,
+                DetectedApiMode: "xmlrpc", OdooVersion: "17.0"),
+        };
+        var adapter = BuildAdapter(odoo);
+
+        var outcome = await adapter.TestConnectionAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA));
+
+        outcome.Operation.Should().Be(ConnectorOperation.TestConnection);
+        outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
+        outcome.SourceVersion.Should().Be("17.0");
+        outcome.Message.Should().Be("Connection successful");
+
+        // mock_mode has no generic field, but dropping it silently would let a caller read this as
+        // proof of real connectivity.
+        outcome.Warnings.Should().ContainSingle().Which.Should().Contain("mock mode");
+    }
+
+    [Fact]
+    public async Task TestConnection_FailureIsProjectedAsFailure()
+    {
+        var odoo = new RecordingOdooConnectorService
+        {
+            TestResult = new OdooTestResult(
+                Success: false, Message: "Authentication failed",
+                CheckedAt: DateTimeOffset.UtcNow, MockMode: false),
+        };
+
+        var outcome = await BuildAdapter(odoo).TestConnectionAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA));
+
+        outcome.Status.Should().Be(ConnectorOperationStatus.Failed);
+        outcome.Warnings.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Discovery_DelegatesAndFlattensDomainsIntoGenericEntities()
+    {
+        var adapter = BuildAdapter();
+
+        var outcome = await adapter.DiscoverAsync(ConnectorExecutionContext.ForOrganization(OrgA));
+
+        outcome.Operation.Should().Be(ConnectorOperation.Discovery);
+        outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
+        outcome.SourceVersion.Should().Be("17.0");
+
+        outcome.Entities.Should().HaveCount(2);
+        outcome.EntitiesDiscovered.Should().Be(2);
+        outcome.EntitiesRecommendedForSync.Should().Be(1);
+
+        var saleOrder = outcome.Entities.Single(e => e.Name == "sale.order");
+        saleOrder.Group.Should().Be("sales");              // Odoo's domain, kept as generic grouping
+        saleOrder.RecommendedForSync.Should().BeTrue();
+        saleOrder.Accessible.Should().BeTrue();
+        saleOrder.FieldCount.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task Sync_DelegatesWithTriggerAndProjectsCounts()
+    {
+        var odoo = new RecordingOdooConnectorService();
+        var adapter = BuildAdapter(odoo);
+
+        var outcome = await adapter.SyncAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA),
+            new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled });
+
+        odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("scheduled");
+
+        outcome.Operation.Should().Be(ConnectorOperation.Sync);
+        outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
+        outcome.RecordsFetched.Should().Be(10);
+        outcome.EventsPublished.Should().Be(7);
+        outcome.DuplicatesSkipped.Should().Be(2);
+        outcome.FailedRecords.Should().Be(1);
+        outcome.RunId.Should().NotBeEmpty();
+    }
+
+    [Fact]
+    public async Task Sync_DefaultTriggerIsManual()
+    {
+        var odoo = new RecordingOdooConnectorService();
+
+        await BuildAdapter(odoo).SyncAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+
+        odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("manual");
+    }
+
+    [Theory]
+    [InlineData("success", ConnectorOperationStatus.Succeeded)]
+    [InlineData("partial_success", ConnectorOperationStatus.PartiallySucceeded)]
+    [InlineData("failed", ConnectorOperationStatus.Failed)]
+    [InlineData("skipped", ConnectorOperationStatus.Skipped)]
+    // An Odoo status this layer has not been taught must never read as success.
+    [InlineData("some_future_status", ConnectorOperationStatus.Failed)]
+    public async Task SyncStatusVocabulary_IsProjectedFailClosed(string odooStatus, ConnectorOperationStatus expected)
+    {
+        var odoo = new RecordingOdooConnectorService { SyncStatus = odooStatus };
+
+        var outcome = await BuildAdapter(odoo).SyncAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+
+        outcome.Status.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(ConnectorBackfillMode.RebuildMissing, "rebuild_missing_events")]
+    [InlineData(ConnectorBackfillMode.ForceRepublish, "force_republish")]
+    [InlineData(ConnectorBackfillMode.ResetSyncState, "reset_sync_state")]
+    public async Task Backfill_TranslatesGenericModeToTheOdooVocabulary(
+        ConnectorBackfillMode mode, string expectedOdooMode)
+    {
+        var backfill = new RecordingOdooBackfillService();
+        var adapter = BuildAdapter(backfillService: backfill);
+
+        await adapter.BackfillAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA),
+            new ConnectorBackfillRequest { Mode = mode, ConfirmForceRepublish = true });
+
+        backfill.Calls.Should().ContainSingle().Which.Request.Mode.Should().Be(expectedOdooMode);
+    }
+
+    [Fact]
+    public async Task Backfill_PassesScopeSafetyFlagsAndProjectsTotals()
+    {
+        var backfill = new RecordingOdooBackfillService();
+        var adapter = BuildAdapter(backfillService: backfill);
+
+        var outcome = await adapter.BackfillAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA),
+            new ConnectorBackfillRequest
+            {
+                Mode = ConnectorBackfillMode.RebuildMissing,
+                Entities = ["sale.order", "account.move"],
+                From = new DateTimeOffset(2026, 1, 15, 0, 0, 0, TimeSpan.Zero),
+                To = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero),
+                DryRun = true,
+            });
+
+        var call = backfill.Calls.Should().ContainSingle().Subject;
+        call.Request.Models.Should().Equal("sale.order", "account.move");
+        call.Request.From.Should().Be("2026-01-15");
+        call.Request.To.Should().Be("2026-06-01");
+        call.Request.DryRun.Should().BeTrue();
+
+        outcome.Operation.Should().Be(ConnectorOperation.Backfill);
+        outcome.Mode.Should().Be(ConnectorBackfillMode.RebuildMissing);
+        outcome.DryRun.Should().BeTrue();
+        outcome.RecordsScanned.Should().Be(20);
+        outcome.EventsMissing.Should().Be(5);
+        outcome.EventsPublished.Should().Be(4);
+        outcome.EventsAlreadyPresent.Should().Be(15);
+        outcome.FailedRecords.Should().Be(1);
+        outcome.Warnings.Should().Contain("fallback to sale.order");
+    }
+
+    [Fact]
+    public async Task ConfirmForceRepublish_IsNotSilentlyDroppedInTranslation()
+    {
+        var backfill = new RecordingOdooBackfillService();
+
+        await BuildAdapter(backfillService: backfill).BackfillAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA),
+            new ConnectorBackfillRequest
+            {
+                Mode = ConnectorBackfillMode.ForceRepublish,
+                ConfirmForceRepublish = true,
+            });
+
+        backfill.Calls.Should().ContainSingle()
+            .Which.Request.ConfirmForceRepublish.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Health_DelegatesAndProjectsConnectorHealth()
+    {
+        var odoo = new RecordingOdooConnectorService();
+        var adapter = BuildAdapter(odoo);
+
+        var snapshot = await adapter.GetHealthAsync(ConnectorExecutionContext.ForOrganization(OrgA));
+
+        snapshot.Operation.Should().Be(ConnectorOperation.Health);
+        snapshot.Status.Should().Be(ConnectorOperationStatus.Succeeded);
+        snapshot.HealthStatus.Should().Be("degraded");
+        snapshot.ConsecutiveFailures.Should().Be(4);
+        snapshot.EventsIngestedToday.Should().Be(42);
+        snapshot.LastErrorMessage.Should().Be("upstream timeout");
+        snapshot.LastSuccessfulSyncAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Health_ForATenantWithNoConnector_SignalsNotFound()
+    {
+        var odoo = new RecordingOdooConnectorService { Connector = null };
+
+        var act = async () => await BuildAdapter(odoo).GetHealthAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA));
+
+        // Same signal the Odoo services already raise, so existing 404 translation keeps working.
+        await act.Should().ThrowAsync<KeyNotFoundException>();
+    }
+
+    // ── helpers and doubles ───────────────────────────────────────────────────────────────────
+
+    private static OdooConnectorAdapter BuildAdapter(
+        RecordingOdooConnectorService? odooService = null,
+        RecordingOdooDiscoveryService? discoveryService = null,
+        RecordingOdooBackfillService? backfillService = null)
+        => new(
+            odooService ?? new RecordingOdooConnectorService(),
+            discoveryService ?? new RecordingOdooDiscoveryService(),
+            backfillService ?? new RecordingOdooBackfillService());
+
+    private sealed class CapabilityStarvedAdapter : ConnectorAdapterBase
+    {
+        public override ConnectorAdapterDescriptor Descriptor { get; } = new()
+        {
+            SourceSystem = "capability_starved",
+            ConnectorType = "erp",
+            Capabilities = ConnectorCapabilities.TestConnection,
+        };
+    }
+
+    private sealed class DeclaresBackfillButDoesNotImplementItAdapter : ConnectorAdapterBase
+    {
+        public override ConnectorAdapterDescriptor Descriptor { get; } = new()
+        {
+            SourceSystem = "declares_too_much",
+            ConnectorType = "erp",
+            Capabilities = ConnectorCapabilities.Backfill,
+        };
+    }
+
+    private sealed class EmptyIdentityAdapter : ConnectorAdapterBase
+    {
+        public override ConnectorAdapterDescriptor Descriptor { get; } = new()
+        {
+            SourceSystem = "   ",
+            ConnectorType = "erp",
+            Capabilities = ConnectorCapabilities.None,
+        };
+    }
+}
