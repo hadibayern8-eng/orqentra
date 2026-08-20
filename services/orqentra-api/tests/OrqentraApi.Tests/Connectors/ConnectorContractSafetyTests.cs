@@ -203,12 +203,14 @@ public sealed class ConnectorContractSafetyTests
     }
 
     [Fact]
-    public void OnlyTheControlPlaneControllerConsumesTheResolver()
+    public void OnlyKnownControllersConsumeTheResolver()
     {
-        // Phase A asserted NO controller took the resolver. Phase B deliberately introduces exactly
-        // one consumer — the read-only capabilities route on ConnectorsController — so this test was
-        // narrowed rather than deleted: the point it protects is still "generic routing does not
-        // spread silently", which now means "spreads to exactly one known place".
+        // The list has grown deliberately, one phase at a time, and is asserted exactly so growth
+        // is always a decision rather than a drift:
+        //   Phase A — no controller consumed the resolver at all.
+        //   Phase B — ConnectorsController, for the read-only capabilities route.
+        //   Phase C2 — ConnectorExecutionController, for the generic execution routes.
+        // A third name appearing here means generic routing spread somewhere unreviewed.
         var controllers = typeof(OdooConnectorController).Assembly
             .GetTypes()
             .Where(t => typeof(Microsoft.AspNetCore.Mvc.ControllerBase).IsAssignableFrom(t) && !t.IsAbstract);
@@ -220,22 +222,62 @@ public sealed class ConnectorContractSafetyTests
             .Select(c => c.Name)
             .ToList();
 
-        consumers.Should().BeEquivalentTo([nameof(ConnectorsController)]);
+        consumers.Should().BeEquivalentTo(
+            [nameof(ConnectorsController), nameof(ConnectorExecutionController)]);
     }
 
     [Fact]
-    public void NoGenericExecutionRouteExistsYet()
+    public void NoGenericConfigureRouteExistsYet()
     {
-        // Phase B is READ ONLY. Generic execute/sync/discovery/backfill/configure routes belong to
-        // Phase C. A new generic mutating route should be a deliberate decision, not something a
-        // frontend discovers.
-        var genericExecutionVerbs = typeof(ConnectorsController)
+        // Phase C2 added generic execution (test-connection, discovery, sync, backfill) but
+        // deliberately NOT generic configure: connector configuration schemas differ substantially
+        // between source systems, and forcing Odoo/WinCC/Slack config into one DTO prematurely
+        // would bake in the wrong shape. Configuration stays source-specific until designed.
+        var configureActions = typeof(ConnectorExecutionController)
             .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
-            .Where(m => m.Name is "Sync" or "Discovery" or "Backfill" or "Configure" or "Execute")
+            .Concat(typeof(ConnectorsController)
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            .Where(m => m.Name.Contains("Configure", StringComparison.Ordinal))
             .Select(m => m.Name)
             .ToList();
 
-        genericExecutionVerbs.Should().BeEmpty(
-            "generic execution through the adapter is Phase C; Phase B exposes capabilities only");
+        configureActions.Should().BeEmpty(
+            "generic connector configuration is not part of Phase C2");
+    }
+
+    [Fact]
+    public void GenericExecutionControllerContainsNoSourceSystemBranching()
+    {
+        // Dispatch belongs to IConnectorAdapterResolver. An `if (source_system == "odoo")` here
+        // would make the "generic" routes quietly Odoo-specific and break the moment a second
+        // adapter is registered.
+        // Comments are stripped first: the controller's own documentation explains WHY there is no
+        // `if (source_system == "odoo")`, and a prose mention of the pattern is not the pattern.
+        var source = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers/ConnectorExecutionController.cs")));
+
+        source.Should().NotContain("== \"odoo\"");
+        source.Should().NotContain("SourceSystem ==");
+        source.Should().NotContain("OdooSourceSystem");
+    }
+
+    /// <summary>Removes // and /* */ comments so prose about a pattern is not read as the pattern.</summary>
+    private static string StripComments(string source)
+    {
+        var withoutBlock = System.Text.RegularExpressions.Regex.Replace(
+            source, @"/\*.*?\*/", "", System.Text.RegularExpressions.RegexOptions.Singleline);
+        return System.Text.RegularExpressions.Regex.Replace(
+            withoutBlock, @"//.*?$", "", System.Text.RegularExpressions.RegexOptions.Multiline);
+    }
+
+    /// <summary>Walks up from the test assembly to the orqentra-api project root.</summary>
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "OrqentraApi")))
+            dir = dir.Parent;
+
+        dir.Should().NotBeNull("the orqentra-api project root must be locatable");
+        return dir!.FullName;
     }
 }

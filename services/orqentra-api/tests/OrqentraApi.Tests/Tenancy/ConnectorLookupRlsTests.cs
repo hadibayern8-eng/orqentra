@@ -153,6 +153,62 @@ public sealed class ConnectorLookupRlsTests
             "instances of the same source system, which is architecturally valid");
     }
 
+    /// <summary>
+    /// Phase C2 — the GENERIC EXECUTION lookup path specifically, against real PostgreSQL.
+    ///
+    /// ConnectorExecutionController resolves a connector with GetByIdAsync(connectorId,
+    /// organizationId) and only then reads source_system to pick an adapter. This exercises that
+    /// exact two-column query as the real non-superuser orqentra_api role, because the whole
+    /// security argument for the execution routes rests on it returning NOTHING for another
+    /// tenant's connector — at which point the controller returns 404 and no adapter ever runs.
+    ///
+    /// Deliberately not a reuse of the Phase B capability-lookup test: same shape, different
+    /// caller, and the execution routes are the ones that mutate state.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GenericExecutionLookup_ReturnsNothingForAnotherTenantsConnector()
+    {
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs = RlsHarnessEnvironment.ApiConnectionString!;
+
+        await CleanupAsync(adminCs);
+        await SeedAsync(adminCs);
+
+        try
+        {
+            // Org A executing its OWN connector: the row is found, so execution may proceed.
+            await using (var conn = new NpgsqlConnection(apiCs))
+            {
+                await conn.OpenAsync();
+                await SetOrgAsync(conn, OrgA);
+                (await LookupSourceSystemAsync(conn, ConnectorA, OrgA)).Should().Be("odoo",
+                    "execution needs its own connector's source_system to resolve an adapter");
+            }
+
+            // Org A addressing ORG B's connector id: nothing comes back, so the controller 404s
+            // and no adapter, credential or state is ever touched.
+            await using (var conn = new NpgsqlConnection(apiCs))
+            {
+                await conn.OpenAsync();
+                await SetOrgAsync(conn, OrgA);
+                (await LookupSourceSystemAsync(conn, ConnectorB, OrgA)).Should().BeNull(
+                    "a cross-tenant connector id must resolve to nothing at the database level");
+            }
+
+            // Org B addressing its own: proves the previous assertion is isolation, not absence.
+            await using (var conn = new NpgsqlConnection(apiCs))
+            {
+                await conn.OpenAsync();
+                await SetOrgAsync(conn, OrgB);
+                (await LookupSourceSystemAsync(conn, ConnectorB, OrgB)).Should().Be("odoo");
+            }
+        }
+        finally
+        {
+            await CleanupAsync(adminCs);
+        }
+    }
+
     [RequiresRlsTestDatabaseFact]
     public async Task ConnectorsTable_ForcesRls_SoOwnershipCannotBeBypassed()
     {

@@ -330,6 +330,86 @@ removed) is **not hidden and not reinterpreted**:
 - `GET /v1/connectors/{id}/capabilities` fails explicitly with **409 `UNSUPPORTED_CONNECTOR_SOURCE`**.
 - The row is never automatically modified.
 
+### Generic instance-addressed execution routes (Phase C2 — implemented)
+
+```
+POST /v1/connectors/{connectorId}/test-connection
+POST /v1/connectors/{connectorId}/discovery
+POST /v1/connectors/{connectorId}/sync
+POST /v1/connectors/{connectorId}/backfill
+```
+
+Source-agnostic by construction — `ConnectorExecutionController` contains no `source_system`
+branching; dispatch belongs to `IConnectorAdapterResolver`. These are the routes a multi-instance
+tenant uses to address "Odoo Lebanon" versus "Odoo UAE"; the legacy id-less routes can only ever
+serve a sole instance.
+
+**Resolution order (the security property):**
+
+```
+validated JWT  → organization
+  → connector loaded by (connectorId, organization)   ← tenant scope FIRST
+  → that connector's persisted source_system
+  → adapter from the resolver
+  → ConnectorExecutionContext(org, connectorId, actor)
+  → adapter operation
+```
+
+Reversing this — resolving an adapter, or looking a connector up globally, before proving ownership
+— would leak another tenant's connector existence, source system and capabilities. A cross-tenant
+connector id is **indistinguishable** from a non-existent one: both 404 `NOT_FOUND`, and nothing
+runs afterwards (no adapter constructed, no credential read, no state touched).
+
+**Who chooses what:**
+
+| Identity | Source | Client can set it? |
+|---|---|---|
+| `organization_id` | validated JWT `org` claim | never |
+| `connector_id` | the **route** | yes — the only client choice |
+| `source_system` | the persisted connector row | never |
+| actor (audit) | authenticated principal's `sub` claim | never |
+
+No request body carries organization, connector, source system or actor. `sync` takes no body at
+all: the generic sync contract's only field is the trigger, and an API-invoked sync is by definition
+`Manual` — `scheduled` belongs to the poller and must not be claimable by a client, since sync
+history uses it to distinguish automated from user-initiated runs.
+
+**Capability gating** is enforced by the adapter itself (`ConnectorAdapterBase`), the single source
+of truth. Controllers duplicate no capability constants. An operation an adapter does not declare
+throws `ConnectorOperationNotSupportedException` → **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`** — it
+never returns success, silently no-ops, or falls back to another adapter's behaviour.
+
+**Results are generic.** `OdooTestResult`, `OdooDiscoverySnapshot`, `OdooSyncResult` and
+`OdooBackfillResult` are never returned from these routes; they project onto the Phase A outcome
+contracts. Odoo-specific richness (per-model breakdowns, `api_mode`, sync plans) stays available
+through the legacy `/v1/connectors/odoo/*` routes, which are unchanged. No metric is invented to
+make results look symmetrical, and there is no untyped `Dictionary<string, object>` escape hatch.
+
+**Existing protections are preserved, not bypassed.** The adapter delegates to the same services,
+so the per-connector sync overlap guard and the atomic idempotency claim still apply — the generic
+route adds no path around them. Events still reach the platform through the orqentra-ingest API; no
+adapter or controller publishes to Kafka directly.
+
+**Three distinct surfaces, deliberately not merged:**
+
+| Route | Answers |
+|---|---|
+| `GET /v1/connectors/{id}/health` | control-plane health of that connector instance |
+| `GET /v1/connectors/{id}/capabilities` | what its adapter *can* do |
+| `POST /v1/connectors/{id}/{operation}` | actually *do* it |
+
+### Phase C2 limitations
+
+- **No generic configure route.** Connector configuration schemas differ substantially between
+  source systems (Odoo vs WinCC vs Slack), and forcing them into one DTO now would bake in the
+  wrong shape. Configuration stays source-specific until designed properly.
+- **No frontend integration.** The dashboard is not wired to these routes.
+- **No second connector.** `odoo` remains the only registered adapter, so "source-agnostic" is
+  proven structurally (no branching, resolver-driven dispatch) rather than by a second adapter.
+- **Legacy `/v1/connectors/odoo/*` routes remain** and are unchanged: sole-instance tenants keep
+  working; multi-instance tenants get 409 `AMBIGUOUS_CONNECTOR_INSTANCE` and should use the generic
+  routes above.
+
 ### Phase B limitations — what this still does NOT provide
 
 - **No generic execution.** There is no generic test-connection, sync, discovery, backfill or
