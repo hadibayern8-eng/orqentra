@@ -8,6 +8,7 @@ using OrqentraApi.Auth;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
@@ -162,6 +163,15 @@ builder.Services.AddScoped<IOdooBackfillService, OdooBackfillService>();
 // ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
 builder.Services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
 builder.Services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
+
+// ── Connector configuration definitions (Phase D1 — describe/validate only) ──
+// SINGLETON, unlike the adapters above: a configuration definition is immutable global metadata
+// about a connector TYPE — no tenant, no connector instance, no credentials — so one instance is
+// shared safely across every request. Providers are optional; an adapter with no user-configurable
+// fields simply has none registered, which is why there is no Configure capability flag.
+// Nothing here reads or writes configuration yet: persistence is D2, Vault routing D3.
+builder.Services.AddSingleton<IConnectorConfigurationProvider, OdooConfigurationProvider>();
+builder.Services.AddSingleton<IConnectorConfigurationProviderResolver, ConnectorConfigurationProviderResolver>();
 
 // Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.
 builder.Services.Configure<OdooPollingOptions>(builder.Configuration.GetSection("Odoo"));

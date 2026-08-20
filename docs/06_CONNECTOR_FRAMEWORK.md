@@ -398,6 +398,96 @@ adapter or controller publishes to Kafka directly.
 | `GET /v1/connectors/{id}/capabilities` | what its adapter *can* do |
 | `POST /v1/connectors/{id}/{operation}` | actually *do* it |
 
+### Configuration architecture (Phase D1 — contracts implemented, nothing persisted yet)
+
+Execution is generic; configuration is not yet. D1 introduces the contracts that describe **what
+configuration an adapter requires**, without storing or changing any tenant value.
+
+**Three separate concepts, never merged:**
+
+| Concept | Scope | Contains |
+|---|---|---|
+| `ConnectorConfigurationDefinition` | global, per adapter TYPE | field metadata only — no tenant, no values, no secrets |
+| `ConnectorConfigurationDocument` | one connector INSTANCE | non-secret values |
+| `ConnectorSecretFieldInput` / `…State` | one connector INSTANCE | secret intent in / configured-state out |
+
+`IConnectorConfigurationProvider` is **separate from `IConnectorAdapter`**: execution and
+configuration are different responsibilities with different lifetimes (adapters are scoped and
+delegate to per-request services; definitions are immutable global metadata registered as
+**singletons**). A provider is **optional** — an adapter with no configurable fields simply has
+none, and that absence *is* the signal. **There is deliberately no `ConnectorCapabilities.Configure`
+flag**, which would be a second truth source able to contradict reality.
+
+Providers resolve on the **same canonical identity as adapters** — `source_system`, exact and
+ordinal (Phase B) — via a separate `IConnectorConfigurationProviderResolver`. One identity model,
+two lookups; not two competing registries. Duplicate identities, and a provider whose declared
+identity disagrees with its own definition, both fail deterministically at construction.
+
+**Secrets.** Secrecy is a *characteristic* (`Secret = true`) of an ordinary field, not a separate
+type — every secret Orqentra handles is a scalar string, and a distinct type would duplicate every
+constraint rule while implying secrets are a different kind of data rather than ordinary data with
+different handling.
+
+- **Write:** explicit `Retain` / `Set` / `Clear`. Omitted means retain. An empty value is
+  **rejected**, never reinterpreted as a clear — a blanked form field must not delete a working
+  credential. A required secret cannot be cleared.
+- **Read:** `{ key, configured: true }`. `ConnectorSecretFieldState` has **no value property and
+  must never gain one** — asserted by reflection. This generalizes the `credentials_configured`
+  boolean the dashboard already relies on.
+- A definition **cannot declare a plaintext default on a secret field** (rejected at construction):
+  definitions are public metadata.
+
+**Validation runs in layers, deliberately not collapsed:**
+
+1. document structure — keys known, no duplicates, secrets not sent as values
+2. field definition — declared type matches, constraints hold, required present
+3. adapter semantics — cross-field rules only the adapter knows
+4. **test-connection — a separate operation, never part of validation**
+
+Collapsing 1–3 into 4 would make a typo indistinguishable from an outage, cost a network round trip
+per check, and make it impossible to validate before credentials exist. Every problem is reported at
+once, and **no validation message ever contains a field value** — only keys — so errors are safe to
+log and return.
+
+**Unknown fields are rejected, not ignored.** Silently dropping `databse` would leave the caller
+believing a value was saved and would let a renamed field vanish exactly when schema versioning most
+needs to be visible. **Defaults are server-owned and authoritative**, not UI hints, so every caller
+behaves identically.
+
+**Four version-ish concepts that are NOT interchangeable:**
+
+| Concept | Meaning | State |
+|---|---|---|
+| `SchemaVersion` | version of the adapter's definition FORMAT | implemented (Odoo = 1) |
+| source product version | e.g. Odoo `17.0` — what `connectors.version` holds | existing, **must not be repurposed** |
+| `configuration_revision` | revision of one instance's config + secrets | design only |
+| `verified_configuration_revision` | revision that last passed verification | design only |
+
+Health is **not** verification, and enable eligibility must never key on `health == healthy`.
+
+**Odoo is the first consumer, describing only.** `OdooConfigurationProvider` declares
+`url`, `database`, `username`, `api_key` (secret), `api_mode`, `timezone`, `date_format` — every
+value taken from audited production code. It deliberately **excludes `detected_api_mode` and
+`detected_odoo_version`**: those are discovery output written by the system, not operator
+configuration, and including them would recreate inside the new framework exactly the
+configuration/runtime-state conflation the audit identified. A structural test enforces the exclusion.
+
+### Phase D1 limitations
+
+- **Nothing is persisted.** No database column, no migration, Flyway stays at V034. Persistence is D2.
+- **No Vault wiring.** Secret contracts are defined; routing them to `ISecretStore` is D3.
+- **No generic configuration API route.** That is D4.
+- **Odoo runtime is unchanged** — it still reads and writes `ues_mapping["_odoo_config"]` plus the
+  Vault `api_key`, and `POST /v1/connectors/odoo/configure` is untouched. Migration is D5.
+- `_odoo_config` remains **temporary legacy compatibility metadata**, protected by D0 and scheduled
+  for removal at D5. It is not part of the new model.
+- **No lifecycle change.** Enable-without-configuration and `configure` asserting untested health
+  remain known defects for a later phase.
+- **No frontend.** D6.
+- **Scalar secrets only.** Binary/large artifacts (certificates, private keys, service-account
+  files) need a future secure-artifact concept — `ISecretStore` is string-only. Interactive OAuth
+  needs a future authentication-flow design. Neither is pretended to be solved by a scalar field.
+
 ### Phase C2 limitations
 
 - **No generic configure route.** Connector configuration schemas differ substantially between
