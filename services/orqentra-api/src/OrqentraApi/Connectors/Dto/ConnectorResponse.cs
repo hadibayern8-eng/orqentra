@@ -79,7 +79,13 @@ public sealed class ConnectorResponse
         TransportMode          = r.TransportMode,
         PollingIntervalSec     = r.PollingIntervalSec,
         EventTypeDefinitions   = r.EventTypeDefinitions,
-        UesMapping             = r.UesMapping,
+        // Server-owned reserved entries are filtered out: they are connector CONFIGURATION that
+        // temporarily lives inside ues_mapping, not UES event mappings, and returning them here
+        // presented them as something they are not. Audited before removing — no frontend, pipeline
+        // service, or generic caller reads them; every consumer is inside the Odoo domain and reads
+        // the connector record directly, and the dedicated Odoo config endpoint still serves the
+        // non-secret values to the UI.
+        UesMapping             = WithoutReservedEntries(r.UesMapping),
         RetryPolicy            = r.RetryPolicy,
         RateLimitPolicy        = r.RateLimitPolicy,
         Version                = r.Version,
@@ -92,4 +98,15 @@ public sealed class ConnectorResponse
         UpdatedAt              = r.UpdatedAt,
         Health                 = r.Health,
     };
+
+    /// <summary>
+    /// Returns the UES mappings a client should see — every entry except the server-owned reserved
+    /// ones. Allocates a copy so the caller can never mutate the record's own dictionary through
+    /// the response object.
+    /// </summary>
+    private static Dictionary<string, Dictionary<string, string>> WithoutReservedEntries(
+        Dictionary<string, Dictionary<string, string>> uesMapping)
+        => uesMapping
+            .Where(entry => !ReservedConnectorMetadataKeys.IsReserved(entry.Key))
+            .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
 }

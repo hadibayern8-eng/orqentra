@@ -19,6 +19,7 @@ public sealed class ConnectorService(
         // the service — so validating here covers every ordinary application write, not just the
         // HTTP controller.
         AssertSupportedSourceSystem(req.SourceSystem);
+        AssertNoReservedMetadataKeys(req.UesMapping);
         AssertVaultRef(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
         AssertEventTypeDefinitions(req.EventTypeDefinitions);
@@ -79,12 +80,21 @@ public sealed class ConnectorService(
         if (req.EventTypeDefinitions is not null)
             AssertEventTypeDefinitions(req.EventTypeDefinitions);
 
+        if (req.UesMapping is not null)
+            AssertNoReservedMetadataKeys(req.UesMapping);
+
         if (req.AuthMethod           is not null) record.AuthMethod           = req.AuthMethod;
         if (req.CredentialRef        is not null) record.CredentialRef        = req.CredentialRef;
         if (req.TransportMode        is not null) record.TransportMode        = req.TransportMode;
         if (req.PollingIntervalSec   is not null) record.PollingIntervalSec   = req.PollingIntervalSec;
         if (req.EventTypeDefinitions is not null) record.EventTypeDefinitions = req.EventTypeDefinitions;
-        if (req.UesMapping           is not null) record.UesMapping           = req.UesMapping;
+        // ues_mapping keeps its documented semantics — null means "no change", and a supplied map
+        // fully REPLACES the previous one (so {} clears the event mappings). The only change here
+        // is that server-owned reserved entries survive that replacement: they are not UES
+        // mappings, the caller neither sent nor owns them, and before this an ordinary event-mapping
+        // edit silently deleted the connector's Odoo configuration.
+        if (req.UesMapping is not null)
+            record.UesMapping = MergePreservingReservedEntries(record.UesMapping, req.UesMapping);
         if (req.RetryPolicy          is not null) record.RetryPolicy          = req.RetryPolicy;
         if (req.RateLimitPolicy      is not null) record.RateLimitPolicy      = req.RateLimitPolicy;
         if (req.Version              is not null) record.Version              = req.Version;
@@ -181,6 +191,51 @@ public sealed class ConnectorService(
             $"source_system '{sourceSystem}' is not supported: no connector adapter is registered " +
             $"for that exact identity. Supported: {supported}. Matching is exact and " +
             "case-sensitive; values are never trimmed, lower-cased, or aliased.");
+    }
+
+    /// <summary>
+    /// Rejects a client-supplied <c>ues_mapping</c> that contains a server-owned reserved entry.
+    ///
+    /// Rejecting rather than stripping is deliberate. Silently dropping the entry would accept a
+    /// request the caller believed had taken effect, and the caller would have no way to learn that
+    /// part of its payload was discarded. A reserved key in the request means the caller is
+    /// confused about what <c>ues_mapping</c> is for, and saying so is more useful than quietly
+    /// half-applying it.
+    /// </summary>
+    private static void AssertNoReservedMetadataKeys(
+        IReadOnlyDictionary<string, Dictionary<string, string>>? uesMapping)
+    {
+        var reserved = ReservedConnectorMetadataKeys.FindIn(uesMapping);
+        if (reserved.Count == 0) return;
+
+        throw new ValidationException(
+            $"ues_mapping must not contain the server-owned entr{(reserved.Count == 1 ? "y" : "ies")} " +
+            $"{string.Join(", ", reserved.Select(k => $"'{k}'"))}. " +
+            "These are connector configuration managed by the connector's own configuration " +
+            "endpoint, not UES event mappings, and they are preserved automatically across updates.");
+    }
+
+    /// <summary>
+    /// Applies the caller's replacement map while carrying forward server-owned reserved entries
+    /// from the record. The caller's own keys are untouched, so normal UES mapping management —
+    /// including clearing every mapping with <c>{}</c> — behaves exactly as documented.
+    ///
+    /// Reserved entries are taken from the EXISTING record only; the request has already been
+    /// rejected if it tried to supply one, so a client can never influence their value here.
+    /// </summary>
+    private static Dictionary<string, Dictionary<string, string>> MergePreservingReservedEntries(
+        Dictionary<string, Dictionary<string, string>> existing,
+        Dictionary<string, Dictionary<string, string>> replacement)
+    {
+        var merged = new Dictionary<string, Dictionary<string, string>>(replacement, StringComparer.Ordinal);
+
+        foreach (var key in ReservedConnectorMetadataKeys.All)
+        {
+            if (existing.TryGetValue(key, out var serverOwned))
+                merged[key] = serverOwned;
+        }
+
+        return merged;
     }
 
     private static void AssertVaultRef(string credentialRef)
