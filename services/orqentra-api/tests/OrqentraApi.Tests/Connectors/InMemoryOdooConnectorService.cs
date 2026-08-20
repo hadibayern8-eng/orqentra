@@ -15,11 +15,13 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
     private ConnectorRecord? _connector;
     private bool _configured;
 
-    public Task<ConnectorRecord?> GetConnectorAsync(string organizationId, CancellationToken ct = default)
+    public Task<ConnectorRecord> GetConnectorAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult(_connector);
 
     public Task<ConnectorRecord> ConfigureAsync(
-        string organizationId, OdooConfigureRequest req, CancellationToken ct = default)
+        string organizationId, Guid connectorId, OdooConfigureRequest req,
+        CancellationToken ct = default)
     {
         _configured = true;
         var record = MakeRecord(organizationId);
@@ -29,7 +31,7 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
     }
 
     public Task<OdooTestResult> TestConnectionAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
         var result = new OdooTestResult(
             Success: true,
@@ -44,10 +46,29 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
     // Tracks every call to SyncNowAsync for assertion in scheduler tests.
     public List<(string OrgId, string Trigger)> SyncCalls { get; } = new();
 
+    /// <summary>connectorId supplied per SyncNowAsync call, index-aligned with SyncCalls.</summary>
+    public List<Guid> SyncConnectorIds { get; } = new();
+
+    // A connector ROW is modelled as always present — in production it is created by
+    // POST /v1/connectors before Odoo configure ever runs. Whether it has been CONFIGURED is a
+    // separate thing, tracked by _connector, so routes that report "not configured" / "not found"
+    // keep behaving exactly as they did.
+    private static readonly Guid StubConnectorId = new("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
+
+    public Task<Guid?> TryResolveSoleConnectorIdAsync(
+        string organizationId, CancellationToken ct = default)
+        => Task.FromResult<Guid?>(_connector?.ConnectorId ?? StubConnectorId);
+
+    public Task<Guid> RequireSoleConnectorIdAsync(
+        string organizationId, CancellationToken ct = default)
+        => Task.FromResult(_connector?.ConnectorId ?? StubConnectorId);
+
     public Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, string trigger = "manual", CancellationToken ct = default)
+        string organizationId, Guid connectorId,
+        string trigger = "manual", CancellationToken ct = default)
     {
         SyncCalls.Add((organizationId, trigger));
+        SyncConnectorIds.Add(connectorId);
         var result = new OdooSyncResult(
             SyncRunId:         StubRunId,
             EventsDispatched:  3,
@@ -61,7 +82,7 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
     }
 
     public Task<OdooConfigResponse?> GetConfigAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooConfigResponse?>(
             _configured ? new OdooConfigResponse(
                 Url:                  "https://odoo.example.com",
@@ -72,7 +93,7 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
                 DetectedOdooVersion:  null) : null);
 
     public Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<OdooSyncRun>>([]);
 
     // ── helpers ───────────────────────────────────────────────────────────────

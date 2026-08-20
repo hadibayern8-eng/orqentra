@@ -23,6 +23,12 @@ public sealed class ConnectorFrameworkTests
 {
     private const string OrgA = "00000000-0000-0000-0000-000000000001";
 
+    /// <summary>
+    /// Phase C1 made Odoo execution instance-addressed, so every adapter call needs an explicit
+    /// connector id. This is the id RecordingOdooConnectorService models as the tenant's connector.
+    /// </summary>
+    private static readonly Guid AdapterConnectorId = new("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
+
     // ── 1. Capabilities are honest ────────────────────────────────────────────────────────────
 
     [Fact]
@@ -52,7 +58,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = new CapabilityStarvedAdapter();
 
         var act = () => adapter.SyncAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId), new ConnectorSyncRequest());
 
         act.Should().ThrowAsync<ConnectorOperationNotSupportedException>();
     }
@@ -65,7 +71,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = new DeclaresBackfillButDoesNotImplementItAdapter();
 
         var act = async () => await adapter.BackfillAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorBackfillRequest());
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId), new ConnectorBackfillRequest());
 
         act.Should().ThrowAsync<ConnectorOperationNotSupportedException>()
             .WithMessage("*declares the Backfill capability but does not implement it*");
@@ -170,7 +176,7 @@ public sealed class ConnectorFrameworkTests
         var discovery = new RecordingOdooDiscoveryService();
         var backfill = new RecordingOdooBackfillService();
         var adapter = new OdooConnectorAdapter(odoo, discovery, backfill);
-        var context = ConnectorExecutionContext.ForOrganization(OrgA);
+        var context = ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId);
 
         await adapter.TestConnectionAsync(context);
         await adapter.DiscoverAsync(context);
@@ -192,7 +198,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = new OdooConnectorAdapter(
             new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), backfill);
 
-        var context = ConnectorExecutionContext.ForOrganization(OrgA, actorUserId: "user-123");
+        var context = ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId, actorUserId: "user-123");
         await adapter.BackfillAsync(context, new ConnectorBackfillRequest());
 
         backfill.Calls.Should().ContainSingle().Which.ActorUserId.Should().Be("user-123");
@@ -213,7 +219,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = BuildAdapter(odoo);
 
         var outcome = await adapter.TestConnectionAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA));
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         outcome.Operation.Should().Be(ConnectorOperation.TestConnection);
         outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
@@ -236,7 +242,7 @@ public sealed class ConnectorFrameworkTests
         };
 
         var outcome = await BuildAdapter(odoo).TestConnectionAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA));
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         outcome.Status.Should().Be(ConnectorOperationStatus.Failed);
         outcome.Warnings.Should().BeEmpty();
@@ -247,7 +253,7 @@ public sealed class ConnectorFrameworkTests
     {
         var adapter = BuildAdapter();
 
-        var outcome = await adapter.DiscoverAsync(ConnectorExecutionContext.ForOrganization(OrgA));
+        var outcome = await adapter.DiscoverAsync(ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         outcome.Operation.Should().Be(ConnectorOperation.Discovery);
         outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
@@ -271,7 +277,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = BuildAdapter(odoo);
 
         var outcome = await adapter.SyncAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA),
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled });
 
         odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("scheduled");
@@ -291,7 +297,7 @@ public sealed class ConnectorFrameworkTests
         var odoo = new RecordingOdooConnectorService();
 
         await BuildAdapter(odoo).SyncAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId), new ConnectorSyncRequest());
 
         odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("manual");
     }
@@ -308,7 +314,7 @@ public sealed class ConnectorFrameworkTests
         var odoo = new RecordingOdooConnectorService { SyncStatus = odooStatus };
 
         var outcome = await BuildAdapter(odoo).SyncAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA), new ConnectorSyncRequest());
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId), new ConnectorSyncRequest());
 
         outcome.Status.Should().Be(expected);
     }
@@ -324,7 +330,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = BuildAdapter(backfillService: backfill);
 
         await adapter.BackfillAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA),
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorBackfillRequest { Mode = mode, ConfirmForceRepublish = true });
 
         backfill.Calls.Should().ContainSingle().Which.Request.Mode.Should().Be(expectedOdooMode);
@@ -337,7 +343,7 @@ public sealed class ConnectorFrameworkTests
         var adapter = BuildAdapter(backfillService: backfill);
 
         var outcome = await adapter.BackfillAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA),
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorBackfillRequest
             {
                 Mode = ConnectorBackfillMode.RebuildMissing,
@@ -370,7 +376,7 @@ public sealed class ConnectorFrameworkTests
         var backfill = new RecordingOdooBackfillService();
 
         await BuildAdapter(backfillService: backfill).BackfillAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA),
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorBackfillRequest
             {
                 Mode = ConnectorBackfillMode.ForceRepublish,
@@ -387,7 +393,7 @@ public sealed class ConnectorFrameworkTests
         var odoo = new RecordingOdooConnectorService();
         var adapter = BuildAdapter(odoo);
 
-        var snapshot = await adapter.GetHealthAsync(ConnectorExecutionContext.ForOrganization(OrgA));
+        var snapshot = await adapter.GetHealthAsync(ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         snapshot.Operation.Should().Be(ConnectorOperation.Health);
         snapshot.Status.Should().Be(ConnectorOperationStatus.Succeeded);
@@ -404,7 +410,7 @@ public sealed class ConnectorFrameworkTests
         var odoo = new RecordingOdooConnectorService { Connector = null };
 
         var act = async () => await BuildAdapter(odoo).GetHealthAsync(
-            ConnectorExecutionContext.ForOrganization(OrgA));
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         // Same signal the Odoo services already raise, so existing 404 translation keeps working.
         await act.Should().ThrowAsync<KeyNotFoundException>();

@@ -43,8 +43,10 @@ public sealed class AuditLogIntegrityTests
             .Build();
 
         var service = BuildService(connectors, config);
+        // Legacy sole-instance resolution, exactly as the id-less backfill route performs it.
+        var connectorId = (await OdooConnectorInstance.ResolveSoleAsync(connectors, org)).ConnectorId;
 
-        Func<Task> act = () => service.RunBackfillAsync(org, BackfillRequestWithExplicitModels());
+        Func<Task> act = () => service.RunBackfillAsync(org, connectorId, BackfillRequestWithExplicitModels());
 
         await act.Should().ThrowAsync<AuditLogWriteException>(
             "a missing audit connection must abort the backfill, never silently succeed or degrade");
@@ -70,8 +72,10 @@ public sealed class AuditLogIntegrityTests
             .Build();
 
         var service = BuildService(connectors, config);
+        // Legacy sole-instance resolution, exactly as the id-less backfill route performs it.
+        var connectorId = (await OdooConnectorInstance.ResolveSoleAsync(connectors, org)).ConnectorId;
 
-        Func<Task> act = () => service.RunBackfillAsync(org, BackfillRequestWithExplicitModels());
+        Func<Task> act = () => service.RunBackfillAsync(org, connectorId, BackfillRequestWithExplicitModels());
 
         await act.Should().ThrowAsync<AuditLogWriteException>();
     }

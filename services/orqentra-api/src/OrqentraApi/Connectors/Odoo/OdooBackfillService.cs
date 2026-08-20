@@ -30,6 +30,7 @@ public sealed class OdooBackfillService(
 
     public async Task<OdooBackfillResult> RunBackfillAsync(
         string organizationId,
+        Guid requestedConnectorId,
         OdooBackfillRequest request,
         string? actorUserId = null,
         CancellationToken ct = default)
@@ -46,7 +47,7 @@ public sealed class OdooBackfillService(
                 "regardless of what is already stored in ClickHouse.");
 
         // Resolve connector record (tenant-safe — scoped to organizationId).
-        var connector = await GetOdooConnectorAsync(organizationId, ct);
+        var connector = await GetOdooConnectorAsync(organizationId, requestedConnectorId, ct);
         if (connector is null)
             throw new KeyNotFoundException(
                 $"No Odoo connector registered for organization {organizationId}");
@@ -460,12 +461,9 @@ public sealed class OdooBackfillService(
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private async Task<ConnectorRecord?> GetOdooConnectorAsync(
-        string organizationId, CancellationToken ct)
-    {
-        var all = await connectorRepository.ListByOrgAsync(organizationId, ct);
-        return all.FirstOrDefault(c => c.SourceSystem == "odoo");
-    }
+    private Task<ConnectorRecord> GetOdooConnectorAsync(
+        string organizationId, Guid connectorId, CancellationToken ct)
+        => OdooConnectorInstance.RequireAsync(connectorRepository, organizationId, connectorId, ct);
 
     private async Task<(IReadOnlyList<string> Models, List<string> Warnings)> ResolveTargetModelsAsync(
         string organizationId, Guid connectorId,

@@ -118,7 +118,16 @@ public sealed class OdooSchedulerService(
                 "Odoo scheduler: syncing connector_id={ConnectorId} org={OrgId} mode={Mode}",
                 connectorId, connector.OrganizationId, hasKey ? "real" : "mock");
 
-            var result = await svc.SyncNowAsync(connector.OrganizationId, "scheduled", ct);
+            // connectorId is passed EXPLICITLY. This line previously called
+            // SyncNowAsync(organizationId, "scheduled") and threw the instance away, even though
+            // the scheduler had already selected it, keyed its overlap guard on it, and checked
+            // THAT instance's credential. For an organization owning two Odoo connectors the
+            // result was that both loop iterations re-resolved to whichever row came back first:
+            // one instance synced twice, the other never synced at all — while the log lines below
+            // still reported the connector id from the loop, so the logs actively described work
+            // that had not happened.
+            var result = await svc.SyncNowAsync(
+                connector.OrganizationId, connectorId, "scheduled", ct);
 
             logger.LogInformation(
                 "Odoo scheduler: connector_id={ConnectorId} status={Status} " +

@@ -12,6 +12,7 @@ public interface IOdooBackfillService
 {
     Task<OdooBackfillResult> RunBackfillAsync(
         string organizationId,
+        Guid connectorId,
         OdooBackfillRequest request,
         string? actorUserId = null,
         CancellationToken ct = default);

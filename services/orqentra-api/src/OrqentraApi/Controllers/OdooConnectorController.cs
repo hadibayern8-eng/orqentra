@@ -12,6 +12,18 @@ namespace OrqentraApi.Controllers;
 /// Every endpoint operates on the organization in the caller's validated JWT 'org' claim; the
 /// client cannot name a different one.
 /// Credentials are never returned in any response body.
+///
+/// LEGACY INSTANCE ADDRESSING — these routes carry NO connector id.
+/// An organization may own several Odoo connector instances ("Odoo Lebanon", "Odoo UAE"), so a
+/// route that names none is only unambiguous while exactly one exists. The rule, applied by
+/// <see cref="OdooConnectorInstance"/> rather than by each action:
+///
+///   0 Odoo connectors → 404 NOT_FOUND                     (unchanged behaviour)
+///   1 Odoo connector  → that instance                     (today's tenants keep working)
+///   2+ Odoo connectors→ 409 AMBIGUOUS_CONNECTOR_INSTANCE  (NEVER an arbitrary pick)
+///
+/// The services underneath all accept an explicit connectorId; these routes simply have none to
+/// pass. Instance-addressed execution routes are Phase C2 — they are deliberately NOT added here.
 /// </summary>
 [ApiController]
 [Route("v1/connectors/odoo")]
@@ -30,7 +42,8 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> GetConfig()
     {
         var orgId = RequireOrgId();
-        var config = await odooService.GetConfigAsync(orgId);
+        var connectorId = await ResolveSoleInstanceAsync(orgId);
+        var config = connectorId is { } id ? await odooService.GetConfigAsync(orgId, id) : null;
         if (config is null)
             return NotFound(ResponseHelper.Error(HttpContext,
                 new ApiError("NOT_CONFIGURED", "Odoo connector has not been configured yet")));
@@ -43,7 +56,8 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> Get()
     {
         var orgId = RequireOrgId();
-        var connector = await odooService.GetConnectorAsync(orgId);
+        var connectorId = await ResolveSoleInstanceAsync(orgId);
+        var connector = connectorId is { } id ? await odooService.GetConnectorAsync(orgId, id) : null;
         if (connector is null)
             return NotFound(ResponseHelper.Error(HttpContext,
                 new ApiError("NOT_FOUND", "No Odoo connector registered for this organization")));
@@ -60,7 +74,7 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> Configure([FromBody] OdooConfigureRequest req)
     {
         var orgId = RequireOrgId();
-        var connector = await odooService.ConfigureAsync(orgId, req);
+        var connector = await odooService.ConfigureAsync(orgId, await RequireSoleInstanceAsync(orgId), req);
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(connector), HttpContext));
     }
 
@@ -72,7 +86,7 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> TestConnection()
     {
         var orgId = RequireOrgId();
-        var result = await odooService.TestConnectionAsync(orgId);
+        var result = await odooService.TestConnectionAsync(orgId, await RequireSoleInstanceAsync(orgId));
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
 
@@ -86,7 +100,7 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> SyncNow()
     {
         var orgId = RequireOrgId();
-        var result = await odooService.SyncNowAsync(orgId);
+        var result = await odooService.SyncNowAsync(orgId, await RequireSoleInstanceAsync(orgId));
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
 
@@ -97,7 +111,10 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> SyncHistory()
     {
         var orgId = RequireOrgId();
-        var runs = await odooService.GetSyncHistoryAsync(orgId);
+        var connectorId = await ResolveSoleInstanceAsync(orgId);
+        var runs = connectorId is { } id
+            ? await odooService.GetSyncHistoryAsync(orgId, id)
+            : Array.Empty<OdooSyncRun>();
         return Ok(ResponseHelper.Ok(runs, HttpContext));
     }
 
@@ -109,7 +126,8 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> GetDiscovery()
     {
         var orgId = RequireOrgId();
-        var snapshot = await discoveryService.GetLatestSnapshotAsync(orgId);
+        var soleId = await ResolveSoleInstanceAsync(orgId);
+        var snapshot = soleId is { } sid ? await discoveryService.GetLatestSnapshotAsync(orgId, sid) : null;
         if (snapshot is null)
             return NotFound(ResponseHelper.Error(HttpContext,
                 new ApiError("NOT_FOUND", "No discovery snapshot found — run discovery first")));
@@ -125,7 +143,7 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> RunDiscovery()
     {
         var orgId = RequireOrgId();
-        var snapshot = await discoveryService.RunDiscoveryAsync(orgId);
+        var snapshot = await discoveryService.RunDiscoveryAsync(orgId, await RequireSoleInstanceAsync(orgId));
         return Ok(ResponseHelper.Ok(snapshot, HttpContext));
     }
 
@@ -137,7 +155,8 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> GetSyncPlan()
     {
         var orgId = RequireOrgId();
-        var plan = await discoveryService.GetSyncPlanAsync(orgId);
+        var planId = await ResolveSoleInstanceAsync(orgId);
+        var plan = planId is { } pid ? await discoveryService.GetSyncPlanAsync(orgId, pid) : null;
         if (plan is null)
             return NotFound(ResponseHelper.Error(HttpContext,
                 new ApiError("NOT_FOUND", "No sync plan available — run discovery first")));
@@ -162,7 +181,11 @@ public sealed class OdooConnectorController(
 
         try
         {
-            var result = await backfillService.RunBackfillAsync(orgId, request, actorUserId);
+            // connectorId is null: this legacy route carries no connector id, so the service
+            // resolves the organization's SOLE Odoo connector and fails with
+            // AMBIGUOUS_CONNECTOR_INSTANCE when there are several. See the class-level note.
+            var result = await backfillService.RunBackfillAsync(
+                orgId, await RequireSoleInstanceAsync(orgId), request, actorUserId);
             return Ok(ResponseHelper.Ok(result, HttpContext));
         }
         catch (KeyNotFoundException ex)
@@ -185,4 +208,29 @@ public sealed class OdooConnectorController(
     // The organization comes from the validated token and nowhere else.
     // See TenantOrganizationResolver.
     private string RequireOrgId() => HttpContext.RequireOrganizationId();
+
+    // ── LEGACY SOLE-INSTANCE RESOLUTION ───────────────────────────────────────
+    // These two helpers are the ONLY sanctioned way to reach sole-instance behaviour, and they
+    // exist only because these particular routes carry no connector id. Every service call above
+    // passes a CONCRETE Guid; none of them is nullable. That is deliberate — a future generic
+    // route, the adapter, or the scheduler cannot slip into "the organization's Odoo connector" by
+    // omitting an argument, because there is no argument to omit.
+    //
+    // Both raise AmbiguousConnectorInstanceException (→ 409 AMBIGUOUS_CONNECTOR_INSTANCE) when the
+    // organization owns several Odoo connectors. Neither ever picks one.
+
+    /// <summary>
+    /// Sole Odoo connector id, or null when the organization owns none — for routes whose current
+    /// behaviour tolerates absence (NOT_CONFIGURED, an empty history list, a 404 body they build
+    /// themselves).
+    /// </summary>
+    private Task<Guid?> ResolveSoleInstanceAsync(string organizationId)
+        => odooService.TryResolveSoleConnectorIdAsync(organizationId, HttpContext.RequestAborted);
+
+    /// <summary>
+    /// Sole Odoo connector id, throwing KeyNotFoundException (→ 404) when the organization owns
+    /// none — for routes that already 404 in that case.
+    /// </summary>
+    private Task<Guid> RequireSoleInstanceAsync(string organizationId)
+        => odooService.RequireSoleConnectorIdAsync(organizationId, HttpContext.RequestAborted);
 }

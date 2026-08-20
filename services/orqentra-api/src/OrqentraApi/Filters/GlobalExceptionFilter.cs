@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Filters;
@@ -76,6 +77,16 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
             ConnectorOperationNotSupportedException conse => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("CONNECTOR_OPERATION_NOT_SUPPORTED",
                     $"Connector '{conse.SourceSystem}' does not support the {conse.Operation} operation.")]),
+
+            // A legacy Odoo route that carries no connector id was used by an organization owning
+            // several Odoo instances. 409 rather than picking one: an arbitrary choice would run
+            // the operation against the wrong instance's credentials and state. The candidate
+            // connector ids are returned because the caller already owns and can list them, and
+            // they are exactly what is needed to retry unambiguously.
+            AmbiguousConnectorInstanceException acie => (StatusCodes.Status409Conflict,
+                [new ApiError("AMBIGUOUS_CONNECTOR_INSTANCE",
+                    $"{acie.Message} Candidate connector ids: " +
+                    string.Join(", ", acie.CandidateConnectorIds))]),
 
             ValidationException ve => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("VALIDATION_ERROR", ve.Message)]),

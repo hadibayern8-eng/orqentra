@@ -8,7 +8,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public sealed class InMemoryOdooBackfillService : IOdooBackfillService
 {
-    public record BackfillCall(string OrgId, OdooBackfillRequest Request, string? ActorUserId);
+    public record BackfillCall(string OrgId, OdooBackfillRequest Request, string? ActorUserId, Guid ConnectorId = default);
 
     public List<BackfillCall> Calls { get; } = new();
 
@@ -20,11 +20,12 @@ public sealed class InMemoryOdooBackfillService : IOdooBackfillService
 
     public Task<OdooBackfillResult> RunBackfillAsync(
         string organizationId,
+        Guid connectorId,
         OdooBackfillRequest request,
         string? actorUserId = null,
         CancellationToken ct = default)
     {
-        Calls.Add(new BackfillCall(organizationId, request, actorUserId));
+        Calls.Add(new BackfillCall(organizationId, request, actorUserId, connectorId));
 
         if (NextException is not null)
         {

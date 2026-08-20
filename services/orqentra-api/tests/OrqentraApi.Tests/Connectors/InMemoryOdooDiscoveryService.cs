@@ -12,15 +12,15 @@ public sealed class InMemoryOdooDiscoveryService : IOdooDiscoveryService
         new("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
 
     public Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult(MakeSnapshot(organizationId));
 
     public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooDiscoverySnapshot?>(MakeSnapshot(organizationId));
 
     public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooSyncPlanResponse?>(MakeSnapshot(organizationId).SyncPlan);
 
     private static OdooDiscoverySnapshot MakeSnapshot(string orgId) =>

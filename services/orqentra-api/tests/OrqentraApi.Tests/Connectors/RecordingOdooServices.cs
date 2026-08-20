@@ -13,9 +13,13 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public sealed class RecordingOdooConnectorService : IOdooConnectorService
 {
-    public List<string> TestConnectionOrgs { get; } = [];
-    public List<string> GetConnectorOrgs { get; } = [];
-    public List<(string OrgId, string Trigger)> SyncCalls { get; } = [];
+    public List<(string OrgId, Guid ConnectorId)> TestConnectionCalls { get; } = [];
+    public List<(string OrgId, Guid ConnectorId)> GetConnectorCalls { get; } = [];
+    public List<(string OrgId, Guid ConnectorId, string Trigger)> SyncCalls { get; } = [];
+
+    // Convenience views kept so existing assertions stay readable.
+    public List<string> TestConnectionOrgs => TestConnectionCalls.Select(c => c.OrgId).ToList();
+    public List<string> GetConnectorOrgs => GetConnectorCalls.Select(c => c.OrgId).ToList();
 
     /// <summary>Overridable result for TestConnectionAsync.</summary>
     public OdooTestResult TestResult { get; init; } = new(
@@ -42,22 +46,35 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
         },
     };
 
-    public Task<ConnectorRecord?> GetConnectorAsync(string organizationId, CancellationToken ct = default)
+    public Task<ConnectorRecord> GetConnectorAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        GetConnectorOrgs.Add(organizationId);
-        return Task.FromResult(Connector);
+        GetConnectorCalls.Add((organizationId, connectorId));
+        return Task.FromResult(Connector ?? throw new KeyNotFoundException(
+            $"Connector {connectorId} not found"));
     }
 
-    public Task<OdooTestResult> TestConnectionAsync(string organizationId, CancellationToken ct = default)
+    public Task<Guid?> TryResolveSoleConnectorIdAsync(
+        string organizationId, CancellationToken ct = default)
+        => Task.FromResult(Connector?.ConnectorId);
+
+    public Task<Guid> RequireSoleConnectorIdAsync(
+        string organizationId, CancellationToken ct = default)
+        => Task.FromResult(Connector?.ConnectorId ?? throw new KeyNotFoundException(
+            $"No Odoo connector registered for organization {organizationId}"));
+
+    public Task<OdooTestResult> TestConnectionAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        TestConnectionOrgs.Add(organizationId);
+        TestConnectionCalls.Add((organizationId, connectorId));
         return Task.FromResult(TestResult);
     }
 
     public Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, string trigger = "manual", CancellationToken ct = default)
+        string organizationId, Guid connectorId,
+        string trigger = "manual", CancellationToken ct = default)
     {
-        SyncCalls.Add((organizationId, trigger));
+        SyncCalls.Add((organizationId, connectorId, trigger));
         return Task.FromResult(new OdooSyncResult(
             SyncRunId: new Guid("bb000000-0000-0000-0000-000000000001"),
             EventsDispatched: 7,
@@ -70,35 +87,38 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
     }
 
     public Task<ConnectorRecord> ConfigureAsync(
-        string organizationId, OdooConfigureRequest req, CancellationToken ct = default)
+        string organizationId, Guid connectorId, OdooConfigureRequest req,
+        CancellationToken ct = default)
         => throw new NotSupportedException(
             "Configure is not part of the Phase A generic execution contract — see the phase notes.");
 
-    public Task<OdooConfigResponse?> GetConfigAsync(string organizationId, CancellationToken ct = default)
+    public Task<OdooConfigResponse?> GetConfigAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooConfigResponse?>(null);
 
     public Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<OdooSyncRun>>([]);
 }
 
 public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
 {
-    public List<string> RunDiscoveryOrgs { get; } = [];
+    public List<(string OrgId, Guid ConnectorId)> RunDiscoveryCalls { get; } = [];
+    public List<string> RunDiscoveryOrgs => RunDiscoveryCalls.Select(c => c.OrgId).ToList();
 
     public Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        RunDiscoveryOrgs.Add(organizationId);
+        RunDiscoveryCalls.Add((organizationId, connectorId));
         return Task.FromResult(MakeSnapshot(organizationId));
     }
 
     public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooDiscoverySnapshot?>(MakeSnapshot(organizationId));
 
     public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooSyncPlanResponse?>(MakeSnapshot(organizationId).SyncPlan);
 
     // Two models across one domain: one recommended for sync, one not — so the generic projection's
@@ -149,15 +169,16 @@ public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
 
 public sealed class RecordingOdooBackfillService : IOdooBackfillService
 {
-    public List<(string OrgId, OdooBackfillRequest Request, string? ActorUserId)> Calls { get; } = [];
+    public List<(string OrgId, OdooBackfillRequest Request, Guid ConnectorId, string? ActorUserId)> Calls { get; } = [];
 
     public Task<OdooBackfillResult> RunBackfillAsync(
         string organizationId,
+        Guid connectorId,
         OdooBackfillRequest request,
         string? actorUserId = null,
         CancellationToken ct = default)
     {
-        Calls.Add((organizationId, request, actorUserId));
+        Calls.Add((organizationId, request, connectorId, actorUserId));
 
         return Task.FromResult(new OdooBackfillResult
         {

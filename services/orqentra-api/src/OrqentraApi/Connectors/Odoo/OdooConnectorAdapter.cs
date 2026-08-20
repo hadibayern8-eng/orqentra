@@ -66,7 +66,7 @@ public sealed class OdooConnectorAdapter(
         ConnectorExecutionContext context, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var result = await odooService.TestConnectionAsync(context.OrganizationId, ct);
+        var result = await odooService.TestConnectionAsync(context.OrganizationId, RequireConnectorId(context), ct);
 
         // mock_mode has no generic equivalent, but silently dropping it would let a caller read a
         // successful test as proof of real connectivity. It surfaces as a warning instead.
@@ -90,7 +90,7 @@ public sealed class OdooConnectorAdapter(
         ConnectorExecutionContext context, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var snapshot = await discoveryService.RunDiscoveryAsync(context.OrganizationId, ct);
+        var snapshot = await discoveryService.RunDiscoveryAsync(context.OrganizationId, RequireConnectorId(context), ct);
 
         // Odoo groups models by functional domain. Flattened to generic entities, keeping the
         // domain as the generic Group so the grouping is not lost.
@@ -125,7 +125,7 @@ public sealed class OdooConnectorAdapter(
     {
         var startedAt = DateTimeOffset.UtcNow;
         var trigger = request.Trigger == ConnectorSyncTrigger.Scheduled ? "scheduled" : "manual";
-        var result = await odooService.SyncNowAsync(context.OrganizationId, trigger, ct);
+        var result = await odooService.SyncNowAsync(context.OrganizationId, RequireConnectorId(context), trigger, ct);
 
         return new ConnectorSyncOutcome
         {
@@ -161,7 +161,7 @@ public sealed class OdooConnectorAdapter(
         };
 
         var result = await backfillService.RunBackfillAsync(
-            context.OrganizationId, odooRequest, context.ActorUserId, ct);
+            context.OrganizationId, RequireConnectorId(context), odooRequest, context.ActorUserId, ct);
 
         return new ConnectorBackfillOutcome
         {
@@ -184,7 +184,7 @@ public sealed class OdooConnectorAdapter(
         ConnectorExecutionContext context, CancellationToken ct)
     {
         var observedAt = DateTimeOffset.UtcNow;
-        var connector = await odooService.GetConnectorAsync(context.OrganizationId, ct);
+        var connector = await odooService.GetConnectorAsync(context.OrganizationId, RequireConnectorId(context), ct);
 
         // Same signal the Odoo services raise for a tenant with no connector, so callers that
         // already translate KeyNotFoundException to 404 keep working unchanged.
@@ -210,6 +210,22 @@ public sealed class OdooConnectorAdapter(
             EventsIngestedToday = health.EventsIngestedToday,
         };
     }
+
+    /// <summary>
+    /// Odoo execution is INSTANCE-ADDRESSED: every operation needs one explicit connector.
+    /// ConnectorExecutionContext.ConnectorId is nullable because the generic contract also serves
+    /// callers that legitimately have no instance in hand, so this adapter states the requirement
+    /// rather than quietly falling back to "the organization's Odoo connector" — the exact
+    /// behaviour Phase C1 removed. There is deliberately NO path from here to sole-instance
+    /// resolution.
+    /// </summary>
+    private static Guid RequireConnectorId(ConnectorExecutionContext context)
+        => context.ConnectorId
+           ?? throw new ArgumentException(
+               "Odoo execution requires an explicit ConnectorId on the execution context. An "
+               + "organization may own several Odoo connector instances, so the instance cannot be "
+               + "inferred from the organization alone.",
+               nameof(context));
 
     private static string MapBackfillMode(ConnectorBackfillMode mode) => mode switch
     {

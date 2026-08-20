@@ -11,19 +11,19 @@ public interface IOdooDiscoveryService
     /// and returns the result. Never throws — errors are reflected in snapshot.Status.
     /// </summary>
     Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, CancellationToken ct = default);
+        string organizationId, Guid connectorId, CancellationToken ct = default);
 
     /// <summary>
     /// Returns the most recent persisted discovery snapshot for the tenant, or null if
     /// discovery has never been run.
     /// </summary>
     Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, CancellationToken ct = default);
+        string organizationId, Guid connectorId, CancellationToken ct = default);
 
     /// <summary>
     /// Returns the sync plan derived from the latest discovery snapshot, or null if no
     /// snapshot exists.
     /// </summary>
     Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, CancellationToken ct = default);
+        string organizationId, Guid connectorId, CancellationToken ct = default);
 }

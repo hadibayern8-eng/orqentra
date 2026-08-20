@@ -295,7 +295,7 @@ public sealed class OdooMissingCredentialTests
         await ConfigureThenRemoveSecretAsync(h);
 
         // The scheduler drives exactly this call (trigger: "scheduled").
-        var result = await h.Service.SyncNowAsync(OrgId, "scheduled");
+        var result = await h.Service.SyncNowAsync(OrgId, trigger: "scheduled");
 
         result.Status.Should().Be("failed");
         result.EventsDispatched.Should().Be(0);
@@ -418,7 +418,7 @@ public sealed class OdooMissingCredentialTests
             h.Service, h.OdooFactory, new NoOpDiscoveryRepository(), h.Store, h.Config,
             NullLogger<OdooDiscoveryService>.Instance);
 
-        var snapshot = await discovery.RunDiscoveryAsync(OrgId);
+        var snapshot = await discovery.RunDiscoveryAsync(h.Service, OrgId);
 
         snapshot.Status.Should().Be("failed");
         snapshot.Error.Should().NotBeNullOrWhiteSpace();
@@ -442,7 +442,8 @@ public sealed class OdooMissingCredentialTests
             NullLogger<OdooBackfillService>.Instance);
 
         var act = async () => await backfill.RunBackfillAsync(
-            OrgId, new OdooBackfillRequest { Mode = "rebuild_missing_events", DryRun = true }, actorUserId: null);
+            h.Service, OrgId,
+            new OdooBackfillRequest { Mode = "rebuild_missing_events", DryRun = true }, actorUserId: null);
 
         // The guarantee under test is that backfill FAILS CLOSED and fabricates nothing.
         // The specific exception type is deliberately not asserted: RunBackfillAsync writes its

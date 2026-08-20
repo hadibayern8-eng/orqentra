@@ -23,10 +23,10 @@ public sealed class OdooDiscoveryServiceTests
     [Fact]
     public async Task RunDiscovery_SaleOrderAvailable_ReturnsAvailableSalesDomain()
     {
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         snap.Status.Should().Be("success");
         var salesDomain = snap.SyncPlan.Domains.FirstOrDefault(d => d.Domain == "sales");
@@ -45,10 +45,10 @@ public sealed class OdooDiscoveryServiceTests
     public async Task RunDiscovery_ModelMissing_MarksModelUnavailable()
     {
         var missing = new HashSet<string>(StringComparer.Ordinal) { "mrp.production" };
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true, missingModels: missing));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         snap.Status.Should().Be("success");
         var mfgDomain = snap.SyncPlan.Domains.FirstOrDefault(d => d.Domain == "manufacturing");
@@ -65,10 +65,10 @@ public sealed class OdooDiscoveryServiceTests
     public async Task RunDiscovery_AccessDenied_MarksModelNoAccess()
     {
         var denied = new HashSet<string>(StringComparer.Ordinal) { "account.move" };
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true, accessDeniedModels: denied));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         snap.Status.Should().Be("success");
         var financeDomain = snap.SyncPlan.Domains.FirstOrDefault(d => d.Domain == "finance");
@@ -86,7 +86,7 @@ public sealed class OdooDiscoveryServiceTests
     public async Task RunDiscovery_PartialFields_MarksRequiredFieldsUnavailable()
     {
         // sale.order missing amount_total
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true,
                 partialFieldsModel: "sale.order",
                 partialFieldsSet: new HashSet<string>(StringComparer.Ordinal)
@@ -95,7 +95,7 @@ public sealed class OdooDiscoveryServiceTests
                     // missing: amount_total
                 }));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         var saleOrder = snap.SyncPlan.Domains
             .SelectMany(d => d.Models)
@@ -111,10 +111,10 @@ public sealed class OdooDiscoveryServiceTests
     [Fact]
     public async Task RunDiscovery_BuildsSyncPlanWithCoreModels()
     {
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         snap.SyncPlan.RecommendedNextSyncs.Should().Contain("sale.order");
         snap.SyncPlan.RecommendedNextSyncs.Should().Contain("res.partner");
@@ -130,10 +130,10 @@ public sealed class OdooDiscoveryServiceTests
         {
             "pos.order", "pos.order.line", "pos.session", "pos.config",
         };
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true, missingModels: missing));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         var pos = snap.SyncPlan.Domains.FirstOrDefault(d => d.Domain == "pos");
         pos.Should().NotBeNull();
@@ -145,10 +145,10 @@ public sealed class OdooDiscoveryServiceTests
     [Fact]
     public async Task RunDiscovery_PersistsSnapshot()
     {
-        var (svc, repo) = BuildService(
+        var (svc, repo, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         repo.SavedSnapshots.Should().HaveCount(1);
         repo.SavedSnapshots[0].OrganizationId.Should().Be(OrgId);
@@ -160,10 +160,10 @@ public sealed class OdooDiscoveryServiceTests
     [Fact]
     public async Task RunDiscovery_NeverExposesApiKey()
     {
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         // Serialize the snapshot and check that no field contains the test API key
         var json = System.Text.Json.JsonSerializer.Serialize(snap);
@@ -176,11 +176,11 @@ public sealed class OdooDiscoveryServiceTests
     [Fact]
     public async Task RunDiscovery_MultiTenant_OrganizationIdRespected()
     {
-        var (svc, repo) = BuildService(
+        var (svc, repo, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true));
 
-        await svc.RunDiscoveryAsync(OrgId);
-        await svc.RunDiscoveryAsync(OtherOrgId);
+        await svc.RunDiscoveryAsync(conn, OrgId);
+        await svc.RunDiscoveryAsync(conn, OtherOrgId);
 
         repo.SavedSnapshots.Should().HaveCount(2);
         repo.SavedSnapshots.Select(s => s.OrganizationId)
@@ -194,10 +194,10 @@ public sealed class OdooDiscoveryServiceTests
     {
         // account.move accessible, account.payment denied
         var denied = new HashSet<string>(StringComparer.Ordinal) { "account.payment" };
-        var (svc, _) = BuildService(
+        var (svc, _, conn) = BuildService(
             new DiscoveryFakeApiClient(allAccessible: true, accessDeniedModels: denied));
 
-        var snap = await svc.RunDiscoveryAsync(OrgId);
+        var snap = await svc.RunDiscoveryAsync(conn, OrgId);
 
         var finance = snap.SyncPlan.Domains.FirstOrDefault(d => d.Domain == "finance");
         finance.Should().NotBeNull();
@@ -206,7 +206,7 @@ public sealed class OdooDiscoveryServiceTests
 
     // ── Builder ───────────────────────────────────────────────────────────────
 
-    private static (OdooDiscoveryService svc, DiscoveryRepoCapture repo)
+    private static (OdooDiscoveryService svc, DiscoveryRepoCapture repo, IOdooConnectorService connectors)
         BuildService(IOdooApiClient apiClient)
     {
         var repo        = new DiscoveryRepoCapture();
@@ -244,7 +244,7 @@ public sealed class OdooDiscoveryServiceTests
             connSvc, odooFactory, repo, store, cfg,
             NullLogger<OdooDiscoveryService>.Instance);
 
-        return (svc, repo);
+        return (svc, repo, connSvc);
     }
 
     private static ConnectorRecord MakeConnector(string orgId)

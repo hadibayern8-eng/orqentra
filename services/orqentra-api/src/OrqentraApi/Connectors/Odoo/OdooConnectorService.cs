@@ -57,17 +57,40 @@ public sealed class OdooConnectorService(
 
     // ── Public ────────────────────────────────────────────────────────────────
 
-    public async Task<ConnectorRecord?> GetConnectorAsync(
+    public Task<ConnectorRecord> GetConnectorAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+        => OdooConnectorInstance.RequireAsync(repository, organizationId, connectorId, ct);
+
+    // ── Legacy compatibility: sole-instance resolution ────────────────────────
+    // These exist ONLY for the id-less /v1/connectors/odoo/* routes. They are deliberately named
+    // so a caller cannot fall into sole-instance behaviour by omitting an argument.
+
+    public async Task<Guid?> TryResolveSoleConnectorIdAsync(
         string organizationId, CancellationToken ct = default)
     {
-        var all = await repository.ListByOrgAsync(organizationId, ct);
-        return all.FirstOrDefault(c => c.SourceSystem == "odoo");
+        var candidates = await OdooConnectorInstance.FindAllAsync(repository, organizationId, ct);
+        return candidates.Count switch
+        {
+            0 => null,
+            1 => candidates[0].ConnectorId,
+            _ => throw new AmbiguousConnectorInstanceException(
+                organizationId, candidates.Select(c => c.ConnectorId).ToList()),
+        };
+    }
+
+    public async Task<Guid> RequireSoleConnectorIdAsync(
+        string organizationId, CancellationToken ct = default)
+    {
+        var sole = await TryResolveSoleConnectorIdAsync(organizationId, ct);
+        return sole ?? throw new KeyNotFoundException(
+            $"No Odoo connector registered for organization {organizationId}");
     }
 
     public async Task<ConnectorRecord> ConfigureAsync(
-        string organizationId, OdooConfigureRequest req, CancellationToken ct = default)
+        string organizationId, Guid connectorId, OdooConfigureRequest req,
+        CancellationToken ct = default)
     {
-        var connector = await RequireOdooConnectorAsync(organizationId, ct);
+        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
 
         var normalizedUrl = OdooUrlNormalizer.Normalize(req.Url);
 
@@ -119,9 +142,9 @@ public sealed class OdooConnectorService(
     }
 
     public async Task<OdooTestResult> TestConnectionAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await RequireOdooConnectorAsync(organizationId, ct);
+        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
         var config    = GetOdooConfig(connector);
         var reference = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
         var hasKey    = reference is not null
@@ -169,9 +192,11 @@ public sealed class OdooConnectorService(
     }
 
     public async Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, string trigger = "manual", CancellationToken ct = default)
+        string organizationId, Guid requestedConnectorId,
+        string trigger = "manual", CancellationToken ct = default)
     {
-        var connector   = await RequireOdooConnectorAsync(organizationId, ct);
+        // requestedConnectorId = what the caller addressed; connectorId below = what was resolved.
+        var connector   = await GetConnectorAsync(organizationId, requestedConnectorId, ct);
         var config      = GetOdooConfig(connector);
         var connectorId = connector.ConnectorId;
         var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
@@ -213,19 +238,17 @@ public sealed class OdooConnectorService(
     }
 
     public async Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await GetConnectorAsync(organizationId, ct);
-        if (connector is null) return [];
+        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
         return await historyRepository.GetRecentRunsAsync(
             organizationId, connector.ConnectorId, 20, ct);
     }
 
     public async Task<OdooConfigResponse?> GetConfigAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await GetConnectorAsync(organizationId, ct);
-        if (connector is null) return null;
+        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
         var config = GetOdooConfig(connector);
         if (config is null) return null;
         return new OdooConfigResponse(
@@ -727,15 +750,10 @@ public sealed class OdooConnectorService(
         await repository.UpdateAsync(connector, ct);
     }
 
-    private async Task<ConnectorRecord> RequireOdooConnectorAsync(
-        string organizationId, CancellationToken ct)
-    {
-        var connector = await GetConnectorAsync(organizationId, ct);
-        if (connector is null)
-            throw new KeyNotFoundException(
-                $"No Odoo connector registered for organization {organizationId}");
-        return connector;
-    }
+    // RequireOdooConnectorAsync was removed in Phase C1. It took a NULLABLE connector id and fell
+    // back to sole-instance resolution, which is exactly the path a future caller could slip into
+    // by omitting an argument. Core execution now calls GetConnectorAsync(org, Guid) directly, and
+    // sole-instance resolution is reachable only through the explicitly named legacy helpers.
 
     private static Dictionary<string, string>? GetOdooConfig(ConnectorRecord connector)
     {

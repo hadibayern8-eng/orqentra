@@ -158,9 +158,9 @@ public sealed class OdooDiscoveryService(
     // ── Public API ────────────────────────────────────────────────────────────
 
     public async Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid requestedConnectorId, CancellationToken ct = default)
     {
-        var connector = await connectorService.GetConnectorAsync(organizationId, ct);
+        var connector = await connectorService.GetConnectorAsync(organizationId, requestedConnectorId, ct);
         if (connector is null)
             return FailSnapshot(organizationId, Guid.Empty, "Odoo connector not configured");
 
@@ -261,18 +261,18 @@ public sealed class OdooDiscoveryService(
     }
 
     public async Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await connectorService.GetConnectorAsync(organizationId, ct);
+        var connector = await connectorService.GetConnectorAsync(organizationId, connectorId, ct);
         if (connector is null) return null;
         return await discoveryRepo.GetLatestSnapshotAsync(
             organizationId, connector.ConnectorId, ct);
     }
 
     public async Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, CancellationToken ct = default)
+        string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var snap = await GetLatestSnapshotAsync(organizationId, ct);
+        var snap = await GetLatestSnapshotAsync(organizationId, connectorId, ct);
         return snap?.SyncPlan;
     }
 

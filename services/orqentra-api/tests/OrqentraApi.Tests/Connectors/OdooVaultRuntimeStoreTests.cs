@@ -266,7 +266,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var readsBefore = h.Vault.ReadCallCount;
 
         // The scheduler drives exactly this call (trigger: "scheduled").
-        var result = await h.Service.SyncNowAsync(OrgId, "scheduled");
+        var result = await h.Service.SyncNowAsync(OrgId, trigger: "scheduled");
 
         h.Vault.ReadCallCount.Should().BeGreaterThan(readsBefore,
             "the scheduled path must resolve its credential through the Vault-backed store");
@@ -287,7 +287,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var emptyVault = new FakeVaultClient();
         var svc = RebuildServiceWithVault(h, emptyVault);
 
-        var result = await svc.SyncNowAsync(OrgId, "scheduled");
+        var result = await svc.SyncNowAsync(OrgId, trigger: "scheduled");
 
         result.Status.Should().Be("failed");
         result.EventsDispatched.Should().Be(0);
@@ -387,7 +387,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         // The scheduler invokes exactly this call and catches per-connector exceptions, so the
         // scheduler loop survives; what matters here is that nothing is fabricated.
-        var act = async () => await svc.SyncNowAsync(OrgId, "scheduled");
+        var act = async () => await svc.SyncNowAsync(OrgId, trigger: "scheduled");
 
         await act.Should().ThrowAsync<VaultSecretStoreException>();
         h.Ingest.RequestCount.Should().Be(0,

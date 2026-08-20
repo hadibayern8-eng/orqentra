@@ -752,7 +752,7 @@ public sealed class OdooConnectorServiceTests
         await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
-        await svc.SyncNowAsync(OrgId, "scheduled");
+        await svc.SyncNowAsync(OrgId, trigger: "scheduled");
 
         var runs = await svc.GetSyncHistoryAsync(OrgId);
         runs[0].Trigger.Should().Be("scheduled");
@@ -966,8 +966,8 @@ public sealed class OdooConnectorServiceTests
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Fire two syncs as genuinely concurrent tasks on thread-pool threads.
-        var task1 = Task.Run(async () => await svc.SyncNowAsync(OrgId, "manual"));
-        var task2 = Task.Run(async () => await svc.SyncNowAsync(OrgId, "manual"));
+        var task1 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
+        var task2 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
         var results = await Task.WhenAll(task1, task2);
 
         var totalDispatched = results.Sum(r => r.EventsDispatched);
@@ -1009,13 +1009,13 @@ public sealed class OdooConnectorServiceTests
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Start first sync — it will block at the first ingest POST.
-        var sync1Task = Task.Run(async () => await svc.SyncNowAsync(OrgId, "manual"));
+        var sync1Task = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
 
         // Give sync1 time to acquire the lock and reach the blocking ingest call.
         await Task.Delay(50);
 
         // Start second sync while first is still running.
-        var sync2Result = await svc.SyncNowAsync(OrgId, "manual");
+        var sync2Result = await svc.SyncNowAsync(OrgId, trigger: "manual");
         sync2Result.Status.Should().Be("skipped",
             "second sync must be rejected while first holds the connector lock");
 
