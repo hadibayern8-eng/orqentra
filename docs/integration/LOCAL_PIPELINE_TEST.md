@@ -90,6 +90,62 @@ docker compose logs -f orqentra-store
 
 ---
 
+## 2a. Starting IAM, API and the Dashboard (Daily Development)
+
+`start-local-stack.ps1` above brings up Docker infrastructure only. For day-to-day work on the
+API, IAM, or the dashboard, the canonical procedure is one command:
+
+```powershell
+# Start Docker Desktop first if it is not already running
+cd e:\orqentra
+.\scripts\start-local-dev.ps1
+```
+
+This checks Docker, unseals Vault if needed, starts IAM, starts the API, and starts the
+dashboard dev server — in that order, each with only the credentials it needs. Stop everything
+it started with:
+
+```powershell
+.\scripts\stop-local-dev.ps1
+```
+
+**The one remaining human action.** Whenever a fresh Vault IAM runtime token is needed —
+practically, whenever Vault was sealed *or* the previous token is no longer held in this
+session's environment (it is deliberately never cached to disk) — the script pauses at a real
+`Type CONFIRM to proceed` prompt from `bootstrap-local.ps1 -Action mfa-transit`. Nothing else in
+this procedure requires interactive input. If the session is non-interactive (declined, or stdin
+closed), the script fails closed and prints the exact command to run by hand.
+
+**Logs.** Each service writes to `logs\local-dev\<name>.out.log` and `<name>.err.log` (`iam`,
+`api`, `frontend`). Tail one with:
+
+```powershell
+Get-Content logs\local-dev\iam.out.log -Tail 20 -Wait
+```
+
+**What `stop-local-dev.ps1` does NOT touch.** Only the three processes `start-local-dev.ps1`
+launched (IAM, API, dashboard). Docker infrastructure — Postgres, Redis, Vault, Kafka,
+ClickHouse, the pipeline services — keeps running; stop it separately if you actually want it
+down.
+
+**If Vault is sealed or uninitialized**, `start-local-dev.ps1` reports it and points at the exact
+operator command (`-Action unseal` / `-Action init`) rather than guessing. A durable
+(Raft-backed) Vault always restarts sealed — there is no auto-unseal — so this is expected after
+a machine restart or a Vault container restart.
+
+**The API's legacy PostgreSQL credential** (`%USERPROFILE%\.orqentra-pg-api.xml`) is now loaded
+automatically by the startup script; it is no longer necessary to decrypt it by hand.
+
+**Normal local development always targets exactly the `orqentra` database.** The script refuses
+to start against anything else — see `scripts/lib/db-target-guard.ps1`.
+
+**`run-iam-local.ps1` and `run-api-local.ps1` are lower-level, single-service launchers**, still
+useful for starting one service in isolation or against a deliberate disposable/test database
+(via their own `-AllowNonDevDatabase` switch — never used by `start-local-dev.ps1`). They are not
+the canonical daily procedure; `start-local-dev.ps1` is.
+
+---
+
 ## 3. Required Kafka Topics
 
 `kafka-init` now creates all pipeline topics automatically as part of `docker compose up -d`. No manual topic creation is required.
@@ -401,16 +457,18 @@ Once an event is stored in ClickHouse, you can read it through the .NET REST API
 
 ### 10.1 Start orqentra-api
 
-```powershell
-# Set ClickHouse credentials (match CLICKHOUSE_PASSWORD in infra/docker/.env)
-$env:CLICKHOUSE_PASSWORD = "12345"
+Use the canonical startup procedure — see [§2a](#2a-starting-iam-api-and-the-dashboard-daily-development):
 
-# Run the API
-dotnet run --project services/orqentra-api/src/OrqentraApi/OrqentraApi.csproj
+```powershell
+.\scripts\start-local-dev.ps1
 ```
 
-The API binds to `http://localhost:5xxx` and `https://localhost:7xxx` (exact port shown at startup).
-Swagger UI is available at `http://localhost:<port>/swagger` in Development mode.
+This also starts IAM, which the queries below need for a Bearer token anyway. A bare
+`dotnet run` against the project will NOT work: the API refuses to start without its Vault
+runtime token and JWT verification key, neither of which `dotnet run` supplies (see
+`scripts/run-api-local.ps1`, which `start-local-dev.ps1` calls). The API binds to
+`http://localhost:5000` by default; Swagger UI is available at `http://localhost:5000/swagger` in
+Development mode.
 
 ### 10.2 List recent events
 

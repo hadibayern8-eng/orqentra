@@ -139,7 +139,13 @@ function Invoke-Wrapper {
     $env:Jwt__PublicKey           = $JwtPublicKey
     $env:Jwt__Issuer              = $JwtIssuer
     try {
-        $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript @WrapperArgs 2>&1 | Out-String
+        # This suite's fixture .env deliberately uses a non-'orqentra' POSTGRES_DB (fixture_pgdb)
+        # to stay hermetic rather than depending on the real repo .env, so every scenario here
+        # needs the explicit disposable/test override for the database-target guard added
+        # alongside these tests - see the dedicated "database-target guard" section below for the
+        # test that exercises the guard itself, with and without this switch.
+        $allArgs = @($WrapperArgs) + '-AllowNonDevDatabase'
+        $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript @allArgs 2>&1 | Out-String
         $code = $LASTEXITCODE
         # PowerShell wraps long error text at the console width, which can split a phrase - or a
         # secret - across lines. Collapsing whitespace makes every assertion wrap-independent, and
@@ -310,6 +316,36 @@ CLICKHOUSE_USER=fixture_user
     $r7 = Invoke-Wrapper @('-EnvFile', (Join-Path $FixtureRoot 'does-not-exist.env'), '-VaultAddress', $unsealedVault.Address, '-ValidateOnly')
     Check "missing env file exits non-zero" ($r7.ExitCode -ne 0)
     Check "missing env file gives actionable message" ($r7.Output -match 'env file not found')
+
+    Write-Host "=== database-target guard wiring (scripts/lib/db-target-guard.ps1) ==="
+    # This suite's fixture .env uses POSTGRES_DB=fixture_pgdb precisely because it is NOT
+    # 'orqentra' - every other test above relies on Invoke-Wrapper appending
+    # -AllowNonDevDatabase automatically. These two calls go around that helper to prove the
+    # guard itself is actually reached: refused without the override, permitted with it.
+    $prevToken = $env:ORQENTRA_VAULT_APP_TOKEN; $prevPg = $env:ORQENTRA_PG_APP_PASSWORD
+    $prevKey = $env:Jwt__PublicKey; $prevIss = $env:Jwt__Issuer
+    $env:ORQENTRA_VAULT_APP_TOKEN = $SentinelAppToken
+    $env:ORQENTRA_PG_APP_PASSWORD = $SentinelPgPassword
+    $env:Jwt__PublicKey           = $SentinelPublicKey
+    $env:Jwt__Issuer              = 'orqentra-iam-test-fixture'
+    try {
+        $rDbRefused = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript `
+            -EnvFile $validEnv -VaultAddress $unsealedVault.Address -ValidateOnly 2>&1 | Out-String
+        $codeDbRefused = $LASTEXITCODE
+        Check "DB guard: fixture_pgdb refused WITHOUT -AllowNonDevDatabase" ($codeDbRefused -ne 0)
+        Check "DB guard: refusal names run-api-local.ps1" ($rDbRefused -match 'run-api-local\.ps1')
+        Check "DB guard: no API launch attempted" ($rDbRefused -notmatch 'validate_only: true')
+
+        $rDbAllowed = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript `
+            -EnvFile $validEnv -VaultAddress $unsealedVault.Address -ValidateOnly -AllowNonDevDatabase 2>&1 | Out-String
+        $codeDbAllowed = $LASTEXITCODE
+        Check "DB guard: fixture_pgdb permitted WITH -AllowNonDevDatabase" ($codeDbAllowed -eq 0)
+        Check "DB guard: override prints the target database name" ($rDbAllowed -match 'fixture_pgdb')
+    }
+    finally {
+        $env:ORQENTRA_VAULT_APP_TOKEN = $prevToken; $env:ORQENTRA_PG_APP_PASSWORD = $prevPg
+        $env:Jwt__PublicKey = $prevKey; $env:Jwt__Issuer = $prevIss
+    }
 }
 finally {
     foreach ($stub in @($unsealedVault, $sealedVault, $uninitVault)) { if ($stub) { Stop-StubVault -Stub $stub } }

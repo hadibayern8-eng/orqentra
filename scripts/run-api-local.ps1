@@ -112,7 +112,13 @@ param(
 
     [switch]$SkipBuild,
 
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+
+    # Normal local startup must target exactly the 'orqentra' database - see
+    # scripts/lib/db-target-guard.ps1. This launcher remains useful for deliberate disposable/
+    # test environments, so the guard can be overridden explicitly; scripts/start-local-dev.ps1
+    # never supplies this switch.
+    [switch]$AllowNonDevDatabase
 )
 
 # NOTE: deliberately not using $ErrorActionPreference = 'Stop'. This script drives native
@@ -122,6 +128,7 @@ param(
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot 'infra\docker\.env' }
 $ApiProject = Join-Path $RepoRoot 'services\orqentra-api\src\OrqentraApi\OrqentraApi.csproj'
+. (Join-Path $RepoRoot 'scripts\lib\db-target-guard.ps1')
 
 # The approved operator workflow for the privileged steps this launcher refuses to perform.
 $OperatorUnsealCommand = '. .\infra\docker\vault\bootstrap-local.ps1 -Action unseal'
@@ -306,6 +313,15 @@ $pgDb   = if ($envValues['POSTGRES_DB'])   { $envValues['POSTGRES_DB'] }   else 
 
 if ([string]::IsNullOrWhiteSpace($PostgresUser)) {
     Stop-Launcher "-PostgresUser must not be empty."
+}
+
+# Refuses a smoke/manual/unexpected database target unless -AllowNonDevDatabase was passed
+# explicitly. Normal local startup targets exactly 'orqentra'. See db-target-guard.ps1.
+try {
+    Assert-NormalDatabaseTarget -Database $pgDb -LauncherName 'run-api-local.ps1' -AllowNonDev:$AllowNonDevDatabase
+}
+catch {
+    Stop-Launcher $_.Exception.Message
 }
 
 $pgPassword = [Environment]::GetEnvironmentVariable($PgPasswordVar, 'Process')

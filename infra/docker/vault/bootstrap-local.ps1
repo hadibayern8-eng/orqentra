@@ -51,7 +51,18 @@
 
         policies  Enable/verify the secret/ KV v2 mount and write the runtime + migration
                   policies. Requires a privileged token. Also issues one runtime and one
-                  migration token into this session's env vars.
+                  migration token into this session's env vars. Each run orphans whichever
+                  tokens it replaces - suitable for occasional operator/bootstrap use, not for
+                  an automated daily startup lifecycle. See api-token for that.
+
+        api-token           Narrow, rotation-safe NORMAL RUNTIME token issuance for the API.
+                            Issues ONLY ORQENTRA_VAULT_APP_TOKEN, bound to the restricted
+                            connector-secret policy - never the migration token. Tracks the
+                            issued token's accessor and revokes the one it replaces on the next
+                            run, the same accessor lifecycle -Action mfa-transit uses for the IAM
+                            MFA token. Reads the same DPAPI root-token artifact as -Action
+                            policies (see that action's own note) and is safe for
+                            scripts/start-local-dev.ps1 to call on every local restart.
         all       First run, end to end: init (ceremony) -> unseal -> policies -> tokens,
                   reusing the freshly generated material in memory.
 
@@ -81,7 +92,7 @@
     root. The application launcher (scripts/run-api-local.ps1) never reads this file.
 #>
 param(
-    [ValidateSet("status", "init", "unseal", "policies", "mfa-transit", "mfa-transit-status",
+    [ValidateSet("status", "init", "unseal", "policies", "api-token", "mfa-transit", "mfa-transit-status",
                  "mfa-token-audit", "mfa-token-revoke", "mfa-token-adopt-current", "all")]
     [string]$Action        = "status",
     [string]$Environment   = "development",
@@ -358,6 +369,94 @@ if ($Action -eq "policies" -or $Action -eq "all") {
     Write-Host "ORQENTRA_VAULT_APP_TOKEN and ORQENTRA_MIGRATION_VAULT_TOKEN are set in THIS session"
     Write-Host "(values not displayed). If this script was not dot-sourced, they were not set -"
     Write-Host "re-run it dot-sourced: . .\infra\docker\vault\bootstrap-local.ps1 -Action policies"
+}
+
+# -- api-token (narrow, rotation-safe NORMAL RUNTIME token for the API) --------
+#
+# WHY THIS EXISTS SEPARATELY FROM -Action policies
+#   -Action policies issues a FRESH ORQENTRA_VAULT_APP_TOKEN *and* a FRESH
+#   ORQENTRA_MIGRATION_VAULT_TOKEN every time it runs, and leaves whichever tokens it replaces
+#   valid and unaccounted for. That is acceptable for the occasional operator/bootstrap action it
+#   was designed for, but not for something an orchestrator calls on every local restart: daily
+#   use would both orphan an ever-growing set of API tokens AND hand the normal runtime a
+#   migration-scoped token it has no business holding.
+#
+#   This action issues ONLY the runtime connector-secret token - never the migration token - and
+#   tracks its accessor exactly the way -Action mfa-transit tracks the IAM MFA token, so the NEXT
+#   run revokes the one THIS run is about to replace instead of leaving it live. The root token
+#   itself is never handed to the API process, exactly as with every other privileged action here.
+#
+# WHY THIS IS NOT -OperatorApproved GATED
+#   It reaches the same DPAPI-protected root-token artifact that -Action policies already reads
+#   ungated ("-Action policies is deliberately left alone" - see that action's own comment). This
+#   action issues STRICTLY LESS than policies does (one token, one policy, no migration token), so
+#   gating it more tightly than the action it replaces for daily use would not be a coherent
+#   posture. It is unprivileged in exactly the sense mfa-token-adopt-current is not: it mints a
+#   token rather than merely inspecting one, but it mints only the same restricted connector-
+#   secret capability that -Action policies already hands out without a gate today.
+if ($Action -eq "api-token") {
+    if ($state.sealed) {
+        Write-Host ""
+        Write-Host "Vault is SEALED." -ForegroundColor Red
+        Write-Host ""
+        Write-Host "Unsealing is a separate operator ceremony and this action will not perform it."
+        Write-Host "Run the approved workflow first, dot-sourced, then re-run this action:"
+        Write-Host ""
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action unseal"
+        Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action api-token"
+        Write-Host ""
+        return
+    }
+
+    $RootToken = Resolve-OperatorSecret -Explicit $RootToken -Path $InitFile -PropertyName "RootToken" -Prompt "Root (or privileged) token"
+    if (-not $RootToken -or $RootToken.Length -le 0) { Write-Error "No privileged token provided."; return }
+
+    try {
+        $mountResult = Enable-VaultLocalKvV2Api -Address $address -TokenSecure $RootToken -MountPoint $MountPoint
+        Write-Host "KV v2 mount '$MountPoint/': $mountResult."
+
+        # Writes BOTH the runtime and migration policy DOCUMENTS (idempotent ACL definitions on
+        # the Vault server - harmless to re-write). Only the runtime policy is used to mint a
+        # token below; the migration policy's document existing is not the same thing as a
+        # migration TOKEN being issued, which this action never does.
+        $names = Write-VaultLocalPoliciesApi -Address $address -TokenSecure $RootToken -Environment $Environment -MountPoint $MountPoint
+        Write-Host "Confirmed policy: $($names.Runtime) - create/read/update/patch on this environment's connector-secret paths only."
+
+        $appTokenSecure = New-VaultLocalTokenApi -Address $address -TokenSecure $RootToken -PolicyName $names.Runtime
+        $env:ORQENTRA_VAULT_APP_TOKEN = ConvertFrom-VaultLocalSecureString -Secure $appTokenSecure
+
+        # Record the new token's ACCESSOR so the NEXT run can revoke the one it replaces, exactly
+        # as -Action mfa-transit does for the IAM MFA token. The accessor is a revocation handle,
+        # not a credential: it cannot authenticate as the token.
+        $newInfo = Get-VaultLocalTokenSelfInfoApi -Address $address -TokenSecure $appTokenSecure
+        $priorAccessor = Read-VaultLocalApiTokenAccessor
+
+        if ($priorAccessor -and $priorAccessor -ne $newInfo.accessor) {
+            $prior = Get-VaultLocalTokenByAccessorApi -Address $address -TokenSecure $RootToken -Accessor $priorAccessor
+            if ($prior) {
+                Revoke-VaultLocalTokenAccessorApi -Address $address -TokenSecure $RootToken -Accessor $priorAccessor | Out-Null
+                Write-Host "Revoked the previous API runtime token (accessor $priorAccessor)."
+            }
+        }
+
+        Save-VaultLocalApiTokenAccessor -Accessor $newInfo.accessor
+        Write-Host "Issued API runtime token (accessor $($newInfo.accessor)); value not displayed."
+
+        $appTokenSecure = $null
+    }
+    finally {
+        # The root token never reaches the API, and never outlives this block.
+        $RootToken = $null
+    }
+
+    Write-Host ""
+    Write-Host "ORQENTRA_VAULT_APP_TOKEN is set in THIS session (value not displayed)."
+    Write-Host "It is scoped to the connector-secret runtime policy ONLY - it is NOT the MFA"
+    Write-Host "token, NOT the migration token, and NOT root. ORQENTRA_MIGRATION_VAULT_TOKEN was"
+    Write-Host "NOT issued or set by this action."
+    Write-Host ""
+    Write-Host "If this script was not dot-sourced the variable was NOT set - re-run it as:"
+    Write-Host "    . .\infra\docker\vault\bootstrap-local.ps1 -Action api-token"
 }
 
 # -- mfa-transit-status (unprivileged: presence only, no token required) -------

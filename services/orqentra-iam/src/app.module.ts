@@ -9,6 +9,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { AuditModule } from './audit/audit.module.js';
 import { MfaModule } from './mfa/mfa.module.js';
 import { RedisModule } from './redis/redis.module.js';
+import { buildIamPinoHttpOptions } from './logging/pino-http-options.js';
 
 @Module({
   imports: [
@@ -18,33 +19,12 @@ import { RedisModule } from './redis/redis.module.js';
 
     // Structured JSON logging via pino. bufferLogs in main.ts ensures the
     // pino logger is ready before any log is emitted.
+    //
+    // The actual redact/serializer shape lives in buildIamPinoHttpOptions() (logging/pino-http-
+    // options.ts), not inline here, specifically so test/http-log-redaction.spec.ts exercises the
+    // REAL object this application runs rather than a hand-reimplemented copy that could drift.
     LoggerModule.forRoot({
-      pinoHttp: {
-        level: process.env['LOG_LEVEL'] ?? 'info',
-        base: { service: 'orqentra-iam' },
-        redact: {
-          paths: [
-            'req.headers.authorization',
-            'req.headers.cookie',
-            '*.password',
-            '*.refresh_token',
-            '*.access_token',
-            '*.credential',
-            '*.secret',
-          ],
-          censor: '[REDACTED]',
-        },
-        formatters: {
-          level(label: string) {
-            return { level: label };
-          },
-        },
-        serializers: {
-          req(req: { method: string; url: string; headers: Record<string, unknown> }) {
-            return { method: req.method, url: req.url };
-          },
-        },
-      },
+      pinoHttp: buildIamPinoHttpOptions(),
     }),
 
     DatabaseModule,

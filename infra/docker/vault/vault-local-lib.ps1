@@ -582,3 +582,32 @@ function Read-VaultLocalMfaTokenAccessor {
     if (-not (Test-Path $path)) { return $null }
     try { return (Import-Clixml -Path $path).Accessor } catch { return $null }
 }
+
+<#
+    Same accessor-tracking lifecycle as the IAM MFA state functions above, for the API's
+    connector-secret runtime token instead.
+
+    Deliberately a SEPARATE file, not a shared/parameterised one: the IAM MFA identity and the
+    API connector identity are different trust domains throughout this codebase (see the ── IAM
+    MFA Transit ── banner above), and giving them one shared state store would blur exactly the
+    separation the rest of this file goes out of its way to keep. The two functions are near-
+    duplicates of their MFA counterparts on purpose - this file already accepts that duplication
+    as the cost of not entangling the domains.
+#>
+function Get-VaultLocalApiStatePath {
+    return (Join-Path $env:USERPROFILE '.orqentra-vault-api-state.xml')
+}
+
+function Save-VaultLocalApiTokenAccessor {
+    param([Parameter(Mandatory)][string]$Accessor)
+    [pscustomobject]@{
+        Accessor = $Accessor
+        Issued   = (Get-Date).ToString('o')
+    } | Export-Clixml -Path (Get-VaultLocalApiStatePath) -Force
+}
+
+function Read-VaultLocalApiTokenAccessor {
+    $path = Get-VaultLocalApiStatePath
+    if (-not (Test-Path $path)) { return $null }
+    try { return (Import-Clixml -Path $path).Accessor } catch { return $null }
+}

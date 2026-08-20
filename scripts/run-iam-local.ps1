@@ -45,7 +45,13 @@ param(
 
     [switch]$SkipBuild,
 
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+
+    # Normal local startup must target exactly the 'orqentra' database - see
+    # scripts/lib/db-target-guard.ps1. This launcher remains useful for deliberate disposable/
+    # test environments, so the guard can be overridden explicitly; scripts/start-local-dev.ps1
+    # never supplies this switch.
+    [switch]$AllowNonDevDatabase
 )
 
 # Deliberately not $ErrorActionPreference = 'Stop': this drives native commands (node, npm)
@@ -56,7 +62,9 @@ $RepoRoot   = Split-Path -Parent $PSScriptRoot
 $IamDir     = Join-Path $RepoRoot 'services\orqentra-iam'
 $IamEntry   = Join-Path $IamDir 'dist\services\orqentra-iam\src\main.js'
 $KeyScript  = Join-Path $RepoRoot 'scripts\iam-jwt-keys.ps1'
+$DbGuard    = Join-Path $RepoRoot 'scripts\lib\db-target-guard.ps1'
 if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot 'infra\docker\.env' }
+. $DbGuard
 
 # Exactly the keys this launcher may read from .env. Anything else - Vault tokens, ClickHouse
 # credentials, the AES recovery material - is none of IAM's business and is not imported.
@@ -142,6 +150,15 @@ foreach ($required in @(
     if ([string]::IsNullOrWhiteSpace($required.Value)) {
         Stop-Launcher "Required setting $($required.Name) is missing or empty in $EnvFile. Refusing to start IAM with incomplete configuration."
     }
+}
+
+# Refuses a smoke/manual/unexpected database target unless -AllowNonDevDatabase was passed
+# explicitly. Normal local startup targets exactly 'orqentra'. See db-target-guard.ps1.
+try {
+    Assert-NormalDatabaseTarget -Database $pgDb -LauncherName 'run-iam-local.ps1' -AllowNonDev:$AllowNonDevDatabase
+}
+catch {
+    Stop-Launcher $_.Exception.Message
 }
 
 if ([string]::IsNullOrWhiteSpace($pgPass)) {
