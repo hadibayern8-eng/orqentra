@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
 using OrqentraApi.Middleware;
@@ -15,6 +16,7 @@ namespace OrqentraApi.Controllers;
 [Authorize]
 public sealed class ConnectorsController(
     IConnectorService connectors,
+    IConnectorAdapterResolver adapters,
     IEventRepository eventRepository,
     IOdooSyncHistoryRepository syncHistory) : ControllerBase
 {
@@ -116,6 +118,52 @@ public sealed class ConnectorsController(
         var orgId = RequireOrgId();
         var result = await connectors.TestConnectionAsync(id, orgId);
         return Ok(ResponseHelper.Ok(result, HttpContext));
+    }
+
+    /// <summary>
+    /// Returns what the adapter behind this connector can be asked to do. Metadata only — this is
+    /// the read-only surface, it executes nothing.
+    ///
+    /// TENANT RESOLUTION ORDER IS THE SECURITY PROPERTY HERE. The connector is loaded by
+    /// (id, organization) FIRST, from the caller's validated JWT 'org' claim, and only a connector
+    /// that lookup actually returned is resolved to an adapter. The inverse order — resolve
+    /// globally by id, then check ownership — would leak the existence and source system of another
+    /// tenant's connector through timing or error shape. A connector belonging to another
+    /// organization is indistinguishable from one that does not exist: both are 404, exactly as
+    /// GetById already behaves.
+    ///
+    /// A connector whose persisted source_system has no registered adapter is reported explicitly
+    /// as unsupported (409). It is NOT hidden, NOT silently reinterpreted, and the row is not
+    /// modified — the control plane must be able to see misconfigured connectors.
+    ///
+    /// Reads no credential. Answering "what can this adapter do" needs adapter metadata only, so
+    /// nothing on this path touches Vault.
+    /// </summary>
+    [HttpGet("{id:guid}/capabilities")]
+    public async Task<IActionResult> GetCapabilities(Guid id)
+    {
+        var orgId = RequireOrgId();
+
+        // 1. Tenant-scoped lookup FIRST. Never a global lookup followed by an ownership check.
+        var record = await connectors.GetByIdAsync(id, orgId, HttpContext.RequestAborted);
+        if (record is null)
+            return NotFound(ResponseHelper.Error(HttpContext,
+                new ApiError("NOT_FOUND", $"Connector {id} not found")));
+
+        // 2. Only now, for a connector this organization demonstrably owns, resolve the adapter.
+        //    TryResolve rather than Resolve: an unsupported persisted source system is an expected
+        //    control-plane condition, not an exceptional one.
+        if (!adapters.TryResolve(record.SourceSystem, out var adapter) || adapter is null)
+        {
+            return Conflict(ResponseHelper.Error(HttpContext, new ApiError(
+                "UNSUPPORTED_CONNECTOR_SOURCE",
+                $"No connector adapter is registered for source_system '{record.SourceSystem}'. " +
+                "The connector record is unchanged and remains readable; it cannot be executed " +
+                "until a matching adapter is registered.")));
+        }
+
+        return Ok(ResponseHelper.Ok(
+            ConnectorCapabilitiesResponse.From(record, adapter.Descriptor), HttpContext));
     }
 
     [HttpGet("{id:guid}/health")]

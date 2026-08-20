@@ -16,6 +16,22 @@ public interface IConnectorAdapterResolver
     /// <summary>Non-throwing form for callers that legitimately handle "no adapter".</summary>
     bool TryResolve(string sourceSystem, out IConnectorAdapter? adapter);
 
+    /// <summary>
+    /// Whether an adapter is registered for this EXACT identity. The query form of the same
+    /// authority <see cref="Resolve"/> uses — deliberately not a second catalog abstraction that
+    /// could drift from the registry it describes.
+    ///
+    /// Exists so registration-time validation is a plain question rather than a caught exception:
+    /// an unsupported source system is an ordinary invalid input, not an exceptional condition.
+    /// </summary>
+    bool Supports(string sourceSystem);
+
+    /// <summary>
+    /// Every registered identity, ordinal-sorted. For validation error messages and diagnostics.
+    /// Returns application capability metadata only — never tenant data.
+    /// </summary>
+    IReadOnlyCollection<string> RegisteredIdentities { get; }
+
     /// <summary>Convenience overload resolving from a persisted connector record.</summary>
     IConnectorAdapter ResolveFor(ConnectorRecord connector);
 
@@ -78,6 +94,17 @@ public sealed class ConnectorAdapterResolver : IConnectorAdapterResolver
 
     public IReadOnlyCollection<ConnectorAdapterDescriptor> RegisteredAdapters
         => _adapters.Values.Select(a => a.Descriptor).ToList();
+
+    public IReadOnlyCollection<string> RegisteredIdentities
+        => _adapters.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
+
+    /// <summary>
+    /// Exact ordinal membership test. Performs NO normalization — no trim, no case folding, no
+    /// aliasing. "Odoo", "ODOO", "odoo " and " odoo" are all unsupported, and are reported as such
+    /// rather than being quietly repaired into "odoo".
+    /// </summary>
+    public bool Supports(string sourceSystem)
+        => !string.IsNullOrEmpty(sourceSystem) && _adapters.ContainsKey(sourceSystem);
 
     public IConnectorAdapter Resolve(string sourceSystem)
     {

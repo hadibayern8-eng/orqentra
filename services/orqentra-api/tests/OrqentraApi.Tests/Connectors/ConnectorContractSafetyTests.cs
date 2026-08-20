@@ -203,23 +203,39 @@ public sealed class ConnectorContractSafetyTests
     }
 
     [Fact]
-    public void NoGenericConnectorRouteExistsYet()
+    public void OnlyTheControlPlaneControllerConsumesTheResolver()
     {
-        // Generic routes are explicitly a later phase. If one appears, this test should be updated
-        // deliberately — not discovered by a frontend that suddenly sees a new surface.
+        // Phase A asserted NO controller took the resolver. Phase B deliberately introduces exactly
+        // one consumer — the read-only capabilities route on ConnectorsController — so this test was
+        // narrowed rather than deleted: the point it protects is still "generic routing does not
+        // spread silently", which now means "spreads to exactly one known place".
         var controllers = typeof(OdooConnectorController).Assembly
             .GetTypes()
             .Where(t => typeof(Microsoft.AspNetCore.Mvc.ControllerBase).IsAssignableFrom(t) && !t.IsAbstract);
 
-        foreach (var controller in controllers)
-        {
-            var dependsOnResolver = controller.GetConstructors()
-                .SelectMany(c => c.GetParameters())
-                .Any(p => p.ParameterType == typeof(IConnectorAdapterResolver));
+        var consumers = controllers
+            .Where(c => c.GetConstructors()
+                .SelectMany(ctor => ctor.GetParameters())
+                .Any(p => p.ParameterType == typeof(IConnectorAdapterResolver)))
+            .Select(c => c.Name)
+            .ToList();
 
-            dependsOnResolver.Should().BeFalse(
-                $"{controller.Name} takes IConnectorAdapterResolver — generic connector routing is " +
-                "out of scope for Phase A");
-        }
+        consumers.Should().BeEquivalentTo([nameof(ConnectorsController)]);
+    }
+
+    [Fact]
+    public void NoGenericExecutionRouteExistsYet()
+    {
+        // Phase B is READ ONLY. Generic execute/sync/discovery/backfill/configure routes belong to
+        // Phase C. A new generic mutating route should be a deliberate decision, not something a
+        // frontend discovers.
+        var genericExecutionVerbs = typeof(ConnectorsController)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(m => m.Name is "Sync" or "Discovery" or "Backfill" or "Configure" or "Execute")
+            .Select(m => m.Name)
+            .ToList();
+
+        genericExecutionVerbs.Should().BeEmpty(
+            "generic execution through the adapter is Phase C; Phase B exposes capabilities only");
     }
 }

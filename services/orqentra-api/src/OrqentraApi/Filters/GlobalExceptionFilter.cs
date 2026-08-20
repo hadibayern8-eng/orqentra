@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using OrqentraApi.Common;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Filters;
@@ -57,6 +58,24 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
             CredentialReferenceException => (StatusCodes.Status409Conflict,
                 [new ApiError("CONNECTOR_CREDENTIAL_CONFIGURATION_INVALID",
                     "Connector credential configuration is invalid.")]),
+
+            // A connector whose persisted source_system has no registered adapter. A CONFIGURATION
+            // condition like CredentialReferenceException above, not a server fault — so 409
+            // rather than the 500 the default arm would produce. The capabilities route handles
+            // this case explicitly via TryResolve; this arm exists so a future caller that uses
+            // Resolve() still gets a truthful status instead of a misleading INTERNAL_ERROR.
+            // The message names only the source system, which the caller can already read from
+            // its own connector record.
+            ConnectorAdapterNotFoundException canfe => (StatusCodes.Status409Conflict,
+                [new ApiError("UNSUPPORTED_CONNECTOR_SOURCE",
+                    $"No connector adapter is registered for source_system '{canfe.SourceSystem}'.")]),
+
+            // An operation invoked on an adapter that does not declare it. Phase B exposes no
+            // execution route, so this is unreachable from the API today; mapped now so it can
+            // never surface as a 500 when Phase C adds execution.
+            ConnectorOperationNotSupportedException conse => (StatusCodes.Status422UnprocessableEntity,
+                [new ApiError("CONNECTOR_OPERATION_NOT_SUPPORTED",
+                    $"Connector '{conse.SourceSystem}' does not support the {conse.Operation} operation.")]),
 
             ValidationException ve => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("VALIDATION_ERROR", ve.Message)]),

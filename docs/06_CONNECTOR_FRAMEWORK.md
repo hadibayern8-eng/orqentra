@@ -172,22 +172,185 @@ wiring bug, not a source-system limitation, and is reported as such.
 
 Health is not capability-gated. Every connector has health.
 
+### Multi-tenant AND multi-connector — the three identities
+
+Orqentra is multi-tenant *and* multi-connector. One organization holds many connector INSTANCES at
+once, **including several instances of the same source system**:
+
+```
+Organization A
+    ├── Odoo Main            source_system = odoo
+    ├── Odoo Subsidiary      source_system = odoo      ← same adapter type, different instance
+    ├── WinCC Factory 1      source_system = wincc
+    ├── WinCC Factory 2      source_system = wincc
+    └── Slack Workspace A    source_system = slack
+```
+
+Three separate identities, never conflated:
+
+| Field | Means |
+|---|---|
+| `connectors.id` | unique **connector-instance** identity — what a request is about |
+| `organization_id` | tenant ownership — who may see it |
+| `source_system` | **adapter type / implementation** — which code executes it |
+| `credential_ref` | that **instance's own** credentials |
+
+> **`source_system` is NOT a connector-instance identifier.** There is no
+> `UNIQUE (organization_id, source_system)` constraint and no equivalent application validation, and
+> none may be added. The only uniqueness on `connectors` is `PRIMARY KEY (id)`;
+> `idx_connectors_source_system` on `(organization_id, source_system)` is a **non-unique lookup
+> index**, and adding `UNIQUE` to it would silently make the multi-instance model impossible.
+> `ConnectorLookupRlsTests.Schema_DoesNotConstrainOrganizationPlusSourceSystemToBeUnique` pins this
+> against the real database.
+
+Instances sharing an adapter type share **implementation only**. Credentials, configuration, state,
+checkpoints, sync runs, health, discovery state, backfill state, rate-limit state and audit trail
+all remain per-instance.
+
+The **adapter registry is global application metadata**; **connector instances are tenant-owned
+resources**. Instance or tenant state must never be stored in the registry — the organization
+arrives per call in a `ConnectorExecutionContext`, and the registry maps source system → adapter
+and nothing else.
+
+```
+connector instance (by connector.id)
+    → its persisted source_system
+    → registered adapter (shared, stateless)
+```
+
+### Canonical connector identity
+
+`connectors.source_system` is the runtime adapter identity. For Odoo the canonical persisted value
+is exactly `odoo`.
+
+Matching is **exact, ordinal, case-sensitive**, with **no normalization of any kind**:
+
+| Value | Result |
+|---|---|
+| `odoo` | valid |
+| `Odoo`, `ODOO` | invalid |
+| `odoo·` (trailing space), `·odoo` (leading space) | invalid |
+| `sap`, `unknown`, empty, whitespace | invalid (no adapter registered) |
+
+Invalid input is **rejected, never repaired**. Trimming or lower-casing would persist a value the
+caller never sent and — worse — could create a record that `OdooConnectorService`,
+`OdooBackfillService` and `OdooSchedulerService` cannot find, since all three match with
+`SourceSystem == "odoo"`. A rejected registration is recoverable; a silently rewritten identity is a
+connector that looks registered and never runs.
+
+No names are reserved for future adapters. A source system becomes valid the moment its adapter is
+registered, and not before.
+
+### Registry-backed registration validation
+
+`ConnectorService.RegisterAsync` validates `source_system` against the registered adapter identities
+**before** any connector row is written. That method is the only caller of
+`IConnectorRepository.CreateAsync` in the service, so this covers every normal application write
+path — not just the HTTP controller.
+
+Rejection surfaces through the existing convention: `ValidationException` → **422
+`VALIDATION_ERROR`** in the standard response envelope. No new error style is introduced.
+
+**No database CHECK constraint.** Registered adapters are extensible application capabilities;
+requiring a Flyway migration to add a connector would couple plugin registration to schema change.
+Validation therefore lives at the application write boundary. Phase B changes no schema — Flyway
+stays at **V034**.
+
+**`source_system` is immutable.** `UpdateConnectorRequest` has never exposed it and
+`ConnectorService.UpdateAsync` never assigns it. Phase B preserves that rather than adding
+mutation: re-pointing a configured connector at a different source system would leave its
+`credential_ref`, `ues_mapping` and accumulated `odoo_*` sync state describing a system it no longer
+talks to.
+
 ### Adapter resolution
 
-Identity is `connectors.source_system`, matched **exactly** (ordinal, case-sensitive). This is not a
-new identity model — it is the one `OdooConnectorService`, `OdooBackfillService` and
-`OdooSchedulerService` already dispatch on with `SourceSystem == "odoo"`.
-
-- Unknown source system → `ConnectorAdapterNotFoundException`. There is no default adapter.
+- `Resolve(sourceSystem)` → adapter, or `ConnectorAdapterNotFoundException`. There is no default
+  adapter and no fallback.
+- `TryResolve(...)` / `Supports(...)` → the non-throwing query forms. `Supports` is what
+  registration validation uses, so an unsupported identity is ordinary invalid input rather than a
+  caught exception.
+- `RegisteredIdentities` → what is registered, for diagnostics and validation messages.
 - Two adapters claiming one identity → `ConnectorAdapterRegistrationException`, so dispatch never
   depends on DI ordering.
-- The registry holds adapters only. It holds no tenant data.
+- The registry holds adapters only: no organization state, no credentials, no connector-instance
+  state.
 
-> **Known gap, recorded not worked around.** `source_system` is free text: no PostgreSQL CHECK
-> constraint, and only `[Required][MinLength(1)]` on `RegisterConnectorRequest`, unlike
-> `connector_type` / `auth_method` / `transport_mode` which carry `[AllowedValues]`. A registration
-> storing `"Odoo"` or `"odoo "` would therefore match no adapter. Resolution fails explicitly rather
-> than guessing; constraining registration against the registered adapter identities is Phase B work.
+### Generic capability endpoint (Phase B)
+
+```
+GET /v1/connectors/{connectorId}/capabilities
+```
+
+The first API consumer of the resolver. **Read-only metadata — it executes nothing.**
+
+**Tenant resolution order is the security property:**
+
+```
+authenticated JWT
+   → organization from the validated 'org' claim (never from query/body)
+   → load connector by (connectorId, organization)   ← tenant scope FIRST
+   → read persisted connector.source_system
+   → resolve exact registered adapter
+   → return capabilities
+```
+
+The inverse order — resolve globally by id, then check ownership — would leak the existence and
+source system of another tenant's connector, so it is never done. A connector belonging to another
+organization is **indistinguishable** from one that does not exist: both return 404 `NOT_FOUND`,
+matching `GET /v1/connectors/{id}`.
+
+Response (capability list derived from the `ConnectorCapabilities` flags, not a second truth source):
+
+```json
+{
+  "connector_id": "…",
+  "source_system": "odoo",
+  "connector_type": "erp",
+  "capabilities": ["backfill", "discovery", "incremental_sync", "polling", "sync", "test_connection"]
+}
+```
+
+Odoo lists exactly the six capabilities it implements; `webhook` and `grpc_streaming` simply do not
+appear. No implementation class name is exposed.
+
+**Capabilities never access Vault.** They come from the adapter descriptor. Nothing on this path
+constructs or calls `ISecretStore` — proven by a test that swaps in an `ISecretStore` which throws
+on every member and asserts the request still returns 200.
+
+**No side effects:** zero sync runs, zero discovery, zero backfills, zero raw events, zero
+ClickHouse writes, zero Vault reads, zero connector mutation.
+
+### Unsupported persisted source systems
+
+A connector row whose `source_system` has no registered adapter (legacy data, or an adapter that was
+removed) is **not hidden and not reinterpreted**:
+
+- `GET /v1/connectors` and `GET /v1/connectors/{id}` still return it — the control plane must be
+  able to see misconfigured connectors.
+- `GET /v1/connectors/{id}/capabilities` fails explicitly with **409 `UNSUPPORTED_CONNECTOR_SOURCE`**.
+- The row is never automatically modified.
+
+### Phase B limitations — what this still does NOT provide
+
+- **No generic execution.** There is no generic test-connection, sync, discovery, backfill or
+  configure route. Those are Phase C. `/v1/connectors/odoo/*` remains the only execution surface and
+  is untouched.
+- **No generic frontend.** The dashboard's connector screens remain Odoo-specific.
+- **No second connector.** `odoo` is still the only registered adapter identity.
+
+> **KNOWN GAP — the Odoo EXECUTION layer is still single-instance.**
+> `OdooConnectorService.GetConnectorAsync` and `OdooBackfillService.GetOdooConnectorAsync` both
+> resolve a tenant's connector with `ListByOrgAsync(org).FirstOrDefault(c => c.SourceSystem ==
+> "odoo")` — i.e. by adapter TYPE, arbitrarily picking one when an organization owns several Odoo
+> instances. This predates Phase A and Phase B and is untouched by them (Phase B may not modify the
+> Odoo services), and it does not affect the framework layer: registration, adapter resolution and
+> the capabilities route are all correctly instance-scoped by `connector.id`. But it means the
+> product cannot yet correctly OPERATE two Odoo instances in one organization even though it can
+> register and describe them. Closing this — threading `connectorId` through the Odoo execution
+> entry points instead of re-deriving "the org's Odoo connector" — belongs to the phase that adds
+> generic execution.
+- Everything listed under "Phase A limitations" below that Phase B did not change still applies:
+  no generic persistence, no data-driven mapping, no cursor/checkpoint.
 
 ### Tenant context
 
@@ -212,12 +375,16 @@ Unchanged and non-negotiable: adapters publish through the orqentra-ingest raw-e
 produces to Kafka directly, writes ClickHouse, or bypasses UES validation. The Odoo adapter's only
 constructor dependencies are the three Odoo services, so it has no independent path to either.
 
-### Phase A limitations — what this does NOT yet provide
+### Phase A limitations — what Phase A did NOT provide
+
+(Phase B has since added registry-backed identity validation and the read-only capabilities route
+documented above. Everything else below still stands.)
 
 - **No generic persistence.** The `odoo_*` state/sync/discovery tables are unchanged and still
   Odoo-specific. Generic connector state comes after the abstraction is proven.
-- **No generic API routes.** `/v1/connectors/odoo/*` remains the only connector surface and still
-  returns the rich Odoo DTOs by calling the Odoo services directly, bypassing the adapter entirely.
+- **No generic EXECUTION routes.** `/v1/connectors/odoo/*` remains the only execution surface and
+  still returns the rich Odoo DTOs by calling the Odoo services directly, bypassing the adapter
+  entirely.
 - **No generic frontend.** The dashboard's connector screens remain Odoo-specific.
 - **No data-driven mapping.** `event_type_definitions` and `ues_mapping` remain metadata/contracts;
   Odoo mapping stays code-driven. There is no DSL or interpreter.

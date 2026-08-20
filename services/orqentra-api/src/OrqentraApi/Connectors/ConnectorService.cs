@@ -1,16 +1,24 @@
 using System.ComponentModel.DataAnnotations;
 using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Models;
 
 namespace OrqentraApi.Connectors;
 
 public sealed class ConnectorService(
     IConnectorRepository repository,
+    IConnectorAdapterResolver adapters,
     ILogger<ConnectorService> logger) : IConnectorService
 {
     public async Task<ConnectorRecord> RegisterAsync(
         string organizationId, RegisterConnectorRequest req, CancellationToken ct = default)
     {
+        // FIRST: identity. A connector whose source system has no adapter can never be executed,
+        // so it must not reach the database at all. This is the single normal write path —
+        // ConnectorService.RegisterAsync is the ONLY caller of repository.CreateAsync anywhere in
+        // the service — so validating here covers every ordinary application write, not just the
+        // HTTP controller.
+        AssertSupportedSourceSystem(req.SourceSystem);
         AssertVaultRef(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
         AssertEventTypeDefinitions(req.EventTypeDefinitions);
@@ -144,6 +152,35 @@ public sealed class ConnectorService(
         if (record is null)
             throw new KeyNotFoundException($"Connector {connectorId} not found");
         return record;
+    }
+
+    /// <summary>
+    /// Rejects any source_system that is not an EXACT registered adapter identity.
+    ///
+    /// Deliberately rejects rather than repairs. "Odoo", "ODOO", "odoo " and " odoo" are all
+    /// invalid and stay invalid: silently trimming or lower-casing would store a value the caller
+    /// did not send, and — worse — would let a record be created that
+    /// OdooConnectorService/OdooBackfillService/OdooSchedulerService could not find, since all
+    /// three match with <c>SourceSystem == "odoo"</c>. A rejected registration is recoverable; a
+    /// silently rewritten identity is a connector that looks registered and never runs.
+    ///
+    /// No names are reserved for future adapters. A source system becomes valid at the moment its
+    /// adapter is actually registered, and not before.
+    /// </summary>
+    private void AssertSupportedSourceSystem(string sourceSystem)
+    {
+        if (adapters.Supports(sourceSystem)) return;
+
+        // Registered identities are application capability metadata — no tenant data, no secret —
+        // so naming them here helps the caller without disclosing anything.
+        var supported = adapters.RegisteredIdentities.Count == 0
+            ? "(none registered)"
+            : string.Join(", ", adapters.RegisteredIdentities);
+
+        throw new ValidationException(
+            $"source_system '{sourceSystem}' is not supported: no connector adapter is registered " +
+            $"for that exact identity. Supported: {supported}. Matching is exact and " +
+            "case-sensitive; values are never trimmed, lower-cased, or aliased.");
     }
 
     private static void AssertVaultRef(string credentialRef)

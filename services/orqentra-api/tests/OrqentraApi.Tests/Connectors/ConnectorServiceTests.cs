@@ -3,7 +3,9 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -19,8 +21,21 @@ public sealed class ConnectorServiceTests
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, BuildResolver(), NullLogger<ConnectorService>.Instance);
     }
+
+    /// <summary>
+    /// The REAL resolver holding the REAL OdooConnectorAdapter, so registration validation is
+    /// exercised against the genuine "odoo" identity rather than a stub that could disagree with
+    /// it. Only the adapter's downstream Odoo services are doubles — nothing on the identity path.
+    /// </summary>
+    private static IConnectorAdapterResolver BuildResolver()
+        => new ConnectorAdapterResolver([
+            new OdooConnectorAdapter(
+                new RecordingOdooConnectorService(),
+                new RecordingOdooDiscoveryService(),
+                new RecordingOdooBackfillService()),
+        ]);
 
     // ── Register ──────────────────────────────────────────────────────────────
 
@@ -147,8 +162,12 @@ public sealed class ConnectorServiceTests
     public async Task List_ReturnsOnlyOrgConnectors()
     {
         var svc = BuildService(out _);
+        // Two connectors for org A, one for org B. This test is about ORGANIZATION filtering, so
+        // all three use the registered "odoo" identity; it previously used a second "sap" source
+        // purely for variety, which registration now rejects because no sap adapter exists. Using
+        // two valid connectors keeps the org-filtering assertion (count == 2) exactly as strong.
         await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
-        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("sap"));
+        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
         await svc.RegisterAsync(OrgB, ConnectorTestData.ValidPollingRequest("odoo"));
 
         var listA = await svc.ListAsync(OrgA);
