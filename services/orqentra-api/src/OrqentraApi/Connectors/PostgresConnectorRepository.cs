@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
+using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Models;
 
 namespace OrqentraApi.Connectors;
@@ -10,8 +11,16 @@ namespace OrqentraApi.Connectors;
 /// Connection string is read from ConnectionStrings:Postgres — never hardcoded.
 /// organization_id is UUID in the database; invalid org strings silently return not-found
 /// to avoid existence leakage (requirement: preserve 404 for cross-org access).
+///
+/// Implements TWO interfaces. <see cref="IConnectorRepository"/> is ordinary connector CRUD;
+/// <see cref="IConnectorConfigurationRepository"/> is the compare-and-set configuration surface.
+/// They are separate contracts sharing one implementation so that the connection factory and the
+/// RLS-context helper exist once — and, critically, so that the CRUD path stays structurally unable
+/// to touch configuration state: <see cref="SelectBase"/>, <see cref="BindAll"/>, the INSERT and
+/// the UPDATE below name their columns explicitly and none of them names a configuration column.
 /// </summary>
-public sealed class PostgresConnectorRepository(IConfiguration config) : IConnectorRepository
+public sealed class PostgresConnectorRepository(IConfiguration config)
+    : IConnectorRepository, IConnectorConfigurationRepository
 {
     private static readonly JsonSerializerOptions JsonOpts = new();
 
@@ -289,5 +298,245 @@ public sealed class PostgresConnectorRepository(IConfiguration config) : IConnec
                 ConsecutiveFailures  = r.GetInt32(r.GetOrdinal("consecutive_failures")),
             },
         };
+    }
+
+    // ══ IConnectorConfigurationRepository ═════════════════════════════════════
+    //
+    // Every write below is ONE statement. The document, the schema version and the epoch advance
+    // cannot become partially inconsistent, and there is no window between checking the epoch and
+    // acting on it — the check IS the UPDATE's predicate.
+    //
+    // The read-then-write shape this replaces is worth naming, because it looks correct:
+    //
+    //     SELECT configuration_revision ...      -- observe 7
+    //     if (observed == expected)              -- decide in application memory
+    //         UPDATE ... SET configuration = ... -- act, with the row now possibly at 8
+    //
+    // Nothing in this class can express that, because no method accepts a revision to store.
+
+    public async Task<ConnectorConfigurationState?> GetConfigurationStateAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return null;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        cmd.CommandText = @"
+            SELECT c.configuration,
+                   c.configuration_schema_version,
+                   c.configuration_revision,
+                   c.verified_configuration_revision
+              FROM connectors c
+             WHERE c.id = @id AND c.organization_id = @org_id";
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;   // missing OR another tenant's — deliberately the same answer
+
+        var schemaCol   = reader.GetOrdinal("configuration_schema_version");
+        var verifiedCol = reader.GetOrdinal("verified_configuration_revision");
+
+        return new ConnectorConfigurationState
+        {
+            Configuration = ConnectorConfigurationJson.Deserialize(
+                reader.GetString(reader.GetOrdinal("configuration"))),
+            SchemaVersion    = reader.IsDBNull(schemaCol) ? null : reader.GetInt32(schemaCol),
+            Revision         = reader.GetInt64(reader.GetOrdinal("configuration_revision")),
+            VerifiedRevision = reader.IsDBNull(verifiedCol) ? null : reader.GetInt64(verifiedCol),
+        };
+    }
+
+    public async Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAsync(
+        string organizationId, Guid connectorId, long expectedRevision, int schemaVersion,
+        ConnectorConfigurationDocument document, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+
+        // verified_configuration_revision is ABSENT from the SET list, and that absence is the
+        // mechanism: the epoch moves past the verified one, so IsCurrentRevisionVerified stops
+        // being true without anything having to invalidate it. The record of what was last proven
+        // good survives, which is useful and costs nothing.
+        const string sql = @"
+            WITH target AS MATERIALIZED (
+                SELECT c.id, c.configuration_revision
+                  FROM connectors c
+                 WHERE c.id = @id AND c.organization_id = @org_id
+            ),
+            updated AS (
+                UPDATE connectors c
+                   SET configuration                = @configuration,
+                       configuration_schema_version = @schema_version,
+                       configuration_revision       = c.configuration_revision + 1
+                  FROM target t
+                 WHERE c.id                     = t.id
+                   AND c.organization_id        = @org_id
+                   AND c.configuration_revision = @expected_revision
+                RETURNING c.configuration_revision AS new_revision
+            )
+            SELECT (SELECT count(*)                     FROM target)      AS target_visible,
+                   (SELECT t.configuration_revision     FROM target t)    AS observed_revision,
+                   (SELECT u.new_revision               FROM updated u)   AS new_revision";
+
+        return await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
+        {
+            cmd.Parameters.AddWithValue("@configuration", NpgsqlDbType.Jsonb,
+                ConnectorConfigurationJson.Serialize(document));
+            cmd.Parameters.AddWithValue("@schema_version", NpgsqlDbType.Integer, schemaVersion);
+            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+        }, ct);
+    }
+
+    public async Task<ConnectorConfigurationWriteOutcome> TryAdvanceConfigurationRevisionAsync(
+        string organizationId, Guid connectorId, long expectedRevision, int expectedSchemaVersion,
+        CancellationToken ct = default)
+    {
+        // The configuration document is untouched — byte-for-byte identical afterwards — yet the
+        // epoch advances. That is the whole point: a replaced credential changes the effective
+        // configuration without changing one character of this JSON.
+        const string sql = @"
+            WITH target AS MATERIALIZED (
+                SELECT c.id, c.configuration_revision
+                  FROM connectors c
+                 WHERE c.id = @id AND c.organization_id = @org_id
+            ),
+            updated AS (
+                UPDATE connectors c
+                   SET configuration_revision = c.configuration_revision + 1
+                  FROM target t
+                 WHERE c.id                           = t.id
+                   AND c.organization_id              = @org_id
+                   AND c.configuration_revision       = @expected_revision
+                   AND c.configuration_schema_version = @expected_schema_version
+                RETURNING c.configuration_revision AS new_revision
+            )
+            SELECT (SELECT count(*)                 FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision FROM target t)  AS observed_revision,
+                   (SELECT u.new_revision           FROM updated u) AS new_revision";
+
+        return await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
+        {
+            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+            cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
+        }, ct);
+    }
+
+    public async Task<ConnectorVerificationWriteOutcome> TryMarkConfigurationVerifiedAsync(
+        string organizationId, Guid connectorId, long expectedRevision, int expectedSchemaVersion,
+        CancellationToken ct = default)
+    {
+        // THE ONLY VALUE THIS STATEMENT CAN ASSIGN IS @expected_revision — the epoch that was
+        // actually tested. It is assignable only while that epoch is still the stored one, so:
+        //
+        //     epoch 7 -> test starts
+        //             -> configuration changes, epoch becomes 8
+        //             -> the old (epoch-7) test succeeds
+        //             -> WHERE configuration_revision = 7 matches nothing
+        //
+        // verified_configuration_revision = 8 is not merely avoided by checking first; it is
+        // unreachable from this statement.
+        //
+        // On the schema predicate and SQL NULL: if configuration_schema_version were NULL, the
+        // comparison is never true and this always reports stale — correct, since a connector with
+        // no generic configuration cannot be verified. It is also unreachable in practice:
+        // connectors_configuration_revision_has_schema guarantees a non-NULL schema whenever the
+        // epoch is above 0, and a real verification always tests an epoch above 0.
+        const string sql = @"
+            WITH target AS MATERIALIZED (
+                SELECT c.id, c.configuration_revision
+                  FROM connectors c
+                 WHERE c.id = @id AND c.organization_id = @org_id
+            ),
+            updated AS (
+                UPDATE connectors c
+                   SET verified_configuration_revision = @expected_revision
+                  FROM target t
+                 WHERE c.id                           = t.id
+                   AND c.organization_id              = @org_id
+                   AND c.configuration_revision       = @expected_revision
+                   AND c.configuration_schema_version = @expected_schema_version
+                RETURNING c.verified_configuration_revision AS new_revision
+            )
+            SELECT (SELECT count(*)                 FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision FROM target t)  AS observed_revision,
+                   (SELECT u.new_revision           FROM updated u) AS new_revision";
+
+        var outcome = await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
+        {
+            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+            cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
+        }, ct);
+
+        // Same three shapes, different vocabulary — see ConnectorVerificationWriteStatus for why
+        // "stale" and "conflict" must not share a name.
+        return outcome.Status switch
+        {
+            ConnectorConfigurationWriteStatus.Success =>
+                ConnectorVerificationWriteOutcome.Succeeded(expectedRevision),
+            ConnectorConfigurationWriteStatus.NotFound =>
+                ConnectorVerificationWriteOutcome.NotFound(),
+            _ => ConnectorVerificationWriteOutcome.Stale(outcome.ObservedRevision ?? 0),
+        };
+    }
+
+    /// <summary>
+    /// Runs one compare-and-set statement and classifies the result.
+    ///
+    /// A zero-row UPDATE is ambiguous on its own — inaccessible connector, or epoch conflict? The
+    /// CTE resolves it INSIDE the same statement rather than with a follow-up SELECT, so there is
+    /// no window in which the row could appear, vanish or change between the two queries and
+    /// produce the wrong classification.
+    ///
+    ///     target_visible = 0                 -> NotFound   (missing OR cross-tenant, one answer)
+    ///     target_visible = 1, new_revision ∅ -> Conflict    (with the epoch actually stored)
+    ///     new_revision present               -> Success
+    ///
+    /// `target` is itself filtered by organization_id and evaluated under the RLS context, so the
+    /// NotFound case discloses nothing a cross-tenant caller could not already infer from a 404.
+    /// </summary>
+    private async Task<ConnectorConfigurationWriteOutcome> ExecuteConfigurationCasAsync(
+        string sql,
+        string organizationId,
+        Guid connectorId,
+        Action<NpgsqlCommand> bindExtra,
+        CancellationToken ct)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return ConnectorConfigurationWriteOutcome.NotFound();
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+        bindExtra(cmd);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return ConnectorConfigurationWriteOutcome.NotFound();
+
+        var visible = reader.GetInt64(reader.GetOrdinal("target_visible"));
+        if (visible == 0)
+            return ConnectorConfigurationWriteOutcome.NotFound();
+
+        var observedCol = reader.GetOrdinal("observed_revision");
+        var newCol      = reader.GetOrdinal("new_revision");
+
+        // Every part of the statement sees one snapshot, so `target` reports the PRE-update epoch
+        // even on success — which is exactly the previous revision the caller wants back.
+        var observed = reader.IsDBNull(observedCol) ? (long?)null : reader.GetInt64(observedCol);
+
+        if (reader.IsDBNull(newCol))
+            return ConnectorConfigurationWriteOutcome.Conflict(observed ?? 0);
+
+        return ConnectorConfigurationWriteOutcome.Succeeded(observed ?? 0, reader.GetInt64(newCol));
     }
 }

@@ -1,0 +1,422 @@
+﻿<#
+.SYNOPSIS
+    Real-PostgreSQL proof of V035 (connector configuration persistence): the fresh V001->V035
+    chain, every approved constraint, the grant/RLS posture, and the rebuild of the disposable
+    orqentra_rls_test harness database.
+
+.DESCRIPTION
+    Everything here runs against DISPOSABLE databases. The script REFUSES to touch the real
+    development database, and contains a hard guard to that effect.
+
+    WHY THE HARNESS DATABASE IS REBUILT RATHER THAN UPGRADED
+
+    orqentra_rls_test sat at V031 while real development was at V034 - three migrations behind.
+    Building new RLS proofs on top of a stale schema would mean the proofs ran against a database
+    shaped differently from the one they claim to describe. It is a disposable harness holding
+    nothing but dev-seed residue (verified before the drop), so the honest repair is the normal
+    fresh chain, which doubles as the V001->V035 proof.
+
+    WHAT IS PROVEN HERE
+      * V001 -> V035 applies exactly once, cleanly, and validates.
+      * The four columns exist with the exact approved types, nullability and defaults.
+      * All six configuration constraints REJECT every impossible state...
+      * ...and ACCEPT every legitimate one, including the two shapes the rejected biconditional
+        would have made impossible. Negative tests alone would pass against a table that rejects
+        everything.
+      * RLS stays enabled AND forced, and the tenant_isolation policy is byte-identical.
+      * orqentra_api's table grant covers the new columns with NO column-level ACL and NO new
+        privilege; orqentra_iam gains nothing.
+      * No index was added.
+
+.PARAMETER KeepDatabase
+    Leave the rebuilt harness database in place (the default - the xUnit RLS suite needs it).
+
+.PARAMETER SkipRebuild
+    Assert against the existing orqentra_rls_test without dropping it. Used to re-check posture
+    after the xUnit suite has run.
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipRebuild
+)
+
+# Not 'Stop': psql reports constraint violations on stderr, and those violations ARE the expected
+# result for most checks below.
+$ErrorActionPreference = 'Continue'
+
+$Pg          = 'orqentra-postgres'
+$Owner       = 'orqentra_dev'
+$OwnerPw     = '12345'        # local disposable container credential, same as every other harness
+$HarnessDb   = 'orqentra_rls_test'
+$RealDb      = 'orqentra'
+$RepoRoot    = Split-Path -Parent $PSScriptRoot
+$GrantFile   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_api_grants.sql'
+$MigrationsDir = Join-Path $RepoRoot 'migrations\postgresql'
+
+# ── Hard guard ───────────────────────────────────────────────────────────────
+# The whole script creates and drops databases. A typo pointing it at real development would be
+# unrecoverable, so refuse structurally rather than relying on care.
+if ($HarnessDb -eq $RealDb) {
+    throw "Refusing to run: the harness database name equals the real development database."
+}
+if ($HarnessDb -notmatch 'rls_test') {
+    throw "Refusing to run: '$HarnessDb' is not a disposable RLS test database (name must contain 'rls_test')."
+}
+
+$script:failures = 0
+function Check {
+    param([string]$Name, [bool]$Ok)
+    if ($Ok) { Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green }
+    else     { Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red; $script:failures++ }
+}
+
+function Invoke-Psql {
+    param([string]$Database, [string]$Statement, [string]$AsUser = $Owner, [string]$AsPassword = $OwnerPw)
+    $a = @('exec','-e',"PGPASSWORD=$AsPassword",$Pg,'psql','-U',$AsUser,'-d',$Database,
+           '-v','ON_ERROR_STOP=0','-At','-c',$Statement)
+    return (& docker @a 2>&1 | Out-String)
+}
+
+function Invoke-PsqlFile {
+    param([string]$Database, [string]$HostPath)
+    $sql = Get-Content -Raw $HostPath
+    $a = @('exec','-i','-e',"PGPASSWORD=$OwnerPw",$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1')
+    return ($sql | & docker @a 2>&1 | Out-String)
+}
+
+<# Returns $true when the statement was REFUSED by the named constraint. #>
+function Test-Rejected {
+    param([string]$Database, [string]$Statement, [string]$Constraint)
+    $out = Invoke-Psql -Database $Database -Statement $Statement
+    return ($out -match 'violates check constraint' -and $out -match [regex]::Escape($Constraint))
+}
+
+<# Returns $true when the statement was ACCEPTED. #>
+function Test-Accepted {
+    param([string]$Database, [string]$Statement)
+    $out = Invoke-Psql -Database $Database -Statement $Statement
+    return ($out -notmatch 'ERROR')
+}
+
+Write-Host ''
+Write-Host '=== V035 connector configuration persistence - migration proof ===' -ForegroundColor Cyan
+Write-Host ("    harness database: {0}   (real development '{1}' is never touched)" -f $HarnessDb, $RealDb)
+Write-Host ''
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. Rebuild the harness database through the fresh chain
+# ═════════════════════════════════════════════════════════════════════════════
+if (-not $SkipRebuild) {
+    Write-Host '--- rebuilding the disposable harness database (V001 -> V035) ---' -ForegroundColor Yellow
+
+    # Record what is being discarded, so "nothing of value was lost" is an observation and not an
+    # assumption. Printed as counts only.
+    $before = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT 'connectors=' || (SELECT count(*) FROM connectors)
+    || ' organizations=' || (SELECT count(*) FROM organizations)
+    || ' users=' || (SELECT count(*) FROM users)
+    || ' audit_log=' || (SELECT count(*) FROM audit_log);
+"@).Trim()
+    Write-Host ("    discarding: {0}" -f $before)
+
+    Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $HarnessDb WITH (FORCE);" | Out-Null
+    Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $HarnessDb OWNER $Owner;" | Out-Null
+
+    $flywayArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+                    'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
+                    "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+    $flywayOut = & docker @flywayArgs 2>&1 | Out-String
+
+    Check 'fresh chain V001 -> V035 applied without error' ($flywayOut -notmatch '(?m)^ERROR')
+    Check 'flyway reports V035 as the last migration applied' ($flywayOut -match 'Successfully applied 35 migrations|to version 035')
+
+    $grantOut = Invoke-PsqlFile -Database $HarnessDb -HostPath $GrantFile
+    Check 'orqentra_api grant matrix applied to the rebuilt database' ($grantOut -notmatch '(?m)^ERROR|refusing')
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 2. Migration history
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- migration history ---' -ForegroundColor Yellow
+
+$maxVersion = (Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
+Check "flyway head is 035 (found $maxVersion)" ($maxVersion -eq '035')
+
+$v035Rows = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='035';").Trim()
+Check "V035 applied exactly once (found $v035Rows row(s))" ($v035Rows -eq '1')
+
+$allOk = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE success = false;").Trim()
+Check 'every migration in history succeeded' ($allOk -eq '0')
+
+$validateArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+                  'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
+                  "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','validate')
+$validateOut = & docker @validateArgs 2>&1 | Out-String
+Check 'flyway validate passes (no checksum drift in V001-V035)' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 3. Column shape
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- column definitions ---' -ForegroundColor Yellow
+
+$expectedColumns = @{
+    'configuration'                   = 'jsonb|NO|''{}''::jsonb'
+    'configuration_schema_version'    = 'integer|YES|'
+    'configuration_revision'          = 'bigint|NO|0'
+    'verified_configuration_revision' = 'bigint|YES|'
+}
+
+foreach ($col in $expectedColumns.Keys | Sort-Object) {
+    $actual = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT data_type || '|' || is_nullable || '|' || coalesce(column_default,'')
+  FROM information_schema.columns
+ WHERE table_name='connectors' AND column_name='$col';
+"@).Trim()
+    Check "$col is $($expectedColumns[$col]) (found $actual)" ($actual -eq $expectedColumns[$col])
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 4. Constraints exist
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- constraints present ---' -ForegroundColor Yellow
+
+$expectedConstraints = @(
+    'connectors_configuration_is_object',
+    'connectors_configuration_schema_version_positive',
+    'connectors_configuration_revision_non_negative',
+    'connectors_configuration_revision_has_schema',
+    'connectors_configuration_without_schema_is_empty',
+    'connectors_verified_revision_range'
+)
+
+foreach ($c in $expectedConstraints) {
+    $found = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM pg_constraint WHERE conname='$c' AND conrelid='connectors'::regclass;").Trim()
+    Check "constraint $c exists" ($found -eq '1')
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 5. Fixture row for behavioural constraint tests
+# ═════════════════════════════════════════════════════════════════════════════
+$FixOrg = '00000000-0000-0000-0000-0000000f0035'
+$FixCon = '00000000-0000-0000-0000-0000000c0035'
+
+Invoke-Psql -Database $HarnessDb -Statement @"
+INSERT INTO organizations (id,name,slug,timezone,region,plan_id)
+SELECT '$FixOrg','V035 Constraint Fixture','v035-fixture','UTC','eu-west',p.id
+  FROM tenant_plans p WHERE p.plan_code='starter'
+ON CONFLICT (id) DO NOTHING;
+INSERT INTO connectors (id,organization_id,connector_type,source_system,credential_ref,
+                        auth_method,transport_mode,event_type_definitions,ues_mapping,
+                        retry_policy,rate_limit_policy,version,enabled)
+VALUES ('$FixCon','$FixOrg','erp','odoo','vault:secret/orqentra/test/organizations/$FixOrg/connectors/$FixCon',
+        'api_key','polling','[]'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'17.0',true)
+ON CONFLICT (id) DO NOTHING;
+"@ | Out-Null
+
+$fixtureOk = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM connectors WHERE id='$FixCon';").Trim()
+Check 'constraint fixture row exists (non-vacuity for every check below)' ($fixtureOk -eq '1')
+
+$initial = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT configuration::text || '|' || coalesce(configuration_schema_version::text,'NULL')
+    || '|' || configuration_revision::text
+    || '|' || coalesce(verified_configuration_revision::text,'NULL')
+  FROM connectors WHERE id='$FixCon';
+"@).Trim()
+Check "a new row defaults to {}/NULL/0/NULL (found $initial)" ($initial -eq '{}|NULL|0|NULL')
+
+function Reset-Fixture {
+    Invoke-Psql -Database $HarnessDb -Statement @"
+UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=NULL,
+       configuration_revision=0, verified_configuration_revision=NULL
+ WHERE id='$FixCon';
+"@ | Out-Null
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 6. NEGATIVE: every impossible state is refused
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- constraints REJECT impossible states ---' -ForegroundColor Yellow
+
+# NOTE ON QUOTING: JSON literals are built with to_jsonb()/jsonb_build_object() rather than written
+# as '{"url":"..."}'::jsonb. PowerShell 5.1 mangles embedded double quotes when passing arguments to
+# a native executable, so a quoted JSON literal reaches psql corrupted and the statement fails for
+# the wrong reason. These constructors need no double quotes at all.
+#
+# NOTE ON ISOLATION: each negative sets whatever OTHER columns are needed so the constraint under
+# test is the one that fires. Without that, 'negative revision' is caught first by
+# ..._revision_has_schema (since -1 <> 0 while the schema is NULL) and the test would pass while
+# proving nothing about the constraint it names.
+$negatives = @(
+    @{ N='configuration = JSON array';   S="UPDATE connectors SET configuration='[]'::jsonb WHERE id='$FixCon';";        C='connectors_configuration_is_object' },
+    @{ N='configuration = JSON null';    S="UPDATE connectors SET configuration='null'::jsonb WHERE id='$FixCon';";      C='connectors_configuration_is_object' },
+    @{ N='configuration = JSON number';  S="UPDATE connectors SET configuration='42'::jsonb WHERE id='$FixCon';";        C='connectors_configuration_is_object' },
+    @{ N='configuration = JSON string';  S="UPDATE connectors SET configuration=to_jsonb('x'::text) WHERE id='$FixCon';"; C='connectors_configuration_is_object' },
+    @{ N='schema version 0';             S="UPDATE connectors SET configuration_schema_version=0 WHERE id='$FixCon';";   C='connectors_configuration_schema_version_positive' },
+    @{ N='schema version negative';      S="UPDATE connectors SET configuration_schema_version=-1 WHERE id='$FixCon';";  C='connectors_configuration_schema_version_positive' },
+    @{ N='negative revision (schema set, to isolate)'; S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=-1 WHERE id='$FixCon';"; C='connectors_configuration_revision_non_negative' },
+    @{ N='revision > 0 with schema NULL';S="UPDATE connectors SET configuration_revision=1, configuration_schema_version=NULL WHERE id='$FixCon';"; C='connectors_configuration_revision_has_schema' },
+    @{ N='NON-EMPTY configuration with schema NULL'; S="UPDATE connectors SET configuration=jsonb_build_object('url','https://x.test'), configuration_schema_version=NULL WHERE id='$FixCon';"; C='connectors_configuration_without_schema_is_empty' },
+    @{ N='verified > current revision';  S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=4 WHERE id='$FixCon';"; C='connectors_verified_revision_range' },
+    @{ N='verified = 0';                 S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=0 WHERE id='$FixCon';"; C='connectors_verified_revision_range' }
+)
+
+foreach ($n in $negatives) {
+    Reset-Fixture
+    Check ("rejects: {0}  ->  {1}" -f $n.N, $n.C) (Test-Rejected -Database $HarnessDb -Statement $n.S -Constraint $n.C)
+}
+Reset-Fixture
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 7. POSITIVE: every legitimate state is accepted
+# ═════════════════════════════════════════════════════════════════════════════
+# Without these, a table that rejected EVERYTHING would pass section 6 completely.
+Write-Host ''
+Write-Host '--- constraints ACCEPT every legitimate state ---' -ForegroundColor Yellow
+
+$positives = @(
+    @{ N='{} / schema NULL / rev 0            (legacy, not adopted)';       S="UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=NULL, configuration_revision=0, verified_configuration_revision=NULL WHERE id='$FixCon';" },
+    @{ N='{} / schema 1 / rev 0               (staged schema)';             S="UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=1, configuration_revision=0 WHERE id='$FixCon';" },
+    @{ N='NON-EMPTY / schema 1 / rev 0        (approved D5 shadow)';        S="UPDATE connectors SET configuration=jsonb_build_object('url','https://shadow.test'), configuration_schema_version=1, configuration_revision=0 WHERE id='$FixCon';" },
+    @{ N='{} / schema 1 / rev 1               (intentionally empty, adopted)'; S="UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=1, configuration_revision=1 WHERE id='$FixCon';" },
+    @{ N='NON-EMPTY / schema 1 / rev 1        (ordinary adopted config)';   S="UPDATE connectors SET configuration=jsonb_build_object('url','https://odoo.test','port',8069,'tls',true), configuration_schema_version=1, configuration_revision=1 WHERE id='$FixCon';" },
+    @{ N='rev 5 / verified 5                  (current config verified)';   S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=5 WHERE id='$FixCon';" },
+    @{ N='rev 5 / verified 3                  (stale verification retained)'; S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=3 WHERE id='$FixCon';" }
+)
+
+foreach ($p in $positives) {
+    Reset-Fixture
+    Check ("accepts: {0}" -f $p.N) (Test-Accepted -Database $HarnessDb -Statement $p.S)
+}
+Reset-Fixture
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 8. RLS posture
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- row-level security ---' -ForegroundColor Yellow
+
+$rls = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT relrowsecurity::text || '|' || relforcerowsecurity::text
+  FROM pg_class WHERE relname='connectors';
+"@).Trim()
+Check "connectors RLS enabled AND forced (found $rls)" ($rls -eq 'true|true')
+
+$policyCount = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM pg_policies WHERE tablename='connectors';").Trim()
+Check "exactly one policy on connectors (found $policyCount) - no new policy was needed" ($policyCount -eq '1')
+
+# The policy predicates on organization_id ONLY, which is precisely why it protects the four new
+# columns without being touched: RLS governs the ROW.
+$policyDef = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT policyname || '|' || qual FROM pg_policies WHERE tablename='connectors';
+"@).Trim()
+Check 'tenant_isolation policy unchanged and organization-scoped' `
+    ($policyDef -match '^tenant_isolation\|' -and $policyDef -match 'app.current_organization_id' `
+     -and $policyDef -notmatch 'configuration')
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 9. Privileges
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- privileges ---' -ForegroundColor Yellow
+
+$apiPrivs = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT string_agg(DISTINCT privilege_type, ',' ORDER BY privilege_type)
+  FROM information_schema.role_table_grants
+ WHERE grantee='orqentra_api' AND table_schema='public' AND table_name='connectors';
+"@).Trim()
+Check "orqentra_api holds exactly INSERT,SELECT,UPDATE on connectors (found $apiPrivs)" ($apiPrivs -eq 'INSERT,SELECT,UPDATE')
+
+# THE DECISIVE CHECK. A table-level grant covers columns added later; a column-scoped one does not.
+# pg_attribute.attacl is the authority - information_schema.column_privileges merely EXPANDS a
+# table grant per column and would look identical either way.
+$columnAcl = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT count(*) FROM pg_attribute
+ WHERE attrelid='connectors'::regclass AND attnum>0 AND NOT attisdropped AND attacl IS NOT NULL;
+"@).Trim()
+Check "no column-level ACL on connectors (found $columnAcl) - the table grant covers the new columns" ($columnAcl -eq '0')
+
+foreach ($p in @('DELETE','TRUNCATE','REFERENCES','TRIGGER')) {
+    $has = (Invoke-Psql -Database $HarnessDb -Statement "SELECT has_table_privilege('orqentra_api','connectors','$p')::text;").Trim()
+    Check "orqentra_api does NOT hold $p on connectors" ($has -eq 'false')
+}
+
+$apiCanCreate = (Invoke-Psql -Database $HarnessDb -Statement "SELECT has_schema_privilege('orqentra_api','public','CREATE')::text;").Trim()
+Check 'orqentra_api has no CREATE on schema public' ($apiCanCreate -eq 'false')
+
+$apiPosture = (Invoke-Psql -Database $HarnessDb -Statement "SELECT rolsuper::text || '|' || rolbypassrls::text FROM pg_roles WHERE rolname='orqentra_api';").Trim()
+Check "orqentra_api is non-superuser and non-BYPASSRLS (found $apiPosture)" ($apiPosture -eq 'false|false')
+
+# IAM must gain nothing from a connector-table migration.
+$iamExists = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM pg_roles WHERE rolname='orqentra_iam';").Trim()
+if ($iamExists -eq '1') {
+    $iamPrivs = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT count(*) FROM information_schema.role_table_grants
+ WHERE grantee='orqentra_iam' AND table_schema='public' AND table_name='connectors';
+"@).Trim()
+    Check "orqentra_iam has NO privilege on connectors (found $iamPrivs grant row(s))" ($iamPrivs -eq '0')
+} else {
+    Check 'orqentra_iam does not exist in this cluster - it can hold no connector privilege' $true
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 10. No unnecessary index
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- indexes ---' -ForegroundColor Yellow
+
+$indexes = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT string_agg(i.relname, ',' ORDER BY i.relname)
+  FROM pg_index ix JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_class t ON t.oid=ix.indrelid
+ WHERE t.relname='connectors';
+"@).Trim()
+$expectedIndexes = 'connectors_pkey,idx_connectors_health_status,idx_connectors_organization_id,idx_connectors_source_system'
+Check "connectors index set unchanged - V035 added none (found $indexes)" ($indexes -eq $expectedIndexes)
+
+# The multi-instance invariant, re-asserted because V035 touched this table.
+$uniqueOnSource = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT count(*) FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid
+ WHERE t.relname='connectors' AND ix.indisunique
+   AND pg_get_indexdef(ix.indexrelid) LIKE '%source_system%';
+"@).Trim()
+Check 'no UNIQUE index covering source_system (multi-instance invariant intact)' ($uniqueOnSource -eq '0')
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 11. Column comments survived
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- durable documentation ---' -ForegroundColor Yellow
+
+foreach ($col in @('configuration','configuration_schema_version','configuration_revision','verified_configuration_revision')) {
+    $comment = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT coalesce(col_description('connectors'::regclass,
+       (SELECT attnum FROM pg_attribute WHERE attrelid='connectors'::regclass AND attname='$col')), '');
+"@).Trim()
+    Check "$col carries a durable COMMENT" ($comment.Length -gt 40)
+}
+
+$epochComment = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT col_description('connectors'::regclass,
+       (SELECT attnum FROM pg_attribute WHERE attrelid='connectors'::regclass AND attname='configuration_revision'));
+"@).Trim()
+Check 'configuration_revision is documented as an EPOCH whose gaps are expected' `
+    ($epochComment -match 'epoch' -and $epochComment -match 'GAPS ARE EXPECTED' `
+     -and $epochComment -match 'NOT a count')
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Cleanup + result
+# ═════════════════════════════════════════════════════════════════════════════
+Invoke-Psql -Database $HarnessDb -Statement "DELETE FROM connectors WHERE id='$FixCon';" | Out-Null
+Invoke-Psql -Database $HarnessDb -Statement "DELETE FROM organizations WHERE id='$FixOrg';" | Out-Null
+
+Write-Host ''
+if ($script:failures -eq 0) {
+    Write-Host 'ALL CHECKS PASSED' -ForegroundColor Green
+    exit 0
+} else {
+    Write-Host ("{0} CHECK(S) FAILED" -f $script:failures) -ForegroundColor Red
+    exit 1
+}

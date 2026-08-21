@@ -46,6 +46,9 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V030 | Row-level security policy for `organization_memberships` |
 | V031 | **Drops** `connector_secrets` (Vault Phase D) - guarded: refuses to drop a non-empty table |
 | V032 | Session families + `session_refresh_tokens` append-only refresh history (RLS + FORCE). Retires the single-hash session model; invalidates pre-existing sessions |
+| V033 | `refresh_token_tenant_index` — selector→organization routing table (deliberately no RLS) + two SECURITY DEFINER functions, so IAM can refresh without BYPASSRLS |
+| V034 | `user_mfa_factors` + `user_mfa_recovery_codes` (TOTP, Vault Transit ciphertext) and `user_sessions.mfa_method` |
+| V035 | Extend `connectors` — generic configuration persistence: `configuration`, `configuration_schema_version`, `configuration_revision`, `verified_configuration_revision`, plus six CHECK constraints. Purely additive, no DML, no GRANT, no index. **Frozen** |
 
 ## Running migrations
 

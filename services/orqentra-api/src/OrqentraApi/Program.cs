@@ -103,7 +103,16 @@ builder.Services.AddScoped<IMembershipRepository, PostgresMembershipRepository>(
 // IConnectorRepository is scoped (one DB connection per request).
 // In production this is PostgresConnectorRepository.
 // Tests override this binding with InMemoryConnectorRepository via WebApplicationFactory.
-builder.Services.AddScoped<IConnectorRepository, PostgresConnectorRepository>();
+//
+// PostgresConnectorRepository implements TWO interfaces, so it is registered as a concrete scoped
+// service FIRST and both interfaces then resolve to that same instance. Registering the two
+// interfaces independently would build two separate repositories per request — each with its own
+// connection and its own RLS context — which is not what "scoped" is supposed to mean here.
+builder.Services.AddScoped<PostgresConnectorRepository>();
+builder.Services.AddScoped<IConnectorRepository>(
+    sp => sp.GetRequiredService<PostgresConnectorRepository>());
+builder.Services.AddScoped<IConnectorConfigurationRepository>(
+    sp => sp.GetRequiredService<PostgresConnectorRepository>());
 builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
 // Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer

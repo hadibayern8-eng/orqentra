@@ -472,9 +472,150 @@ value taken from audited production code. It deliberately **excludes `detected_a
 configuration, and including them would recreate inside the new framework exactly the
 configuration/runtime-state conflation the audit identified. A structural test enforces the exclusion.
 
+### Configuration persistence and revision semantics (Phase D2 — implemented, V035)
+
+D1 described configuration; **D2 gives it somewhere to live**, plus the concurrency and
+verification semantics the connector lifecycle will later depend on. `V035` adds four columns to
+`connectors` — 1:1 with a connector, inheriting its RLS automatically, and avoiding a join on every
+execution path.
+
+```
+configuration                   JSONB   NOT NULL DEFAULT '{}'::jsonb
+configuration_schema_version    INTEGER NULL
+configuration_revision          BIGINT  NOT NULL DEFAULT 0
+verified_configuration_revision BIGINT  NULL
+```
+
+#### Four different things, deliberately not three
+
+| Value | Meaning |
+|---|---|
+| `connectors.version` | Source/product version, e.g. Odoo `"17.0"`. **Never repurposed.** |
+| `configuration_schema_version` | Version of the **adapter's configuration definition** |
+| `configuration_revision` | Monotonic **epoch** / optimistic-concurrency token for this instance |
+| `verified_configuration_revision` | The **exact** epoch that most recently passed verification |
+
+#### The epoch is a change token, not a change count
+
+`configuration_revision` advances on an accepted configuration write **and before a secret mutation
+is attempted**. A failed downstream secret write therefore consumes an epoch without the effective
+secret changing. **Gaps are expected and are not corruption** — the epoch answers "is this still the
+configuration you were looking at?", never "how many times has this changed?".
+
+Revision `0` means *generic configuration persistence is not yet authoritative for this connector*.
+It does **not** mean unconfigured: the live Odoo connector sits at revision 0 and works. The domain
+model names this `HasGenericConfiguration`, never `Unconfigured`.
+
+#### Six database constraints
+
+| Constraint | Rejects |
+|---|---|
+| `connectors_configuration_is_object` | array / scalar / JSON-null document roots |
+| `connectors_configuration_schema_version_positive` | schema version `0` or negative |
+| `connectors_configuration_revision_non_negative` | negative epoch |
+| `connectors_configuration_revision_has_schema` | adopted configuration whose schema is unknown |
+| `connectors_configuration_without_schema_is_empty` | a **non-empty** document with no schema version |
+| `connectors_verified_revision_range` | verified `= 0`, or verified **>** current epoch |
+
+The biconditional `revision = 0 ⟺ schema IS NULL` was considered and **rejected**: it would forbid
+`{...} / schema 1 / revision 0`, the approved shape for a future D5 read-comparison state where the
+document is populated but not yet authoritative. The two one-directional constraints above block
+the genuinely dangerous state — *stored configuration nobody can interpret* — without trapping it.
+
+#### Compare-and-set, in SQL, never in application memory
+
+Three primitives on `IConnectorConfigurationRepository`, each **one statement**:
+
+| Operation | Advances epoch | Touches document | Touches verified |
+|---|---|---|---|
+| `TryReplaceConfigurationAsync` | yes | yes | **no** |
+| `TryAdvanceConfigurationRevisionAsync` (secret-only, D3's future consumer) | yes | no | no |
+| `TryMarkConfigurationVerifiedAsync` | no | no | yes |
+
+No method accepts a revision to *store* — callers supply the revision they **expect**, and
+PostgreSQL computes `configuration_revision + 1` inside the same UPDATE that checks it. The
+read-then-write race is not merely discouraged; it is inexpressible through this interface.
+
+**Verification goes stale by derivation, not by erasure.** A configuration write leaves
+`verified_configuration_revision` alone, so `10 == 11` simply stops being true. The record of what
+was last proven good survives, which is useful for support and costs nothing.
+
+#### The stale-verification race, and why it is impossible
+
+```
+epoch 7  -> test-connection starts
+         -> configuration changes, epoch becomes 8
+         -> the old (epoch-7) test succeeds
+         -> WHERE configuration_revision = 7  matches nothing
+```
+
+The only value the verification statement can assign is the epoch that was **tested**, and it can
+assign it only while that epoch is still stored. `verified_configuration_revision = 8` is not
+avoided by checking first — it is unreachable. A stale result is **discarded**, never retried
+against the new epoch: a network test against epoch 7 says nothing about epoch 8.
+
+Outcome vocabulary keeps the two zero-row cases apart, because the correct response is opposite:
+
+- `RevisionConflict` → re-read and re-apply the intent.
+- `VerificationStale` → **discard** the verification result.
+
+#### Secret-before-or-after: the locked D3 ordering
+
+PostgreSQL and Vault cannot share a transaction, so one commits first. The approved order is:
+
+1. CAS-advance the epoch in PostgreSQL
+2. prior verification is now stale
+3. attempt the Vault mutation
+4. on Vault failure the operation fails, the epoch stays advanced, the connector stays
+   conservatively **unverified**
+
+The reverse order has a fatal case — Vault changes, the epoch advance fails, and
+`verified == revision` still holds, **falsely certifying a credential nobody tested**. The chosen
+order guarantees that *secret changed* ⟹ *epoch advanced* ⟹ *prior verification is not current*,
+under every partial failure. The cost is a false "needs re-verification", which is the safe
+direction. **Do not reverse this.**
+
+#### Health is still not verification
+
+`health_status` is unrelated to all four columns and must never be read as evidence that
+configuration was verified. `ConnectorConfigurationState` deliberately excludes it, along with
+`Enabled`, `CredentialRef`, and `IsSchemaCurrent` (which needs the provider and belongs above
+persistence).
+
+#### Legacy Odoo is dormant, not migrated
+
+After V035 the existing Odoo connector holds exactly `{}` / `NULL` / `0` / `NULL`, and continues to
+run entirely on `ues_mapping["_odoo_config"]` plus its Vault credential. **V035 contains no DML** —
+no backfill, no `_odoo_config` copy, no `credential_ref` change, no index, no `GRANT`, no RLS
+change. `ConnectorRecord`, `SelectBase`, `BindAll`, the INSERT and the ordinary `UpdateAsync` all
+name their columns explicitly and none of them names a configuration column, so generic connector
+CRUD is *structurally* unable to mutate configuration state. A regression suite enforces this.
+
+`orqentra_api`'s privileges are **table-level** with no column-level ACL, so the new columns are
+covered automatically: V035 required no grant change, and `orqentra_iam` gained nothing.
+
+#### V035 is frozen
+
+V035 has been applied to real development. **It is never edited again.** Any SQL correction is
+`V036` after approval — the same rule that governs V033 and V034.
+
+#### Phase D2 limitations
+
+- **No runtime consumer.** Nothing in production calls these primitives yet; they exist, are
+  tested, and are dormant.
+- **No Vault writes.** `TryAdvanceConfigurationRevisionAsync` is the persistence half of a future
+  secret mutation only. D3 wires it.
+- **No HTTP.** Conditional-write semantics (fail-closed, likely `If-Match`/`ETag`) are D4's
+  decision; persistence takes a plain `long expectedRevision` and is compatible with either shape.
+- **`updated_at` moves on a verification write**, because the `set_updated_at` trigger treats it as
+  the state mutation it is. Accepted; the trigger is unchanged.
+- **Lifecycle defects untouched** — `RegisterAsync` defaulting `Enabled=true`, `ConfigureAsync`
+  asserting healthy without testing, enable-before-verification, and scheduler enable eligibility
+  all remain for a later phase. D2 only builds the foundation they need.
+
 ### Phase D1 limitations
 
-- **Nothing is persisted.** No database column, no migration, Flyway stays at V034. Persistence is D2.
+- **Persistence arrived in D2 (V035).** At D1 nothing was stored and Flyway was at V034.
 - **No Vault wiring.** Secret contracts are defined; routing them to `ISecretStore` is D3.
 - **No generic configuration API route.** That is D4.
 - **Odoo runtime is unchanged** — it still reads and writes `ues_mapping["_odoo_config"]` plus the

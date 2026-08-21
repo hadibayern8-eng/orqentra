@@ -1,0 +1,408 @@
+using System.Reflection;
+using System.Text.RegularExpressions;
+using FluentAssertions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Models;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// Phase D2 structural guards — the CONTRACT that makes the compare-and-set design hard to lose.
+///
+/// The behavioural PostgreSQL suite remains authoritative: only a real database can prove a WHERE
+/// clause works. These tests protect something it cannot — that no OTHER code path exists which
+/// could write configuration state without going through the CAS at all.
+///
+/// The specific hazard is the one Phase D0 already had to close once for `_odoo_config`: a generic
+/// connector update that writes every mapped column will happily flatten anything it was not told
+/// about. If the four configuration columns joined ConnectorRecord, `PUT /v1/connectors/{id}` would
+/// silently reset a connector's epoch and verification state on every unrelated edit, and every
+/// concurrency guarantee below it would become decorative.
+/// </summary>
+public sealed class ConnectorConfigurationBypassGuardTests
+{
+    private static readonly string[] ConfigurationColumns =
+    [
+        "configuration",
+        "configuration_schema_version",
+        "configuration_revision",
+        "verified_configuration_revision",
+    ];
+
+    /// <summary>
+    /// The subset safe to grep for across ORDINARY source files. "configuration" alone is an
+    /// everyday English word and a common identifier (<c>IConfiguration configuration</c>), so
+    /// scanning for it produces false positives that would have to be excused one by one until the
+    /// guard means nothing. These three are unmistakable: nothing spells them by accident.
+    /// </summary>
+    private static readonly string[] UnmistakableConfigurationIdentifiers =
+    [
+        "configuration_schema_version",
+        "configuration_revision",
+        "verified_configuration_revision",
+        "IConnectorConfigurationRepository",
+        "ConnectorConfigurationState",
+    ];
+
+    // ── ConnectorRecord must stay clean ───────────────────────────────────────
+
+    [Fact]
+    public void ConnectorRecord_HasNoneOfTheConfigurationPersistenceProperties()
+    {
+        var forbidden = new[]
+        {
+            "Configuration", "ConfigurationSchemaVersion", "SchemaVersion",
+            "ConfigurationRevision", "Revision",
+            "VerifiedConfigurationRevision", "VerifiedRevision",
+        };
+
+        var present = typeof(ConnectorRecord)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(p => p.Name)
+            .Where(name => forbidden.Contains(name, StringComparer.Ordinal))
+            .ToList();
+
+        present.Should().BeEmpty(
+            "configuration state must be unreachable from ordinary connector CRUD; the moment it " +
+            "lives on ConnectorRecord, UpdateAsync can overwrite it");
+    }
+
+    [Fact]
+    public void ConnectorRecord_CannotCarryAConfigurationDocumentUnderAnyName()
+    {
+        // A rename would defeat the name-based check above; the type is the thing that matters.
+        var offenders = typeof(ConnectorRecord)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.PropertyType == typeof(ConnectorConfigurationDocument)
+                     || p.PropertyType == typeof(ConnectorConfigurationState))
+            .Select(p => p.Name)
+            .ToList();
+
+        offenders.Should().BeEmpty();
+    }
+
+    // ── The CRUD SQL must not name the configuration columns ──────────────────
+
+    [Fact]
+    public void OrdinaryConnectorCrudSql_NeverMentionsAConfigurationColumn()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        // The CAS statements legitimately name every one of these, so the check is scoped to the
+        // CRUD half of the file: everything before the configuration region begins.
+        var boundary = source.IndexOf("IConnectorConfigurationRepository", StringComparison.Ordinal);
+        boundary.Should().BeGreaterThan(0, "the configuration region must be locatable");
+
+        // Skip past the class declaration's own interface list to the region marker.
+        var regionStart = source.IndexOf("GetConfigurationStateAsync", StringComparison.Ordinal);
+        regionStart.Should().BeGreaterThan(0);
+
+        var crudHalf = source[..regionStart];
+
+        foreach (var column in ConfigurationColumns)
+        {
+            crudHalf.Should().NotContain(column,
+                $"CreateAsync/UpdateAsync/SelectBase/BindAll/MapRow must not reference {column}; " +
+                "generic connector CRUD is required to be structurally incapable of touching " +
+                "configuration state");
+        }
+    }
+
+    [Fact]
+    public void ConnectorResponseDto_DoesNotExposeConfigurationState()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/Dto/ConnectorResponse.cs"));
+
+        foreach (var column in ConfigurationColumns)
+            source.Should().NotContain(column,
+                "D2 is persistence only; exposing configuration state over HTTP is D4");
+    }
+
+    // ── No arbitrary revision assignment anywhere ─────────────────────────────
+
+    [Fact]
+    public void NoRepositoryMethod_AcceptsACallerChosenRevisionToStore()
+    {
+        // Callers supply the revision they EXPECT; PostgreSQL decides the next one. A parameter
+        // named newRevision/nextRevision/revision would mean somebody can pick.
+        var forbidden = new[] { "newrevision", "nextrevision", "revision", "setrevision" };
+
+        foreach (var method in typeof(IConnectorConfigurationRepository).GetMethods())
+        {
+            foreach (var p in method.GetParameters())
+            {
+                var name = p.Name!.ToLowerInvariant();
+                forbidden.Should().NotContain(name,
+                    $"{method.Name}'s '{p.Name}' would let a caller choose an epoch; only " +
+                    "expectedRevision is legitimate, and PostgreSQL computes the rest");
+            }
+        }
+    }
+
+    [Fact]
+    public void NoSetRevisionStyleMethod_ExistsOnTheConfigurationRepository()
+    {
+        var offenders = typeof(IConnectorConfigurationRepository).GetMethods()
+            .Select(m => m.Name)
+            .Where(n => n.Contains("SetRevision", StringComparison.OrdinalIgnoreCase)
+                     || n.Contains("SetConfigurationRevision", StringComparison.OrdinalIgnoreCase)
+                     || n.Contains("ForceVerified", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        offenders.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void EveryConfigurationRepositoryMethod_RequiresAnOrganizationId()
+    {
+        foreach (var method in typeof(IConnectorConfigurationRepository).GetMethods())
+        {
+            var org = method.GetParameters().SingleOrDefault(p => p.Name == "organizationId");
+
+            org.Should().NotBeNull(
+                $"{method.Name} must be tenant-scoped; there is no connectorId-only overload");
+            org!.HasDefaultValue.Should().BeFalse(
+                $"{method.Name}'s organizationId must not be optional — a default is omission by " +
+                "another name");
+        }
+    }
+
+    // ── The epoch is only ever incremented by PostgreSQL ──────────────────────
+
+    [Fact]
+    public void ApplicationCode_NeverAssignsConfigurationRevisionItself()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        // The one legitimate form is PostgreSQL computing it inside the CAS.
+        var increments = Regex.Matches(
+            source, @"configuration_revision\s*=\s*[^@\r\n]*?configuration_revision\s*\+\s*1");
+        increments.Count.Should().Be(2,
+            "exactly TWO statements advance the epoch — the configuration replace and the " +
+            "secret-only advance. The verification CAS deliberately does not, because recording a " +
+            "verification is not a configuration change");
+
+        // A parameterised assignment would mean the value came from application memory.
+        Regex.Matches(source, @"SET\s+configuration_revision\s*=\s*@").Should().BeEmpty(
+            "an epoch supplied as a parameter is an epoch chosen by a caller");
+    }
+
+    [Fact]
+    public void VerifiedRevision_IsWrittenOnlyByTheVerificationCas()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        var assignments = Regex.Matches(source, @"verified_configuration_revision\s*=\s*@(\w+)");
+        assignments.Count.Should().Be(1,
+            "exactly one statement may write the verified epoch, and it may only ever assign the " +
+            "revision that was actually tested");
+
+        assignments[0].Groups[1].Value.Should().Be("expected_revision",
+            "the verification CAS must assign the TESTED epoch, never the current one — assigning " +
+            "the current revision is precisely the race this design exists to prevent");
+
+        // The SQL-computed forms would be that same mistake, written two other ways.
+        source.Should().NotContain("verified_configuration_revision = c.configuration_revision")
+              .And.NotContain("verified_configuration_revision = configuration_revision",
+                  "assigning the CURRENT epoch would certify a configuration nobody tested");
+    }
+
+    [Fact]
+    public void TheConfigurationWriteCas_DoesNotTouchVerifiedRevision()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        var replaceStart = source.IndexOf("TryReplaceConfigurationAsync", StringComparison.Ordinal);
+        var replaceEnd   = source.IndexOf("TryAdvanceConfigurationRevisionAsync", StringComparison.Ordinal);
+        replaceStart.Should().BeGreaterThan(0);
+        replaceEnd.Should().BeGreaterThan(replaceStart);
+
+        source[replaceStart..replaceEnd].Should().NotContain("verified_configuration_revision",
+            "a configuration write must leave the verified epoch alone so verification goes stale " +
+            "by derivation; clearing it would destroy the record of what was last proven good");
+    }
+
+    // ── The CAS is isolated from the legacy store and from Vault ──────────────
+
+    [Fact]
+    public void NoConfigurationCasPath_TouchesTheLegacyOdooConfigKey()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        source.Should().NotContain("_odoo_config",
+            "D2 creates the generic store; the legacy store stays authoritative and untouched " +
+            "until the D5 cutover. Two writable configuration stores is the state to avoid");
+    }
+
+    [Fact]
+    public void NoConfigurationPersistenceFile_ReferencesVaultOrSecretStorage()
+    {
+        var files = new[]
+        {
+            "src/OrqentraApi/Connectors/IConnectorConfigurationRepository.cs",
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorConfigurationJson.cs",
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorConfigurationState.cs",
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorConfigurationWriteOutcome.cs",
+        };
+
+        foreach (var file in files)
+        {
+            var code = StripComments(ReadSource(file));
+            code.Should().NotContain("ISecretStore").And.NotContain("VaultSecretStore")
+                .And.NotContain("credential_ref",
+                    $"{file} must not reach secret storage — secret routing is D3, and D2 writes " +
+                    "no Vault");
+        }
+
+        // PostgresConnectorRepository is scanned by REGION, not whole-file: its CRUD half writes
+        // credential_ref legitimately and always has. What matters is that the configuration CAS
+        // half does not — a Vault reference reaching these statements would mean D3 arrived early.
+        var repo = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+        var casRegion = repo[repo.IndexOf("GetConfigurationStateAsync", StringComparison.Ordinal)..];
+
+        casRegion.Should().NotContain("ISecretStore").And.NotContain("VaultSecretStore")
+            .And.NotContain("credential_ref",
+                "the configuration compare-and-set statements must never touch the credential " +
+                "reference; secrets are Vault's, and routing them is D3");
+    }
+
+    [Fact]
+    public void NoOdooRuntimeFile_ConsumesTheNewConfigurationColumnsYet()
+    {
+        var odooDir = Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors/Odoo");
+
+        var consumers = Directory
+            .EnumerateFiles(odooDir, "*.cs", SearchOption.AllDirectories)
+            .Select(path => (Name: Path.GetFileName(path), Code: StripComments(File.ReadAllText(path))))
+            .Where(f => UnmistakableConfigurationIdentifiers
+                .Any(c => f.Code.Contains(c, StringComparison.Ordinal)))
+            .Select(f => f.Name)
+            .ToList();
+
+        consumers.Should().BeEmpty(
+            "the new persistence must be DORMANT: Odoo continues to read _odoo_config, and moving " +
+            "it onto the generic model is a later, separately approved cutover");
+    }
+
+    [Fact]
+    public void NoControllerOrService_ExposesConfigurationPersistenceYet()
+    {
+        var dirs = new[]
+        {
+            Path.Combine(RepoRoot(), "src/OrqentraApi/Controllers"),
+            Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors/Dto"),
+        };
+
+        var consumers = dirs
+            .SelectMany(d => Directory.EnumerateFiles(d, "*.cs", SearchOption.AllDirectories))
+            .Where(path => StripComments(File.ReadAllText(path))
+                .Contains("IConnectorConfigurationRepository", StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .ToList();
+
+        consumers.Should().BeEmpty(
+            "generic configuration API routes are D4; D2 is persistence only");
+    }
+
+    // ── DI wiring ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void BothRepositoryInterfaces_ResolveToOneSharedScopedInstance()
+    {
+        var program = StripComments(ReadSource("src/OrqentraApi/Program.cs"));
+
+        program.Should().Contain("AddScoped<PostgresConnectorRepository>()",
+            "the concrete repository must be registered once so both interfaces can share it");
+
+        // Two independent AddScoped<IFoo, PostgresConnectorRepository>() registrations would build
+        // two repositories per request, each with its own connection and its own RLS context.
+        Regex.Matches(program, @"AddScoped<\s*IConnector(Configuration)?Repository\s*,\s*PostgresConnectorRepository\s*>")
+            .Should().BeEmpty(
+                "registering an interface directly against the concrete type creates a SECOND " +
+                "instance; both interfaces must delegate to the one scoped registration");
+
+        program.Should().Contain("AddScoped<IConnectorRepository>(")
+            .And.Contain("AddScoped<IConnectorConfigurationRepository>(")
+            .And.Contain("GetRequiredService<PostgresConnectorRepository>()");
+    }
+
+    // ── V035 is frozen ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// V035 has been applied to real development, which makes it applied history. Editing it now
+    /// would silently diverge the file from what every migrated database actually ran, and
+    /// `flyway validate` would start failing on a checksum mismatch in whichever environment
+    /// noticed first.
+    ///
+    /// This pins the exact bytes so an edit fails HERE — immediately, with an explanation — rather
+    /// than at someone else's deployment. A genuine SQL correction is V036, after approval.
+    /// </summary>
+    [Fact]
+    public void V035_MigrationFile_IsFrozenAtItsAppliedContent()
+    {
+        const string FrozenSha256 =
+            "8ce817ff8f0d15891ad70d3d881d1b8add54b0777cb9645bc80272baba1c7f5d";
+
+        var path = Path.Combine(RepoRoot(), "..", "..", "migrations", "postgresql",
+                                "V035__connector_configuration_persistence.sql");
+        File.Exists(path).Should().BeTrue($"V035 must exist at {Path.GetFullPath(path)}");
+
+        var actual = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+
+        actual.Should().Be(FrozenSha256,
+            "V035 is applied history and is NEVER edited. If a SQL-level correction is genuinely " +
+            "needed, add V036 after approval — do not change V035 and do not update this hash.");
+    }
+
+    /// <summary>
+    /// The companion rule: V035 must contain no DML. A backfill added later would be an
+    /// unreviewed data migration hiding inside a schema migration.
+    /// </summary>
+    [Fact]
+    public void V035_ContainsNoDataManipulationOutsideComments()
+    {
+        var path = Path.Combine(RepoRoot(), "..", "..", "migrations", "postgresql",
+                                "V035__connector_configuration_persistence.sql");
+
+        // Strip -- comments AND single-quoted string literals before scanning. Both legitimately
+        // contain these words as prose: the file's own commentary explains that it performs no DML,
+        // and the COMMENT ON bodies describe the epoch as being incremented "inside a
+        // compare-and-set UPDATE". What must be absent is a DML STATEMENT, not the English word.
+        var sql = Regex.Replace(File.ReadAllText(path), @"--.*?$", "", RegexOptions.Multiline);
+        sql = Regex.Replace(sql, @"'(?:[^']|'')*'", "''", RegexOptions.Singleline);
+
+        foreach (var verb in new[] { "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE" })
+        {
+            Regex.IsMatch(sql, $@"\b{verb}\b", RegexOptions.IgnoreCase).Should().BeFalse(
+                $"V035 must contain no {verb}: copying _odoo_config into the new columns is the D5 " +
+                "cutover and needs its own review, not a line inside a schema migration");
+        }
+    }
+
+    // ── helpers ───────────────────────────────────────────────────────────────
+
+    private static string ReadSource(string relativePath)
+        => File.ReadAllText(Path.Combine(RepoRoot(), relativePath));
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "OrqentraApi")))
+            dir = dir.Parent;
+
+        dir.Should().NotBeNull("the orqentra-api project root must be locatable from the test output");
+        return dir!.FullName;
+    }
+
+    /// <summary>
+    /// Removes // and /* */ comments so the deliberate prose explaining these rules — which names
+    /// every forbidden identifier — is not mistaken for live code.
+    /// </summary>
+    private static string StripComments(string source)
+    {
+        var withoutBlock = Regex.Replace(source, @"/\*.*?\*/", "", RegexOptions.Singleline);
+        return Regex.Replace(withoutBlock, @"//.*?$", "", RegexOptions.Multiline);
+    }
+}
