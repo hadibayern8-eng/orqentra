@@ -60,7 +60,9 @@ public sealed class LegacySecretRetirementTests
         }
         public Task StoreSecretAsync(CredentialReference r, string n, string v, CancellationToken ct = default)
             => throw new InvalidOperationException("retirement must never write to Vault");
-        public Task DeleteSecretAsync(CredentialReference r, string n, CancellationToken ct = default)
+        public Task ApplySecretChangesAsync(CredentialReference r, IReadOnlyList<SecretFieldChange> c, CancellationToken ct = default)
+            => throw new InvalidOperationException("retirement must never delete from Vault");
+        public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(CredentialReference r, CancellationToken ct = default)
             => throw new InvalidOperationException("retirement must never delete from Vault");
         public Task<bool> HasSecretAsync(CredentialReference r, string n, CancellationToken ct = default)
             => Task.FromResult(value is not null);

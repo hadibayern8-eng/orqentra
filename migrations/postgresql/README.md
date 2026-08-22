@@ -49,6 +49,7 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V033 | `refresh_token_tenant_index` — selector→organization routing table (deliberately no RLS) + two SECURITY DEFINER functions, so IAM can refresh without BYPASSRLS |
 | V034 | `user_mfa_factors` + `user_mfa_recovery_codes` (TOTP, Vault Transit ciphertext) and `user_sessions.mfa_method` |
 | V035 | Extend `connectors` — generic configuration persistence: `configuration`, `configuration_schema_version`, `configuration_revision`, `verified_configuration_revision`, plus six CHECK constraints. Purely additive, no DML, no GRANT, no index. **Frozen** |
+| V036 | Extend `connectors` — secret-mutation coordination: `pending_secret_mutation_id`, `pending_secret_mutation_started_at`, plus three CHECK constraints. The marker is claimed in the SAME statement that advances the configuration epoch, which is what stops a concurrent verification certifying an epoch whose secret is still being written. Purely additive, no DML, no GRANT, no index. **Frozen** |
 
 ## Running migrations
 

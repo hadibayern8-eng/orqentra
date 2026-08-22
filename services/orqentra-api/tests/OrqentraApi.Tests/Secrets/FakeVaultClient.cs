@@ -50,15 +50,38 @@ public sealed class FakeVaultClient : IVaultClient
         return Task.CompletedTask;
     }
 
-    public Task DeleteAsync(string path, CancellationToken ct)
+    /// <summary>
+    /// Mirrors KV v2 merge-patch: a null value REMOVES that key, everything else at the path is
+    /// untouched, and a batch containing only removals against a non-existent path is a no-op
+    /// rather than a document of nulls.
+    /// </summary>
+    public Task PatchWithRemovalsAsync(
+        string path, IDictionary<string, object?> data, CancellationToken ct)
     {
-        if (ThrowOnNextDelete is { } ex) { ThrowOnNextDelete = null; throw ex; }
+        PatchCallCount++;
+        if (ThrowOnNextPatch is { } ex) { ThrowOnNextPatch = null; throw ex; }
 
-        if (DenyDelete)
-            throw new VaultSecretStoreException(
-                "Vault delete failed (HTTP 403): permission denied");
+        if (!_store.TryGetValue(path, out var existing))
+        {
+            var sets = data.Where(kv => kv.Value is not null).ToList();
+            if (sets.Count == 0) return Task.CompletedTask;   // clear-only on an absent path
 
-        _store.Remove(path);
+            existing = new Dictionary<string, object>();
+            _store[path] = existing;
+            foreach (var kv in sets) existing[kv.Key] = kv.Value!;
+            return Task.CompletedTask;
+        }
+
+        foreach (var kv in data)
+        {
+            if (kv.Value is null) existing.Remove(kv.Key);
+            else                  existing[kv.Key] = kv.Value;
+        }
+
         return Task.CompletedTask;
     }
+
+    /// <summary>Test-only view of what is stored at a path, for asserting field-level effects.</summary>
+    public IReadOnlyDictionary<string, object>? Peek(string path)
+        => _store.TryGetValue(path, out var data) ? data : null;
 }

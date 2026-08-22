@@ -132,8 +132,9 @@ public sealed class OdooMissingCredentialTests
         var reference = CredentialReference.Parse(
             connector.CredentialRef, "development", Guid.Parse(OrgId), connector.ConnectorId);
 
-        // The credential disappears from the store while credential_ref stays canonical.
-        await h.Store.DeleteSecretAsync(reference, "api_key");
+            // The credential disappears from the store while credential_ref stays canonical.
+        // Cleared through the batch path - a field-scoped delete no longer exists.
+        await h.Store.ApplySecretChangesAsync(reference, [SecretFieldChange.Clear("api_key")]);
         (await h.Store.HasSecretAsync(reference, "api_key")).Should().BeFalse();
 
         return connectorId;

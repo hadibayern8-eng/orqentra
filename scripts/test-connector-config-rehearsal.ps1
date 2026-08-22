@@ -1,12 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    V034 -> V035 upgrade rehearsal: back up real development, prove the backup restores, apply ONLY
-    V035 to the restored clone, and prove nothing that already existed changed.
+    Migration upgrade rehearsal: back up real development, prove the backup restores, apply the
+    PENDING migrations to the restored clone, and prove nothing that already existed changed.
 
 .DESCRIPTION
     THIS SCRIPT NEVER MODIFIES REAL DEVELOPMENT. It reads it (pg_dump) and writes only to a
-    disposable rehearsal database. Applying V035 to the real database is a separate, later,
+    disposable rehearsal database. Applying anything to the real database is a separate, later,
     explicitly gated step.
+
+    VERSION-AGNOSTIC BY DESIGN. It discovers the target from the migrations directory rather than
+    hardcoding one, so the same harness rehearses V035, V036 and everything after them. A
+    single-use rehearsal script is a script that stops being run.
 
     WHY REHEARSE AT ALL WHEN THE MIGRATION IS ADDITIVE
 
@@ -20,11 +24,15 @@
     No secret, credential, reference or configuration value is ever printed.
 
 .PARAMETER BackupDir
-    Where the retained pre-V035 backup is written. Defaults to %USERPROFILE%\orqentra-backups.
+    Where the retained pre-migration backup is written. Defaults to %USERPROFILE%\orqentra-backups.
 #>
 [CmdletBinding()]
 param(
-    [string]$BackupDir = (Join-Path $env:USERPROFILE 'orqentra-backups')
+    [string]$BackupDir = (Join-Path $env:USERPROFILE 'orqentra-backups'),
+
+    # The version being rehearsed. Defaults to the highest migration FILE present, which is what
+    # "apply what is pending" actually means.
+    [string]$TargetVersion
 )
 
 $ErrorActionPreference = 'Continue'
@@ -33,10 +41,21 @@ $Pg           = 'orqentra-postgres'
 $Owner        = 'orqentra_dev'
 $OwnerPw       = '12345'      # local disposable container credential, same as every other harness
 $RealDb       = 'orqentra'
-$RehearsalDb  = 'orqentra_rehearsal_v035'
 $RepoRoot     = Split-Path -Parent $PSScriptRoot
 $MigrationsDir = Join-Path $RepoRoot 'migrations\postgresql'
-$V035File     = Join-Path $MigrationsDir 'V035__connector_configuration_persistence.sql'
+
+# Discover the target from the migration files unless one was named explicitly.
+if (-not $TargetVersion) {
+    $TargetVersion = (Get-ChildItem $MigrationsDir -Filter 'V*__*.sql' |
+        ForEach-Object { if ($_.Name -match '^V(\d+)__') { $Matches[1] } } |
+        Sort-Object { [int]$_ } | Select-Object -Last 1)
+}
+if (-not $TargetVersion) { throw 'Could not determine a target migration version.' }
+
+$TargetFile = (Get-ChildItem $MigrationsDir -Filter "V${TargetVersion}__*.sql" | Select-Object -First 1)
+if (-not $TargetFile) { throw "No migration file found for V$TargetVersion." }
+
+$RehearsalDb  = "orqentra_rehearsal_v$TargetVersion"
 
 if ($RehearsalDb -eq $RealDb) { throw "Refusing to run: rehearsal database equals the real database." }
 
@@ -54,7 +73,7 @@ function Invoke-Psql {
 }
 
 <#
-    The complete pre-V035 state of every connector row, as one digest per row plus a set of
+    The complete PRE-MIGRATION state of every connector row, as one digest per row plus a set of
     individually comparable digests for the fields this phase must prove untouched.
 
     Every ORIGINAL column is included in the row digest. A per-column list would silently miss a
@@ -81,8 +100,8 @@ SELECT id::text
 "@
 
 Write-Host ''
-Write-Host '=== V034 -> V035 upgrade rehearsal ===' -ForegroundColor Cyan
-Write-Host ("    real development '{0}' is READ ONLY here; V035 is applied to '{1}'" -f $RealDb, $RehearsalDb)
+Write-Host ("=== upgrade rehearsal: target V{0} ===" -f $TargetVersion) -ForegroundColor Cyan
+Write-Host ("    real development '{0}' is READ ONLY here; migrations are applied to '{1}'" -f $RealDb, $RehearsalDb)
 Write-Host ''
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -99,18 +118,22 @@ Write-Host ("    real development head: V{0}" -f $realHead)
 $realConnectors = (Invoke-Psql -Database $RealDb -Statement "SELECT count(*) FROM connectors;").Trim()
 Write-Host ("    real development holds {0} connector row(s)" -f $realConnectors)
 
-$v035Sha = (Get-FileHash -Algorithm SHA256 -Path $V035File).Hash.ToLower()
-Write-Host ("    V035 SHA-256: {0}" -f $v035Sha)
+$targetSha = (Get-FileHash -Algorithm SHA256 -Path $TargetFile.FullName).Hash.ToLower()
+Write-Host ("    V$TargetVersion file  : {0}" -f $TargetFile.Name)
+Write-Host ("    V$TargetVersion SHA-256: {0}" -f $targetSha)
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 2. Backup - retained as the pre-V035 recovery artifact
+# 2. Backup - retained as the pre-migration recovery artifact
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host '--- backup ---' -ForegroundColor Yellow
 
 if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
 $stamp      = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backupName = "orqentra-preV$realHead-$stamp.dump"
+# Named after the migration the backup PRECEDES, not the head it was taken at. "preV035" for a
+# backup taken while the database was at V035 reads as "before V035" and means the opposite of what
+# the artifact is - which is exactly the confusion this name has already caused once.
+$backupName = "orqentra-pre-v$TargetVersion-$stamp.dump"
 $backupPath = Join-Path $BackupDir $backupName
 
 # Custom format: compressed, and pg_restore can rebuild into a differently-named database.
@@ -152,10 +175,10 @@ $cloneDigest = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim
 Check 'restored clone digests identically to real development (backup is genuinely usable)' ($realDigest -eq $cloneDigest)
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 4. Capture the pre-V035 state of the clone
+# 4. Capture the pre-migration state of the clone
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
-Write-Host '--- pre-V035 capture (clone) ---' -ForegroundColor Yellow
+Write-Host '--- pre-migration capture (clone) ---' -ForegroundColor Yellow
 
 $beforeDigest = $cloneDigest
 $beforeGrants = (Invoke-Psql -Database $RehearsalDb -Statement @"
@@ -180,11 +203,17 @@ $beforeRelfilenode = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT relf
 
 # Whether V035's columns are genuinely pending on this clone. Determines which post-migration
 # observations are applicable - see the rewrite section below.
+# The first column the TARGET migration adds, parsed from the migration itself, so this probe
+# follows the migration rather than needing to be edited alongside it.
+$targetSql = Get-Content -Raw $TargetFile.FullName
+$probeColumn = if ($targetSql -match '(?im)^\s*ADD COLUMN(?:\s+IF NOT EXISTS)?\s+(\w+)') { $Matches[1] } else { $null }
+if (-not $probeColumn) { throw "Could not determine a probe column from $($TargetFile.Name)." }
+
 $columnsWerePending = ((Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT count(*) FROM information_schema.columns
- WHERE table_name='connectors' AND column_name='configuration_revision';
+ WHERE table_name='connectors' AND column_name='$probeColumn';
 "@).Trim() -eq '0')
-Write-Host ("    V035 columns pending on the clone: {0}" -f $columnsWerePending)
+Write-Host ("    V$TargetVersion columns pending on the clone: {0} (probe column: $probeColumn)" -f $columnsWerePending)
 
 Write-Host ("    captured: {0} connector row digest(s), grants, RLS, policy, indexes, relfilenode" -f $cloneConnectors)
 
@@ -192,7 +221,7 @@ Write-Host ("    captured: {0} connector row digest(s), grants, RLS, policy, ind
 # 5. Apply ONLY V035 to the clone
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
-Write-Host '--- applying V035 to the clone ---' -ForegroundColor Yellow
+Write-Host "--- applying pending migrations (target V$TargetVersion) to the clone ---" -ForegroundColor Yellow
 
 $flywayArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                 'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$RehearsalDb",
@@ -201,7 +230,7 @@ $applyStart = Get-Date
 $flywayOut  = & docker @flywayArgs 2>&1 | Out-String
 $applyMs    = [int]((Get-Date) - $applyStart).TotalMilliseconds
 
-Check 'V035 applied to the V034 clone without error' ($flywayOut -notmatch '(?m)^ERROR')
+Check "pending migrations applied to the clone without error" ($flywayOut -notmatch '(?m)^ERROR')
 # On a first rehearsal exactly one migration is pending. On a re-run after the real apply there is
 # nothing pending, and "up to date" is the correct outcome rather than a failure.
 Check 'flyway applied the pending migration, or found none pending' `
@@ -212,20 +241,20 @@ $validateArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$RehearsalDb",
                   "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','validate')
 $validateOut = & docker @validateArgs 2>&1 | Out-String
-Check 'V001-V034 checksums still validate after V035' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
+Check 'all prior migration checksums still validate' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
 
 $cloneHeadAfter = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
-Check "clone head is now 035 (found $cloneHeadAfter)" ($cloneHeadAfter -eq '035')
+Check "clone head is now $TargetVersion (found $cloneHeadAfter)" ($cloneHeadAfter -eq $TargetVersion)
 Check 'the clone is at or ahead of real development' ([int]$cloneHeadAfter -ge [int]$realHead)
 
-$v035Count = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='035';").Trim()
-Check "V035 recorded exactly once (found $v035Count)" ($v035Count -eq '1')
+$targetCount = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$TargetVersion';").Trim()
+Check "V$TargetVersion recorded exactly once (found $targetCount)" ($targetCount -eq '1')
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 6. Prove nothing pre-existing changed
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
-Write-Host '--- post-V035 comparison (the point of the whole rehearsal) ---' -ForegroundColor Yellow
+Write-Host "--- post-migration comparison (the point of the whole rehearsal) ---" -ForegroundColor Yellow
 
 $afterDigest = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim()
 Check 'EVERY original connector column is byte-identical (row digests match)' ($afterDigest -eq $beforeDigest)
@@ -236,7 +265,7 @@ foreach ($field in @('ues=','odoocfg=','cref=','enabled=','health=','version=','
     $b = ($beforeDigest -split "`n" | ForEach-Object { ($_ -split '\|' | Where-Object { $_ -like "$field*" }) }) -join ';'
     $a = ($afterDigest  -split "`n" | ForEach-Object { ($_ -split '\|' | Where-Object { $_ -like "$field*" }) }) -join ';'
     $label = $field.TrimEnd('=')
-    Check "$label unchanged by V035" ($a -eq $b -and $a -ne '')
+    Check "$label unchanged by the migration" ($a -eq $b -and $a -ne '')
 }
 
 $newCols = (Invoke-Psql -Database $RehearsalDb -Statement @"
@@ -246,12 +275,27 @@ SELECT coalesce(string_agg(DISTINCT configuration::text || '|' || coalesce(confi
 "@).Trim()
 Check "every pre-existing row is {}/NULL/0/NULL (found $newCols)" ($newCols -eq '{}|NULL|0|NULL')
 
+# V036 adds the secret-mutation marker. Checked only when the columns exist, so the harness still
+# runs cleanly against a pre-V036 target.
+$hasMarker = ((Invoke-Psql -Database $RehearsalDb -Statement @"
+SELECT count(*) FROM information_schema.columns
+ WHERE table_name='connectors' AND column_name='pending_secret_mutation_id';
+"@).Trim() -eq '1')
+if ($hasMarker) {
+    $markerCols = (Invoke-Psql -Database $RehearsalDb -Statement @"
+SELECT coalesce(string_agg(DISTINCT coalesce(pending_secret_mutation_id::text,'NULL')
+    || '|' || coalesce(pending_secret_mutation_started_at::text,'NULL'), ' ; '), 'NO ROWS')
+  FROM connectors;
+"@).Trim()
+    Check "every pre-existing row has NO pending secret mutation (found $markerCols)" ($markerCols -eq 'NULL|NULL')
+}
+
 $afterGrants = (Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT coalesce(string_agg(grantee || ':' || privilege_type, ',' ORDER BY grantee, privilege_type), '')
   FROM information_schema.role_table_grants
  WHERE table_schema='public' AND table_name='connectors';
 "@).Trim()
-Check 'grants on connectors unchanged - V035 needed no GRANT' ($afterGrants -eq $beforeGrants)
+Check 'grants on connectors unchanged - the migration needed no GRANT' ($afterGrants -eq $beforeGrants)
 
 $afterColumnAcl = (Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT count(*) FROM pg_attribute
@@ -274,7 +318,7 @@ SELECT string_agg(i.relname, ',' ORDER BY i.relname)
   FROM pg_index ix JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_class t ON t.oid=ix.indrelid
  WHERE t.relname='connectors';
 "@).Trim()
-Check 'index set unchanged - V035 added none' ($afterIndexes -eq $beforeIndexes)
+Check 'index set unchanged - the migration added none' ($afterIndexes -eq $beforeIndexes)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 7. Operational observation: no table rewrite
@@ -295,11 +339,16 @@ Check "connectors was NOT rewritten (relfilenode $beforeRelfilenode -> $afterRel
 # asserting something that is not true of a re-run.
 $missingVal = (Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT atthasmissing::text || '|' || coalesce(attmissingval::text,'NULL')
-  FROM pg_attribute WHERE attrelid='connectors'::regclass AND attname='configuration';
+  FROM pg_attribute WHERE attrelid='connectors'::regclass AND attname='$probeColumn';
 "@).Trim()
-if ($columnsWerePending) {
-    Check "configuration's default is a catalog missing value, not a rewritten column ($missingVal)" `
+# A column added WITHOUT a default needs no missing value at all - that is even cheaper than a
+# catalog default, and equally not a rewrite. The relfilenode check above is the real evidence;
+# this only adds detail when a default was involved.
+if ($columnsWerePending -and $targetSql -match '(?i)ADD COLUMN[^,;]*DEFAULT') {
+    Check "$probeColumn's default is a catalog missing value, not a rewritten column ($missingVal)" `
         ($missingVal -like 'true|*')
+} elseif ($columnsWerePending) {
+    Write-Host ("  [INFO] $probeColumn was added with no default - no missing value is needed ($missingVal)") -ForegroundColor DarkGray
 } else {
     Write-Host ("  [SKIP] missing-value evidence - the clone already had the columns before this run ({0})" -f $missingVal) -ForegroundColor DarkGray
 }
@@ -310,11 +359,11 @@ if ($columnsWerePending) {
 Write-Host ''
 Write-Host '--- re-entrancy ---' -ForegroundColor Yellow
 
-# V035 uses ADD COLUMN IF NOT EXISTS / DROP CONSTRAINT IF EXISTS (the V034 convention). Flyway will
-# not re-run it, but an operator re-running the SQL by hand during a rehearsal must not be punished.
-$v035Sql = Get-Content -Raw $V035File
-$replayOut = ($v035Sql | & docker exec -i -e "PGPASSWORD=$OwnerPw" $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
-Check 'V035 SQL is re-entrant (hand re-run is a clean no-op)' ($replayOut -notmatch '(?m)^ERROR')
+# These migrations use ADD COLUMN IF NOT EXISTS / DROP CONSTRAINT IF EXISTS (the V034 convention).
+# Flyway will not re-run them, but an operator re-running the SQL by hand during a rehearsal must
+# not be punished for it.
+$replayOut = ($targetSql | & docker exec -i -e "PGPASSWORD=$OwnerPw" $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
+Check "V$TargetVersion SQL is re-entrant (hand re-run is a clean no-op)" ($replayOut -notmatch '(?m)^ERROR')
 
 $afterReplay = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim()
 Check 'a re-run still changes no pre-existing data' ($afterReplay -eq $beforeDigest)
@@ -337,28 +386,28 @@ Check 'real development connector rows unchanged by the rehearsal' ($realDigestN
 # harness runs; what matters is the digest comparison above.
 $realHasNewCols = (Invoke-Psql -Database $RealDb -Statement @"
 SELECT count(*) FROM information_schema.columns
- WHERE table_name='connectors' AND column_name='configuration_revision';
+ WHERE table_name='connectors' AND column_name='$probeColumn';
 "@).Trim()
-Write-Host ("    real development has the new columns: {0}" -f $(if ($realHasNewCols -eq '1') { 'yes (V035 already applied)' } else { 'not yet' }))
+Write-Host ("    real development already has V$TargetVersion's columns: {0}" -f $(if ($realHasNewCols -eq '1') { 'yes (already applied)' } else { 'not yet' }))
 
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host '--- retained artifacts ---' -ForegroundColor Yellow
-Write-Host ("    pre-V035 backup : {0}" -f $backupPath)
-Write-Host ("    size            : {0} bytes" -f $backupSize)
-Write-Host ("    sha256          : {0}" -f $backupSha)
-Write-Host ("    V035 sha256     : {0}" -f $v035Sha)
-Write-Host '    RETAIN the backup - it is the pre-V035 recovery artifact.'
+Write-Host ("    pre-migration backup : {0}" -f $backupPath)
+Write-Host ("    size                 : {0} bytes" -f $backupSize)
+Write-Host ("    sha256               : {0}" -f $backupSha)
+Write-Host ("    V$TargetVersion sha256        : {0}" -f $targetSha)
+Write-Host "    RETAIN the backup - it is the pre-V$TargetVersion recovery artifact."
 
 Write-Host ''
 if ($script:failures -eq 0) {
     if ($columnsWerePending) {
-        Write-Host 'REHEARSAL PASSED - V035 is cleared for real development' -ForegroundColor Green
+        Write-Host "REHEARSAL PASSED - V$TargetVersion is cleared for real development" -ForegroundColor Green
     } else {
-        Write-Host 'REHEARSAL PASSED - V035 was already applied to the source; this run re-verified it' -ForegroundColor Green
+        Write-Host "REHEARSAL PASSED - V$TargetVersion was already applied to the source; this run re-verified it" -ForegroundColor Green
     }
     exit 0
 } else {
-    Write-Host ("{0} CHECK(S) FAILED - DO NOT APPLY V035 TO REAL DEVELOPMENT" -f $script:failures) -ForegroundColor Red
+    Write-Host ("{0} CHECK(S) FAILED - DO NOT APPLY V$TargetVersion TO REAL DEVELOPMENT" -f $script:failures) -ForegroundColor Red
     exit 1
 }

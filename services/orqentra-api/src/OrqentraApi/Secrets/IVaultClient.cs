@@ -22,8 +22,16 @@ public interface IVaultClient
     Task PatchAsync(string path, IDictionary<string, object> data, CancellationToken ct);
 
     /// <summary>
-    /// Soft-deletes the latest version at the path. The Phase A runtime policy grants no delete
-    /// capability — callers must expect this to fail with <see cref="VaultSecretStoreException"/>.
+    /// Merges the given fields into the document at the path, where a NULL value REMOVES that key
+    /// (RFC 7386 merge-patch semantics) and every other field is left untouched.
+    ///
+    /// Separate from <see cref="PatchAsync"/> only in its signature: nullable values are what make
+    /// field removal expressible, and the non-null overload is kept so existing single-field writes
+    /// cannot accidentally pass a null.
+    ///
+    /// There is deliberately no delete operation on this interface. The runtime Vault policy grants
+    /// no delete capability, and removing ONE field must never be able to soft-delete the whole
+    /// version at the path.
     /// </summary>
-    Task DeleteAsync(string path, CancellationToken ct);
+    Task PatchWithRemovalsAsync(string path, IDictionary<string, object?> data, CancellationToken ct);
 }

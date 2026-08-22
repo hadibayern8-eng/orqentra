@@ -200,10 +200,21 @@ internal sealed class ConfigurableVaultStore : ISecretStore
         return Task.FromResult<string?>(TamperReadBack ? v + "-tampered" : v);
     }
 
-    public Task DeleteSecretAsync(CredentialReference r, string name, CancellationToken ct = default)
+    public Task ApplySecretChangesAsync(
+        CredentialReference r, IReadOnlyList<SecretFieldChange> c, CancellationToken ct = default)
     {
         EnsureCanonical(r);
-        throw new VaultSecretStoreException("delete not supported");
+        throw new VaultSecretStoreException("batch secret changes are not used by the migration tool");
+    }
+
+    public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
+        CredentialReference r, CancellationToken ct = default)
+    {
+        EnsureCanonical(r);
+        return Task.FromResult<IReadOnlySet<string>>(
+            _store.Keys.Where(k => k.StartsWith(Key(r, ""), StringComparison.Ordinal))
+                       .Select(k => k[Key(r, "").Length..])
+                       .ToHashSet(StringComparer.Ordinal));
     }
 
     public Task<bool> HasSecretAsync(CredentialReference r, string name, CancellationToken ct = default)

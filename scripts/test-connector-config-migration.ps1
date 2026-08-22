@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Real-PostgreSQL proof of V035 (connector configuration persistence): the fresh V001->V035
-    chain, every approved constraint, the grant/RLS posture, and the rebuild of the disposable
-    orqentra_rls_test harness database.
+    Real-PostgreSQL proof of V035 (connector configuration persistence) and V036 (secret-mutation
+    coordination): the fresh V001->V036 chain, every approved constraint, the grant/RLS posture,
+    and the rebuild of the disposable orqentra_rls_test harness database.
 
 .DESCRIPTION
     Everything here runs against DISPOSABLE databases. The script REFUSES to touch the real
@@ -14,12 +14,13 @@
     Building new RLS proofs on top of a stale schema would mean the proofs ran against a database
     shaped differently from the one they claim to describe. It is a disposable harness holding
     nothing but dev-seed residue (verified before the drop), so the honest repair is the normal
-    fresh chain, which doubles as the V001->V035 proof.
+    fresh chain, which doubles as the V001->V036 proof.
 
     WHAT IS PROVEN HERE
-      * V001 -> V035 applies exactly once, cleanly, and validates.
-      * The four columns exist with the exact approved types, nullability and defaults.
-      * All six configuration constraints REJECT every impossible state...
+      * V001 -> V036 applies exactly once, cleanly, and validates.
+      * The six columns exist with the exact approved types, nullability and defaults - V035's four
+        configuration columns and V036's two secret-mutation marker columns.
+      * All nine constraints REJECT every impossible state...
       * ...and ACCEPT every legitimate one, including the two shapes the rejected biconditional
         would have made impossible. Negative tests alone would pass against a table that rejects
         everything.
@@ -99,7 +100,7 @@ function Test-Accepted {
 }
 
 Write-Host ''
-Write-Host '=== V035 connector configuration persistence - migration proof ===' -ForegroundColor Cyan
+Write-Host '=== V035 + V036 connector configuration & secret-mutation - migration proof ===' -ForegroundColor Cyan
 Write-Host ("    harness database: {0}   (real development '{1}' is never touched)" -f $HarnessDb, $RealDb)
 Write-Host ''
 
@@ -107,7 +108,7 @@ Write-Host ''
 # 1. Rebuild the harness database through the fresh chain
 # ═════════════════════════════════════════════════════════════════════════════
 if (-not $SkipRebuild) {
-    Write-Host '--- rebuilding the disposable harness database (V001 -> V035) ---' -ForegroundColor Yellow
+    Write-Host '--- rebuilding the disposable harness database (V001 -> V036) ---' -ForegroundColor Yellow
 
     # Record what is being discarded, so "nothing of value was lost" is an observation and not an
     # assumption. Printed as counts only.
@@ -127,8 +128,8 @@ SELECT 'connectors=' || (SELECT count(*) FROM connectors)
                     "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | Out-String
 
-    Check 'fresh chain V001 -> V035 applied without error' ($flywayOut -notmatch '(?m)^ERROR')
-    Check 'flyway reports V035 as the last migration applied' ($flywayOut -match 'Successfully applied 35 migrations|to version 035')
+    Check 'fresh chain V001 -> V036 applied without error' ($flywayOut -notmatch '(?m)^ERROR')
+    Check 'flyway reports V036 as the last migration applied' ($flywayOut -match 'Successfully applied 36 migrations|to version 036')
 
     $grantOut = Invoke-PsqlFile -Database $HarnessDb -HostPath $GrantFile
     Check 'orqentra_api grant matrix applied to the rebuilt database' ($grantOut -notmatch '(?m)^ERROR|refusing')
@@ -141,10 +142,12 @@ Write-Host ''
 Write-Host '--- migration history ---' -ForegroundColor Yellow
 
 $maxVersion = (Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
-Check "flyway head is 035 (found $maxVersion)" ($maxVersion -eq '035')
+Check "flyway head is 036 (found $maxVersion)" ($maxVersion -eq '036')
 
-$v035Rows = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='035';").Trim()
-Check "V035 applied exactly once (found $v035Rows row(s))" ($v035Rows -eq '1')
+foreach ($v in @('035', '036')) {
+    $rows = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$v';").Trim()
+    Check "V$v applied exactly once (found $rows row(s))" ($rows -eq '1')
+}
 
 $allOk = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE success = false;").Trim()
 Check 'every migration in history succeeded' ($allOk -eq '0')
@@ -153,7 +156,7 @@ $validateArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
                   "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','validate')
 $validateOut = & docker @validateArgs 2>&1 | Out-String
-Check 'flyway validate passes (no checksum drift in V001-V035)' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
+Check 'flyway validate passes (no checksum drift in V001-V036)' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 3. Column shape
@@ -166,6 +169,10 @@ $expectedColumns = @{
     'configuration_schema_version'    = 'integer|YES|'
     'configuration_revision'          = 'bigint|NO|0'
     'verified_configuration_revision' = 'bigint|YES|'
+    # V036: both nullable with NO default. That is a pure catalog change - cheaper than a catalog
+    # default and structurally incapable of rewriting the table.
+    'pending_secret_mutation_id'         = 'uuid|YES|'
+    'pending_secret_mutation_started_at' = 'timestamp with time zone|YES|'
 }
 
 foreach ($col in $expectedColumns.Keys | Sort-Object) {
@@ -189,7 +196,11 @@ $expectedConstraints = @(
     'connectors_configuration_revision_non_negative',
     'connectors_configuration_revision_has_schema',
     'connectors_configuration_without_schema_is_empty',
-    'connectors_verified_revision_range'
+    'connectors_verified_revision_range',
+    # V036
+    'connectors_pending_secret_mutation_paired',
+    'connectors_pending_secret_mutation_needs_epoch',
+    'connectors_pending_secret_mutation_not_verified'
 )
 
 foreach ($c in $expectedConstraints) {
@@ -227,10 +238,18 @@ SELECT configuration::text || '|' || coalesce(configuration_schema_version::text
 "@).Trim()
 Check "a new row defaults to {}/NULL/0/NULL (found $initial)" ($initial -eq '{}|NULL|0|NULL')
 
+$initialMarker = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT coalesce(pending_secret_mutation_id::text,'NULL')
+    || '|' || coalesce(pending_secret_mutation_started_at::text,'NULL')
+  FROM connectors WHERE id='$FixCon';
+"@).Trim()
+Check "a new row has NO pending secret mutation (found $initialMarker)" ($initialMarker -eq 'NULL|NULL')
+
 function Reset-Fixture {
     Invoke-Psql -Database $HarnessDb -Statement @"
 UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=NULL,
-       configuration_revision=0, verified_configuration_revision=NULL
+       configuration_revision=0, verified_configuration_revision=NULL,
+       pending_secret_mutation_id=NULL, pending_secret_mutation_started_at=NULL
  WHERE id='$FixCon';
 "@ | Out-Null
 }
@@ -261,7 +280,18 @@ $negatives = @(
     @{ N='revision > 0 with schema NULL';S="UPDATE connectors SET configuration_revision=1, configuration_schema_version=NULL WHERE id='$FixCon';"; C='connectors_configuration_revision_has_schema' },
     @{ N='NON-EMPTY configuration with schema NULL'; S="UPDATE connectors SET configuration=jsonb_build_object('url','https://x.test'), configuration_schema_version=NULL WHERE id='$FixCon';"; C='connectors_configuration_without_schema_is_empty' },
     @{ N='verified > current revision';  S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=4 WHERE id='$FixCon';"; C='connectors_verified_revision_range' },
-    @{ N='verified = 0';                 S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=0 WHERE id='$FixCon';"; C='connectors_verified_revision_range' }
+    @{ N='verified = 0';                 S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=0 WHERE id='$FixCon';"; C='connectors_verified_revision_range' },
+
+    # ── V036: secret-mutation coordination ──
+    #
+    # Each of these sets whatever ELSE is needed so the NAMED constraint is the one that fires.
+    # A marker on a verified current epoch violates ..._not_verified first, so the two pairing
+    # cases move the epoch past the verified one to isolate ..._paired. Without that they would
+    # pass while proving something else entirely.
+    @{ N='marker id without a start time';      S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=2, pending_secret_mutation_id=gen_random_uuid() WHERE id='$FixCon';"; C='connectors_pending_secret_mutation_paired' },
+    @{ N='start time without a marker id';      S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=2, pending_secret_mutation_started_at=now() WHERE id='$FixCon';"; C='connectors_pending_secret_mutation_paired' },
+    @{ N='marker on an UNADOPTED connector';    S="UPDATE connectors SET pending_secret_mutation_id=gen_random_uuid(), pending_secret_mutation_started_at=now() WHERE id='$FixCon';"; C='connectors_pending_secret_mutation_needs_epoch' },
+    @{ N='marker on a VERIFIED current epoch';  S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=3, verified_configuration_revision=3, pending_secret_mutation_id=gen_random_uuid(), pending_secret_mutation_started_at=now() WHERE id='$FixCon';"; C='connectors_pending_secret_mutation_not_verified' }
 )
 
 foreach ($n in $negatives) {
@@ -284,7 +314,12 @@ $positives = @(
     @{ N='{} / schema 1 / rev 1               (intentionally empty, adopted)'; S="UPDATE connectors SET configuration='{}'::jsonb, configuration_schema_version=1, configuration_revision=1 WHERE id='$FixCon';" },
     @{ N='NON-EMPTY / schema 1 / rev 1        (ordinary adopted config)';   S="UPDATE connectors SET configuration=jsonb_build_object('url','https://odoo.test','port',8069,'tls',true), configuration_schema_version=1, configuration_revision=1 WHERE id='$FixCon';" },
     @{ N='rev 5 / verified 5                  (current config verified)';   S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=5 WHERE id='$FixCon';" },
-    @{ N='rev 5 / verified 3                  (stale verification retained)'; S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=3 WHERE id='$FixCon';" }
+    @{ N='rev 5 / verified 3                  (stale verification retained)'; S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=3 WHERE id='$FixCon';" },
+
+    # ── V036: the legitimate mutation states ──
+    @{ N='rev 5 / verified 3 / marker set     (mutation in flight)';       S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=3, pending_secret_mutation_id=gen_random_uuid(), pending_secret_mutation_started_at=now() WHERE id='$FixCon';" },
+    @{ N='rev 5 / verified NULL / marker set  (never verified, mutating)'; S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=NULL, pending_secret_mutation_id=gen_random_uuid(), pending_secret_mutation_started_at=now() WHERE id='$FixCon';" },
+    @{ N='rev 5 / verified 5 / no marker      (settled and verified)';     S="UPDATE connectors SET configuration_schema_version=1, configuration_revision=5, verified_configuration_revision=5, pending_secret_mutation_id=NULL, pending_secret_mutation_started_at=NULL WHERE id='$FixCon';" }
 )
 
 foreach ($p in $positives) {

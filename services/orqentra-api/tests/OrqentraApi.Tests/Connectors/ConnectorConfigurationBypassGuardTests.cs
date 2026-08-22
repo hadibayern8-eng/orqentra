@@ -214,7 +214,7 @@ public sealed class ConnectorConfigurationBypassGuardTests
         var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
 
         var replaceStart = source.IndexOf("TryReplaceConfigurationAsync", StringComparison.Ordinal);
-        var replaceEnd   = source.IndexOf("TryAdvanceConfigurationRevisionAsync", StringComparison.Ordinal);
+        var replaceEnd   = source.IndexOf("TryBeginSecretMutationAsync", StringComparison.Ordinal);
         replaceStart.Should().BeGreaterThan(0);
         replaceEnd.Should().BeGreaterThan(replaceStart);
 
@@ -381,7 +381,185 @@ public sealed class ConnectorConfigurationBypassGuardTests
         }
     }
 
+    // ── D3: secret-mutation coordination ──────────────────────────────────────
+
+    /// <summary>
+    /// Both migrations are applied to real development and frozen at these hashes. Any SQL
+    /// correction is a NEW migration, never an edit — Flyway records a checksum at apply time, so
+    /// editing an applied migration makes every future `flyway validate` fail against a database
+    /// that already ran the old text.
+    /// </summary>
+    [Theory]
+    [InlineData("V035__connector_configuration_persistence.sql",
+                "8ce817ff8f0d15891ad70d3d881d1b8add54b0777cb9645bc80272baba1c7f5d")]
+    [InlineData("V036__connector_secret_mutation_state.sql",
+                "1b41cf30039abb7df814e91402471009d39576669e07e3232d99579c0094e94c")]
+    public void AppliedMigrations_AreFrozenAtTheirAppliedHashes(string fileName, string expected)
+    {
+        HashOfMigration(fileName).Should().Be(expected,
+            $"{fileName} is applied to real development and must never be edited");
+    }
+
+    [Theory]
+    [InlineData("V035__connector_configuration_persistence.sql")]
+    [InlineData("V036__connector_secret_mutation_state.sql")]
+    public void ConfigurationMigrations_ContainNoDataManipulation(string fileName)
+    {
+        var sql = StripSqlComments(File.ReadAllText(MigrationPath(fileName)));
+
+        var upper = sql.ToUpperInvariant();
+
+        foreach (var verb in new[] { "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "GRANT" })
+            upper.Should().NotContain(verb,
+                $"{fileName} must be purely additive — no backfill, no data change, no grant");
+
+        upper.Should().NotContain("_ODOO_CONFIG",
+            $"{fileName} must not touch the legacy Odoo configuration store");
+    }
+
+    [Fact]
+    public void ConnectorRecord_HasNoMutationMarkerProperties()
+    {
+        var forbidden = new[]
+        {
+            "PendingSecretMutationId", "PendingSecretMutationStartedAt",
+            "PendingOperationId", "PendingStartedAt",
+        };
+
+        typeof(ConnectorRecord)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(p => p.Name)
+            .Where(n => forbidden.Contains(n, StringComparer.Ordinal))
+            .Should().BeEmpty(
+                "ordinary connector CRUD must stay structurally unable to touch mutation state");
+    }
+
+    [Fact]
+    public void OrdinaryConnectorCrudSql_NeverMentionsAMutationMarkerColumn()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+        var regionStart = source.IndexOf("GetConfigurationStateAsync", StringComparison.Ordinal);
+        regionStart.Should().BeGreaterThan(0);
+
+        foreach (var column in new[] { "pending_secret_mutation_id", "pending_secret_mutation_started_at" })
+            source[..regionStart].Should().NotContain(column);
+    }
+
+    [Fact]
+    public void TheMarkerIsSetOnlyByBeginAndClearedOnlyByCompletion()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        // The operation id appears exactly twice: assigned in the begin CAS, tested in the
+        // completion CAS. A third occurrence would mean some other statement can claim or release
+        // a marker.
+        Regex.Matches(source, "pending_secret_mutation_id\\s*=\\s*@operation_id")
+            .Count.Should().Be(2,
+                "one assignment in the begin CAS, one predicate in the completion CAS");
+
+        Regex.Matches(source, "pending_secret_mutation_id\\s*=\\s*NULL")
+            .Count.Should().Be(1, "exactly one statement clears the marker");
+
+        var beginStart = source.IndexOf("TryBeginSecretMutationAsync", StringComparison.Ordinal);
+        var beginEnd   = source.IndexOf("TryCompleteSecretMutationAsync", StringComparison.Ordinal);
+        var begin = source[beginStart..beginEnd];
+
+        // THE ATOMICITY THAT CLOSES THE RACE: the epoch advance and the marker claim are in one
+        // SET list. Split them into two statements and a verifier can observe the new epoch before
+        // the marker exists — which is the exact window this phase was built to remove.
+        Regex.IsMatch(begin,
+                "SET[\\s\\S]{0,400}?configuration_revision\\s*=\\s*c\\.configuration_revision \\+ 1" +
+                "[\\s\\S]{0,400}?pending_secret_mutation_id\\s*=\\s*@operation_id")
+            .Should().BeTrue(
+                "the epoch advance and the marker claim must be in the SAME UPDATE statement");
+    }
+
+    [Fact]
+    public void VerificationAndConfigurationWrites_BothRequireANullMarker()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        Regex.Matches(source, "pending_secret_mutation_id\\s*IS NULL")
+            .Count.Should().Be(3,
+                "the replace CAS, the begin CAS and the verification CAS each require it");
+    }
+
+    [Fact]
+    public void NoForceClearOrRevisionOnlyAdvancePrimitiveRemains()
+    {
+        var names = typeof(IConnectorConfigurationRepository).GetMethods().Select(m => m.Name).ToList();
+
+        names.Should().NotContain("TryAdvanceConfigurationRevisionAsync",
+            "advancing an epoch WITHOUT claiming a marker is the unsafe half of a secret mutation " +
+            "and must not remain callable");
+
+        names.Where(n => n.Contains("Force", StringComparison.OrdinalIgnoreCase)
+                      || n.Contains("ClearAny", StringComparison.OrdinalIgnoreCase))
+             .Should().BeEmpty();
+    }
+
+    [Fact]
+    public void NothingSchedulesAutomaticMarkerRecovery()
+    {
+        var dir = Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors");
+        var offenders = Directory
+            .EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories)
+            .Select(p => (Name: Path.GetFileName(p), Code: StripComments(File.ReadAllText(p))))
+            .Where(f => f.Code.Contains("pending_secret_mutation", StringComparison.Ordinal)
+                     || f.Code.Contains("PendingOperationId", StringComparison.Ordinal))
+            .Where(f => f.Code.Contains("BackgroundService", StringComparison.Ordinal)
+                     || f.Code.Contains("Timer", StringComparison.Ordinal)
+                     || f.Code.Contains("Task.Delay", StringComparison.Ordinal))
+            .Select(f => f.Name)
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "an unknown Vault outcome must leave the marker set; nothing may clear it on a timer");
+    }
+
+    [Fact]
+    public void SecretRouting_ContainsNoSourceSystemSpecificBranching()
+    {
+        var code = StripComments(ReadSource(
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRoutingService.cs"));
+
+        code.Should().NotContain("\"odoo\"",
+            "the routing service is source-agnostic; the adapter comes from the persisted " +
+            "source_system and the provider resolver, never from a literal");
+        code.Should().NotContain("_odoo_config");
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    private static string MigrationPath(string fileName)
+    {
+        var dir = new DirectoryInfo(RepoRoot());
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "migrations", "postgresql")))
+            dir = dir.Parent;
+        dir.Should().NotBeNull("the migrations directory must be locatable");
+        return Path.Combine(dir!.FullName, "migrations", "postgresql", fileName);
+    }
+
+    private static string HashOfMigration(string fileName)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        return Convert.ToHexString(sha.ComputeHash(File.ReadAllBytes(MigrationPath(fileName))))
+            .ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Removes -- comments AND single-quoted string literals before scanning for DML verbs.
+    ///
+    /// Both matter. These migrations carry long explanatory comments and COMMENT ON ... IS '...'
+    /// bodies that deliberately discuss what the code does — V035's own column comment contains the
+    /// phrase "inside a compare-and-set UPDATE". Scanning raw text would flag the documentation
+    /// that exists to explain why there is no DML.
+    /// </summary>
+    private static string StripSqlComments(string sql)
+    {
+        var withoutLineComments = Regex.Replace(sql, "--.*?$", "", RegexOptions.Multiline);
+        return Regex.Replace(withoutLineComments, "'(?:[^']|'')*'", "''", RegexOptions.Singleline);
+    }
 
     private static string ReadSource(string relativePath)
         => File.ReadAllText(Path.Combine(RepoRoot(), relativePath));

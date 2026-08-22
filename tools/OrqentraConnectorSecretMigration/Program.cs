@@ -253,9 +253,13 @@ internal static class Program
             => throw new InvalidOperationException("preflight is read-only");
         public Task<string?> GetSecretAsync(CredentialReference r, string n, CancellationToken ct = default)
             => throw new InvalidOperationException("preflight is read-only");
-        public Task DeleteSecretAsync(CredentialReference r, string n, CancellationToken ct = default)
-            => throw new InvalidOperationException("preflight is read-only");
         public Task<bool> HasSecretAsync(CredentialReference r, string n, CancellationToken ct = default)
+            => throw new InvalidOperationException("preflight is read-only");
+        public Task ApplySecretChangesAsync(
+            CredentialReference r, IReadOnlyList<SecretFieldChange> changes, CancellationToken ct = default)
+            => throw new InvalidOperationException("preflight is read-only");
+        public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
+            CredentialReference r, CancellationToken ct = default)
             => throw new InvalidOperationException("preflight is read-only");
     }
 

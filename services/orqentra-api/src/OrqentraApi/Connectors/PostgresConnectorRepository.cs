@@ -352,6 +352,44 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         };
     }
 
+
+    public async Task<ConnectorSecretMutationState?> GetSecretMutationStateAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return null;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        cmd.CommandText = @"
+            SELECT c.configuration_revision,
+                   c.pending_secret_mutation_id,
+                   c.pending_secret_mutation_started_at
+              FROM connectors c
+             WHERE c.id = @id AND c.organization_id = @org_id";
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;
+
+        var pendingCol = reader.GetOrdinal("pending_secret_mutation_id");
+        var startedCol = reader.GetOrdinal("pending_secret_mutation_started_at");
+
+        return new ConnectorSecretMutationState
+        {
+            Revision           = reader.GetInt64(reader.GetOrdinal("configuration_revision")),
+            PendingOperationId = reader.IsDBNull(pendingCol) ? null : reader.GetGuid(pendingCol),
+            PendingStartedAt   = reader.IsDBNull(startedCol)
+                ? null
+                : reader.GetFieldValue<DateTimeOffset>(startedCol),
+        };
+    }
+
     public async Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAsync(
         string organizationId, Guid connectorId, long expectedRevision, int schemaVersion,
         ConnectorConfigurationDocument document, CancellationToken ct = default)
@@ -362,9 +400,20 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         // mechanism: the epoch moves past the verified one, so IsCurrentRevisionVerified stops
         // being true without anything having to invalidate it. The record of what was last proven
         // good survives, which is useful and costs nothing.
+        //
+        // pending_secret_mutation_id IS NULL is load-bearing, not hygiene. Without it:
+        //
+        //     secret mutation opens at epoch 11 (marker X)
+        //       -> a non-secret write advances 11 -> 12
+        //       -> the mutation's completion CAS pins epoch 11 and now matches nothing
+        //       -> the marker is stranded AND the secret change has landed against an epoch that
+        //          did not exist when the mutation began
+        //
+        // Blocking the write is the cheaper half of that trade: the caller retries once the
+        // mutation resolves.
         const string sql = @"
             WITH target AS MATERIALIZED (
-                SELECT c.id, c.configuration_revision
+                SELECT c.id, c.configuration_revision, c.pending_secret_mutation_id
                   FROM connectors c
                  WHERE c.id = @id AND c.organization_id = @org_id
             ),
@@ -374,56 +423,142 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                        configuration_schema_version = @schema_version,
                        configuration_revision       = c.configuration_revision + 1
                   FROM target t
-                 WHERE c.id                     = t.id
-                   AND c.organization_id        = @org_id
-                   AND c.configuration_revision = @expected_revision
+                 WHERE c.id                          = t.id
+                   AND c.organization_id             = @org_id
+                   AND c.configuration_revision      = @expected_revision
+                   AND c.pending_secret_mutation_id IS NULL
                 RETURNING c.configuration_revision AS new_revision
             )
-            SELECT (SELECT count(*)                     FROM target)      AS target_visible,
-                   (SELECT t.configuration_revision     FROM target t)    AS observed_revision,
-                   (SELECT u.new_revision               FROM updated u)   AS new_revision";
+            SELECT (SELECT count(*)                       FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision       FROM target t)  AS observed_revision,
+                   (SELECT t.pending_secret_mutation_id   FROM target t)  AS observed_pending,
+                   (SELECT u.new_revision                 FROM updated u) AS new_revision";
 
-        return await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
-        {
-            cmd.Parameters.AddWithValue("@configuration", NpgsqlDbType.Jsonb,
-                ConnectorConfigurationJson.Serialize(document));
-            cmd.Parameters.AddWithValue("@schema_version", NpgsqlDbType.Integer, schemaVersion);
-            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
-        }, ct);
+        return await ExecuteConfigurationCasAsync(
+            sql, organizationId, connectorId, expectedRevision, requireAdoption: false, cmd =>
+            {
+                cmd.Parameters.AddWithValue("@configuration", NpgsqlDbType.Jsonb,
+                    ConnectorConfigurationJson.Serialize(document));
+                cmd.Parameters.AddWithValue("@schema_version", NpgsqlDbType.Integer, schemaVersion);
+                cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+            }, ct);
     }
 
-    public async Task<ConnectorConfigurationWriteOutcome> TryAdvanceConfigurationRevisionAsync(
+    public async Task<ConnectorConfigurationWriteOutcome> TryBeginSecretMutationAsync(
         string organizationId, Guid connectorId, long expectedRevision, int expectedSchemaVersion,
-        CancellationToken ct = default)
+        Guid operationId, CancellationToken ct = default)
     {
-        // The configuration document is untouched — byte-for-byte identical afterwards — yet the
-        // epoch advances. That is the whole point: a replaced credential changes the effective
-        // configuration without changing one character of this JSON.
+        if (operationId == Guid.Empty)
+            throw new ArgumentException(
+                "A secret mutation needs a non-empty operation id; the empty GUID cannot own a marker.",
+                nameof(operationId));
+
+        // THE EPOCH ADVANCE AND THE MARKER ARE ONE STATEMENT. That is the entire mechanism, and it
+        // is why this is not two calls: a verifier that can see epoch N+1 necessarily sees the
+        // marker, because they are the same row version. Split them and the window reopens.
+        //
+        // configuration_revision > 0 is NOT redundant with the schema predicate. V035 deliberately
+        // permits the shadow state `{...} / schema 1 / revision 0`, which this must exclude — and it
+        // is what keeps the live Odoo connector (epoch 0) structurally out of generic secret
+        // routing.
+        //
+        // The document is untouched: a replaced credential changes the effective configuration
+        // without changing one character of the JSON, which is exactly why the epoch — not the
+        // document — is the change token.
         const string sql = @"
             WITH target AS MATERIALIZED (
-                SELECT c.id, c.configuration_revision
+                SELECT c.id, c.configuration_revision, c.pending_secret_mutation_id
                   FROM connectors c
                  WHERE c.id = @id AND c.organization_id = @org_id
             ),
             updated AS (
                 UPDATE connectors c
-                   SET configuration_revision = c.configuration_revision + 1
+                   SET configuration_revision             = c.configuration_revision + 1,
+                       pending_secret_mutation_id         = @operation_id,
+                       pending_secret_mutation_started_at = now()
                   FROM target t
                  WHERE c.id                           = t.id
                    AND c.organization_id              = @org_id
                    AND c.configuration_revision       = @expected_revision
                    AND c.configuration_schema_version = @expected_schema_version
+                   AND c.configuration_revision       > 0
+                   AND c.pending_secret_mutation_id  IS NULL
                 RETURNING c.configuration_revision AS new_revision
             )
-            SELECT (SELECT count(*)                 FROM target)    AS target_visible,
-                   (SELECT t.configuration_revision FROM target t)  AS observed_revision,
-                   (SELECT u.new_revision           FROM updated u) AS new_revision";
+            SELECT (SELECT count(*)                       FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision       FROM target t)  AS observed_revision,
+                   (SELECT t.pending_secret_mutation_id   FROM target t)  AS observed_pending,
+                   (SELECT u.new_revision                 FROM updated u) AS new_revision";
 
-        return await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
-        {
-            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
-            cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
-        }, ct);
+        return await ExecuteConfigurationCasAsync(
+            sql, organizationId, connectorId, expectedRevision, requireAdoption: true, cmd =>
+            {
+                cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+                cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
+                cmd.Parameters.AddWithValue("@operation_id", NpgsqlDbType.Uuid, operationId);
+            }, ct);
+    }
+
+    public async Task<ConnectorSecretMutationCompletionOutcome> TryCompleteSecretMutationAsync(
+        string organizationId, Guid connectorId, long mutationRevision, Guid operationId,
+        CancellationToken ct = default)
+    {
+        if (operationId == Guid.Empty)
+            throw new ArgumentException(
+                "A completion needs the operation id that opened the mutation.", nameof(operationId));
+
+        // BOTH predicates are required. Operation-id alone would let a retry of a superseded attempt
+        // unblock a connector whose epoch has since moved; epoch alone would let any operation clear
+        // any other's marker. There is no force-clear variant of this method anywhere.
+        const string sql = @"
+            WITH target AS MATERIALIZED (
+                SELECT c.id, c.configuration_revision, c.pending_secret_mutation_id
+                  FROM connectors c
+                 WHERE c.id = @id AND c.organization_id = @org_id
+            ),
+            updated AS (
+                UPDATE connectors c
+                   SET pending_secret_mutation_id         = NULL,
+                       pending_secret_mutation_started_at = NULL
+                  FROM target t
+                 WHERE c.id                          = t.id
+                   AND c.organization_id             = @org_id
+                   AND c.configuration_revision      = @mutation_revision
+                   AND c.pending_secret_mutation_id  = @operation_id
+                RETURNING c.configuration_revision AS new_revision
+            )
+            SELECT (SELECT count(*)                     FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision     FROM target t)  AS observed_revision,
+                   (SELECT t.pending_secret_mutation_id FROM target t)  AS observed_pending,
+                   (SELECT u.new_revision               FROM updated u) AS new_revision";
+
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return ConnectorSecretMutationCompletionOutcome.NotFound();
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@mutation_revision", NpgsqlDbType.Bigint, mutationRevision);
+        cmd.Parameters.AddWithValue("@operation_id", NpgsqlDbType.Uuid, operationId);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return ConnectorSecretMutationCompletionOutcome.NotFound();
+
+        if (reader.GetInt64(reader.GetOrdinal("target_visible")) == 0)
+            return ConnectorSecretMutationCompletionOutcome.NotFound();
+
+        var observedCol = reader.GetOrdinal("observed_revision");
+        var observed = reader.IsDBNull(observedCol) ? (long?)null : reader.GetInt64(observedCol);
+
+        return reader.IsDBNull(reader.GetOrdinal("new_revision"))
+            ? ConnectorSecretMutationCompletionOutcome.NotOwned(observed)
+            : ConnectorSecretMutationCompletionOutcome.Succeeded(observed ?? 0);
     }
 
     public async Task<ConnectorVerificationWriteOutcome> TryMarkConfigurationVerifiedAsync(
@@ -431,24 +566,30 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         CancellationToken ct = default)
     {
         // THE ONLY VALUE THIS STATEMENT CAN ASSIGN IS @expected_revision — the epoch that was
-        // actually tested. It is assignable only while that epoch is still the stored one, so:
+        // actually tested. It is assignable only while that epoch is still the stored one AND no
+        // secret mutation owns the marker:
         //
         //     epoch 7 -> test starts
         //             -> configuration changes, epoch becomes 8
         //             -> the old (epoch-7) test succeeds
-        //             -> WHERE configuration_revision = 7 matches nothing
+        //             -> WHERE configuration_revision = 7 matches nothing        [stale]
         //
-        // verified_configuration_revision = 8 is not merely avoided by checking first; it is
-        // unreachable from this statement.
+        //     epoch 10 -> secret mutation opens: epoch 11, marker X
+        //              -> a verifier reads epoch 11 and tests the not-yet-changed secret
+        //              -> WHERE pending_secret_mutation_id IS NULL matches nothing   [in progress]
         //
-        // On the schema predicate and SQL NULL: if configuration_schema_version were NULL, the
+        // The second predicate is the one this phase exists for. Without it the verifier certifies
+        // epoch 11 against the OLD secret, and the writer then changes the secret underneath a
+        // "verified" epoch.
+        //
+        // On the schema predicate and SQL NULL: if configuration_schema_version were NULL the
         // comparison is never true and this always reports stale — correct, since a connector with
-        // no generic configuration cannot be verified. It is also unreachable in practice:
+        // no generic configuration cannot be verified. It is also unreachable in practice, because
         // connectors_configuration_revision_has_schema guarantees a non-NULL schema whenever the
         // epoch is above 0, and a real verification always tests an epoch above 0.
         const string sql = @"
             WITH target AS MATERIALIZED (
-                SELECT c.id, c.configuration_revision
+                SELECT c.id, c.configuration_revision, c.pending_secret_mutation_id
                   FROM connectors c
                  WHERE c.id = @id AND c.organization_id = @org_id
             ),
@@ -460,26 +601,31 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                    AND c.organization_id              = @org_id
                    AND c.configuration_revision       = @expected_revision
                    AND c.configuration_schema_version = @expected_schema_version
+                   AND c.pending_secret_mutation_id  IS NULL
                 RETURNING c.verified_configuration_revision AS new_revision
             )
-            SELECT (SELECT count(*)                 FROM target)    AS target_visible,
-                   (SELECT t.configuration_revision FROM target t)  AS observed_revision,
-                   (SELECT u.new_revision           FROM updated u) AS new_revision";
+            SELECT (SELECT count(*)                       FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision       FROM target t)  AS observed_revision,
+                   (SELECT t.pending_secret_mutation_id   FROM target t)  AS observed_pending,
+                   (SELECT u.new_revision                 FROM updated u) AS new_revision";
 
-        var outcome = await ExecuteConfigurationCasAsync(sql, organizationId, connectorId, cmd =>
-        {
-            cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
-            cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
-        }, ct);
+        var outcome = await ExecuteConfigurationCasAsync(
+            sql, organizationId, connectorId, expectedRevision, requireAdoption: false, cmd =>
+            {
+                cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+                cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
+            }, ct);
 
-        // Same three shapes, different vocabulary — see ConnectorVerificationWriteStatus for why
-        // "stale" and "conflict" must not share a name.
+        // Same shapes, different vocabulary — see ConnectorVerificationWriteStatus for why "stale"
+        // and "conflict" must not share a name, and why "in progress" is a third thing again.
         return outcome.Status switch
         {
             ConnectorConfigurationWriteStatus.Success =>
                 ConnectorVerificationWriteOutcome.Succeeded(expectedRevision),
             ConnectorConfigurationWriteStatus.NotFound =>
                 ConnectorVerificationWriteOutcome.NotFound(),
+            ConnectorConfigurationWriteStatus.SecretMutationInProgress =>
+                ConnectorVerificationWriteOutcome.MutationInProgress(outcome.ObservedRevision ?? 0),
             _ => ConnectorVerificationWriteOutcome.Stale(outcome.ObservedRevision ?? 0),
         };
     }
@@ -487,14 +633,21 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
     /// <summary>
     /// Runs one compare-and-set statement and classifies the result.
     ///
-    /// A zero-row UPDATE is ambiguous on its own — inaccessible connector, or epoch conflict? The
-    /// CTE resolves it INSIDE the same statement rather than with a follow-up SELECT, so there is
-    /// no window in which the row could appear, vanish or change between the two queries and
-    /// produce the wrong classification.
+    /// A zero-row UPDATE is ambiguous on its own — inaccessible connector, epoch conflict, pending
+    /// mutation, or unadopted configuration? The CTE resolves it INSIDE the same statement rather
+    /// than with a follow-up SELECT, so there is no window in which the row could appear, vanish or
+    /// change between two queries and produce the wrong classification.
     ///
-    ///     target_visible = 0                 -> NotFound   (missing OR cross-tenant, one answer)
-    ///     target_visible = 1, new_revision ∅ -> Conflict    (with the epoch actually stored)
-    ///     new_revision present               -> Success
+    ///     target_visible = 0            -> NotFound   (missing OR cross-tenant, one answer)
+    ///     new_revision present          -> Success
+    ///     observed_revision ≠ expected  -> RevisionConflict
+    ///     observed_pending ≠ null       -> SecretMutationInProgress
+    ///     observed_revision = 0         -> ConfigurationNotAdopted   (adoption-gated calls only)
+    ///     otherwise                     -> RevisionConflict (schema mismatch)
+    ///
+    /// The order is deliberate: a caller holding a stale epoch is told about the epoch first, since
+    /// that is the fact it must act on, and only a caller whose epoch is genuinely current learns
+    /// that a mutation is in flight.
     ///
     /// `target` is itself filtered by organization_id and evaluated under the RLS context, so the
     /// NotFound case discloses nothing a cross-tenant caller could not already infer from a 404.
@@ -503,6 +656,8 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         string sql,
         string organizationId,
         Guid connectorId,
+        long expectedRevision,
+        bool requireAdoption,
         Action<NpgsqlCommand> bindExtra,
         CancellationToken ct)
     {
@@ -528,15 +683,29 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             return ConnectorConfigurationWriteOutcome.NotFound();
 
         var observedCol = reader.GetOrdinal("observed_revision");
+        var pendingCol  = reader.GetOrdinal("observed_pending");
         var newCol      = reader.GetOrdinal("new_revision");
 
         // Every part of the statement sees one snapshot, so `target` reports the PRE-update epoch
         // even on success — which is exactly the previous revision the caller wants back.
-        var observed = reader.IsDBNull(observedCol) ? (long?)null : reader.GetInt64(observedCol);
+        var observed = reader.IsDBNull(observedCol) ? 0L : reader.GetInt64(observedCol);
+        var pending  = !reader.IsDBNull(pendingCol);
 
-        if (reader.IsDBNull(newCol))
-            return ConnectorConfigurationWriteOutcome.Conflict(observed ?? 0);
+        if (!reader.IsDBNull(newCol))
+            return ConnectorConfigurationWriteOutcome.Succeeded(observed, reader.GetInt64(newCol));
 
-        return ConnectorConfigurationWriteOutcome.Succeeded(observed ?? 0, reader.GetInt64(newCol));
+        if (observed != expectedRevision)
+            return ConnectorConfigurationWriteOutcome.Conflict(observed);
+
+        if (pending)
+            return ConnectorConfigurationWriteOutcome.MutationInProgress(observed);
+
+        if (requireAdoption && observed == 0)
+            return ConnectorConfigurationWriteOutcome.NotAdopted(observed);
+
+        // The epoch matches, nothing is pending, adoption is satisfied — the only predicate left is
+        // the schema version. Reported as a conflict because the caller's view of the connector is
+        // out of date in exactly the same way.
+        return ConnectorConfigurationWriteOutcome.Conflict(observed);
     }
 }

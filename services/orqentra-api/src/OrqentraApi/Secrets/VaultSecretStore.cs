@@ -58,17 +58,51 @@ public sealed class VaultSecretStore(IVaultClient vaultClient) : ISecretStore
     }
 
     /// <summary>
-    /// Not supported by the Phase A runtime policy (no delete capability is granted). This call
-    /// will surface a <see cref="VaultSecretStoreException"/> wrapping Vault's permission-denied
-    /// response — it does not crash or hang. See the connector-deletion deferred-lifecycle note:
-    /// future delete behavior is soft-delete first, with permanent destruction only through a
-    /// separate, approved retention-cleanup process.
+    /// One connector configuration request becomes ONE Vault merge-patch.
+    ///
+    /// Set writes the value; Clear passes a null, which removes that key and leaves every other
+    /// field at the path untouched. A retained field never reaches here at all — the caller drops
+    /// it when mapping to <see cref="SecretFieldChange"/>.
     /// </summary>
-    public async Task DeleteSecretAsync(
-        CredentialReference reference, string secretName,
+    public async Task ApplySecretChangesAsync(
+        CredentialReference reference,
+        IReadOnlyList<SecretFieldChange> changes,
         CancellationToken ct = default)
     {
         EnsureCanonical(reference);
-        await vaultClient.DeleteAsync(reference.VaultPath, ct);
+        ArgumentNullException.ThrowIfNull(changes);
+
+        // Nothing to do is not an error, and must not produce an empty Vault write.
+        if (changes.Count == 0) return;
+
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var change in changes)
+        {
+            if (!payload.TryAdd(change.Key,
+                    change.Kind == SecretFieldChangeKind.Set ? change.Value : null))
+            {
+                // Two operations on one key in one batch has no defined outcome — patch order is
+                // not a contract. Refusing is better than silently applying whichever came last.
+                throw new ArgumentException(
+                    $"Secret field '{change.Key}' appears more than once in one batch.",
+                    nameof(changes));
+            }
+        }
+
+        await vaultClient.PatchWithRemovalsAsync(reference.VaultPath, payload, ct);
+    }
+
+    /// <summary>
+    /// Key names only. The document is read internally — KV v2 offers no way to enumerate field
+    /// names without it — but no value crosses this boundary.
+    /// </summary>
+    public async Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
+        CredentialReference reference, CancellationToken ct = default)
+    {
+        EnsureCanonical(reference);
+        var data = await vaultClient.ReadAsync(reference.VaultPath, ct);
+        return data is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(data.Keys, StringComparer.Ordinal);
     }
 }

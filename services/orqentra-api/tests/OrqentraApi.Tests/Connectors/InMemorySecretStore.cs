@@ -33,12 +33,40 @@ public sealed class InMemorySecretStore : ISecretStore
         }
     }
 
-    public Task DeleteSecretAsync(
-        CredentialReference reference, string secretName,
+    /// <summary>
+    /// Mirrors the Vault merge-patch: Set writes, Clear removes that key alone, and every other
+    /// field at the reference is untouched. Applied as a unit so a partially-applied batch cannot
+    /// be observed - matching the atomicity the real store gets from one KV v2 patch.
+    /// </summary>
+    public Task ApplySecretChangesAsync(
+        CredentialReference reference, IReadOnlyList<SecretFieldChange> changes,
         CancellationToken ct = default)
     {
-        lock (_lock) _store.Remove(Key(reference, secretName));
+        lock (_lock)
+        {
+            foreach (var change in changes)
+            {
+                if (change.Kind == SecretFieldChangeKind.Set)
+                    _store[Key(reference, change.Key)] = change.Value!;
+                else
+                    _store.Remove(Key(reference, change.Key));
+            }
+        }
         return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
+        CredentialReference reference, CancellationToken ct = default)
+    {
+        var prefix = Key(reference, "");
+        lock (_lock)
+        {
+            var keys = _store.Keys
+                .Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
+                .Select(k => k[prefix.Length..])
+                .ToHashSet(StringComparer.Ordinal);
+            return Task.FromResult<IReadOnlySet<string>>(keys);
+        }
     }
 
     public Task<bool> HasSecretAsync(

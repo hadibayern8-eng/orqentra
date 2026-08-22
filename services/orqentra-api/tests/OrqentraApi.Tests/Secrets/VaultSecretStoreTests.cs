@@ -141,25 +141,35 @@ public sealed class VaultSecretStoreTests
         typeof(VaultSecretStoreException).Should().NotBeAssignableTo<InvalidOperationException>();
     }
 
-    // ── No delete capability under the Phase A runtime policy ───────────────
+    // ── Field clear is a merge-patch, not a delete ──────────────────────────
+    //
+    // The runtime policy grants no delete capability, and the old field-scoped delete ignored the
+    // field name and targeted the whole version anyway. Clearing one field is a null merge-patch.
 
     [Fact]
-    public async Task DeleteSecret_IsDeniedSafely_UnderPhaseARuntimePolicy()
+    public async Task Clear_RemovesOnlyThatField_AndNeedsNoDeleteCapability()
     {
-        // FakeVaultClient.DenyDelete defaults to true, mirroring the real policy written by
-        // infra/docker/vault/bootstrap-dev.ps1 (create/read/update only — no delete).
         var fake  = new FakeVaultClient();
         var store = new VaultSecretStore(fake);
         var reference = RefFor(OrgA, ConnectorA);
         await store.StoreSecretAsync(reference, ApiKey, "value");
+        await store.StoreSecretAsync(reference, "client_secret", "keep-me");
 
-        Func<Task> act = () => store.DeleteSecretAsync(reference, ApiKey);
+        await store.ApplySecretChangesAsync(reference, [SecretFieldChange.Clear(ApiKey)]);
 
-        // Must fail cleanly with a typed exception — never crash, hang, or silently succeed.
-        await act.Should().ThrowAsync<VaultSecretStoreException>();
+        (await store.HasSecretAsync(reference, ApiKey)).Should().BeFalse();
+        (await store.GetSecretAsync(reference, "client_secret")).Should().Be("keep-me",
+            "clearing one field must leave every other field at the path untouched");
+    }
 
-        // The secret must still be present — the denied delete must not have partially applied.
-        (await store.HasSecretAsync(reference, ApiKey)).Should().BeTrue();
+    [Fact]
+    public void ISecretStore_HasNoDeleteOperationAtAll()
+    {
+        // A field-scoped delete cannot be reintroduced by accident: the interface has no such
+        // member, and no Vault privilege exists to back one.
+        typeof(OrqentraApi.Secrets.ISecretStore).GetMethods()
+            .Select(m => m.Name)
+            .Should().NotContain(n => n.Contains("Delete", StringComparison.OrdinalIgnoreCase));
     }
 
     // ── No secret value ever appears in a thrown exception message ──────────
@@ -179,9 +189,12 @@ public sealed class VaultSecretStoreTests
         var readException = await readAct.Should().ThrowAsync<VaultSecretStoreException>();
         readException.Which.Message.Should().NotContain(secretValue);
 
-        Func<Task> deleteAct = () => store.DeleteSecretAsync(reference, ApiKey);
-        var deleteException = await deleteAct.Should().ThrowAsync<VaultSecretStoreException>();
-        deleteException.Which.Message.Should().NotContain(secretValue);
+        fake.ThrowOnNextPatch = new SecretMutationException(
+            SecretMutationFailureKind.OutcomeUnknown, "Vault secret mutation outcome is unknown (TaskCanceledException).");
+        Func<Task> mutateAct = () => store.ApplySecretChangesAsync(
+            reference, [SecretFieldChange.Set(ApiKey, secretValue)]);
+        var mutateException = await mutateAct.Should().ThrowAsync<SecretMutationException>();
+        mutateException.Which.Message.Should().NotContain(secretValue);
     }
 
     // ── Legacy references are rejected by the Vault-backed store ────────────
@@ -197,12 +210,14 @@ public sealed class VaultSecretStoreTests
         Func<Task> storeAct  = () => store.StoreSecretAsync(legacy, ApiKey, "value");
         Func<Task> getAct    = () => store.GetSecretAsync(legacy, ApiKey);
         Func<Task> hasAct    = () => store.HasSecretAsync(legacy, ApiKey);
-        Func<Task> deleteAct = () => store.DeleteSecretAsync(legacy, ApiKey);
+        Func<Task> mutateAct = () => store.ApplySecretChangesAsync(legacy, [SecretFieldChange.Set(ApiKey, "value")]);
+        Func<Task> keysAct   = () => store.GetConfiguredSecretKeysAsync(legacy);
 
         await storeAct.Should().ThrowAsync<VaultSecretStoreException>();
         await getAct.Should().ThrowAsync<VaultSecretStoreException>();
         await hasAct.Should().ThrowAsync<VaultSecretStoreException>();
-        await deleteAct.Should().ThrowAsync<VaultSecretStoreException>();
+        await mutateAct.Should().ThrowAsync<VaultSecretStoreException>();
+        await keysAct.Should().ThrowAsync<VaultSecretStoreException>();
 
         // The store must reject before issuing any Vault call.
         fake.ReadCallCount.Should().Be(0);

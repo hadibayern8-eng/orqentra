@@ -51,23 +51,63 @@ public interface IConnectorConfigurationRepository
         CancellationToken ct = default);
 
     /// <summary>
-    /// Advances the epoch WITHOUT touching the configuration document — the persistence half of a
-    /// future secret mutation, where the JSON is byte-for-byte unchanged but the effective
-    /// configuration is not.
+    /// Opens a secret mutation: advances the epoch AND claims the pending marker, atomically.
     ///
-    /// D3 will be its first runtime consumer, and the approved ordering is: advance here FIRST, so
-    /// prior verification is already stale before Vault can change; then attempt the Vault write. A
-    /// failed Vault write therefore consumes an epoch and leaves the connector conservatively
-    /// unverified, which is safe. The reverse order can leave a CHANGED credential still marked
-    /// verified, which is not.
+    /// THIS REPLACES THE D2 "ADVANCE THE EPOCH" PRIMITIVE, WHICH WAS UNSAFE ON ITS OWN.
     ///
-    /// Nothing in production calls this yet.
+    /// Advancing the epoch alone correctly invalidates the PREVIOUS verification, but it publishes a
+    /// NEW epoch whose secret material has not been written yet — and that epoch is immediately
+    /// verifiable by a concurrent test-connection, which would certify it against the OLD secret:
+    ///
+    ///     writer   : epoch 10 -> 11
+    ///     verifier : reads epoch 11, tests the still-unchanged secret, succeeds, marks 11 verified
+    ///     writer   : Vault PATCH — the secret changes AFTER 11 was certified
+    ///
+    /// Setting the marker in the SAME statement closes it: a verifier that can see epoch 11
+    /// necessarily sees the marker, because they are one row version. There is no interleaving in
+    /// which the new epoch appears without its mutation state. That atomicity is the entire
+    /// mechanism, which is why this is one operation and not two.
+    ///
+    /// No Vault call may happen before this commits.
+    ///
+    /// Requires the connector to have ADOPTED generic configuration (epoch &gt; 0). The live Odoo
+    /// connector sits at epoch 0 and is therefore structurally excluded — the SQL refuses it, rather
+    /// than the calling code promising not to ask.
     /// </summary>
-    Task<ConnectorConfigurationWriteOutcome> TryAdvanceConfigurationRevisionAsync(
+    Task<ConnectorConfigurationWriteOutcome> TryBeginSecretMutationAsync(
         string organizationId,
         Guid connectorId,
         long expectedRevision,
         int expectedSchemaVersion,
+        Guid operationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Clears the pending marker, IF this operation still owns it at this epoch.
+    ///
+    /// Both predicates matter. Operation-id alone would let a retry of a superseded attempt unblock
+    /// a connector whose epoch has since moved; epoch alone would let any operation clear any
+    /// other's marker. There is deliberately no force-clear overload and no
+    /// "ClearAnyPendingMutation" — clearing a marker you do not own is exactly how a connector gets
+    /// unblocked while its secret material is still in an unknown state.
+    ///
+    /// Call this ONLY with positive evidence of the Vault outcome: a definite success, or a definite
+    /// rejection that proves nothing was applied. After an UNKNOWN outcome the marker must stay set.
+    /// </summary>
+    Task<ConnectorSecretMutationCompletionOutcome> TryCompleteSecretMutationAsync(
+        string organizationId,
+        Guid connectorId,
+        long mutationRevision,
+        Guid operationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Reads the pending-mutation state, or null when the connector does not exist OR belongs to
+    /// another organization. Diagnostics and tests only — no HTTP surface in this phase.
+    /// </summary>
+    Task<ConnectorSecretMutationState?> GetSecretMutationStateAsync(
+        string organizationId,
+        Guid connectorId,
         CancellationToken ct = default);
 
     /// <summary>

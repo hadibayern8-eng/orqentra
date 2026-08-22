@@ -115,6 +115,11 @@ builder.Services.AddScoped<IConnectorConfigurationRepository>(
     sp => sp.GetRequiredService<PostgresConnectorRepository>());
 builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
+// Generic secret routing. INTERNAL in this phase: no controller resolves it, and the generic
+// configuration HTTP surface does not exist yet. Registered so the coordination semantics are
+// wired and testable before anything can reach them from outside.
+builder.Services.AddScoped<ConnectorSecretRoutingService>();
+
 // Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer
 // binds, reads, validates or requires ANY AES key form (Secrets:EncryptionKey,
 // ORQENTRA__SECRETS__ENCRYPTIONKEY, or the flat ORQENTRA_SECRET_ENCRYPTION_KEY), and

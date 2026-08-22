@@ -129,7 +129,9 @@ public sealed class AuditLogIntegrityTests
             => throw new NotSupportedException("not used before audit write");
         public Task<string?> GetSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
-        public Task DeleteSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
+        public Task ApplySecretChangesAsync(CredentialReference reference, IReadOnlyList<SecretFieldChange> changes, CancellationToken ct = default)
+            => throw new NotSupportedException("not used before audit write");
+        public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(CredentialReference reference, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");
         public Task<bool> HasSecretAsync(CredentialReference reference, string secretName, CancellationToken ct = default)
             => throw new NotSupportedException("not used before audit write");

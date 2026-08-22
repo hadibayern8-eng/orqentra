@@ -423,7 +423,8 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
 
         public Task StoreSecretAsync(CredentialReference r, string k, string v, CancellationToken ct = default) => throw Boom();
         public Task<string?> GetSecretAsync(CredentialReference r, string k, CancellationToken ct = default) => throw Boom();
-        public Task DeleteSecretAsync(CredentialReference r, string k, CancellationToken ct = default) => throw Boom();
+        public Task ApplySecretChangesAsync(CredentialReference r, IReadOnlyList<SecretFieldChange> c, CancellationToken ct = default) => throw Boom();
+        public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(CredentialReference r, CancellationToken ct = default) => throw Boom();
         public Task<bool> HasSecretAsync(CredentialReference r, string k, CancellationToken ct = default) => throw Boom();
     }
 }

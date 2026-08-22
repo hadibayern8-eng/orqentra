@@ -70,25 +70,47 @@ public sealed class InMemorySecretStoreTests
         (await store.HasSecretAsync(RefA(), ApiKey)).Should().BeTrue();
     }
 
-    // ── Delete ────────────────────────────────────────────────────────────────
+    // ── Clear, via the batch path ─────────────────────────────────────────────
+    //
+    // There is no field-scoped delete any more: the old one ignored the field name and targeted the
+    // whole Vault version, and the runtime policy grants no delete capability regardless. Clearing
+    // one field is a merge-patch null.
 
     [Fact]
-    public async Task Delete_RemovesSecret()
+    public async Task Clear_RemovesOnlyThatField()
     {
         var store = new InMemorySecretStore();
         await store.StoreSecretAsync(RefA(), ApiKey, "key");
-        await store.DeleteSecretAsync(RefA(), ApiKey);
+        await store.StoreSecretAsync(RefA(), "other", "keep-me");
+
+        await store.ApplySecretChangesAsync(RefA(), [SecretFieldChange.Clear(ApiKey)]);
 
         (await store.HasSecretAsync(RefA(), ApiKey)).Should().BeFalse();
         (await store.GetSecretAsync(RefA(), ApiKey)).Should().BeNull();
+        (await store.GetSecretAsync(RefA(), "other")).Should().Be("keep-me",
+            "clearing one field must never disturb the others at the same reference");
     }
 
     [Fact]
-    public async Task Delete_IsNoOp_WhenSecretDoesNotExist()
+    public async Task Clear_IsNoOp_WhenSecretDoesNotExist()
     {
         var store = new InMemorySecretStore();
-        // Should not throw.
-        await store.DeleteSecretAsync(RefA(), ApiKey);
+        await store.ApplySecretChangesAsync(RefA(), [SecretFieldChange.Clear(ApiKey)]);
+        (await store.HasSecretAsync(RefA(), ApiKey)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ConfiguredKeys_ReturnsKeyNamesOnly()
+    {
+        var store = new InMemorySecretStore();
+        await store.StoreSecretAsync(RefA(), ApiKey, "super-secret-value");
+        await store.StoreSecretAsync(RefA(), "client_secret", "another-secret-value");
+
+        var keys = await store.GetConfiguredSecretKeysAsync(RefA());
+
+        keys.Should().BeEquivalentTo([ApiKey, "client_secret"]);
+        // The contract is the point: names travel, values do not.
+        keys.Should().NotContain("super-secret-value").And.NotContain("another-secret-value");
     }
 
     // ── Tenant isolation ──────────────────────────────────────────────────────

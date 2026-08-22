@@ -723,3 +723,131 @@ documented above. Everything else below still stands.)
 ```
 
 Fields not in the mapping fall into the generic `payload` object.
+
+---
+
+## Phase D3 — Secret-mutation coordination (V036)
+
+**Status: implemented, dormant.** No HTTP route reaches the secret-routing service, and the live
+Odoo connector is structurally excluded from it.
+
+### The race V035 could not express
+
+Advancing the configuration epoch before mutating Vault correctly invalidates the *previous*
+verification. But it publishes a *new* epoch whose secret material has not been written yet — and
+that epoch is immediately verifiable:
+
+```
+revision 10 / verified 10 / vault = S_old
+  writer   : CAS 10 -> 11              (verified 10 is now stale — correct so far)
+  verifier : reads revision 11, reads vault -> still S_old
+  verifier : test succeeds (a real Odoo round trip takes ~5 seconds)
+  verifier : CAS marks verified = 11
+  writer   : Vault PATCH -> S_new
+FINAL: revision 11 / verified 11 / vault = S_new
+       but epoch 11 was verified against S_old.
+```
+
+No ordering of two independent writes fixes this, because the hazard is a *third* concurrent actor.
+The epoch is a token for **which configuration**, not for whether that configuration's material has
+settled.
+
+### The mechanism
+
+`pending_secret_mutation_id` is claimed in the **same UPDATE** that advances the epoch. A verifier
+that can see epoch 11 therefore necessarily sees the marker — they are one row version. Verification
+and configuration writes both require the marker to be `NULL`.
+
+That atomicity is the whole design. Split the epoch advance and the marker claim into two statements
+and the window reopens.
+
+### The three primitives
+
+| Operation | Requires | Effect |
+|---|---|---|
+| `TryBeginSecretMutationAsync` | epoch + schema match, epoch > 0, marker NULL | epoch +1 **and** marker claimed, atomically |
+| `TryCompleteSecretMutationAsync` | epoch matches **and** operation id owns the marker | marker cleared |
+| `TryMarkConfigurationVerifiedAsync` | epoch + schema match **and marker NULL** | verified = the epoch actually tested |
+
+The D2 `TryAdvanceConfigurationRevisionAsync` primitive was **removed**: advancing an epoch without
+claiming a marker is the unsafe half of a secret mutation, and leaving it callable was a footgun.
+
+There is no force-clear anywhere. Completion requires both the epoch and the operation id, so a
+stale retry cannot unblock a connector whose epoch has moved, and no operation can clear another's
+marker.
+
+### A stuck marker is the safe failure
+
+Vault failures are classified conservatively into `DefinitelyRejected` (Vault provably applied
+nothing — 400/403/404/405/412) and `OutcomeUnknown` (**everything else**, including every 5xx and
+every timeout).
+
+- **Definitely rejected** → the live attempt may release its own marker. The epoch stays consumed;
+  a gap is expected and harmless.
+- **Outcome unknown** → the marker **stays set**. The connector is blocked for configuration writes,
+  further mutations and verification until the mutation is resolved deliberately.
+
+Nothing clears a marker on a timer, on restart, or because Vault became reachable again. A
+client-side timeout is not evidence that the server did not apply the request.
+`pending_secret_mutation_started_at` is **diagnostic only** — age is not a fencing primitive.
+
+Safe recovery/fencing is deliberately out of scope and must be designed before any generic
+configuration HTTP surface exists.
+
+### Batch secret routing
+
+`ISecretStore.ApplySecretChangesAsync` applies every field change in **one** KV v2 merge-patch:
+`Set` writes a value, `Clear` passes null (RFC 7386 removal), and `Retain` is dropped at the
+boundary so it never reaches Vault at all. One configuration request becomes one epoch, one marker
+and one Vault patch — never one call per field.
+
+The field-scoped `DeleteSecretAsync` was **removed**. It ignored the field name and soft-deleted the
+entire version at the path, and the runtime Vault policy grants no `delete` capability regardless.
+Proven against a real Vault under the restricted runtime policy: merge-patch null removes exactly
+one field, a clear-only batch against an absent path writes nothing, and a direct delete still
+returns 403.
+
+### Generic adoption gate
+
+Secret routing requires `configuration_revision > 0` **and** a schema version matching the
+provider's current one. The live Odoo connector is `{} / NULL / 0 / NULL` and is therefore refused
+by the service *and* by the SQL predicate *and* by
+`connectors_pending_secret_mutation_needs_epoch`. Odoo keeps using `ues_mapping['_odoo_config']`
+plus its Vault credential until its own separately approved cutover.
+
+### Health is still not verification
+
+`health_status` is unrelated to every column above and never becomes an input to verification.
+
+### Vault trust boundary — stated precisely
+
+The runtime policy is:
+
+```hcl
+path "secret/data/orqentra/{env}/organizations/+/connectors/+" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+path "secret/metadata/orqentra/{env}/organizations/+/connectors/+" {
+  capabilities = ["read"]
+}
+```
+
+**Do not read "no delete capability" as "credentials cannot be destroyed."** That inference is
+wrong, and D3B proved it wrong empirically:
+
+- The runtime token has **no** `delete` capability, so it cannot soft-delete a path or its latest
+  version through the KV v2 DELETE API. A direct `DELETE` returns 403.
+- The runtime token **does** have `update` and `patch`.
+- `patch` can replace any secret field, and a JSON Merge Patch `null` **removes** an individual
+  field — which is exactly how `Clear` is implemented.
+- Therefore **possession of the runtime token is sufficient to damage or clear connector
+  credentials** within the connector paths that token is scoped to. The absence of `delete` narrows
+  the blast radius; it does not prevent credential destruction.
+
+What actually contains this risk is unchanged and remains critical: least privilege, path scoping
+(`organizations/+/connectors/+` within one environment), short-lived tokens, and Vault audit logs.
+**Do not broaden the runtime policy** — granting `delete` would only widen the same exposure.
+
+Separately, a root/operator identity can mutate a connector credential outside Orqentra entirely. No
+application-level epoch or marker can prevent that, and none tries to; Vault's own audit log is the
+control for that boundary.

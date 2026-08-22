@@ -106,22 +106,60 @@ public sealed class VaultSharpClient : IVaultClient
         }
     }
 
-    public async Task DeleteAsync(string path, CancellationToken ct)
+    /// <summary>
+    /// Merge-patch that may REMOVE fields: a null value deletes that key and leaves the rest of the
+    /// document untouched (RFC 7386). This is the only way a single secret field is ever removed —
+    /// the runtime policy grants no delete capability, and a delete would take the whole version.
+    ///
+    /// Failures are classified CONSERVATIVELY into "Vault provably applied nothing" versus "we
+    /// never found out", because that distinction decides whether the caller may clear a pending
+    /// mutation marker. Anything not on the known-refusal list — every 5xx, every timeout, every
+    /// transport failure — is treated as unknown.
+    /// </summary>
+    public async Task PatchWithRemovalsAsync(
+        string path, IDictionary<string, object?> data, CancellationToken ct)
     {
+        // A create cannot carry removals: there is nothing to remove from, and persisting explicit
+        // nulls would store meaningless fields. Only the Sets are materialised on first write.
+        var sets = data.Where(kv => kv.Value is not null)
+                       .ToDictionary(kv => kv.Key, kv => kv.Value!);
+        var patch = new Dictionary<string, object>();
+        foreach (var (key, value) in data) patch[key] = value!;
+
         try
         {
             var client = await BuildClientAsync(ct);
-            await client.V1.Secrets.KeyValue.V2.DeleteSecretAsync(
-                path: path, mountPoint: _options.KvMountPoint);
+            try
+            {
+                await client.V1.Secrets.KeyValue.V2.PatchSecretAsync(
+                    path: path,
+                    patchSecretDataRequest: new PatchSecretDataRequest { Data = patch },
+                    mountPoint: _options.KvMountPoint);
+            }
+            catch (VaultApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
+            {
+                // No version exists yet. Clearing a field that was never stored is already the
+                // desired end state, so a batch of only-Clears is a no-op rather than a document of
+                // nulls.
+                if (sets.Count == 0) return;
+
+                await client.V1.Secrets.KeyValue.V2.WriteSecretAsync(
+                    path: path, data: sets, checkAndSet: 0, mountPoint: _options.KvMountPoint);
+            }
         }
         catch (VaultApiException ex)
         {
-            throw new VaultSecretStoreException(
-                $"Vault delete failed (HTTP {(int)ex.HttpStatusCode}): {ex.Message}", ex);
+            throw new SecretMutationException(
+                SecretMutationException.ClassifyHttpStatus((int)ex.HttpStatusCode),
+                $"Vault secret mutation failed (HTTP {(int)ex.HttpStatusCode}).", ex);
         }
-        catch (Exception ex) when (ex is not VaultSecretStoreException)
+        catch (Exception ex)
         {
-            throw new VaultSecretStoreException($"Vault delete failed: {ex.GetType().Name}", ex);
+            // Timeout, cancellation, connection reset, truncated response: the request may well
+            // have been applied. Never guess.
+            throw new SecretMutationException(
+                SecretMutationFailureKind.OutcomeUnknown,
+                $"Vault secret mutation outcome is unknown ({ex.GetType().Name}).", ex);
         }
     }
 }
