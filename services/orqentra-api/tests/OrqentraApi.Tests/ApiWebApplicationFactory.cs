@@ -137,14 +137,17 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         RSA? key = null,
         DateTime? expires = null,
         bool includeOrg = true,
+        // A token with NO role claim at all, as distinct from one carrying an empty value. Both
+        // must fail closed, and only a genuinely absent claim proves there is no fallback path.
+        bool includeRole = true,
         string? userId = null)
     {
         var claims = new List<Claim>
         {
             new("sub", userId ?? "00000000-0000-0000-0000-0000000000u1"),
-            new("role", role),
             new("jti", Guid.NewGuid().ToString()),
         };
+        if (includeRole) claims.Add(new Claim("role", role));
         if (includeOrg) claims.Add(new Claim("org", org));
         if (platformRole is not null) claims.Add(new Claim("platform_role", platformRole));
 

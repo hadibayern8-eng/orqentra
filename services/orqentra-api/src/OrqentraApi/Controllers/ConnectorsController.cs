@@ -13,7 +13,10 @@ namespace OrqentraApi.Controllers;
 
 [ApiController]
 [Route("v1/connectors")]
-[Authorize]
+// DEFAULT = READ. Every action that only inspects state inherits this; the four that change
+// connector identity or lifecycle override it with ConnectorManage, and the stub test route
+// overrides it with ConnectorOperate. There is no bare [Authorize] left on this controller.
+[Authorize(Policy = ConnectorAuthorization.ReadPolicyName)]
 public sealed class ConnectorsController(
     IConnectorService connectors,
     IConnectorAdapterResolver adapters,
@@ -68,6 +71,8 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
 
+    // Registration establishes connector identity and accepts a credential_ref.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost]
     public async Task<IActionResult> Register([FromBody] RegisterConnectorRequest req)
     {
@@ -88,6 +93,8 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(record), HttpContext));
     }
 
+    // Update rewrites fourteen fields including auth_method, transport and ues_mapping.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] UpdateConnectorRequest req)
     {
@@ -96,6 +103,8 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(record), HttpContext));
     }
 
+    // Lifecycle.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("{id:guid}/enable")]
     public async Task<IActionResult> Enable(Guid id)
     {
@@ -104,6 +113,8 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(record), HttpContext));
     }
 
+    // Lifecycle: disabling stops all ingestion for this connector.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("{id:guid}/disable")]
     public async Task<IActionResult> Disable(Guid id)
     {
@@ -112,6 +123,10 @@ public sealed class ConnectorsController(
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(record), HttpContext));
     }
 
+    // OPERATE, even though the service behind this is still a stub that returns
+    // "not yet implemented". The policy describes the capability the route NAMES, so a future
+    // real implementation cannot silently inherit employee-level access.
+    [Authorize(Policy = ConnectorAuthorization.OperatePolicyName)]
     [HttpPost("{id:guid}/test")]
     public async Task<IActionResult> Test(Guid id)
     {

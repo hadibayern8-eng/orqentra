@@ -334,6 +334,11 @@ builder.Services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
 // only — the wider connector-surface hardening is Phase D3D.
 builder.Services.AddSingleton<IAuthorizationHandler, OrganizationAdminHandler>();
 
+// The three connector-surface policies share ONE handler; the allowed-role set travels on the
+// requirement. A handler per policy - or per endpoint - would multiply the places a role set can be
+// got wrong.
+builder.Services.AddSingleton<IAuthorizationHandler, OrganizationRoleHandler>();
+
 builder.Services.AddSingleton<TenantOrganizationResolver>();
 
 builder.Services.AddAuthorization(options =>
@@ -350,6 +355,33 @@ builder.Services.AddAuthorization(options =>
     {
         policy.RequireAuthenticatedUser();
         policy.AddRequirements(new OrganizationAdminRequirement());
+    });
+
+    // ── Connector surface (Phase D3D) ────────────────────────────────────────
+    //
+    // THE ROLE SETS ARE STATED HERE, ONCE, AND NOWHERE ELSE. Controllers name a policy; they never
+    // spell a role. That is what makes the effective authorization of the whole connector surface
+    // readable in one place instead of reconstructed from twenty-seven attributes.
+    //
+    // There is deliberately no rank arithmetic. Nothing computes that admin outranks manager: each
+    // policy carries an explicit set, so a role added to the vocabulary later inherits nothing by
+    // accident.
+    options.AddPolicy(ConnectorAuthorization.ReadPolicyName, policy =>
+    {
+        policy.RequireAuthenticatedUser();
+        policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.ReadRoles));
+    });
+
+    options.AddPolicy(ConnectorAuthorization.OperatePolicyName, policy =>
+    {
+        policy.RequireAuthenticatedUser();
+        policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.OperateRoles));
+    });
+
+    options.AddPolicy(ConnectorAuthorization.ManagePolicyName, policy =>
+    {
+        policy.RequireAuthenticatedUser();
+        policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.ManageRoles));
     });
 
     // Every endpoint requires an authenticated user unless it opts out with [AllowAnonymous].

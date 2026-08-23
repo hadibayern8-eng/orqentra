@@ -47,7 +47,13 @@ namespace OrqentraApi.Controllers;
 /// </summary>
 [ApiController]
 [Route("v1/connectors")]
-[Authorize]
+// DEFAULT = OPERATE. Every action here causes external activity with the organization's stored
+// credential, so none of them was ever a read. Backfill overrides to ConnectorManage.
+//
+// ATTRIBUTES ARE ADDITIVE and the role sets are NESTED (Manage subset of Operate subset of Read),
+// so an override is always the stricter of the two and the effective policy is exactly the one
+// named on the action.
+[Authorize(Policy = ConnectorAuthorization.OperatePolicyName)]
 public sealed class ConnectorExecutionController(
     IConnectorService connectors,
     IConnectorAdapterResolver adapters) : ControllerBase
@@ -125,6 +131,11 @@ public sealed class ConnectorExecutionController(
     /// never from the request, force_republish still requires its explicit confirmation flag, and
     /// the connector is the one named in the route.
     /// </summary>
+    // MANAGE, not Operate. force_republish re-fetches and republishes every record regardless of
+    // dedup state, and reset_sync_state clears the dedup tables so the next sync re-ingests
+    // everything. Both are unbounded-volume, cost-bearing and downstream-visible. The
+    // confirm_force_republish flag is caller-supplied and is not an authorization control.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("{connectorId:guid}/backfill")]
     public async Task<IActionResult> Backfill(
         Guid connectorId, [FromBody] ConnectorBackfillRequestDto? request)

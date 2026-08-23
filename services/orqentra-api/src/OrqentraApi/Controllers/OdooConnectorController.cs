@@ -27,7 +27,9 @@ namespace OrqentraApi.Controllers;
 /// </summary>
 [ApiController]
 [Route("v1/connectors/odoo")]
-[Authorize]
+// DEFAULT = READ, because this legacy controller mixes reads, execution and the single most
+// sensitive write in the connector surface. Each non-read action names its own stricter policy.
+[Authorize(Policy = ConnectorAuthorization.ReadPolicyName)]
 public sealed class OdooConnectorController(
     IOdooConnectorService  odooService,
     IOdooDiscoveryService  discoveryService,
@@ -70,6 +72,11 @@ public sealed class OdooConnectorController(
     /// Non-secret fields (URL, database, username) are stored on the connector record.
     /// The API key goes to Vault — never written to the database or returned in responses.
     /// </summary>
+    // MANAGE. This is the only route in the whole connector surface that WRITES CREDENTIAL
+    // MATERIAL to Vault: it stores api_key and sets credential_ref, and it still owns the real
+    // Odoo configuration path until the D5 cutover. Its runtime behaviour is untouched by D3D --
+    // only who may call it changes.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("configure")]
     public async Task<IActionResult> Configure([FromBody] OdooConfigureRequest req)
     {
@@ -82,6 +89,9 @@ public sealed class OdooConnectorController(
     /// Tests connectivity to the configured Odoo instance.
     /// Returns mock_mode=true when the connector has not been configured with a real API key.
     /// </summary>
+    // OPERATE: resolves the stored credential and authenticates to the live Odoo instance.
+    // It never returns the secret, but it lets a caller exercise a configured external identity.
+    [Authorize(Policy = ConnectorAuthorization.OperatePolicyName)]
     [HttpPost("test-connection")]
     public async Task<IActionResult> TestConnection()
     {
@@ -96,6 +106,8 @@ public sealed class OdooConnectorController(
     /// and dispatches only new or changed records to orqentra-ingest.
     /// Returns sync_run_id, records_fetched, events_dispatched, duplicates_skipped, failed_records.
     /// </summary>
+    // OPERATE: external fetch plus Kafka production plus ingestion-state movement.
+    [Authorize(Policy = ConnectorAuthorization.OperatePolicyName)]
     [HttpPost("sync-now")]
     public async Task<IActionResult> SyncNow()
     {
@@ -139,6 +151,8 @@ public sealed class OdooConnectorController(
     /// Runs Odoo discovery now, persists the snapshot, and returns the result.
     /// Authenticates with stored credentials — never exposes the API key in the response.
     /// </summary>
+    // OPERATE: external enumeration that persists a discovery snapshot.
+    [Authorize(Policy = ConnectorAuthorization.OperatePolicyName)]
     [HttpPost("discovery/run")]
     public async Task<IActionResult> RunDiscovery()
     {
@@ -172,6 +186,8 @@ public sealed class OdooConnectorController(
     ///   reset_sync_state       — clear dedup tables so next sync re-ingests everything
     /// Credentials are never returned. Audit log entry is written before the operation starts.
     /// </summary>
+    // MANAGE: same unbounded republish and dedup-reset reasoning as the generic route.
+    [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("backfill")]
     public async Task<IActionResult> Backfill([FromBody] OdooBackfillRequest request)
     {
