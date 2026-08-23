@@ -36,6 +36,13 @@ public sealed class ConnectorConfigurationCasRlsTests
 
     private const int SchemaV1 = 1;
 
+    /// <summary>
+    /// A stand-in Vault base version for these PostgreSQL-only suites: they prove the SQL
+    /// coordination, while the Vault half of the fence is proven in the recovery and Vault-harness
+    /// suites. Non-zero so the "0 means the path never existed" case stays distinguishable.
+    /// </summary>
+    private const long VaultBase = 7;
+
     // ── Role posture ──────────────────────────────────────────────────────────
 
     [RequiresRlsTestDatabaseFact]
@@ -344,7 +351,7 @@ public sealed class ConnectorConfigurationCasRlsTests
 
             var operationId = Guid.NewGuid();
             var outcome = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorA, expectedRevision: 1, expectedSchemaVersion: SchemaV1, operationId);
+                OrgA, ConnectorA, expectedRevision: 1, expectedSchemaVersion: SchemaV1, operationId, VaultBase);
 
             outcome.Status.Should().Be(ConnectorConfigurationWriteStatus.Success);
             outcome.NewRevision.Should().Be(2);
@@ -373,10 +380,10 @@ public sealed class ConnectorConfigurationCasRlsTests
         {
             await repo.TryReplaceConfigurationAsync(OrgA, ConnectorA, 0, SchemaV1, Document(("database", "a")));
 
-            (await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA, 0, SchemaV1, Guid.NewGuid()))
+            (await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA, 0, SchemaV1, Guid.NewGuid(), VaultBase))
                 .Status.Should().Be(ConnectorConfigurationWriteStatus.RevisionConflict);
 
-            (await repo.TryBeginSecretMutationAsync(OrgB, ConnectorA, 1, SchemaV1, Guid.NewGuid()))
+            (await repo.TryBeginSecretMutationAsync(OrgB, ConnectorA, 1, SchemaV1, Guid.NewGuid(), VaultBase))
                 .Status.Should().Be(ConnectorConfigurationWriteStatus.NotFound);
 
             (await repo.GetConfigurationStateAsync(OrgA, ConnectorA))!.Revision.Should().Be(1);
@@ -540,7 +547,7 @@ public sealed class ConnectorConfigurationCasRlsTests
                 OrgA, ConnectorA, 0, SchemaV1, Document(("url", "https://generic.test")));
             await repo.TryMarkConfigurationVerifiedAsync(OrgA, ConnectorA, 1, SchemaV1);
             var legacyOpId = Guid.NewGuid();
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA, 1, SchemaV1, legacyOpId);
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA, 1, SchemaV1, legacyOpId, VaultBase);
             await repo.TryCompleteSecretMutationAsync(OrgA, ConnectorA, 2, legacyOpId);
 
             var legacyAfter = await ReadRawUesMappingAsync(OrgA, ConnectorA);

@@ -367,7 +367,8 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         cmd.CommandText = @"
             SELECT c.configuration_revision,
                    c.pending_secret_mutation_id,
-                   c.pending_secret_mutation_started_at
+                   c.pending_secret_mutation_started_at,
+                   c.pending_secret_mutation_vault_base_version
               FROM connectors c
              WHERE c.id = @id AND c.organization_id = @org_id";
         cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
@@ -377,8 +378,9 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         if (!await reader.ReadAsync(ct))
             return null;
 
-        var pendingCol = reader.GetOrdinal("pending_secret_mutation_id");
-        var startedCol = reader.GetOrdinal("pending_secret_mutation_started_at");
+        var pendingCol  = reader.GetOrdinal("pending_secret_mutation_id");
+        var startedCol  = reader.GetOrdinal("pending_secret_mutation_started_at");
+        var baseVerCol  = reader.GetOrdinal("pending_secret_mutation_vault_base_version");
 
         return new ConnectorSecretMutationState
         {
@@ -387,6 +389,7 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             PendingStartedAt   = reader.IsDBNull(startedCol)
                 ? null
                 : reader.GetFieldValue<DateTimeOffset>(startedCol),
+            PendingVaultBaseVersion = reader.IsDBNull(baseVerCol) ? null : reader.GetInt64(baseVerCol),
         };
     }
 
@@ -446,8 +449,12 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
 
     public async Task<ConnectorConfigurationWriteOutcome> TryBeginSecretMutationAsync(
         string organizationId, Guid connectorId, long expectedRevision, int expectedSchemaVersion,
-        Guid operationId, CancellationToken ct = default)
+        Guid operationId, long vaultBaseVersion, CancellationToken ct = default)
     {
+        if (vaultBaseVersion < 0)
+            throw new ArgumentOutOfRangeException(nameof(vaultBaseVersion),
+                "A Vault base version is 0 (path never existed) or a real KV v2 version.");
+
         if (operationId == Guid.Empty)
             throw new ArgumentException(
                 "A secret mutation needs a non-empty operation id; the empty GUID cannot own a marker.",
@@ -473,9 +480,10 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             ),
             updated AS (
                 UPDATE connectors c
-                   SET configuration_revision             = c.configuration_revision + 1,
-                       pending_secret_mutation_id         = @operation_id,
-                       pending_secret_mutation_started_at = now()
+                   SET configuration_revision                     = c.configuration_revision + 1,
+                       pending_secret_mutation_id                 = @operation_id,
+                       pending_secret_mutation_started_at         = now(),
+                       pending_secret_mutation_vault_base_version = @vault_base_version
                   FROM target t
                  WHERE c.id                           = t.id
                    AND c.organization_id              = @org_id
@@ -496,6 +504,7 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                 cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
                 cmd.Parameters.AddWithValue("@expected_schema_version", NpgsqlDbType.Integer, expectedSchemaVersion);
                 cmd.Parameters.AddWithValue("@operation_id", NpgsqlDbType.Uuid, operationId);
+                cmd.Parameters.AddWithValue("@vault_base_version", NpgsqlDbType.Bigint, vaultBaseVersion);
             }, ct);
     }
 
@@ -518,8 +527,9 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             ),
             updated AS (
                 UPDATE connectors c
-                   SET pending_secret_mutation_id         = NULL,
-                       pending_secret_mutation_started_at = NULL
+                   SET pending_secret_mutation_id                 = NULL,
+                       pending_secret_mutation_started_at         = NULL,
+                       pending_secret_mutation_vault_base_version = NULL
                   FROM target t
                  WHERE c.id                          = t.id
                    AND c.organization_id             = @org_id

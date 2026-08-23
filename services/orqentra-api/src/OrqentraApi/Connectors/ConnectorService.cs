@@ -69,8 +69,32 @@ public sealed class ConnectorService(
     {
         var record = await RequireOwnedAsync(connectorId, organizationId, ct);
 
+        // CREDENTIAL_REF IS IMMUTABLE AFTER REGISTRATION.
+        //
+        // It is not an ordinary editable attribute — it is an IDENTITY property. The canonical
+        // reference is a pure function of three immutable values (deployment environment,
+        // organization_id, connector_id), so the only reference this connector can ever legitimately
+        // carry is the one it already has, and CredentialReference.Parse re-derives exactly that on
+        // every resolve.
+        //
+        // Allowing a write also breaks secret-mutation recovery: a pending mutation is fenced
+        // against a specific Vault path, and a reference edited between the baseline read and the
+        // fence would send recovery to the wrong document. Blocking it only while a marker exists
+        // still leaves that race, so it is blocked outright.
+        //
+        // An IDENTICAL value is accepted, so an ordinary read-modify-write PUT that echoes the
+        // connector back is not gratuitously rejected. A DIFFERENT value is refused loudly rather
+        // than silently ignored — a caller that believed it repointed a credential must find out.
         if (req.CredentialRef is not null)
+        {
             AssertVaultRef(req.CredentialRef);
+
+            if (!string.Equals(req.CredentialRef, record.CredentialRef, StringComparison.Ordinal))
+                throw new ValidationException(
+                    "credential_ref is immutable after registration. It is derived from the " +
+                    "connector's environment, organization and id, so it cannot be repointed; " +
+                    "omit it, or send the connector's existing value unchanged.");
+        }
 
         if (req.TransportMode is not null || req.PollingIntervalSec is not null)
             AssertPollingInterval(
@@ -84,7 +108,6 @@ public sealed class ConnectorService(
             AssertNoReservedMetadataKeys(req.UesMapping);
 
         if (req.AuthMethod           is not null) record.AuthMethod           = req.AuthMethod;
-        if (req.CredentialRef        is not null) record.CredentialRef        = req.CredentialRef;
         if (req.TransportMode        is not null) record.TransportMode        = req.TransportMode;
         if (req.PollingIntervalSec   is not null) record.PollingIntervalSec   = req.PollingIntervalSec;
         if (req.EventTypeDefinitions is not null) record.EventTypeDefinitions = req.EventTypeDefinitions;

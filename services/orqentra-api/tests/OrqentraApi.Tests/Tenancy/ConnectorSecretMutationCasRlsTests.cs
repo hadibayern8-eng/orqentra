@@ -38,6 +38,13 @@ public sealed class ConnectorSecretMutationCasRlsTests
 
     private const int SchemaV1 = 1;
 
+    /// <summary>
+    /// A stand-in Vault base version for these PostgreSQL-only suites: they prove the SQL
+    /// coordination, while the Vault half of the fence is proven in the recovery and Vault-harness
+    /// suites. Non-zero so the "0 means the path never existed" case stays distinguishable.
+    /// </summary>
+    private const long VaultBase = 7;
+
     // ── Begin ─────────────────────────────────────────────────────────────────
 
     [RequiresBothRlsConnectionsFact]
@@ -48,7 +55,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
             var operationId = Guid.NewGuid();
 
             var begin = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorA1, expectedRevision: 1, SchemaV1, operationId);
+                OrgA, ConnectorA1, expectedRevision: 1, SchemaV1, operationId, VaultBase);
 
             begin.Status.Should().Be(ConnectorConfigurationWriteStatus.Success);
             begin.PreviousRevision.Should().Be(1);
@@ -61,6 +68,12 @@ public sealed class ConnectorSecretMutationCasRlsTests
                 "marker is exactly the window this design closes");
             state.PendingStartedAt.Should().NotBeNull();
             state.HasPendingMutation.Should().BeTrue();
+
+            // The Vault baseline must be persisted in the SAME statement. Without it a crashed
+            // mutation is unfenceable: nothing records which version it was bound to, so recovery
+            // has nothing to advance past.
+            state.PendingVaultBaseVersion.Should().Be(VaultBase,
+                "the baseline is what makes the mutation fenceable, and it must arrive with the marker");
 
             // Prior verification is stale, and the document is untouched.
             var config = await repo.GetConfigurationStateAsync(OrgA, ConnectorA1);
@@ -79,7 +92,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
         await WithLegacyFixtureAsync(async repo =>
         {
             var begin = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorA1, expectedRevision: 0, SchemaV1, Guid.NewGuid());
+                OrgA, ConnectorA1, expectedRevision: 0, SchemaV1, Guid.NewGuid(), VaultBase);
 
             begin.Status.Should().Be(ConnectorConfigurationWriteStatus.ConfigurationNotAdopted);
 
@@ -96,8 +109,8 @@ public sealed class ConnectorSecretMutationCasRlsTests
         await WithAdoptedFixtureAsync(async repo =>
         {
             var both = await Task.WhenAll(
-                repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid()),
-                repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid()));
+                repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase),
+                repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase));
 
             both.Count(o => o.IsSuccess).Should().Be(1, "exactly one mutation may own the marker");
 
@@ -120,11 +133,11 @@ public sealed class ConnectorSecretMutationCasRlsTests
     {
         await WithAdoptedFixtureAsync(async repo =>
         {
-            (await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid()))
+            (await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase))
                 .IsSuccess.Should().BeTrue();
 
             var second = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorA1, expectedRevision: 2, SchemaV1, Guid.NewGuid());
+                OrgA, ConnectorA1, expectedRevision: 2, SchemaV1, Guid.NewGuid(), VaultBase);
 
             second.Status.Should().Be(ConnectorConfigurationWriteStatus.SecretMutationInProgress);
             second.ObservedRevision.Should().Be(2);
@@ -145,7 +158,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
     {
         await WithAdoptedFixtureAsync(async repo =>
         {
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid());
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase);
 
             // Epoch 2 IS current. Without the marker predicate this would succeed, certify epoch 2
             // against the old secret, and the writer would then change it underneath.
@@ -171,7 +184,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
             // The verifier captured epoch 1 and started a long external test.
             const long testedEpoch = 1;
 
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid());
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase);
 
             // Its result now arrives.
             var verify = await repo.TryMarkConfigurationVerifiedAsync(
@@ -192,7 +205,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
         await WithAdoptedFixtureAsync(async repo =>
         {
             var operationId = Guid.NewGuid();
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, operationId);
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, operationId, VaultBase);
             (await repo.TryCompleteSecretMutationAsync(OrgA, ConnectorA1, 2, operationId))
                 .IsSuccess.Should().BeTrue();
 
@@ -212,7 +225,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
     {
         await WithAdoptedFixtureAsync(async repo =>
         {
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid());
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase);
 
             var replace = await repo.TryReplaceConfigurationAsync(
                 OrgA, ConnectorA1, expectedRevision: 2, SchemaV1,
@@ -237,7 +250,7 @@ public sealed class ConnectorSecretMutationCasRlsTests
         await WithAdoptedFixtureAsync(async repo =>
         {
             var owner = Guid.NewGuid();
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, owner);
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, owner, VaultBase);
 
             // A different operation id — a stale retry, or another request entirely.
             var impostor = await repo.TryCompleteSecretMutationAsync(
@@ -254,8 +267,10 @@ public sealed class ConnectorSecretMutationCasRlsTests
             // The owner, at the right epoch, can.
             (await repo.TryCompleteSecretMutationAsync(OrgA, ConnectorA1, 2, owner))
                 .IsSuccess.Should().BeTrue();
-            (await repo.GetSecretMutationStateAsync(OrgA, ConnectorA1))!.HasPendingMutation
-                .Should().BeFalse();
+            var settled = await repo.GetSecretMutationStateAsync(OrgA, ConnectorA1);
+            settled!.HasPendingMutation.Should().BeFalse();
+            settled.PendingVaultBaseVersion.Should().BeNull(
+                "completion clears the baseline too - a baseline outliving its marker is debris");
         });
     }
 
@@ -266,11 +281,11 @@ public sealed class ConnectorSecretMutationCasRlsTests
     {
         await WithAdoptedFixtureAsync(async repo =>
         {
-            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid());
+            await repo.TryBeginSecretMutationAsync(OrgA, ConnectorA1, 1, SchemaV1, Guid.NewGuid(), VaultBase);
 
             // C2 is a different instance in the SAME tenant: independent epoch, independent marker.
             var c2 = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorA2, expectedRevision: 1, SchemaV1, Guid.NewGuid());
+                OrgA, ConnectorA2, expectedRevision: 1, SchemaV1, Guid.NewGuid(), VaultBase);
             c2.IsSuccess.Should().BeTrue("connector instances coordinate independently");
 
             (await repo.GetSecretMutationStateAsync(OrgA, ConnectorA1))!.Revision.Should().Be(2);
@@ -288,11 +303,11 @@ public sealed class ConnectorSecretMutationCasRlsTests
         await WithAdoptedFixtureAsync(async repo =>
         {
             // POSITIVE CONTROL: org B's connector exists and org B can mutate it.
-            (await repo.TryBeginSecretMutationAsync(OrgB, ConnectorB3, 1, SchemaV1, Guid.NewGuid()))
+            (await repo.TryBeginSecretMutationAsync(OrgB, ConnectorB3, 1, SchemaV1, Guid.NewGuid(), VaultBase))
                 .IsSuccess.Should().BeTrue("the cross-tenant assertion is meaningless otherwise");
 
             var stolen = await repo.TryBeginSecretMutationAsync(
-                OrgA, ConnectorB3, expectedRevision: 2, SchemaV1, Guid.NewGuid());
+                OrgA, ConnectorB3, expectedRevision: 2, SchemaV1, Guid.NewGuid(), VaultBase);
 
             stolen.Status.Should().Be(ConnectorConfigurationWriteStatus.NotFound);
             stolen.ObservedRevision.Should().BeNull(

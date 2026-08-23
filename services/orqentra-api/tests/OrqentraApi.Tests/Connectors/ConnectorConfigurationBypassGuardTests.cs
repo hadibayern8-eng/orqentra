@@ -394,6 +394,8 @@ public sealed class ConnectorConfigurationBypassGuardTests
                 "8ce817ff8f0d15891ad70d3d881d1b8add54b0777cb9645bc80272baba1c7f5d")]
     [InlineData("V036__connector_secret_mutation_state.sql",
                 "1b41cf30039abb7df814e91402471009d39576669e07e3232d99579c0094e94c")]
+    [InlineData("V037__connector_secret_mutation_vault_baseline.sql",
+                "55bd147a4b4906a6bad276f4c1f76bd370a755a52f39dabe0ad15b9b7a27c521")]
     public void AppliedMigrations_AreFrozenAtTheirAppliedHashes(string fileName, string expected)
     {
         HashOfMigration(fileName).Should().Be(expected,
@@ -403,6 +405,7 @@ public sealed class ConnectorConfigurationBypassGuardTests
     [Theory]
     [InlineData("V035__connector_configuration_persistence.sql")]
     [InlineData("V036__connector_secret_mutation_state.sql")]
+    [InlineData("V037__connector_secret_mutation_vault_baseline.sql")]
     public void ConfigurationMigrations_ContainNoDataManipulation(string fileName)
     {
         var sql = StripSqlComments(File.ReadAllText(MigrationPath(fileName)));
@@ -527,6 +530,124 @@ public sealed class ConnectorConfigurationBypassGuardTests
             "the routing service is source-agnostic; the adapter comes from the persisted " +
             "source_system and the provider resolver, never from a literal");
         code.Should().NotContain("_odoo_config");
+    }
+
+    // ── D3C: every Vault mutation is compare-and-set bound ────────────────────
+
+    /// <summary>
+    /// The Vault client must never issue an unconditional mutation.
+    ///
+    /// This is a SOURCE guard because the behavioural proof lives in the real-Vault harness, which
+    /// is environment-gated and skipped on a machine without a disposable Vault. Losing the CAS
+    /// binding is the single change that would silently make every stuck mutation unfenceable, so it
+    /// needs a check that runs everywhere.
+    /// </summary>
+    [Fact]
+    public void EveryVaultMutation_IsCompareAndSetBound()
+    {
+        var code = StripComments(ReadSource("src/OrqentraApi/Secrets/VaultSharpClient.cs"));
+
+        code.Should().Contain("[\"cas\"] = baseline.Version",
+            "the PATCH path must carry the compare-and-set option");
+        code.Should().Contain("checkAndSet: (int)baseline.Version",
+            "the WRITE path must carry the compare-and-set version");
+
+        Regex.Matches(code, @"checkAndSet:s*null").Should().BeEmpty(
+            "an unconditional write can still apply long after the caller gave up on it, which is " +
+            "exactly what makes a fence impossible");
+
+        // The old shape: PATCH, and on 404 fall back to a create. That fallback was never bound to
+        // the version the caller reasoned about, so a copy of it delayed in the network could apply
+        // at any later time and no fence could exclude it.
+        //
+        // Scoped to the MUTATION method: the two read methods legitimately treat 404 as "absent",
+        // and a whole-file check would flag them — which is how a guard ends up being disabled for
+        // producing noise.
+        var applyStart = code.IndexOf("ApplyConditionalAsync", StringComparison.Ordinal);
+        applyStart.Should().BeGreaterThan(0);
+
+        code[applyStart..].Should().NotContain("HttpStatusCode.NotFound",
+            "ApplyConditionalAsync must choose ONE operation from the baseline before sending " +
+            "anything - there is no try-then-fall-back path");
+    }
+
+    [Fact]
+    public void TheBaselineComesFromMetadataNotData()
+    {
+        var code = StripComments(ReadSource("src/OrqentraApi/Secrets/VaultSharpClient.cs"));
+
+        var start = code.IndexOf("ReadBaselineAsync", StringComparison.Ordinal);
+        var end   = code.IndexOf("ApplyConditionalAsync", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0); end.Should().BeGreaterThan(start);
+
+        code[start..end].Should().Contain("ReadSecretMetadataAsync",
+            "a soft-deleted latest version reads 404 on DATA while metadata still reports its " +
+            "version, so a data-derived baseline would bind every mutation to cas=0 and fail");
+    }
+
+    [Fact]
+    public void RecoveryHasNoForceClearAndNoTimeBasedFencing()
+    {
+        var code = StripComments(ReadSource(
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryService.cs"));
+
+        foreach (var forbidden in new[] { "BackgroundService", "Timer", "Task.Delay", "TimeSpan.From" })
+            code.Should().NotContain(forbidden,
+                "elapsed time is not part of the safety argument - a fence is, and it needs no clock");
+
+        code.Should().NotContain("PendingStartedAt",
+            "started_at is diagnostic only and must never influence whether a marker is released");
+
+        foreach (var forbidden in new[] { "force", "Force", "ignoreVault", "clearAnyway" })
+            code.Should().NotContain(forbidden);
+    }
+
+    [Fact]
+    public void RecoveryNeverWritesVerificationOrAdvancesTheEpoch()
+    {
+        var code = StripComments(ReadSource(
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryService.cs"));
+
+        code.Should().NotContain("TryMarkConfigurationVerifiedAsync",
+            "only a fresh test-connection against the settled secret may certify an epoch");
+        code.Should().NotContain("TryBeginSecretMutationAsync",
+            "recovery settles the epoch the mutation created; it does not create another");
+        code.Should().NotContain("TryReplaceConfigurationAsync");
+    }
+
+    [Fact]
+    public void CredentialRefIsImmutableAfterRegistration()
+    {
+        var code = StripComments(ReadSource("src/OrqentraApi/Connectors/ConnectorService.cs"));
+
+        var start = code.IndexOf("UpdateAsync", StringComparison.Ordinal);
+        var end   = code.IndexOf("EnableAsync", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0); end.Should().BeGreaterThan(start);
+
+        Regex.Matches(code[start..end], @"record.CredentialRefs*=").Should().BeEmpty(
+            "the generic update path must not assign credential_ref - it is an identity property, " +
+            "and a reference edited under a pending mutation would send recovery to the wrong path");
+    }
+
+    [Fact]
+    public void NoConnectorDeletePathExists()
+    {
+        // A connector vanishing while a mutation is pending would erase the only record of it.
+        var dirs = new[]
+        {
+            Path.Combine(RepoRoot(), "src/OrqentraApi/Controllers"),
+            Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors"),
+        };
+
+        var offenders = dirs
+            .SelectMany(d => Directory.EnumerateFiles(d, "*.cs", SearchOption.AllDirectories))
+            .Select(p => (Name: Path.GetFileName(p), Code: StripComments(File.ReadAllText(p))))
+            .Where(f => f.Code.Contains("HttpDelete", StringComparison.Ordinal)
+                     || f.Code.Contains("DELETE FROM connectors", StringComparison.Ordinal))
+            .Select(f => f.Name)
+            .ToList();
+
+        offenders.Should().BeEmpty();
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────

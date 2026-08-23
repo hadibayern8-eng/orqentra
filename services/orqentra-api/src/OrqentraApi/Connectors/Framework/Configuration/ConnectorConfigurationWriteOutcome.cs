@@ -229,6 +229,15 @@ public sealed record ConnectorSecretMutationState
     public required Guid? PendingOperationId { get; init; }
 
     /// <summary>
+    /// The Vault KV v2 version the pending mutation is compare-and-set bound to, or null when none
+    /// is pending. 0 means the Vault path had never existed when the mutation was prepared - which
+    /// is NOT the same as unset, and is what lets an absent-path mutation be fenced with cas=0.
+    ///
+    /// A VAULT version, not a configuration epoch. The two are never derived from one another.
+    /// </summary>
+    public required long? PendingVaultBaseVersion { get; init; }
+
+    /// <summary>
     /// When the pending mutation began. DIAGNOSTIC ONLY — age is not evidence that a marker can
     /// safely be cleared, because a client-side timeout says nothing about whether the Vault server
     /// already applied the request.

@@ -198,17 +198,43 @@ public sealed class ConnectorServiceTests
         updated.SourceSystem.Should().Be(created.SourceSystem, "unset fields are preserved");
     }
 
+    /// <summary>
+    /// credential_ref is IMMUTABLE after registration — this test previously asserted the opposite.
+    ///
+    /// The reference is a pure function of three immutable values (environment, organization_id,
+    /// connector_id), so no other value is ever legitimate for a given connector. It is also load
+    /// bearing for secret-mutation recovery: a pending mutation is fenced against a specific Vault
+    /// path, and a reference edited underneath it would send recovery to the wrong document.
+    /// </summary>
     [Fact]
-    public async Task Update_UpdatesCredentialRef_WhenNewVaultPathProvided()
+    public async Task Update_RejectsADifferentCredentialRef()
     {
         var svc = BuildService(out _);
         var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
-        const string newRef = "vault:secret/orqentra/test-org/connectors/odoo-prod";
+        const string otherRef = "vault:secret/orqentra/test-org/connectors/odoo-prod";
+
+        await svc.Invoking(s => s.UpdateAsync(created.ConnectorId, OrgA,
+                new UpdateConnectorRequest { CredentialRef = otherRef }))
+            .Should().ThrowAsync<ValidationException>()
+            .WithMessage("*immutable*");
+
+        // Rejected LOUDLY, not silently ignored: a caller that believed it repointed a credential
+        // must find out. And the stored value is untouched.
+        var after = await svc.GetByIdAsync(created.ConnectorId, OrgA);
+        after!.CredentialRef.Should().Be(created.CredentialRef);
+    }
+
+    [Fact]
+    public async Task Update_AcceptsTheSameCredentialRefUnchanged()
+    {
+        // An ordinary read-modify-write PUT echoes the connector back. That must not be rejected.
+        var svc = BuildService(out _);
+        var created = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
 
         var updated = await svc.UpdateAsync(created.ConnectorId, OrgA,
-            new UpdateConnectorRequest { CredentialRef = newRef });
+            new UpdateConnectorRequest { CredentialRef = created.CredentialRef });
 
-        updated.CredentialRef.Should().Be(newRef);
+        updated.CredentialRef.Should().Be(created.CredentialRef);
     }
 
     [Fact]

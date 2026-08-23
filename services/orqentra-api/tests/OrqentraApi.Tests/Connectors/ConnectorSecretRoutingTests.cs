@@ -376,6 +376,7 @@ public sealed class ConnectorSecretRoutingTests
         private long? _verified = revision > 0 ? revision : null;
         private Guid? _pending;
         private DateTimeOffset? _pendingAt;
+        private long? _baseVersion;
         private ConnectorConfigurationDocument _doc = ConnectorConfigurationDocument.Empty;
 
         private static bool Owns(string org, Guid id) => org == OrgA && id == ConnectorA;
@@ -396,6 +397,7 @@ public sealed class ConnectorSecretRoutingTests
                 ? new ConnectorSecretMutationState
                 {
                     Revision = _revision, PendingOperationId = _pending, PendingStartedAt = _pendingAt,
+                    PendingVaultBaseVersion = _baseVersion,
                 }
                 : null);
 
@@ -415,7 +417,8 @@ public sealed class ConnectorSecretRoutingTests
         }
 
         public Task<ConnectorConfigurationWriteOutcome> TryBeginSecretMutationAsync(
-            string org, Guid id, long expected, int schema, Guid operationId, CancellationToken ct = default)
+            string org, Guid id, long expected, int schema, Guid operationId, long vaultBaseVersion,
+            CancellationToken ct = default)
         {
             if (!Owns(org, id)) return Task.FromResult(ConnectorConfigurationWriteOutcome.NotFound());
             if (_revision != expected)
@@ -428,7 +431,7 @@ public sealed class ConnectorSecretRoutingTests
                 return Task.FromResult(ConnectorConfigurationWriteOutcome.Conflict(_revision));
 
             var previous = _revision;
-            _revision++; _pending = operationId; _pendingAt = DateTimeOffset.UtcNow;
+            _revision++; _pending = operationId; _pendingAt = DateTimeOffset.UtcNow; _baseVersion = vaultBaseVersion;
             return Task.FromResult(ConnectorConfigurationWriteOutcome.Succeeded(previous, _revision));
         }
 
@@ -439,7 +442,7 @@ public sealed class ConnectorSecretRoutingTests
             if (_revision != mutationRevision || _pending != operationId)
                 return Task.FromResult(ConnectorSecretMutationCompletionOutcome.NotOwned(_revision));
 
-            _pending = null; _pendingAt = null;
+            _pending = null; _pendingAt = null; _baseVersion = null;
             return Task.FromResult(ConnectorSecretMutationCompletionOutcome.Succeeded(_revision));
         }
 
@@ -457,8 +460,42 @@ public sealed class ConnectorSecretRoutingTests
         }
     }
 
-    private sealed class RecordingSecretStore : ISecretStore
+    /// <summary>
+    /// Records what the orchestration asked Vault to do, without modelling Vault itself. The CAS
+    /// semantics it would exercise are proven against a real server in VaultHarnessTests and against
+    /// a CAS-modelling double in the recovery suite; here the point is the ORDER of operations.
+    /// </summary>
+    private sealed class RecordingSecretStore : IConnectorSecretCoordinationStore
     {
+        public ConnectorSecretMutationBaseline Baseline { get; set; } =
+            new() { State = ConnectorSecretPathState.Active, Version = 7 };
+
+        public long? LastBoundBaseVersion { get; private set; }
+        public string? LastCoordinationToken { get; private set; }
+
+        public Task<ConnectorSecretMutationBaseline> ReadMutationBaselineAsync(
+            CredentialReference reference, CancellationToken ct = default)
+            => Task.FromResult(Baseline);
+
+        public Task ApplyConditionalSecretChangesAsync(
+            CredentialReference reference, ConnectorSecretMutationBaseline baseline,
+            IReadOnlyList<SecretFieldChange> changes, string coordinationToken,
+            CancellationToken ct = default)
+        {
+            LastBoundBaseVersion = baseline.Version;
+            LastCoordinationToken = coordinationToken;
+            return ApplySecretChangesAsync(reference, changes, ct);
+        }
+
+        public Task FenceAsync(
+            CredentialReference reference, ConnectorSecretMutationBaseline baseline,
+            string fenceToken, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task<string?> ReadCoordinationTokenAsync(
+            CredentialReference reference, CancellationToken ct = default)
+            => Task.FromResult(LastCoordinationToken);
+
         private readonly Dictionary<string, string> _store = new(StringComparer.Ordinal);
 
         public int BatchCallCount { get; private set; }

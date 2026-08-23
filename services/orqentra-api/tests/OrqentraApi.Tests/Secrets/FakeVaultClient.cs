@@ -3,85 +3,127 @@ using OrqentraApi.Secrets;
 namespace OrqentraApi.Tests.Secrets;
 
 /// <summary>
-/// In-memory IVaultClient test double. Mirrors the Phase A runtime policy by default: deletes
-/// are denied (no delete capability granted), matching the real Vault policy written by
-/// infra/docker/vault/bootstrap-dev.ps1. Supports one-shot failure injection for testing Vault
-/// failure propagation without needing a real Vault server.
+/// In-memory IVaultClient test double. Models KV v2 closely enough for the fencing protocol to be
+/// exercised without a server: a per-path version counter, compare-and-set enforcement, merge-patch
+/// null removal, and the deleted/destroyed states where PATCH is unusable.
+///
+/// The REAL semantics are proven in VaultHarnessTests against a live Vault; this double exists so
+/// orchestration-level races can be driven deterministically.
 /// </summary>
 public sealed class FakeVaultClient : IVaultClient
 {
-    private readonly Dictionary<string, Dictionary<string, object>> _store = new();
+    private sealed class Entry
+    {
+        public Dictionary<string, object> Data = new(StringComparer.Ordinal);
+        public long Version;
+        public ConnectorSecretPathState State = ConnectorSecretPathState.Active;
+    }
 
-    /// <summary>True by default — mirrors the Phase A policy granting no delete capability.</summary>
-    public bool DenyDelete { get; set; } = true;
+    private readonly Dictionary<string, Entry> _store = new(StringComparer.Ordinal);
 
-    public Exception? ThrowOnNextRead   { get; set; }
-    public Exception? ThrowOnNextPatch  { get; set; }
-    public Exception? ThrowOnNextDelete { get; set; }
+    public Exception? ThrowOnNextRead     { get; set; }
+    public Exception? ThrowOnNextPatch    { get; set; }
+    public Exception? ThrowOnNextBaseline { get; set; }
 
-    public int ReadCallCount  { get; private set; }
-    public int PatchCallCount { get; private set; }
+    public int ReadCallCount     { get; private set; }
+    public int PatchCallCount    { get; private set; }
+    public int BaselineCallCount { get; private set; }
+
+    /// <summary>Runs just before a mutation is applied — used to drive a competing CAS operation.</summary>
+    public Func<Task>? BeforeApply { get; set; }
 
     public Task<IDictionary<string, object>?> ReadAsync(string path, CancellationToken ct)
     {
         ReadCallCount++;
         if (ThrowOnNextRead is { } ex) { ThrowOnNextRead = null; throw ex; }
 
-        if (_store.TryGetValue(path, out var data))
-            return Task.FromResult<IDictionary<string, object>?>(new Dictionary<string, object>(data));
+        if (!_store.TryGetValue(path, out var e)) return Task.FromResult<IDictionary<string, object>?>(null);
 
-        return Task.FromResult<IDictionary<string, object>?>(null);
+        // Deleted and destroyed versions read 404, exactly as measured against Vault.
+        if (e.State != ConnectorSecretPathState.Active)
+            return Task.FromResult<IDictionary<string, object>?>(null);
+
+        return Task.FromResult<IDictionary<string, object>?>(new Dictionary<string, object>(e.Data));
     }
 
-    public Task PatchAsync(string path, IDictionary<string, object> data, CancellationToken ct)
+    public Task<ConnectorSecretMutationBaseline> ReadBaselineAsync(string path, CancellationToken ct)
     {
+        BaselineCallCount++;
+        if (ThrowOnNextBaseline is { } ex) { ThrowOnNextBaseline = null; throw ex; }
+
+        if (!_store.TryGetValue(path, out var e))
+            return Task.FromResult(ConnectorSecretMutationBaseline.NeverExisted());
+
+        return Task.FromResult(new ConnectorSecretMutationBaseline
+        {
+            State = e.State,
+            Version = e.Version,
+        });
+    }
+
+    public async Task ApplyConditionalAsync(
+        string path, ConnectorSecretMutationBaseline baseline,
+        IDictionary<string, object?> data, CancellationToken ct)
+    {
+        if (BeforeApply is { } hook) { BeforeApply = null; await hook(); }
+
         PatchCallCount++;
         if (ThrowOnNextPatch is { } ex) { ThrowOnNextPatch = null; throw ex; }
 
-        if (!_store.TryGetValue(path, out var existing))
+        var exists = _store.TryGetValue(path, out var e);
+        var currentVersion = exists ? e!.Version : 0;
+
+        // Compare-and-set, server-side. This is the whole mechanism the fence depends on.
+        if (currentVersion != baseline.Version)
+            throw new SecretMutationException(
+                SecretMutationFailureKind.VersionConflict,
+                "Vault secret mutation failed (HTTP 400).");
+
+        if (!exists)
         {
-            existing = new Dictionary<string, object>();
-            _store[path] = existing;
+            e = new Entry();
+            _store[path] = e;
         }
 
-        foreach (var kv in data)
-            existing[kv.Key] = kv.Value;
+        if (baseline.State == ConnectorSecretPathState.Active)
+        {
+            // Merge-patch: null removes, everything else is merged in.
+            foreach (var (k, v) in data)
+            {
+                if (v is null) e!.Data.Remove(k);
+                else e!.Data[k] = v;
+            }
+        }
+        else
+        {
+            // Create, or a write over a deleted/destroyed version: only Sets materialise, and the
+            // previous values are NOT resurrected.
+            e!.Data = data.Where(kv => kv.Value is not null)
+                          .ToDictionary(kv => kv.Key, kv => kv.Value!, StringComparer.Ordinal);
+        }
 
-        return Task.CompletedTask;
+        e!.Version = currentVersion + 1;
+        e.State = ConnectorSecretPathState.Active;
     }
 
-    /// <summary>
-    /// Mirrors KV v2 merge-patch: a null value REMOVES that key, everything else at the path is
-    /// untouched, and a batch containing only removals against a non-existent path is a no-op
-    /// rather than a document of nulls.
-    /// </summary>
-    public Task PatchWithRemovalsAsync(
-        string path, IDictionary<string, object?> data, CancellationToken ct)
-    {
-        PatchCallCount++;
-        if (ThrowOnNextPatch is { } ex) { ThrowOnNextPatch = null; throw ex; }
+    // ── Test-only state manipulation ─────────────────────────────────────────
 
-        if (!_store.TryGetValue(path, out var existing))
-        {
-            var sets = data.Where(kv => kv.Value is not null).ToList();
-            if (sets.Count == 0) return Task.CompletedTask;   // clear-only on an absent path
-
-            existing = new Dictionary<string, object>();
-            _store[path] = existing;
-            foreach (var kv in sets) existing[kv.Key] = kv.Value!;
-            return Task.CompletedTask;
-        }
-
-        foreach (var kv in data)
-        {
-            if (kv.Value is null) existing.Remove(kv.Key);
-            else                  existing[kv.Key] = kv.Value;
-        }
-
-        return Task.CompletedTask;
-    }
-
-    /// <summary>Test-only view of what is stored at a path, for asserting field-level effects.</summary>
     public IReadOnlyDictionary<string, object>? Peek(string path)
-        => _store.TryGetValue(path, out var data) ? data : null;
+        => _store.TryGetValue(path, out var e) ? e.Data : null;
+
+    public long VersionOf(string path) => _store.TryGetValue(path, out var e) ? e.Version : 0;
+
+    /// <summary>Simulates a root-level soft-delete: metadata keeps the version, data reads 404.</summary>
+    public void SoftDelete(string path)
+    {
+        if (_store.TryGetValue(path, out var e)) e.State = ConnectorSecretPathState.SoftDeleted;
+    }
+
+    public void Destroy(string path)
+    {
+        if (_store.TryGetValue(path, out var e)) e.State = ConnectorSecretPathState.Destroyed;
+    }
+
+    /// <summary>Simulates out-of-band metadata deletion — the lineage-loss case.</summary>
+    public void DeleteMetadata(string path) => _store.Remove(path);
 }

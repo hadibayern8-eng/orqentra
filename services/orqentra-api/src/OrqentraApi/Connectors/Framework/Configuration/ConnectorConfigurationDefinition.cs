@@ -194,6 +194,17 @@ public sealed record ConnectorConfigurationDefinition
                     $"Duplicate configuration field key '{field.Key}' in '{sourceSystem}'. Keys must " +
                     "be unique within a definition — a duplicate makes storage and validation ambiguous.");
 
+            // The __orqentra_ namespace inside a connector's Vault document holds Orqentra's own
+            // secret-mutation coordination state. A provider that could declare a field there could
+            // overwrite the token recovery relies on to decide whether a mutation landed, so the
+            // namespace is refused at DEFINITION time — the earliest possible point, and one a
+            // future adapter author cannot miss.
+            if (OrqentraApi.Secrets.ReservedSecretKeys.IsReserved(field.Key))
+                throw new ConnectorConfigurationDefinitionException(
+                    $"Configuration field key '{field.Key}' in '{sourceSystem}' uses the reserved " +
+                    $"'{OrqentraApi.Secrets.ReservedSecretKeys.Prefix}' namespace, which belongs to " +
+                    "Orqentra's secret-mutation coordination metadata. Choose another key.");
+
             // A plaintext credential must never sit in metadata that is safe to publish.
             if (field.Secret && field.Default is not null)
                 throw new ConnectorConfigurationDefinitionException(

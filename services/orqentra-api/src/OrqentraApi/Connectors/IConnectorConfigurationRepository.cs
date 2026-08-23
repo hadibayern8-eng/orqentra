@@ -80,6 +80,7 @@ public interface IConnectorConfigurationRepository
         long expectedRevision,
         int expectedSchemaVersion,
         Guid operationId,
+        long vaultBaseVersion,
         CancellationToken ct = default);
 
     /// <summary>

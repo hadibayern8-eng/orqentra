@@ -8,30 +8,47 @@ namespace OrqentraApi.Secrets;
 /// Paths are logical KV v2 paths (e.g. <c>orqentra/development/organizations/.../connectors/...</c>),
 /// without the <c>secret/data/</c> or <c>secret/metadata/</c> API prefix — the implementation
 /// is responsible for that translation.
+///
+/// EVERY MUTATION HERE IS COMPARE-AND-SET BOUND, AND THAT IS THE POINT.
+///
+/// An unconditional write can still take effect long after the caller gave up on it, which makes
+/// recovery from an ambiguous outcome impossible: nothing can prove the request will not arrive
+/// later. Binding every mutation to a version lets a fence exist — advance the version and the
+/// stale request is permanently dead, with no reliance on elapsed time.
+///
+/// There is deliberately no delete operation. The runtime policy grants no delete capability, and
+/// removing ONE field is a merge-patch null, not a delete of the whole version.
 /// </summary>
 public interface IVaultClient
 {
-    /// <summary>Returns the full field map at the path, or null if no secret exists there.</summary>
+    /// <summary>Returns the full field map at the path, or null if no readable secret exists there.</summary>
     Task<IDictionary<string, object>?> ReadAsync(string path, CancellationToken ct);
 
     /// <summary>
-    /// Merges the given fields into the document at the path using a server-side patch when a
-    /// version already exists, or a compare-and-set create (only succeeds if no version exists
-    /// yet) when it does not. Never performs a client-side read-merge-overwrite.
+    /// Reads the CONCURRENCY BASELINE from KV v2 METADATA — the authoritative source for a path's
+    /// version lineage.
+    ///
+    /// Metadata, never data. A soft-deleted latest version reads 404 on data while its metadata
+    /// still reports the current version, so a data-derived baseline would mistake it for an absent
+    /// path and bind every mutation to <c>cas=0</c>, which Vault then rejects.
     /// </summary>
-    Task PatchAsync(string path, IDictionary<string, object> data, CancellationToken ct);
+    Task<ConnectorSecretMutationBaseline> ReadBaselineAsync(string path, CancellationToken ct);
 
     /// <summary>
-    /// Merges the given fields into the document at the path, where a NULL value REMOVES that key
-    /// (RFC 7386 merge-patch semantics) and every other field is left untouched.
+    /// Applies one CAS-BOUND mutation, choosing the operation from the baseline BEFORE anything is
+    /// transmitted. There is no "try one thing, fall back to another" — a fallback request is by
+    /// definition not bound to the version the caller reasoned about.
     ///
-    /// Separate from <see cref="PatchAsync"/> only in its signature: nullable values are what make
-    /// field removal expressible, and the non-null overload is kept so existing single-field writes
-    /// cannot accidentally pass a null.
+    ///   NeverExisted            create-only write at cas = 0
+    ///   Active                  merge-patch at cas = V   (null removes a field)
+    ///   SoftDeleted/Destroyed   write at cas = V         (PATCH returns 404 on those; measured)
     ///
-    /// There is deliberately no delete operation on this interface. The runtime Vault policy grants
-    /// no delete capability, and removing ONE field must never be able to soft-delete the whole
-    /// version at the path.
+    /// Throws <see cref="SecretMutationException"/>; a compare-and-set mismatch surfaces as
+    /// <see cref="SecretMutationFailureKind.VersionConflict"/>, which proves nothing was applied.
     /// </summary>
-    Task PatchWithRemovalsAsync(string path, IDictionary<string, object?> data, CancellationToken ct);
+    Task ApplyConditionalAsync(
+        string path,
+        ConnectorSecretMutationBaseline baseline,
+        IDictionary<string, object?> data,
+        CancellationToken ct);
 }

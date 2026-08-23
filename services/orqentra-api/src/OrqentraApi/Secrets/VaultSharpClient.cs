@@ -73,84 +73,113 @@ public sealed class VaultSharpClient : IVaultClient
         }
     }
 
-    public async Task PatchAsync(string path, IDictionary<string, object> data, CancellationToken ct)
+    /// <summary>
+    /// The concurrency baseline, from KV v2 METADATA.
+    ///
+    /// Metadata is authoritative for the version lineage and data is not. Measured against Vault
+    /// 1.17: after a soft-delete of the latest version, a DATA read returns 404 while metadata
+    /// still reports current_version = V, and only cas = V is accepted. A data-derived baseline
+    /// would bind the mutation to cas = 0 and Vault would reject every attempt.
+    /// </summary>
+    public async Task<ConnectorSecretMutationBaseline> ReadBaselineAsync(string path, CancellationToken ct)
     {
-        var dataDict = data is Dictionary<string, object> d ? d : new Dictionary<string, object>(data);
-
         try
         {
             var client = await BuildClientAsync(ct);
-            try
+            var meta = await client.V1.Secrets.KeyValue.V2.ReadSecretMetadataAsync(
+                path: path, mountPoint: _options.KvMountPoint);
+
+            var current = meta.Data.CurrentVersion;
+
+            // A path whose metadata exists but reports version 0 has no lineage to bind to. Vault
+            // is not expected to produce this; refusing beats inventing a baseline for it.
+            if (current <= 0)
+                throw new VaultSecretStoreException(
+                    "Vault metadata reports no current version for this path; the concurrency " +
+                    "baseline cannot be established.");
+
+            var state = ConnectorSecretPathState.Active;
+            if (meta.Data.Versions is not null
+                && meta.Data.Versions.TryGetValue(current.ToString(), out var version))
             {
-                await client.V1.Secrets.KeyValue.V2.PatchSecretAsync(
-                    path: path,
-                    patchSecretDataRequest: new PatchSecretDataRequest { Data = dataDict },
-                    mountPoint: _options.KvMountPoint);
+                if (version.Destroyed) state = ConnectorSecretPathState.Destroyed;
+                else if (!string.IsNullOrEmpty(version.DeletionTime)) state = ConnectorSecretPathState.SoftDeleted;
             }
-            catch (VaultApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
-            {
-                // No version exists yet at this path — create-only write, CAS=0 ensures this
-                // never silently clobbers a concurrent first write.
-                await client.V1.Secrets.KeyValue.V2.WriteSecretAsync(
-                    path: path, data: dataDict, checkAndSet: 0, mountPoint: _options.KvMountPoint);
-            }
+
+            return new ConnectorSecretMutationBaseline { State = state, Version = current };
+        }
+        catch (VaultApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
+        {
+            // No metadata at all: the path has genuinely never held a version.
+            return ConnectorSecretMutationBaseline.NeverExisted();
         }
         catch (VaultApiException ex)
         {
             throw new VaultSecretStoreException(
-                $"Vault write failed (HTTP {(int)ex.HttpStatusCode}): {ex.Message}", ex);
+                $"Vault metadata read failed (HTTP {(int)ex.HttpStatusCode}).", ex);
         }
         catch (Exception ex) when (ex is not VaultSecretStoreException)
         {
-            throw new VaultSecretStoreException($"Vault write failed: {ex.GetType().Name}", ex);
+            throw new VaultSecretStoreException($"Vault metadata read failed: {ex.GetType().Name}", ex);
         }
     }
 
     /// <summary>
-    /// Merge-patch that may REMOVE fields: a null value deletes that key and leaves the rest of the
-    /// document untouched (RFC 7386). This is the only way a single secret field is ever removed —
-    /// the runtime policy grants no delete capability, and a delete would take the whole version.
+    /// ONE compare-and-set-bound operation, chosen from the baseline before anything is sent.
     ///
-    /// Failures are classified CONSERVATIVELY into "Vault provably applied nothing" versus "we
-    /// never found out", because that distinction decides whether the caller may clear a pending
-    /// mutation marker. Anything not on the known-refusal list — every 5xx, every timeout, every
-    /// transport failure — is treated as unknown.
+    /// The operation is decided up front precisely so there is no unconditional fallback. The old
+    /// "PATCH, and on 404 create" shape looked harmless and was not: the PATCH carried no version,
+    /// so a copy of it delayed in the network could still apply at any later time, and no fence
+    /// could ever exclude it.
     /// </summary>
-    public async Task PatchWithRemovalsAsync(
-        string path, IDictionary<string, object?> data, CancellationToken ct)
+    public async Task ApplyConditionalAsync(
+        string path,
+        ConnectorSecretMutationBaseline baseline,
+        IDictionary<string, object?> data,
+        CancellationToken ct)
     {
-        // A create cannot carry removals: there is nothing to remove from, and persisting explicit
-        // nulls would store meaningless fields. Only the Sets are materialised on first write.
-        var sets = data.Where(kv => kv.Value is not null)
-                       .ToDictionary(kv => kv.Key, kv => kv.Value!);
-        var patch = new Dictionary<string, object>();
-        foreach (var (key, value) in data) patch[key] = value!;
+        ArgumentNullException.ThrowIfNull(baseline);
+        ArgumentNullException.ThrowIfNull(data);
 
         try
         {
             var client = await BuildClientAsync(ct);
-            try
+
+            if (baseline.State == ConnectorSecretPathState.Active)
             {
+                // Merge-patch: a null value REMOVES that key and every other field is untouched.
+                var patch = new Dictionary<string, object>();
+                foreach (var (key, value) in data) patch[key] = value!;
+
                 await client.V1.Secrets.KeyValue.V2.PatchSecretAsync(
                     path: path,
-                    patchSecretDataRequest: new PatchSecretDataRequest { Data = patch },
+                    patchSecretDataRequest: new PatchSecretDataRequest
+                    {
+                        Data = patch,
+                        Options = new Dictionary<string, object> { ["cas"] = baseline.Version },
+                    },
                     mountPoint: _options.KvMountPoint);
+                return;
             }
-            catch (VaultApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
-            {
-                // No version exists yet. Clearing a field that was never stored is already the
-                // desired end state, so a batch of only-Clears is a no-op rather than a document of
-                // nulls.
-                if (sets.Count == 0) return;
 
-                await client.V1.Secrets.KeyValue.V2.WriteSecretAsync(
-                    path: path, data: sets, checkAndSet: 0, mountPoint: _options.KvMountPoint);
-            }
+            // NeverExisted (cas 0), SoftDeleted and Destroyed (cas V) all take a conditional WRITE.
+            //
+            // PATCH is not usable on a deleted or destroyed latest version — measured to return 404
+            // — and a write there does NOT resurrect the removed values, which is exactly right: a
+            // cleared secret stays cleared. Nulls carry no meaning in a write, so only the values
+            // being SET are materialised.
+            var sets = data.Where(kv => kv.Value is not null)
+                           .ToDictionary(kv => kv.Key, kv => kv.Value!);
+
+            await client.V1.Secrets.KeyValue.V2.WriteSecretAsync(
+                path: path, data: sets, checkAndSet: (int)baseline.Version,
+                mountPoint: _options.KvMountPoint);
         }
         catch (VaultApiException ex)
         {
+            var text = ex.ApiErrors is null ? ex.Message : string.Join(" ", ex.ApiErrors);
             throw new SecretMutationException(
-                SecretMutationException.ClassifyHttpStatus((int)ex.HttpStatusCode),
+                SecretMutationException.ClassifyVaultFailure((int)ex.HttpStatusCode, text),
                 $"Vault secret mutation failed (HTTP {(int)ex.HttpStatusCode}).", ex);
         }
         catch (Exception ex)

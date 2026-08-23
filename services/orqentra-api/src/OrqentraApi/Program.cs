@@ -119,6 +119,13 @@ builder.Services.AddScoped<IConnectorService, ConnectorService>();
 // configuration HTTP surface does not exist yet. Registered so the coordination semantics are
 // wired and testable before anything can reach them from outside.
 builder.Services.AddScoped<ConnectorSecretRoutingService>();
+builder.Services.AddScoped<ConnectorSecretRecoveryService>();
+
+// The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
+// ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
+// only from code that is supposed to touch it.
+builder.Services.AddSingleton<IConnectorSecretCoordinationStore>(
+    sp => (VaultSecretStore)sp.GetRequiredService<ISecretStore>());
 
 // Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer
 // binds, reads, validates or requires ANY AES key form (Secrets:EncryptionKey,

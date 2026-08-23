@@ -90,7 +90,7 @@ public sealed class ConnectorSecretRoutingService(
     IConnectorRepository connectors,
     IConnectorConfigurationRepository configuration,
     IConnectorConfigurationProviderResolver providers,
-    ISecretStore secrets,
+    IConnectorSecretCoordinationStore secrets,
     IConfiguration appConfiguration,
     ILogger<ConnectorSecretRoutingService> logger)
 {
@@ -167,11 +167,33 @@ public sealed class ConnectorSecretRoutingService(
                 "This connector has no usable credential reference, so secret material cannot be routed."));
         }
 
-        // ── 5. Begin: epoch advance + marker claim, in ONE statement.
+        // ── 5. Read the Vault CONCURRENCY BASELINE, from metadata.
+        //
+        // This is what the mutation will be compare-and-set bound to, and what recovery will later
+        // fence against. It must come from metadata, not data: a soft-deleted latest version reads
+        // 404 on data while its metadata still reports the current version, and binding to cas=0 on
+        // that basis would make every mutation fail.
+        ConnectorSecretMutationBaseline baseline;
+        try
+        {
+            baseline = await secrets.ReadMutationBaselineAsync(reference, ct);
+        }
+        catch (Exception ex)
+        {
+            // No baseline means no fenceable mutation. Refuse BEFORE consuming an epoch.
+            logger.LogError(ex,
+                "Could not read the Vault baseline connector_id={ConnectorId} org={OrgId}",
+                connectorId, organizationId);
+            return Invalid(new ConnectorConfigurationError(
+                "vault", "The Vault concurrency baseline could not be read, so a fenceable secret " +
+                         "mutation cannot be prepared."));
+        }
+
+        // ── 6. Begin: epoch advance + marker claim + baseline, in ONE statement.
         var operationId = Guid.NewGuid();
         var begin = await configuration.TryBeginSecretMutationAsync(
             organizationId, connectorId, state.Revision, provider.Definition.SchemaVersion,
-            operationId, ct);
+            operationId, baseline.Version, ct);
 
         if (!begin.IsSuccess)
             return FromBeginFailure(begin, changedKeys);
@@ -180,14 +202,19 @@ public sealed class ConnectorSecretRoutingService(
 
         logger.LogInformation(
             "Secret mutation opened connector_id={ConnectorId} org={OrgId} source={SourceSystem} " +
-            "epoch={PreviousRevision}->{NewRevision} operation={OperationId} fields={FieldKeys}",
+            "epoch={PreviousRevision}->{NewRevision} operation={OperationId} " +
+            "vault_base={VaultBase} vault_state={VaultState} fields={FieldKeys}",
             connectorId, organizationId, connector.SourceSystem,
-            begin.PreviousRevision, mutationRevision, operationId, string.Join(",", changedKeys));
+            begin.PreviousRevision, mutationRevision, operationId,
+            baseline.Version, baseline.State, string.Join(",", changedKeys));
 
-        // ── 6. One Vault patch carrying every change.
+        // ── 7. ONE Vault operation, CAS-bound to the baseline recorded above, carrying every
+        //       change AND the coordination token that identifies this mutation.
         try
         {
-            await secrets.ApplySecretChangesAsync(reference, changes, ct);
+            await secrets.ApplyConditionalSecretChangesAsync(
+                reference, baseline, changes,
+                ReservedSecretKeys.MutationToken(operationId), ct);
         }
         catch (SecretMutationException ex) when (ex.IsDefinitelyRejected)
         {
@@ -232,7 +259,7 @@ public sealed class ConnectorSecretRoutingService(
             };
         }
 
-        // ── 7. Complete: release the marker.
+        // ── 8. Complete: release the marker.
         var completion = await configuration.TryCompleteSecretMutationAsync(
             organizationId, connectorId, mutationRevision, operationId, ct);
 
