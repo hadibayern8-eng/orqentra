@@ -21,14 +21,25 @@ public static class CredentialReferenceResolver
 {
     public static CredentialReference? TryResolve(
         ConnectorRecord connector, IConfiguration configuration, string organizationId)
+        => TryResolve(connector.CredentialRef, configuration, organizationId, connector.ConnectorId);
+
+    /// <summary>
+    /// Same resolution, for callers holding the stored reference and the connector identity without
+    /// a whole <see cref="ConnectorRecord"/> — the recovery lease reads exactly the columns it needs
+    /// under its row lock rather than loading the full row.
+    ///
+    /// The identity arguments are still the AUTHORITATIVE ones from the connector's own row, so a
+    /// parsed reference can only ever address that connector's path.
+    /// </summary>
+    public static CredentialReference? TryResolve(
+        string? credentialRef, IConfiguration configuration, string organizationId, Guid connectorId)
     {
-        if (string.IsNullOrEmpty(connector.CredentialRef))
+        if (string.IsNullOrEmpty(credentialRef))
             return null;
 
         var environment = VaultEnvironmentSegment.Resolve(configuration);
         var organization = Guid.Parse(organizationId);
 
-        return CredentialReference.Parse(
-            connector.CredentialRef, environment, organization, connector.ConnectorId);
+        return CredentialReference.Parse(credentialRef, environment, organization, connectorId);
     }
 }

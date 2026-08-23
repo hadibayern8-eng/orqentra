@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Models;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Framework.Configuration;
@@ -10,6 +11,12 @@ public enum ConnectorSecretRecoveryStatus
 
     /// <summary>Nothing to recover: no mutation is pending.</summary>
     NothingPending,
+
+    /// <summary>
+    /// The connector exists in this tenant but its epoch has moved on: the operator is asking to
+    /// recover a state that no longer exists. VAULT IS NEVER CONTACTED ON THIS PATH.
+    /// </summary>
+    PreconditionStale,
 
     /// <summary>
     /// Vault had already advanced past the mutation's base version and its coordination token names
@@ -47,6 +54,13 @@ public enum ConnectorSecretRecoveryStatus
     /// old one, so recovery refuses and the state needs a Vault operator.
     /// </summary>
     VaultStateUninterpretable,
+
+    /// <summary>
+    /// A marker opened before V037 exists, carrying no recorded Vault base version. Genuinely
+    /// pending and genuinely unfenceable. VAULT IS NEVER CONTACTED ON THIS PATH, and no base
+    /// version is ever invented for it.
+    /// </summary>
+    RecoveryUnavailableLegacyState,
 }
 
 /// <summary>The result of a recovery attempt. Carries no secret, no Vault path, no credential reference.</summary>
@@ -57,6 +71,7 @@ public sealed record ConnectorSecretRecoveryResult
     public long? ConfigurationEpoch { get; init; }
     public long? StoredBaseVersion { get; init; }
     public long? ObservedVaultVersion { get; init; }
+    public string SourceSystem { get; init; } = string.Empty;
 
     /// <summary>True when the pending marker is still set and the connector remains blocked.</summary>
     public bool StillPending { get; init; }
@@ -90,69 +105,126 @@ public sealed record ConnectorSecretRecoveryResult
 /// Elapsed time appears nowhere in that argument. A stuck marker is never cleared because it is old;
 /// it is cleared because Vault will no longer accept the request that made it.
 ///
-/// INTERNAL ONLY. No HTTP route reaches this. It never marks anything verified and never advances
-/// the configuration epoch — it settles the epoch the mutation already created.
+/// AND THE WHOLE ACTION RUNS UNDER A ROW LOCK
+///
+/// The fence alone leaves one gap. Suppose mutation M is rejected outright (Vault applied nothing,
+/// the marker is released, Vault is still at V) and a new mutation M' opens at the next epoch bound
+/// to the same V. An operator request that validated the OLD epoch and is still in flight would then
+/// fence M' — no wrong secret could ever apply, but a legitimate mutation would die for no reason.
+///
+/// So the epoch is validated, and stays valid, under SELECT ... FOR UPDATE on the connector row,
+/// held across the Vault call and the marker release. While recovery owns that row, no other writer
+/// can complete M or begin M', so the transition that made the stale fence possible cannot happen.
+///
+/// The lock is transient serialisation, NOT the durable safety mechanism — that remains the
+/// persisted marker, its Vault base version, and CAS fencing. If this process dies mid-recovery the
+/// transaction rolls back, the lock vanishes, and the marker is still there to be recovered later.
+///
+/// It never marks anything verified and never advances the configuration epoch — it settles the
+/// epoch the mutation already created.
 /// </summary>
 public sealed class ConnectorSecretRecoveryService(
-    IConnectorRepository connectors,
-    IConnectorConfigurationRepository configuration,
+    IConnectorSecretRecoveryStore leases,
     IConnectorSecretCoordinationStore secrets,
+    IConnectorSecretRecoveryAudit audit,
     IConfiguration appConfiguration,
     ILogger<ConnectorSecretRecoveryService> logger)
 {
+    /// <summary>
+    /// Recovers the mutation the caller OBSERVED, identified solely by the epoch it was pending at.
+    ///
+    /// <paramref name="expectedConfigurationRevision"/> is a PRECONDITION, not authority: it decides
+    /// whether to act, never what to act on. The pending operation id, the Vault base version, the
+    /// credential reference and the connector identity are all read from server-owned state under
+    /// the lock. A caller-supplied operation id would let someone fence a mutation they do not own.
+    ///
+    /// There is deliberately no overload without the precondition. A default value here would let a
+    /// future caller silently recover "whatever is currently pending".
+    /// </summary>
     public async Task<ConnectorSecretRecoveryResult> RecoverPendingSecretMutationAsync(
         string organizationId,
         Guid connectorId,
+        long expectedConfigurationRevision,
+        ConnectorRecoveryActor actor,
         CancellationToken ct = default)
     {
-        // Everything below is read from server-owned state. The caller supplies no source_system,
-        // no credential reference, no operation id and no Vault version — a caller-supplied
-        // operation id would let someone fence a mutation they do not own.
-        var connector = await connectors.FindAsync(connectorId, organizationId, ct);
-        if (connector is null)
-            return new ConnectorSecretRecoveryResult { Status = ConnectorSecretRecoveryStatus.NotFound };
+        await using var lease = await leases.AcquireAsync(
+            organizationId, connectorId, expectedConfigurationRevision, ct);
 
-        var pending = await configuration.GetSecretMutationStateAsync(organizationId, connectorId, ct);
-        if (pending is null)
-            return new ConnectorSecretRecoveryResult { Status = ConnectorSecretRecoveryStatus.NotFound };
-
-        if (!pending.HasPendingMutation)
-            return new ConnectorSecretRecoveryResult
-            {
-                Status = ConnectorSecretRecoveryStatus.NothingPending,
-                ConfigurationEpoch = pending.Revision,
-            };
-
-        // A marker with no recorded baseline is a mutation opened BEFORE V037 existed. It is
-        // genuinely pending and genuinely unfenceable: nothing recorded which Vault version it was
-        // bound to, so no compare-and-set can exclude it. Inventing a baseline would produce a fence
-        // that proves nothing.
-        if (pending.PendingVaultBaseVersion is null)
+        switch (lease.Status)
         {
-            logger.LogWarning(
-                "Pending mutation has no recorded Vault baseline connector_id={ConnectorId} " +
-                "org={OrgId} operation={OperationId} — opened before V037 and not fenceable",
-                connectorId, organizationId, pending.PendingOperationId);
+            case ConnectorRecoveryLeaseStatus.NotFound:
+                return new ConnectorSecretRecoveryResult
+                { Status = ConnectorSecretRecoveryStatus.NotFound };
 
-            return new ConnectorSecretRecoveryResult
-            {
-                Status = ConnectorSecretRecoveryStatus.VaultStateUninterpretable,
-                OperationId = pending.PendingOperationId,
-                ConfigurationEpoch = pending.Revision,
-                StillPending = true,
-            };
+            case ConnectorRecoveryLeaseStatus.PreconditionStale:
+                // The operator is describing a state that no longer exists. Vault is untouched: this
+                // is the case the whole precondition exists to stop.
+                logger.LogInformation(
+                    "Recovery precondition stale connector_id={ConnectorId} org={OrgId} " +
+                    "expected_epoch={Expected} observed_epoch={Observed}",
+                    connectorId, organizationId, expectedConfigurationRevision,
+                    lease.ConfigurationRevision);
+                return new ConnectorSecretRecoveryResult
+                {
+                    Status = ConnectorSecretRecoveryStatus.PreconditionStale,
+                    ConfigurationEpoch = lease.ConfigurationRevision,
+                    SourceSystem = lease.SourceSystem,
+                };
+
+            case ConnectorRecoveryLeaseStatus.NothingPending:
+                return new ConnectorSecretRecoveryResult
+                {
+                    Status = ConnectorSecretRecoveryStatus.NothingPending,
+                    ConfigurationEpoch = lease.ConfigurationRevision,
+                    SourceSystem = lease.SourceSystem,
+                };
+
+            case ConnectorRecoveryLeaseStatus.RecoveryUnavailable:
+                // A marker with no recorded baseline is a mutation opened BEFORE V037 existed. It is
+                // genuinely pending and genuinely unfenceable: nothing recorded which Vault version
+                // it was bound to, so no compare-and-set can exclude it. Inventing a baseline would
+                // produce a fence that proves nothing.
+                logger.LogWarning(
+                    "Pending mutation has no recorded Vault baseline connector_id={ConnectorId} " +
+                    "org={OrgId} operation={OperationId} — opened before V037 and not fenceable",
+                    connectorId, organizationId, lease.PendingOperationId);
+                return new ConnectorSecretRecoveryResult
+                {
+                    Status = ConnectorSecretRecoveryStatus.RecoveryUnavailableLegacyState,
+                    OperationId = lease.PendingOperationId,
+                    ConfigurationEpoch = lease.ConfigurationRevision,
+                    SourceSystem = lease.SourceSystem,
+                    StillPending = true,
+                };
         }
 
-        var operationId = pending.PendingOperationId!.Value;
-        var storedBase = pending.PendingVaultBaseVersion.Value;
-        var epoch = pending.Revision;
+        // ── Fenceable. Everything below runs while the row lock is held. ─────
+        var operationId = lease.PendingOperationId!.Value;
+        var storedBase = lease.PendingVaultBaseVersion!.Value;
+        var epoch = lease.ConfigurationRevision;
 
-        var reference = CredentialReferenceResolver.TryResolve(connector, appConfiguration, organizationId);
+        // PRE-ACTION AUDIT, AND ITS PLACEMENT IS THE POINT.
+        //
+        // Authentication, authorization, tenant resolution and precondition parsing have all passed;
+        // the row lock is held; the epoch and the pending state have been validated UNDER it. So
+        // this records the state the transaction has actually pinned, not one that merely existed
+        // when the request arrived and might already have moved.
+        //
+        // It FAILS CLOSED. Throwing here is safe precisely because nothing has happened yet: Vault
+        // has not been contacted, the marker is untouched, and disposing the lease rolls the
+        // transaction back. No recovery can run without a durable record that it was authorised.
+        await audit.WriteRequestedAsync(
+            organizationId, connectorId, actor.UserId, lease.SourceSystem,
+            epoch, lease.PendingSince, actor.RequestId, ct);
+
+        var reference = CredentialReferenceResolver.TryResolve(
+            lease.CredentialRef, appConfiguration, organizationId, connectorId);
         if (reference is null)
         {
             // Without a resolvable reference there is no document to fence. Leave the marker.
-            return Stuck(ConnectorSecretRecoveryStatus.VaultStateUninterpretable,
-                operationId, epoch, storedBase, null);
+            return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultStateUninterpretable, organizationId, connectorId,
+                operationId, epoch, storedBase, null, actor, ct);
         }
 
         ConnectorSecretMutationBaseline current;
@@ -165,8 +237,8 @@ public sealed class ConnectorSecretRecoveryService(
             logger.LogError(ex,
                 "Recovery could not read the Vault baseline connector_id={ConnectorId} org={OrgId} " +
                 "operation={OperationId}", connectorId, organizationId, operationId);
-            return Stuck(ConnectorSecretRecoveryStatus.VaultOutcomeUnknown,
-                operationId, epoch, storedBase, null);
+            return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultOutcomeUnknown, organizationId, connectorId,
+                operationId, epoch, storedBase, null, actor, ct);
         }
 
         // ── LINEAGE LOSS: fail closed ────────────────────────────────────────
@@ -183,8 +255,8 @@ public sealed class ConnectorSecretRecoveryService(
                 "Vault lineage lost connector_id={ConnectorId} org={OrgId} operation={OperationId} " +
                 "stored_base={StoredBase} but Vault reports no metadata",
                 connectorId, organizationId, operationId, storedBase);
-            return Stuck(ConnectorSecretRecoveryStatus.VaultStateUninterpretable,
-                operationId, epoch, storedBase, null);
+            return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultStateUninterpretable, organizationId, connectorId,
+                operationId, epoch, storedBase, null, actor, ct);
         }
 
         // A version BELOW the one we were bound to is not a state Vault should produce. Refuse
@@ -195,15 +267,15 @@ public sealed class ConnectorSecretRecoveryService(
                 "Vault version went backwards connector_id={ConnectorId} org={OrgId} " +
                 "stored_base={StoredBase} observed={Observed}",
                 connectorId, organizationId, storedBase, current.Version);
-            return Stuck(ConnectorSecretRecoveryStatus.VaultStateUninterpretable,
-                operationId, epoch, storedBase, current.Version);
+            return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultStateUninterpretable, organizationId, connectorId,
+                operationId, epoch, storedBase, current.Version, actor, ct);
         }
 
         // ── ALREADY FENCED: Vault has moved on ───────────────────────────────
         if (current.Version > storedBase)
             return await ReleaseAsync(
-                organizationId, connectorId, epoch, operationId, storedBase, current.Version,
-                await ClassifyAsync(reference, operationId, ct), ct);
+                lease, organizationId, connectorId, epoch, operationId, storedBase, current.Version,
+                await ClassifyAsync(reference, operationId, ct), actor, ct);
 
         // ── STILL AT THE BASE VERSION: build the fence ───────────────────────
         //
@@ -219,12 +291,12 @@ public sealed class ConnectorSecretRecoveryService(
             // version, so it can never apply again. Re-read to report accurately.
             var after = await SafeBaselineAsync(reference, ct);
             if (after is null || after.Version <= storedBase)
-                return Stuck(ConnectorSecretRecoveryStatus.VaultOutcomeUnknown,
-                    operationId, epoch, storedBase, after?.Version);
+                return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultOutcomeUnknown, organizationId, connectorId,
+                    operationId, epoch, storedBase, after?.Version, actor, ct);
 
             return await ReleaseAsync(
-                organizationId, connectorId, epoch, operationId, storedBase, after.Version,
-                await ClassifyAsync(reference, operationId, ct), ct);
+                lease, organizationId, connectorId, epoch, operationId, storedBase, after.Version,
+                await ClassifyAsync(reference, operationId, ct), actor, ct);
         }
         catch (Exception ex)
         {
@@ -235,15 +307,15 @@ public sealed class ConnectorSecretRecoveryService(
                 "Fence outcome unknown connector_id={ConnectorId} org={OrgId} operation={OperationId} " +
                 "base={StoredBase} — marker deliberately retained",
                 connectorId, organizationId, operationId, storedBase);
-            return Stuck(ConnectorSecretRecoveryStatus.VaultOutcomeUnknown,
-                operationId, epoch, storedBase, current.Version);
+            return await StuckAsync(lease, ConnectorSecretRecoveryStatus.VaultOutcomeUnknown, organizationId, connectorId,
+                operationId, epoch, storedBase, current.Version, actor, ct);
         }
 
         // Fence applied: Vault is now past V, so the mutation is permanently excluded.
         var fenced = await SafeBaselineAsync(reference, ct);
         return await ReleaseAsync(
-            organizationId, connectorId, epoch, operationId, storedBase, fenced?.Version,
-            ConnectorSecretRecoveryStatus.MutationFenced, ct);
+            lease, organizationId, connectorId, epoch, operationId, storedBase, fenced?.Version,
+            ConnectorSecretRecoveryStatus.MutationFenced, actor, ct);
     }
 
     /// <summary>
@@ -279,15 +351,18 @@ public sealed class ConnectorSecretRecoveryService(
     }
 
     /// <summary>
-    /// Clears the marker through the ordinary owner-and-epoch completion CAS. Recovery gets no
-    /// privileged path: if the epoch moved or another operation owns the marker, it does not clear.
+    /// Clears the marker through the ordinary owner-and-epoch completion CAS, on the lease's own
+    /// transaction, and commits. Recovery gets no privileged path: if the epoch moved or another
+    /// operation owns the marker, it does not clear.
     /// </summary>
     private async Task<ConnectorSecretRecoveryResult> ReleaseAsync(
+        IConnectorSecretRecoveryLease lease,
         string organizationId, Guid connectorId, long epoch, Guid operationId,
-        long storedBase, long? observed, ConnectorSecretRecoveryStatus status, CancellationToken ct)
+        long storedBase, long? observed, ConnectorSecretRecoveryStatus status,
+        ConnectorRecoveryActor actor, CancellationToken ct)
     {
-        var completion = await configuration.TryCompleteSecretMutationAsync(
-            organizationId, connectorId, epoch, operationId, ct);
+        var completion = await lease.TryCompletePendingMutationAsync(ct);
+        if (completion.IsSuccess) await lease.CommitAsync(ct);
 
         logger.LogInformation(
             "Secret mutation recovery connector_id={ConnectorId} org={OrgId} epoch={Epoch} " +
@@ -296,6 +371,10 @@ public sealed class ConnectorSecretRecoveryService(
             connectorId, organizationId, epoch, operationId, storedBase, observed, status,
             completion.IsSuccess);
 
+        await audit.WriteCompletedBestEffortAsync(
+            organizationId, connectorId, actor.UserId, epoch,
+            status.ToString(), completion.IsSuccess, actor.RequestId, ct);
+
         return new ConnectorSecretRecoveryResult
         {
             Status = status,
@@ -303,20 +382,35 @@ public sealed class ConnectorSecretRecoveryService(
             ConfigurationEpoch = epoch,
             StoredBaseVersion = storedBase,
             ObservedVaultVersion = observed,
+            SourceSystem = lease.SourceSystem,
             StillPending = !completion.IsSuccess,
         };
     }
 
-    private static ConnectorSecretRecoveryResult Stuck(
-        ConnectorSecretRecoveryStatus status, Guid operationId, long epoch,
-        long storedBase, long? observed)
-        => new()
+    /// <summary>
+    /// A conclusion could not be reached. The lease is NOT committed, so the marker stays exactly as
+    /// it was — there is no path here that clears it. The outcome is still audited: a recovery that
+    /// left a connector blocked is exactly the kind of event an operator needs to find later.
+    /// </summary>
+    private async Task<ConnectorSecretRecoveryResult> StuckAsync(
+        IConnectorSecretRecoveryLease lease, ConnectorSecretRecoveryStatus status,
+        string organizationId, Guid connectorId,
+        Guid operationId, long epoch, long storedBase, long? observed,
+        ConnectorRecoveryActor actor, CancellationToken ct)
+    {
+        await audit.WriteCompletedBestEffortAsync(
+            organizationId, connectorId, actor.UserId, epoch,
+            status.ToString(), markerCleared: false, actor.RequestId, ct);
+
+        return new ConnectorSecretRecoveryResult
         {
             Status = status,
             OperationId = operationId,
             ConfigurationEpoch = epoch,
             StoredBaseVersion = storedBase,
             ObservedVaultVersion = observed,
+            SourceSystem = lease.SourceSystem,
             StillPending = true,
         };
+    }
 }

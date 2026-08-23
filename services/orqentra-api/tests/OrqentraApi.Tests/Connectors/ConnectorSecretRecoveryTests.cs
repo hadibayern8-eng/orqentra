@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Secrets;
 
@@ -39,7 +40,7 @@ public sealed class ConnectorSecretRecoveryTests
     public async Task NoPendingMutation_IsNothingToRecover()
     {
         var h = Harness.Build();
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.NothingPending);
     }
 
@@ -53,7 +54,7 @@ public sealed class ConnectorSecretRecoveryTests
         var patchesBefore = h.Vault.PatchCallCount;
         var baselineReadsBefore = h.Vault.BaselineCallCount;
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgB, ConnectorB);
+        var r = await h.RecoverAsync(OrgB, ConnectorB);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.NotFound);
         h.Vault.PatchCallCount.Should().Be(patchesBefore,
@@ -77,7 +78,7 @@ public sealed class ConnectorSecretRecoveryTests
         var op = await h.OpenStuckMutationAsync();
         var baseVersion = h.Vault.VersionOf(VaultPath);
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.MutationFenced);
         r.StillPending.Should().BeFalse();
@@ -126,7 +127,7 @@ public sealed class ConnectorSecretRecoveryTests
                 ReservedSecretKeys.MutationToken(op));
         };
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.MutationObservedLanded,
             "the coordination token names the mutation, so it is known to have applied");
@@ -153,7 +154,7 @@ public sealed class ConnectorSecretRecoveryTests
             [SecretFieldChange.Set("api_key", "changed-outside")],
             "something-else-entirely");
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.VaultAdvanceObserved,
             "version advancement proves FENCING, not attribution — we must not claim who did it");
@@ -171,7 +172,7 @@ public sealed class ConnectorSecretRecoveryTests
         h.Vault.ThrowOnNextPatch = new SecretMutationException(
             SecretMutationFailureKind.OutcomeUnknown, "Vault outcome unknown (TaskCanceledException).");
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.VaultOutcomeUnknown);
         r.StillPending.Should().BeTrue();
@@ -181,7 +182,7 @@ public sealed class ConnectorSecretRecoveryTests
 
         // And a later attempt, once Vault answers, does resolve it — proving the first refusal was
         // caution rather than a dead end.
-        var second = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var second = await h.RecoverAsync(OrgA, ConnectorA);
         second.Status.Should().Be(ConnectorSecretRecoveryStatus.MutationFenced);
         second.StillPending.Should().BeFalse();
     }
@@ -199,7 +200,7 @@ public sealed class ConnectorSecretRecoveryTests
 
         h.Vault.DeleteMetadata(VaultPath);
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.VaultStateUninterpretable);
         r.StillPending.Should().BeTrue();
@@ -214,7 +215,7 @@ public sealed class ConnectorSecretRecoveryTests
         await h.OpenStuckMutationAsync();
 
         var before = await h.Configuration.GetConfigurationStateAsync(OrgA, ConnectorA);
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
         r.MarkerCleared.Should().BeTrue();
 
         var after = await h.Configuration.GetConfigurationStateAsync(OrgA, ConnectorA);
@@ -238,7 +239,7 @@ public sealed class ConnectorSecretRecoveryTests
 
         if (destroyed) h.Vault.Destroy(VaultPath); else h.Vault.SoftDelete(VaultPath);
 
-        var r = await h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA);
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
 
         r.Status.Should().Be(ConnectorSecretRecoveryStatus.MutationFenced);
         r.StillPending.Should().BeFalse();
@@ -250,27 +251,151 @@ public sealed class ConnectorSecretRecoveryTests
 
     // ── Concurrency ───────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Two authorised operators pressing Recover on the SAME observed state.
+    ///
+    /// Since the row lock, this is no longer a Vault race at all: the second recovery cannot begin
+    /// until the first has committed, so it finds the marker already gone and reports that. Vault
+    /// sees ONE fence, not two attempts of which one loses — which is both stronger and simpler than
+    /// relying on compare-and-set to sort out two simultaneous fences.
+    /// </summary>
     [Fact]
-    public async Task TwoConcurrentRecoveries_ExactlyOneFencesAndNeitherCorruptsState()
+    public async Task TwoConcurrentRecoveries_AreSerialisedAndOnlyOneFences()
     {
         var h = Harness.Build();
         await h.OpenStuckMutationAsync();
         var baseVersion = h.Vault.VersionOf(VaultPath);
+        var epoch = h.ObservedRevision;
 
         var both = await Task.WhenAll(
-            h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA),
-            h.Recovery.RecoverPendingSecretMutationAsync(OrgA, ConnectorA));
+            h.RecoverAsync(OrgA, ConnectorA, epoch),
+            h.RecoverAsync(OrgA, ConnectorA, epoch));
 
         h.Vault.VersionOf(VaultPath).Should().Be(baseVersion + 1,
-            "Vault admits exactly one cas operation, so only one fence can have applied");
+            "the lock serialises the two operators, so exactly one fence is ever issued");
 
-        both.Should().OnlyContain(x =>
-            x.Status == ConnectorSecretRecoveryStatus.MutationFenced ||
-            x.Status == ConnectorSecretRecoveryStatus.VaultAdvanceObserved ||
-            x.Status == ConnectorSecretRecoveryStatus.NothingPending);
+        both.Should().ContainSingle(x => x.Status == ConnectorSecretRecoveryStatus.MutationFenced,
+            "exactly one operator performs the fence");
+        both.Should().ContainSingle(x => x.Status == ConnectorSecretRecoveryStatus.NothingPending,
+            "the other waits for the lock and then finds nothing left to recover");
 
         (await h.Configuration.GetSecretMutationStateAsync(OrgA, ConnectorA))!
             .HasPendingMutation.Should().BeFalse();
+
+        // The epoch is settled, never advanced — recovery is not a configuration change.
+        h.ObservedRevision.Should().Be(epoch);
+    }
+
+    /// <summary>
+    /// THE RACE D3C-C EXISTS TO CLOSE, at the service level.
+    ///
+    /// An operator observed epoch N. Before their request lands, that mutation resolves and a NEW
+    /// one opens at N+1 — bound, in the worst case, to the very same Vault version. Acting on it
+    /// would kill a legitimate mutation for no reason.
+    /// </summary>
+    [Fact]
+    public async Task StaleEpochRecovery_IsRefusedWithoutTouchingVault()
+    {
+        var h = Harness.Build();
+        await h.OpenStuckMutationAsync();
+        var observedEpoch = h.ObservedRevision;
+
+        // The observed mutation resolves, and a second one opens at the next epoch.
+        await h.RecoverAsync(OrgA, ConnectorA, observedEpoch);
+        await h.OpenStuckMutationAsync();
+        var newEpoch = h.ObservedRevision;
+        newEpoch.Should().BeGreaterThan(observedEpoch,
+            "opening a mutation advances the epoch in the same statement that claims the marker");
+
+        var pendingBefore = await h.Configuration.GetSecretMutationStateAsync(OrgA, ConnectorA);
+        var baselineReadsBefore = h.Vault.BaselineCallCount;
+        var patchesBefore = h.Vault.PatchCallCount;
+
+        var stale = await h.RecoverAsync(OrgA, ConnectorA, observedEpoch);
+
+        stale.Status.Should().Be(ConnectorSecretRecoveryStatus.PreconditionStale);
+        h.Vault.BaselineCallCount.Should().Be(baselineReadsBefore,
+            "a stale precondition must be refused before Vault is contacted at all");
+        h.Vault.PatchCallCount.Should().Be(patchesBefore);
+
+        var pendingAfter = await h.Configuration.GetSecretMutationStateAsync(OrgA, ConnectorA);
+        pendingAfter!.PendingOperationId.Should().Be(pendingBefore!.PendingOperationId,
+            "the newer mutation must be untouched");
+        pendingAfter.PendingVaultBaseVersion.Should().Be(pendingBefore.PendingVaultBaseVersion);
+        h.ObservedRevision.Should().Be(newEpoch);
+    }
+
+    // ── Audit ordering ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The pre-action audit fails, so recovery must abort BEFORE Vault — the whole reason that
+    /// write is placed where it is.
+    /// </summary>
+    [Fact]
+    public async Task PreActionAuditFailure_AbortsBeforeVaultAndLeavesTheMarker()
+    {
+        var h = Harness.Build();
+        await h.OpenStuckMutationAsync();
+        h.Audit.FailRequestedWith = new AuditLogWriteException(
+            "audit unavailable", new InvalidOperationException("fixture"));
+
+        var baselineReadsBefore = h.Vault.BaselineCallCount;
+        var patchesBefore = h.Vault.PatchCallCount;
+
+        var act = async () => await h.RecoverAsync(OrgA, ConnectorA);
+        await act.Should().ThrowAsync<AuditLogWriteException>();
+
+        h.Vault.BaselineCallCount.Should().Be(baselineReadsBefore,
+            "failing closed means Vault is never contacted");
+        h.Vault.PatchCallCount.Should().Be(patchesBefore);
+        (await h.Configuration.GetSecretMutationStateAsync(OrgA, ConnectorA))!
+            .HasPendingMutation.Should().BeTrue("the marker must survive an aborted recovery");
+    }
+
+    /// <summary>
+    /// The outcome audit fails AFTER a successful recovery. The client must still be told the truth:
+    /// reporting failure would send an operator to re-recover an already-resolved connector because
+    /// of an audit-database problem.
+    /// </summary>
+    [Fact]
+    public async Task PostActionAuditFailure_DoesNotFabricateAFailedRecovery()
+    {
+        var h = Harness.Build();
+        await h.OpenStuckMutationAsync();
+        h.Audit.FailCompleted = true;
+
+        var r = await h.RecoverAsync(OrgA, ConnectorA);
+
+        r.Status.Should().Be(ConnectorSecretRecoveryStatus.MutationFenced);
+        r.MarkerCleared.Should().BeTrue();
+        (await h.Configuration.GetSecretMutationStateAsync(OrgA, ConnectorA))!
+            .HasPendingMutation.Should().BeFalse();
+        h.Audit.Actions.Should().NotContain(ConnectorSecretRecoveryAuditWriter.CompletedAction);
+    }
+
+    /// <summary>The request audit precedes the outcome audit, and neither carries anything secret.</summary>
+    [Fact]
+    public async Task RecoveryAudit_RecordsRequestThenOutcomeAndLeaksNothing()
+    {
+        var h = Harness.Build();
+        var op = await h.OpenStuckMutationAsync();
+        var baseVersion = h.Vault.VersionOf(VaultPath);
+
+        await h.RecoverAsync(OrgA, ConnectorA);
+
+        h.Audit.Actions.Should().Equal(
+            ConnectorSecretRecoveryAuditWriter.RequestedAction,
+            ConnectorSecretRecoveryAuditWriter.CompletedAction);
+
+        var serialised = string.Join("\n", h.Audit.Serialised);
+        serialised.Should().NotContain(op.ToString(), "the operation id is a fencing identity");
+        serialised.Should().NotContain("vault:", "no credential reference may be audited");
+        serialised.Should().NotContain(VaultPath);
+        serialised.Should().NotContain("original", "no secret value may be audited");
+        serialised.Should().Contain("MutationFenced").And.Contain("req-test");
+        baseVersion.Should().BeGreaterThan(0);
+        serialised.Should().NotContain("|" + baseVersion + "|",
+            "the Vault base version is a fencing coordinate, not audit data");
     }
 
     // ── Reserved namespace ────────────────────────────────────────────────────
@@ -341,7 +466,17 @@ public sealed class ConnectorSecretRecoveryTests
         public required FakeVaultClient Vault { get; init; }
         public required VaultSecretStore Store { get; init; }
         public required CredentialReference Reference { get; init; }
+        public required FakeRecoveryAudit Audit { get; init; }
         public IConnectorSecretCoordinationStore Coordination => Store;
+
+        /// <summary>The epoch an operator would have observed, i.e. what their ETag would carry.</summary>
+        public long ObservedRevision => Configuration.CurrentRevision;
+
+        public Task<ConnectorSecretRecoveryResult> RecoverAsync(
+            string org, Guid connector, long? expectedRevision = null)
+            => Recovery.RecoverPendingSecretMutationAsync(
+                org, connector, expectedRevision ?? ObservedRevision,
+                new ConnectorRecoveryActor("00000000-0000-4000-8000-00000000ac70", "req-test"));
 
         public static Harness Build()
         {
@@ -353,10 +488,12 @@ public sealed class ConnectorSecretRecoveryTests
             var app = new ConfigurationBuilder().AddInMemoryCollection(
                 new Dictionary<string, string?> { ["Vault:EnvironmentSegment"] = "development" }).Build();
 
+            var audit = new FakeRecoveryAudit();
+
             return new Harness
             {
                 Recovery = new ConnectorSecretRecoveryService(
-                    connectors, config, store, app,
+                    new FakeRecoveryStore(config), store, audit, app,
                     NullLogger<ConnectorSecretRecoveryService>.Instance),
                 Routing = new ConnectorSecretRoutingService(
                     connectors, config, providers, store, app,
@@ -364,6 +501,7 @@ public sealed class ConnectorSecretRecoveryTests
                 Configuration = config,
                 Vault = vault,
                 Store = store,
+                Audit = audit,
                 Reference = CredentialReference.Create("development", Guid.Parse(OrgA), ConnectorA),
             };
         }
@@ -390,6 +528,152 @@ public sealed class ConnectorSecretRecoveryTests
             state.PendingVaultBaseVersion.Should().NotBeNull(
                 "the baseline must have been persisted, or recovery has nothing to fence against");
             return state.PendingOperationId!.Value;
+        }
+    }
+
+    /// <summary>
+    /// A recovery lease over <see cref="FakeConfigRepo"/>, modelling the two properties the real
+    /// PostgreSQL lease provides: classification of the recovery state under the lock, and exclusion
+    /// of other writers for as long as the lease is held.
+    /// </summary>
+    private sealed class FakeRecoveryStore(FakeConfigRepo repo) : IConnectorSecretRecoveryStore
+    {
+        public async Task<IConnectorSecretRecoveryLease> AcquireAsync(
+            string organizationId, Guid connectorId, long expectedRevision, CancellationToken ct = default)
+        {
+            if (organizationId != OrgA || connectorId != ConnectorA)
+                return new FakeLease(null, ConnectorRecoveryLeaseStatus.NotFound, repo);
+
+            await repo.RowLock.WaitAsync(ct);
+
+            var status = repo.CurrentRevision != expectedRevision
+                ? ConnectorRecoveryLeaseStatus.PreconditionStale
+                : repo.CurrentPending is null
+                    ? ConnectorRecoveryLeaseStatus.NothingPending
+                    : repo.CurrentBaseVersion is null
+                        ? ConnectorRecoveryLeaseStatus.RecoveryUnavailable
+                        : ConnectorRecoveryLeaseStatus.Fenceable;
+
+            // Terminal read-only classifications release immediately, as the real store does.
+            if (status is not ConnectorRecoveryLeaseStatus.Fenceable)
+            {
+                repo.RowLock.Release();
+                return new FakeLease(null, status, repo)
+                {
+                    ConfigurationRevisionValue = repo.CurrentRevision,
+                    PendingOperationIdValue = repo.CurrentPending,
+                };
+            }
+
+            return new FakeLease(repo.RowLock, status, repo)
+            {
+                ConfigurationRevisionValue = repo.CurrentRevision,
+                PendingOperationIdValue = repo.CurrentPending,
+                PendingVaultBaseVersionValue = repo.CurrentBaseVersion,
+                PendingSinceValue = repo.CurrentPendingAt,
+                IsVerifiedValue = repo.CurrentVerified,
+            };
+        }
+
+        public Task<IReadOnlyList<ConnectorRecoveryStatusSnapshot>> ListPendingAsync(
+            string organizationId, int limit, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<ConnectorRecoveryStatusSnapshot>>(
+                organizationId == OrgA && repo.CurrentPending is not null ? [Snapshot()] : []);
+
+        public Task<ConnectorRecoveryStatusSnapshot?> GetStatusAsync(
+            string organizationId, Guid connectorId, CancellationToken ct = default)
+            => Task.FromResult(organizationId == OrgA && connectorId == ConnectorA
+                ? Snapshot() : null);
+
+        private ConnectorRecoveryStatusSnapshot Snapshot() => new()
+        {
+            ConnectorId = ConnectorA,
+            SourceSystem = "odoo",
+            ConfigurationRevision = repo.CurrentRevision,
+            IsConfigurationVerified = repo.CurrentVerified,
+            PendingSince = repo.CurrentPendingAt,
+            HasPendingMutation = repo.CurrentPending is not null,
+            IsLegacyUnfenceable = repo.CurrentPending is not null && repo.CurrentBaseVersion is null,
+        };
+
+        private sealed class FakeLease(
+            SemaphoreSlim? held, ConnectorRecoveryLeaseStatus status, FakeConfigRepo repo)
+            : IConnectorSecretRecoveryLease
+        {
+            private SemaphoreSlim? _held = held;
+
+            public ConnectorRecoveryLeaseStatus Status => status;
+            public Guid ConnectorId => ConnectorA;
+            public string SourceSystem => "odoo";
+            public long ConfigurationRevisionValue { get; init; }
+            public long ConfigurationRevision => ConfigurationRevisionValue;
+            public bool IsVerifiedValue { get; init; }
+            public bool IsConfigurationVerified => IsVerifiedValue;
+            public DateTimeOffset? PendingSinceValue { get; init; }
+            public DateTimeOffset? PendingSince => PendingSinceValue;
+            public Guid? PendingOperationIdValue { get; init; }
+            public Guid? PendingOperationId => PendingOperationIdValue;
+            public long? PendingVaultBaseVersionValue { get; init; }
+            public long? PendingVaultBaseVersion => PendingVaultBaseVersionValue;
+            public string? CredentialRef =>
+                "vault:secret/orqentra/development/organizations/" + OrgA + "/connectors/" + ConnectorA;
+
+            public Task<ConnectorSecretMutationCompletionOutcome> TryCompletePendingMutationAsync(
+                CancellationToken ct = default)
+            {
+                if (PendingOperationIdValue is null)
+                    return Task.FromResult(ConnectorSecretMutationCompletionOutcome.NotFound());
+
+                // The real lease runs this on its own transaction, inside the lock it already holds.
+                // The fake bypasses the repo semaphore for the same reason: re-entering it here would
+                // deadlock against the lock this lease is holding.
+                return repo.CompleteUnderLeaseAsync(
+                    ConfigurationRevisionValue, PendingOperationIdValue.Value);
+            }
+
+            public Task CommitAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+            public ValueTask DisposeAsync()
+            {
+                if (_held is not null) { _held.Release(); _held = null; }
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    /// <summary>Records what was audited, and can be made to fail either write.</summary>
+    private sealed class FakeRecoveryAudit : IConnectorSecretRecoveryAudit
+    {
+        public List<string> Actions { get; } = [];
+        public List<string> Serialised { get; } = [];
+        public Exception? FailRequestedWith { get; set; }
+        public bool FailCompleted { get; set; }
+
+        public Task WriteRequestedAsync(
+            string organizationId, Guid connectorId, string? actorUserId, string sourceSystem,
+            long configurationRevision, DateTimeOffset? pendingSince, string requestId,
+            CancellationToken ct)
+        {
+            if (FailRequestedWith is not null) throw FailRequestedWith;
+            Actions.Add(ConnectorSecretRecoveryAuditWriter.RequestedAction);
+            Serialised.Add(string.Join("|",
+                ConnectorSecretRecoveryAuditWriter.RequestedAction, organizationId, connectorId,
+                actorUserId, sourceSystem, configurationRevision, pendingSince, requestId));
+            return Task.CompletedTask;
+        }
+
+        public Task WriteCompletedBestEffortAsync(
+            string organizationId, Guid connectorId, string? actorUserId,
+            long configurationRevision, string outcome, bool markerCleared, string requestId,
+            CancellationToken ct)
+        {
+            // Mirrors the real writer: a failure here is swallowed, never surfaced to the caller.
+            if (FailCompleted) return Task.CompletedTask;
+            Actions.Add(ConnectorSecretRecoveryAuditWriter.CompletedAction);
+            Serialised.Add(string.Join("|",
+                ConnectorSecretRecoveryAuditWriter.CompletedAction, organizationId, connectorId,
+                actorUserId, configurationRevision, outcome, markerCleared, requestId));
+            return Task.CompletedTask;
         }
     }
 
@@ -442,6 +726,20 @@ public sealed class ConnectorSecretRecoveryTests
         private long? _baseVersion;
         private ConnectorConfigurationDocument _doc = ConnectorConfigurationDocument.Empty;
         private readonly SemaphoreSlim _lock = new(1, 1);
+
+        /// <summary>
+        /// Stands in for the connector row lock. The real guarantee is PostgreSQL's
+        /// SELECT ... FOR UPDATE, proven in ConnectorSecretRecoveryRowLockRlsTests against the actual
+        /// database; modelling it here lets the orchestration races be driven deterministically
+        /// without a database, exactly as FakeVaultClient models Vault's CAS rule.
+        /// </summary>
+        public SemaphoreSlim RowLock => _lock;
+
+        public long CurrentRevision => _revision;
+        public Guid? CurrentPending => _pending;
+        public long? CurrentBaseVersion => _baseVersion;
+        public DateTimeOffset? CurrentPendingAt => _pendingAt;
+        public bool CurrentVerified => _verified is not null && _verified == _revision;
 
         private static bool Owns(string org, Guid id) => org == OrgA && id == ConnectorA;
 
@@ -508,6 +806,19 @@ public sealed class ConnectorSecretRecoveryTests
                 return ConnectorSecretMutationCompletionOutcome.Succeeded(_revision);
             }
             finally { _lock.Release(); }
+        }
+
+        /// <summary>
+        /// The completion a lease performs while it already owns the lock. Same predicates as
+        /// TryCompleteSecretMutationAsync; it simply does not re-acquire the semaphore.
+        /// </summary>
+        public Task<ConnectorSecretMutationCompletionOutcome> CompleteUnderLeaseAsync(
+            long mutationRevision, Guid operationId)
+        {
+            if (_revision != mutationRevision || _pending != operationId)
+                return Task.FromResult(ConnectorSecretMutationCompletionOutcome.NotOwned(_revision));
+            _pending = null; _pendingAt = null; _baseVersion = null;
+            return Task.FromResult(ConnectorSecretMutationCompletionOutcome.Succeeded(_revision));
         }
 
         public Task<ConnectorVerificationWriteOutcome> TryMarkConfigurationVerifiedAsync(

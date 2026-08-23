@@ -650,6 +650,342 @@ public sealed class ConnectorConfigurationBypassGuardTests
         offenders.Should().BeEmpty();
     }
 
+    // ── D3C-C: the operator recovery surface ──────────────────────────────────
+
+    private const string RecoveryController =
+        "src/OrqentraApi/Controllers/ConnectorSecretRecoveryController.cs";
+
+    /// <summary>
+    /// The recovery POST must take NO body. That is what makes a force flag, a caller-supplied Vault
+    /// version and a caller-chosen operation id impossible to SEND rather than merely rejected —
+    /// there is no field to put them in, so no future validation gap can let one through.
+    /// </summary>
+    [Fact]
+    public void RecoveryController_BindsNoRequestBody()
+    {
+        var code = StripComments(ReadSource(RecoveryController));
+
+        code.Should().NotContain("[FromBody]",
+            "the recovery surface accepts no request body under any circumstance");
+        code.Should().NotContain("FromForm");
+    }
+
+    /// <summary>
+    /// No force path, in any spelling. D3C-B established that an unfenceable state must stay
+    /// unfenceable; an override parameter would undo that in one line.
+    /// </summary>
+    [Fact]
+    public void RecoverySurface_ExposesNoForceOrOverridePath()
+    {
+        var forbidden = new[]
+        {
+            "force", "clearAnyway", "clear_anyway", "ignoreVault", "ignore_vault",
+            "skipFence", "skip_fence", "assumeFailed", "assume_failed",
+            "assumeSucceeded", "assume_succeeded",
+        };
+
+        var files = new[]
+        {
+            RecoveryController,
+            "src/OrqentraApi/Connectors/Dto/ConnectorSecretRecoveryDto.cs",
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryService.cs",
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryLease.cs",
+            "src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs",
+        };
+
+        foreach (var file in files)
+        {
+            var code = StripComments(ReadSource(file));
+            foreach (var token in forbidden)
+                code.Should().NotContain(token, $"{file} must expose no override path ({token})");
+        }
+    }
+
+    /// <summary>
+    /// The organization is never a route, query or body value on this surface — it comes from the
+    /// validated token. A recovery route that accepted a tenant id would let any admin of any tenant
+    /// name someone else's.
+    /// </summary>
+    [Fact]
+    public void RecoveryRoutes_NeverAcceptAnOrganizationFromTheClient()
+    {
+        var code = StripComments(ReadSource(RecoveryController));
+
+        code.Should().NotContain("organizationId}", "no route template may carry a tenant id");
+        code.Should().NotContain("organization_id");
+        code.Should().Contain("RequireOrganizationId()",
+            "the tenant must be resolved from the validated token");
+    }
+
+    /// <summary>
+    /// Every route on the recovery controller is gated by the organization-admin policy — not plain
+    /// [Authorize], which is all any other connector route requires today.
+    /// </summary>
+    [Fact]
+    public void RecoveryController_RequiresTheOrganizationAdminPolicy()
+    {
+        var code = StripComments(ReadSource(RecoveryController));
+
+        code.Should().Contain("[Authorize(Policy = OrganizationAuthorization.AdminPolicyName)]",
+            "recovery is credential control and must be narrower than ordinary tenant access");
+
+        Regex.Matches(code, @"\[Authorize\]").Should().BeEmpty(
+            "an un-policied [Authorize] on this controller would silently widen the surface");
+    }
+
+    /// <summary>
+    /// platform_role must never satisfy a tenant policy. It carries no organization, so accepting it
+    /// would let a platform operator act inside a tenant where their membership grants nothing.
+    /// </summary>
+    [Fact]
+    public void OrganizationAdminPolicy_DoesNotConsultPlatformRole()
+    {
+        var code = StripComments(ReadSource("src/OrqentraApi/Auth/OrganizationAdminPolicy.cs"));
+
+        code.Should().NotContain("platform_role");
+        code.Should().NotContain("PlatformAuthorization");
+        code.Should().Contain("StringComparison.Ordinal",
+            "the role claim must be matched exactly, never case-insensitively");
+        code.Should().NotContain("OrdinalIgnoreCase");
+    }
+
+    /// <summary>
+    /// The response DTOs must not carry a fencing coordinate or a pointer into secret storage. This
+    /// is a property of the TYPE, so it survives any future controller that serialises it.
+    /// </summary>
+    [Fact]
+    public void RecoveryResponseDtos_ExposeNoInternalCoordinates()
+    {
+        var forbidden = new[]
+        {
+            "OperationId", "VaultVersion", "BaseVersion", "CredentialRef",
+            "VaultPath", "CoordinationToken", "SecretKeys",
+        };
+
+        var dtoTypes = new[]
+        {
+            typeof(OrqentraApi.Connectors.Dto.ConnectorRecoveryStatusResponse),
+            typeof(OrqentraApi.Connectors.Dto.ConnectorRecoveryOutcomeResponse),
+        };
+
+        foreach (var type in dtoTypes)
+        {
+            var present = type
+                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Select(x => x.Name)
+                .Where(name => forbidden.Contains(name, StringComparer.Ordinal))
+                .ToList();
+
+            present.Should().BeEmpty(
+                $"{type.Name} is client-visible and must carry no fencing coordinate");
+        }
+    }
+
+    /// <summary>
+    /// The lease acquisition must take a row lock. Without FOR UPDATE the whole R2 race reopens: a
+    /// recovery validated at one epoch can be overtaken and fence a successor mutation.
+    ///
+    /// A grep alone does not prove the lock works — ConnectorSecretRecoveryRowLockRlsTests does that
+    /// against a real database. This guard exists so the clause cannot be dropped silently by an
+    /// unrelated refactor.
+    /// </summary>
+    [Fact]
+    public void RecoveryLeaseAcquisition_TakesARowLock()
+    {
+        var code = StripComments(
+            ReadSource("src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs"));
+
+        var start = code.IndexOf("AcquireAsync", StringComparison.Ordinal);
+        var end   = code.IndexOf("ListPendingAsync", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0); end.Should().BeGreaterThan(start);
+
+        code[start..end].Should().Contain("FOR UPDATE",
+            "recovery must hold the connector row for the whole action");
+    }
+
+    /// <summary>
+    /// The status and discovery reads must never select the pending operation id. It may appear in a
+    /// predicate — that is how a pending connector is found — but selecting it puts a fencing
+    /// identity one serialisation away from a client.
+    /// </summary>
+    [Fact]
+    public void DiscoveryQueries_NeverSelectThePendingOperationId()
+    {
+        var code = StripComments(
+            ReadSource("src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs"));
+
+        var start = code.IndexOf("ListPendingAsync", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0);
+
+        var reads = code[start..];
+        Regex.Matches(reads, @"c\.pending_secret_mutation_id\s*,").Should().BeEmpty(
+            "the operation id must appear only in predicates, never in a select list");
+    }
+
+    /// <summary>
+    /// The ETag must carry the configuration epoch and nothing else. It is client-visible, so a Vault
+    /// version or an operation id inside it would be a disclosure and would also let a caller name a
+    /// specific mutation.
+    /// </summary>
+    [Fact]
+    public void RecoveryETag_CarriesOnlyTheConfigurationEpoch()
+    {
+        var code = StripComments(
+            ReadSource("src/OrqentraApi/Connectors/Framework/Configuration/ConnectorRecoveryETag.cs"));
+
+        code.Should().NotContainAny("OperationId", "operation_id", "VaultVersion", "BaseVersion");
+    }
+
+    /// <summary>
+    /// Recovery must never verify a configuration. It settles the epoch a mutation created; deciding
+    /// that the new credential works is a separate act that requires actually testing it.
+    /// </summary>
+    [Fact]
+    public void RecoverySurface_NeverMarksAnythingVerified()
+    {
+        var files = new[]
+        {
+            RecoveryController,
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryService.cs",
+            "src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs",
+        };
+
+        foreach (var file in files)
+        {
+            var code = StripComments(ReadSource(file));
+            code.Should().NotContain("TryMarkConfigurationVerified",
+                $"{file} must not certify a configuration it never tested");
+            code.Should().NotContain("verified_configuration_revision =",
+                $"{file} must not write the verification column");
+        }
+    }
+
+    /// <summary>
+    /// The recovery store must never advance the configuration epoch. Recovery is not a
+    /// configuration change, and an epoch bump would invalidate a verification that is already
+    /// stale for a different reason.
+    /// </summary>
+    [Fact]
+    public void RecoveryStore_NeverAdvancesTheConfigurationEpoch()
+    {
+        var code = StripComments(
+            ReadSource("src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs"));
+
+        // [^@\s] rather than [^@]: without excluding whitespace the pattern backtracks and matches
+        // the space in "configuration_revision = @mutation_revision", flagging every legitimate
+        // comparison against a bound parameter.
+        Regex.Matches(code, @"configuration_revision\s*=\s*[^@\s]").Should().BeEmpty(
+            "the epoch may be compared against a bound parameter here, never assigned a new value");
+    }
+
+    /// <summary>
+    /// The audit writer must establish the RLS tenant context on its own connection before inserting,
+    /// or the write fails under the non-BYPASSRLS runtime role — and must never record a secret
+    /// coordinate.
+    /// </summary>
+    [Fact]
+    public void RecoveryAuditWriter_SetsTenantContextAndRecordsNoCoordinates()
+    {
+        var code = StripComments(ReadSource(
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryAuditWriter.cs"));
+
+        code.Should().Contain("app.current_organization_id",
+            "audit_log is under FORCE RLS; the context must be set on the inserting connection");
+        code.Should().Contain("INSERT INTO audit_log");
+
+        code.Should().NotContainAny(
+            "credential_ref", "vault_base_version", "observed_version",
+            "coordination_token", "operation_id");
+
+        Regex.Matches(code, @"(SELECT|UPDATE|DELETE)\s+.*audit_log").Should().BeEmpty(
+            "orqentra_api holds INSERT only on audit_log, and must not assume otherwise");
+    }
+
+    /// <summary>
+    /// No time-based reasoning may enter the recovery decision. pending_started_at is diagnostic;
+    /// the moment elapsed time influences whether a marker clears, the fence stops meaning anything.
+    /// </summary>
+    [Fact]
+    public void RecoverySurface_ContainsNoTimeBasedDecision()
+    {
+        var files = new[]
+        {
+            RecoveryController,
+            "src/OrqentraApi/Connectors/Framework/Configuration/ConnectorSecretRecoveryService.cs",
+            "src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs",
+        };
+
+        foreach (var file in files)
+        {
+            var code = StripComments(ReadSource(file));
+            code.Should().NotContainAny("TimeSpan.From", "DateTimeOffset.UtcNow -", "Timer",
+                "staleAfter", "maxAge", "timeout");
+        }
+    }
+
+    /// <summary>
+    /// Every statement on the recovery store that reads or writes <c>connectors</c> must carry an
+    /// EXPLICIT organization predicate.
+    ///
+    /// WHY A STRUCTURAL GUARD RATHER THAN A BEHAVIOURAL ONE. Deleting the predicate does not leak
+    /// anything today, because the RLS policy on <c>connectors</c> filters by
+    /// <c>app.current_organization_id</c> and catches it — so a cross-tenant test cannot observe its
+    /// absence, and proving that was how this guard came to exist. That is exactly the point: the
+    /// predicate is defence in depth, and defence in depth is invisible until the layer in front of
+    /// it fails. A future statement that runs before the context is set, or under a role posture
+    /// nobody rechecked, would have nothing left.
+    /// </summary>
+    [Fact]
+    public void RecoveryStoreStatements_AllCarryAnExplicitOrganizationPredicate()
+    {
+        var code = StripComments(
+            ReadSource("src/OrqentraApi/Connectors/PostgresConnectorSecretRecoveryStore.cs"));
+
+        var statements = Regex.Matches(code, @"CommandText\s*=\s*@""(?<sql>.*?)""", RegexOptions.Singleline)
+            .Select(m => m.Groups["sql"].Value)
+            .Where(sql => sql.Contains("connectors", StringComparison.Ordinal))
+            .ToList();
+
+        statements.Should().NotBeEmpty("the guard must actually find the store's SQL");
+
+        // Whitespace-tolerant: these statements align their '=' signs, so a literal match would
+        // report a missing predicate that is plainly there.
+        foreach (var sql in statements)
+            Regex.IsMatch(sql, @"organization_id\s*=\s*@org_id").Should().BeTrue(
+                "every connectors statement needs its own tenant predicate, not just RLS behind it");
+    }
+
+    /// <summary>
+    /// The coordination store and the ordinary secret store must share a lifetime.
+    ///
+    /// THIS GUARD EXISTS BECAUSE THE MISMATCH SHIPPED. IConnectorSecretCoordinationStore was
+    /// registered as a SINGLETON whose factory resolved the SCOPED ISecretStore, which runs against
+    /// the root provider and throws "Cannot resolve scoped service ... from root provider". It was
+    /// invisible for a whole phase because nothing could reach the coordination store from a request
+    /// — the routing and recovery services existed but no route resolved them. The first live call to
+    /// the operator recovery surface failed on it.
+    ///
+    /// Every test host replaces both registrations with doubles, so no behavioural test can see this.
+    /// Only the composition root can.
+    /// </summary>
+    [Fact]
+    public void TheCoordinationStore_SharesALifetimeWithTheSecretStore()
+    {
+        var program = StripComments(ReadSource("src/OrqentraApi/Program.cs"));
+
+        var secretStore = Regex.Match(program,
+            @"builder\.Services\.Add(?<lifetime>Scoped|Singleton|Transient)<ISecretStore,");
+        secretStore.Success.Should().BeTrue("the ISecretStore registration must be locatable");
+
+        var coordination = Regex.Match(program,
+            @"builder\.Services\.Add(?<lifetime>Scoped|Singleton|Transient)<IConnectorSecretCoordinationStore>");
+        coordination.Success.Should().BeTrue("the coordination-store registration must be locatable");
+
+        coordination.Groups["lifetime"].Value.Should().Be(secretStore.Groups["lifetime"].Value,
+            "a coordination store with a longer lifetime than ISecretStore captures it, and " +
+            "resolving a scoped dependency from the root provider throws at the first request");
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private static string MigrationPath(string fileName)

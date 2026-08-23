@@ -115,16 +115,35 @@ builder.Services.AddScoped<IConnectorConfigurationRepository>(
     sp => sp.GetRequiredService<PostgresConnectorRepository>());
 builder.Services.AddScoped<IConnectorService, ConnectorService>();
 
-// Generic secret routing. INTERNAL in this phase: no controller resolves it, and the generic
-// configuration HTTP surface does not exist yet. Registered so the coordination semantics are
-// wired and testable before anything can reach them from outside.
+// Generic secret routing. INTERNAL: no controller resolves it, and the generic configuration HTTP
+// surface does not exist yet. Registered so the coordination semantics are wired and testable
+// before anything can reach them from outside.
 builder.Services.AddScoped<ConnectorSecretRoutingService>();
+
+// Operator secret recovery. Reachable since D3C-C, through ConnectorSecretRecoveryController and
+// nothing else.
+//
+// The recovery store is registered SEPARATELY from PostgresConnectorRepository rather than folded
+// into it: a recovery lease owns its connection and transaction across a Vault round-trip, which is
+// a different lifetime from the repository's open-per-method methods, and keeping them apart means
+// no ordinary CRUD path can acquire a long-held row lock by accident.
+builder.Services.AddScoped<IConnectorSecretRecoveryStore, PostgresConnectorSecretRecoveryStore>();
+builder.Services.AddScoped<IConnectorSecretRecoveryAudit, ConnectorSecretRecoveryAuditWriter>();
 builder.Services.AddScoped<ConnectorSecretRecoveryService>();
 
 // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
 // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
 // only from code that is supposed to touch it.
-builder.Services.AddSingleton<IConnectorSecretCoordinationStore>(
+//
+// SCOPED, AND IT MUST MATCH ISecretStore'S LIFETIME EXACTLY. This was registered as a singleton
+// until D3C-C, which was a captive dependency: a singleton factory resolving a SCOPED ISecretStore
+// runs against the ROOT provider and throws "Cannot resolve scoped service ... from root provider".
+// Nothing noticed, because until this phase no HTTP route reached the coordination store at all —
+// the routing and recovery services were registered but unreachable. The first request to the
+// operator recovery surface failed on it. A lifetime mismatch here is not a style question: the two
+// registrations must resolve the SAME per-request VaultSecretStore, or the reserved-namespace
+// surface and the ordinary secret surface would diverge.
+builder.Services.AddScoped<IConnectorSecretCoordinationStore>(
     sp => (VaultSecretStore)sp.GetRequiredService<ISecretStore>());
 
 // Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer
@@ -310,6 +329,11 @@ builder.Services
 // It is NOT an organization role: an organization admin without platform_role gets 403.
 builder.Services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
 
+// OrganizationAdmin gates the operator secret-recovery surface on the organization `role` claim.
+// It is the FIRST tenant RBAC policy in this service and is deliberately applied to that surface
+// only — the wider connector-surface hardening is Phase D3D.
+builder.Services.AddSingleton<IAuthorizationHandler, OrganizationAdminHandler>();
+
 builder.Services.AddSingleton<TenantOrganizationResolver>();
 
 builder.Services.AddAuthorization(options =>
@@ -318,6 +342,14 @@ builder.Services.AddAuthorization(options =>
     {
         policy.RequireAuthenticatedUser();
         policy.AddRequirements(new PlatformAdminRequirement());
+    });
+
+    // Organization-admin-only tenant actions. Requires BOTH an authenticated user and the exact
+    // organization role claim — platform_role does not satisfy it under any circumstance.
+    options.AddPolicy(OrganizationAuthorization.AdminPolicyName, policy =>
+    {
+        policy.RequireAuthenticatedUser();
+        policy.AddRequirements(new OrganizationAdminRequirement());
     });
 
     // Every endpoint requires an authenticated user unless it opts out with [AllowAnonymous].
