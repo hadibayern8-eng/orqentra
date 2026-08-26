@@ -105,10 +105,27 @@ export async function apiFetch(path: string, options: RequestOptions = {}): Prom
   return apiFetch(path, { ...options, _isRetry: true });
 }
 
+/**
+ * The user-facing message for a failed response.
+ *
+ * 403 gets human copy rather than `Request failed: 403`. Role-aware rendering means a user should
+ * rarely reach one, but "rarely" is not "never": a stale tab, a bookmarked view, a role changed
+ * mid-session, a direct API call, or a future UI defect can all produce one, and none of those
+ * should surface a bare status code.
+ *
+ * The message deliberately names no policy, role or internal rule. Telling a user which policy
+ * refused them describes the authorization model to someone who just failed it, and it would go
+ * stale the moment the model changed.
+ */
+function messageForStatus(status: number): string {
+  if (status === 403) return "You don't have permission to perform this action.";
+  return `Request failed: ${status}`;
+}
+
 /** Convenience wrapper returning the standard `{ data }` envelope's payload. */
 export async function apiGet<T>(path: string): Promise<T> {
   const res = await apiFetch(path);
-  if (!res.ok) throw new ApiError(`Request failed: ${res.status}`, res.status);
+  if (!res.ok) throw new ApiError(messageForStatus(res.status), res.status);
   const json = (await res.json()) as { data: T };
   return json.data;
 }
@@ -123,7 +140,7 @@ export async function apiSend<T>(
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!res.ok) throw new ApiError(`Request failed: ${res.status}`, res.status);
+  if (!res.ok) throw new ApiError(messageForStatus(res.status), res.status);
   const json = (await res.json()) as { data: T };
   return json.data;
 }

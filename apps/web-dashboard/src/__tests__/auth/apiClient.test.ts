@@ -190,6 +190,47 @@ describe('apiClient', () => {
     expect(getAccessToken()).toBe('valid');
   });
 
+  // ── Graceful 403 (Phase D3D-C) ───────────────────────────────────────────
+  //
+  // Role-aware rendering means a user should rarely reach a 403, but "rarely" is not "never": a
+  // stale tab, a bookmarked view, a role changed mid-session, a direct API call or a future UI
+  // defect all produce one. None of those should surface a bare status code.
+  //
+  // Frontend hiding is UX; this is the fallback that has to hold when hiding was not enough.
+
+  it('gives a 403 human-readable copy instead of a bare status', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(status(403)));
+
+    await expect(apiGet('/v1/connectors/odoo/sync-now')).rejects.toThrow(
+      "You don't have permission to perform this action.",
+    );
+  });
+
+  it('does not leak a policy name, role or internal rule in the 403 message', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(status(403)));
+
+    const error = await apiGet('/v1/connectors/odoo/configure').catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).not.toMatch(/ConnectorRead|ConnectorOperate|ConnectorManage|OrganizationAdmin/);
+    expect(message).not.toMatch(/admin|manager|analyst|employee|executive/i);
+    expect(message).not.toContain('403');
+  });
+
+  it('still carries the status on the error, so callers can branch on it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(status(403)));
+
+    const error = await apiGet('/v1/connectors').catch((e: unknown) => e);
+    expect((error as { status: number }).status).toBe(403);
+  });
+
+  it('leaves other failure statuses reported as before', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(status(500)));
+
+    await expect(apiGet('/v1/connectors')).rejects.toThrow('Request failed: 500');
+  });
+
   it('apiGet unwraps the standard data envelope', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(ok({ data: { id: 'org-1' } })));
     await expect(apiGet<{ id: string }>('/v1/organizations/me')).resolves.toEqual({ id: 'org-1' });

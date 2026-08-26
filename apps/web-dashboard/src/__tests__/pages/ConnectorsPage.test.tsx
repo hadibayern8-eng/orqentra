@@ -29,6 +29,30 @@ vi.mock('@/context/OrganizationContext', () => ({
   OrganizationProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
+// These cases exercise the connector ACTIONS, which since D3D-C render only for a role authorized
+// to use them. They were written when every authenticated user saw every control, so the identity
+// they always implied is now stated explicitly: an admin. Their intent is unchanged - "an
+// authorized user sees and can use these" - and the role-specific visibility rules have their own
+// suite in ConnectorsPageRoles.test.tsx.
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({
+    status: 'authenticated',
+    user: {
+      userId: '10000000-0000-0000-0000-000000000001',
+      organizationId: '00000000-0000-0000-0000-000000000001',
+      role: 'admin',
+      platformRole: null,
+    },
+    signIn: vi.fn(),
+    completeMfaChallenge: vi.fn(),
+    signOut: vi.fn(),
+    endSessionAfterSecurityChange: vi.fn(),
+    signOutWarning: null,
+    sessionNotice: null,
+  }),
+  AuthProvider: ({ children }: { children: ReactNode }) => children,
+}));
+
 vi.mock('@/services/connectorsApi', () => ({
   fetchConnectors:        vi.fn(),
   configureOdooConnector: vi.fn(),

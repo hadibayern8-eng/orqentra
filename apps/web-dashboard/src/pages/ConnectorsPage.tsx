@@ -17,6 +17,7 @@ import { DetailDrawer } from '@/components/DetailDrawer';
 import { OdooConfigurePanel } from '@/components/OdooConfigurePanel';
 import { OdooDiscoveryPanel } from '@/components/OdooDiscoveryPanel';
 import { useConnectors } from '@/hooks/useConnectors';
+import { useConnectorPermissions } from '@/hooks/useConnectorPermissions';
 import { useOrganization } from '@/context/OrganizationContext';
 import {
   testOdooConnection, syncNowOdoo, getSyncHistoryOdoo,
@@ -591,11 +592,26 @@ function OdooActionRow({
   // Live actions are gated to prevent mock data being mistaken for production data.
   const notConfigured = !c.credentials_configured;
 
+  // ROLE GATING vs STATE GATING - these are different things and are rendered differently.
+  //
+  //   role forbids it   -> the control is NOT RENDERED. It is not part of that role's interface,
+  //                        so there is nothing to click, nothing to explain, and no 403 to hit.
+  //   role allows it,
+  //   state prevents it -> the control RENDERS DISABLED with a state explanation (notConfigured
+  //                        below), because the user could perform it once the state changes.
+  //
+  // Hiding is UX. The API refuses these routes regardless of what is rendered.
+  const { canOperate, canManage } = useConnectorPermissions();
+
   return (
     <>
       <div className={styles.actions} data-testid="odoo-actions">
-        <OdooConfigurePanel onConfigured={onRefresh} credentialsConfigured={c.credentials_configured} />
+        {canManage && (
+          <OdooConfigurePanel onConfigured={onRefresh} credentialsConfigured={c.credentials_configured} />
+        )}
 
+        {canOperate && (
+        <>
         <Tooltip
           content={isTesting ? 'Testing…' : 'Test connectivity to Odoo'}
           relationship="label"
@@ -653,6 +669,10 @@ function OdooActionRow({
           </Button>
         </Tooltip>
 
+        </>
+        )}
+
+        {/* READ-class: viewing a discovery snapshot inspects state and calls nothing. */}
         {discoverySnapshot && (
           <Tooltip content="View discovery results and sync plan" relationship="label">
             <Button
@@ -667,6 +687,7 @@ function OdooActionRow({
           </Tooltip>
         )}
 
+        {canManage && (
         <Tooltip
           content={
             notConfigured
@@ -686,6 +707,7 @@ function OdooActionRow({
             Rebuild Events
           </Button>
         </Tooltip>
+        )}
 
         {c.health.last_error && (
           <Tooltip content={c.health.last_error.message} relationship="description">
@@ -696,15 +718,24 @@ function OdooActionRow({
         )}
       </div>
 
-      <Text className={styles.muted} block style={{ marginTop: '6px' }} data-testid="odoo-action-hint">
-        Sync Now fetches recent changes. Rebuild Events reprocesses historical records.
-      </Text>
+      {/* Describes only controls this role can actually see. Explaining Rebuild Events to a
+          manager who has no such button would be noise at best and misleading at worst. */}
+      {(canOperate || canManage) && (
+        <Text className={styles.muted} block style={{ marginTop: '6px' }} data-testid="odoo-action-hint">
+          {canOperate && 'Sync Now fetches recent changes.'}
+          {canOperate && canManage && ' '}
+          {canManage && 'Rebuild Events reprocesses historical records.'}
+        </Text>
+      )}
 
-      {notConfigured && (
+      {notConfigured && (canOperate || canManage) && (
         <MessageBar intent="warning" className={styles.actionFeedback} data-testid="odoo-mock-hint">
           <MessageBarBody style={{ fontSize: '12px' }}>
-            Running in mock mode — configure real credentials for live data. Sync, Discovery, and
-            Rebuild are disabled until credentials are configured.
+            Running in mock mode — configure real credentials for live data.
+            {canOperate && ' Sync and Discovery'}
+            {canOperate && canManage && ' and'}
+            {canManage && ' Rebuild'}
+            {' '}are disabled until credentials are configured.
           </MessageBarBody>
         </MessageBar>
       )}
@@ -1174,6 +1205,7 @@ function ConnectorRow({
 export function ConnectorsPage() {
   const styles = useStyles();
   const { connectors, loading, error, reload } = useConnectors();
+  const { canManage } = useConnectorPermissions();
 
   return (
     <>
@@ -1191,11 +1223,16 @@ export function ConnectorsPage() {
 
       <div className={styles.toolbar}>
         <Text className={styles.sectionTitle}>Installed Connectors</Text>
-        <Tooltip content="Connector setup coming soon" relationship="description">
-          <Button appearance="primary" icon={<AddRegular />} disabled>
-            Add Connector
-          </Button>
-        </Tooltip>
+        {/* Registration is a ConnectorManage route, so it is not part of a non-admin's interface.
+            For an admin the EXISTING disabled state is preserved unchanged: the feature is still
+            unbuilt, and being an admin is not a reason to offer something that does not work. */}
+        {canManage && (
+          <Tooltip content="Connector setup coming soon" relationship="description">
+            <Button appearance="primary" icon={<AddRegular />} disabled>
+              Add Connector
+            </Button>
+          </Tooltip>
+        )}
       </div>
 
       {loading && (
