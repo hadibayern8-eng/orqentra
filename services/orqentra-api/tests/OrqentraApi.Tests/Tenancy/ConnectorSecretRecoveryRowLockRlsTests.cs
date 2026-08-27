@@ -39,6 +39,7 @@ namespace OrqentraApi.Tests.Tenancy;
 /// Every wait is bounded, so a broken locking property fails the test instead of hanging the suite.
 /// Runs only against the disposable RLS test database; connection strings are never echoed.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class ConnectorSecretRecoveryRowLockRlsTests
 {
     private const string OrgA = "cc11cc11-0000-4000-8000-0000000000a1";

@@ -18,6 +18,7 @@ namespace OrqentraApi.Tests.Tenancy;
 /// Runs only against the disposable RLS test database, via the same environment guard as the rest
 /// of the harness; otherwise reported as Skipped. Connection strings are never echoed.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class ConnectorLookupRlsTests
 {
     // Stable UUIDs that collide with nothing in any environment.

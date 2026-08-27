@@ -163,6 +163,13 @@ public sealed class StubCoordinationStore : IConnectorSecretCoordinationStore
     public Exception? ThrowOnBaseline { get; set; }
     public Exception? ThrowOnFence { get; set; }
 
+    /// <summary>
+    /// Fails the CAS-bound mutation itself. D4 needs this to drive the two outcomes that must never
+    /// be confused: a DEFINITE rejection, where the marker may be released, and an UNKNOWN outcome,
+    /// where it must not be.
+    /// </summary>
+    public Exception? ThrowOnApply { get; set; }
+
     public Task<ConnectorSecretMutationBaseline> ReadMutationBaselineAsync(
         CredentialReference reference, CancellationToken ct = default)
     {
@@ -178,7 +185,25 @@ public sealed class StubCoordinationStore : IConnectorSecretCoordinationStore
         CancellationToken ct = default)
     {
         Applies++;
+        if (ThrowOnApply is not null) throw ThrowOnApply;
+        AppliedChanges.AddRange(changes);
+        Version = baseline.Version + 1;
+        CoordinationToken = coordinationToken;
         return Task.CompletedTask;
+    }
+
+    /// <summary>Every change that reached the store. Used to prove Retain never travels.</summary>
+    public List<SecretFieldChange> AppliedChanges { get; } = [];
+
+    /// <summary>Returns the stub to its initial state, for suites that share one host.</summary>
+    public void ResetForReuse()
+    {
+        BaselineReads = 0; Fences = 0; Applies = 0; TokenReads = 0;
+        State = ConnectorSecretPathState.Active;
+        Version = 3;
+        CoordinationToken = null;
+        ThrowOnBaseline = null; ThrowOnFence = null; ThrowOnApply = null;
+        AppliedChanges.Clear();
     }
 
     public Task FenceAsync(

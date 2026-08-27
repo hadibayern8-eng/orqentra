@@ -55,9 +55,18 @@ public sealed class InMemorySecretStore : ISecretStore
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Makes a configured-state read fail, modelling an unreachable credential store. The D4 read
+    /// contract answers 200 with secrets_status=unavailable in that case - never a false
+    /// "not configured", and never a 5xx, because the configuration itself was read successfully.
+    /// </summary>
+    public Exception? ThrowOnConfiguredKeyRead { get; set; }
+
     public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
         CredentialReference reference, CancellationToken ct = default)
     {
+        if (ThrowOnConfiguredKeyRead is not null) throw ThrowOnConfiguredKeyRead;
+
         var prefix = Key(reference, "");
         lock (_lock)
         {
@@ -67,6 +76,12 @@ public sealed class InMemorySecretStore : ISecretStore
                 .ToHashSet(StringComparer.Ordinal);
             return Task.FromResult<IReadOnlySet<string>>(keys);
         }
+    }
+
+    /// <summary>Empties the store, for suites that share one host across tests.</summary>
+    public void Clear()
+    {
+        lock (_lock) _store.Clear();
     }
 
     public Task<bool> HasSecretAsync(

@@ -1,5 +1,3 @@
-using System.Globalization;
-
 namespace OrqentraApi.Connectors.Framework.Configuration;
 
 /// <summary>How an <c>If-Match</c> header was interpreted.</summary>
@@ -48,58 +46,25 @@ public static class ConnectorRecoveryETag
 
     /// <summary>Renders the strong entity tag, quotes included, for an <c>ETag</c> header.</summary>
     public static string Format(long configurationRevision)
-        => $"\"{FormatVersion}:{configurationRevision.ToString(CultureInfo.InvariantCulture)}\"";
+        => ConnectorRevisionETag.Format(FormatVersion, configurationRevision);
 
     /// <summary>
-    /// Parses an <c>If-Match</c> header value.
+    /// Parses an <c>If-Match</c> header value in the RECOVERY namespace, and no other.
     ///
-    /// STRICT BY DESIGN. Everything below is rejected rather than accommodated, because each
-    /// tolerance would weaken the guarantee the header exists to provide:
-    ///
-    ///   "*"                  a wildcard means "whatever is current" — the exact semantics that
-    ///                        makes a stale operator request dangerous
-    ///   W/"1:11"             a weak validator asserts semantic equivalence, not identity; recovery
-    ///                        needs identity
-    ///   "1:11", "1:12"       a list would force the server to pick, and picking is guessing
-    ///   "2:11"               an unknown format version, whose meaning is not established
-    ///   1:11                 unquoted — not an entity tag at all
-    ///   "1:-1" / "1:1x"      not a valid epoch
+    /// The strict rules live in <see cref="ConnectorRevisionETag"/> and are shared with the
+    /// configuration surface — one implementation, told which namespace it is reading. What is NOT
+    /// shared is the namespace itself: a configuration tag (<c>"cfg-1:11"</c>) presented here is
+    /// MALFORMED, because a client holding one has not observed this resource.
     /// </summary>
     public static RecoveryPreconditionResult Parse(string? headerValue)
     {
-        if (string.IsNullOrWhiteSpace(headerValue)) return RecoveryPreconditionResult.Missing;
+        var parsed = ConnectorRevisionETag.Parse(headerValue, FormatVersion);
 
-        var value = headerValue.Trim();
-
-        // A list of tags, or any trailing token, is ambiguous. Never silently take the first.
-        if (value.Contains(',')) return RecoveryPreconditionResult.Malformed;
-
-        // Wildcard and weak validators are refused explicitly so the reason is unmistakable.
-        if (value == "*") return RecoveryPreconditionResult.Malformed;
-        if (value.StartsWith("W/", StringComparison.Ordinal)) return RecoveryPreconditionResult.Malformed;
-
-        if (value.Length < 2 ||
-            value[0] != '"' || value[^1] != '"')
-            return RecoveryPreconditionResult.Malformed;
-
-        var inner = value[1..^1];
-        if (inner.Contains('"')) return RecoveryPreconditionResult.Malformed;
-
-        var separator = inner.IndexOf(':');
-        if (separator <= 0 || separator == inner.Length - 1) return RecoveryPreconditionResult.Malformed;
-
-        if (!string.Equals(inner[..separator], FormatVersion, StringComparison.Ordinal))
-            return RecoveryPreconditionResult.Malformed;
-
-        var revisionText = inner[(separator + 1)..];
-
-        // NumberStyles.None: no sign, no whitespace, no thousands separators. "+11", " 11" and
-        // "-1" are all rejected, and an epoch is non-negative by V035's CHECK constraint.
-        if (!long.TryParse(revisionText, NumberStyles.None, CultureInfo.InvariantCulture, out var revision))
-            return RecoveryPreconditionResult.Malformed;
-
-        return revision < 0
-            ? RecoveryPreconditionResult.Malformed
-            : RecoveryPreconditionResult.Valid(revision);
+        return parsed.Parse switch
+        {
+            RevisionPreconditionParse.Missing => RecoveryPreconditionResult.Missing,
+            RevisionPreconditionParse.Valid => RecoveryPreconditionResult.Valid(parsed.ExpectedRevision),
+            _ => RecoveryPreconditionResult.Malformed,
+        };
     }
 }

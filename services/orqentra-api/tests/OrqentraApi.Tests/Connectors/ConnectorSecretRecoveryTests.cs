@@ -761,6 +761,52 @@ public sealed class ConnectorSecretRecoveryTests
                     PendingStartedAt = _pendingAt, PendingVaultBaseVersion = _baseVersion,
                 } : null);
 
+        public Task<ConnectorConfigurationSnapshot?> GetConfigurationSnapshotAsync(
+            string org, Guid id, CancellationToken ct = default)
+            => Task.FromResult(Owns(org, id)
+                ? new ConnectorConfigurationSnapshot
+                {
+                    State = new ConnectorConfigurationState
+                    {
+                        Configuration = _doc, SchemaVersion = _schema,
+                        Revision = _revision, VerifiedRevision = _verified,
+                    },
+                    HasPendingSecretMutation = _pending is not null,
+                    PendingSince = _pendingAt,
+                } : null);
+
+        /// <summary>
+        /// D4 combined primitive. Not exercised by THIS suite, whose subject is the D3 secret
+        /// protocol - it is modelled rather than thrown so the double stays a faithful stand-in for
+        /// the contract, and so a future test here can reach for it without first fixing the double.
+        /// </summary>
+        public Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAndBeginSecretMutationAsync(
+            string org, Guid id, long expected, int schema, ConnectorConfigurationDocument document,
+            Guid? operationId, long? vaultBaseVersion, CancellationToken ct = default)
+        {
+            if (!Owns(org, id)) return Task.FromResult(ConnectorConfigurationWriteOutcome.NotFound());
+            if (_revision != expected)
+                return Task.FromResult(ConnectorConfigurationWriteOutcome.Conflict(_revision));
+            if (_pending is not null)
+                return Task.FromResult(ConnectorConfigurationWriteOutcome.MutationInProgress(_revision));
+
+            var previousRevision = _revision;
+            _revision++;
+            _schema = schema;
+            _doc = document;
+
+            // ONE epoch, whether or not a marker is claimed with it.
+            if (operationId is not null)
+            {
+                _pending = operationId;
+                _pendingAt = DateTimeOffset.UtcNow;
+                _baseVersion = vaultBaseVersion;
+            }
+
+            return Task.FromResult(
+                ConnectorConfigurationWriteOutcome.Succeeded(previousRevision, _revision));
+        }
+
         public Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAsync(
             string org, Guid id, long expected, int schema,
             ConnectorConfigurationDocument document, CancellationToken ct = default)

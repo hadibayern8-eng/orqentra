@@ -14,6 +14,17 @@ public static class ResponseHelper
     public static ApiResponse<object> Error(HttpContext ctx, params ApiError[] errors)
         => Envelope<object>(null, ctx, null, errors);
 
+    /// <summary>
+    /// A failure that still carries structured data.
+    ///
+    /// Needed because some failures are not "nothing happened". A connector configuration write can
+    /// fail after PostgreSQL has already persisted the new document and advanced the epoch, and the
+    /// client must be told exactly which half applied - a bare error envelope would force it to
+    /// guess, and the safe guess (retry) is the wrong one.
+    /// </summary>
+    public static ApiResponse<T> ErrorWithData<T>(HttpContext ctx, T data, params ApiError[] errors)
+        => Envelope(data, ctx, null, errors);
+
     private static ApiResponse<T> Envelope<T>(
         T? data,
         HttpContext ctx,

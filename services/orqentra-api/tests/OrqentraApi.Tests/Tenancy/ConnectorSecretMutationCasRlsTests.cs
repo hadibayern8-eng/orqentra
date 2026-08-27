@@ -28,6 +28,7 @@ namespace OrqentraApi.Tests.Tenancy;
 /// Every isolation assertion carries a positive control. Runs only against the disposable RLS test
 /// database; connection strings are never echoed.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class ConnectorSecretMutationCasRlsTests
 {
     private const string OrgA = "d3a1d3a1-0000-4000-8000-0000000000a1";

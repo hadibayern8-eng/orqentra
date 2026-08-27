@@ -353,6 +353,60 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
     }
 
 
+    public async Task<ConnectorConfigurationSnapshot?> GetConfigurationSnapshotAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return null;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        // ONE statement, so the document, the epoch, the verification and the marker are all read
+        // from the SAME row version. See the interface comment for why two reads would be wrong
+        // rather than merely slower.
+        cmd.CommandText = @"
+            SELECT c.configuration,
+                   c.configuration_schema_version,
+                   c.configuration_revision,
+                   c.verified_configuration_revision,
+                   c.pending_secret_mutation_id,
+                   c.pending_secret_mutation_started_at
+              FROM connectors c
+             WHERE c.id = @id AND c.organization_id = @org_id";
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;   // missing OR another tenant, deliberately the same answer
+
+        var schemaCol   = reader.GetOrdinal("configuration_schema_version");
+        var verifiedCol = reader.GetOrdinal("verified_configuration_revision");
+        var pendingCol  = reader.GetOrdinal("pending_secret_mutation_id");
+        var startedCol  = reader.GetOrdinal("pending_secret_mutation_started_at");
+
+        return new ConnectorConfigurationSnapshot
+        {
+            State = new ConnectorConfigurationState
+            {
+                Configuration = ConnectorConfigurationJson.Deserialize(
+                    reader.GetString(reader.GetOrdinal("configuration"))),
+                SchemaVersion    = reader.IsDBNull(schemaCol) ? null : reader.GetInt32(schemaCol),
+                Revision         = reader.GetInt64(reader.GetOrdinal("configuration_revision")),
+                VerifiedRevision = reader.IsDBNull(verifiedCol) ? null : reader.GetInt64(verifiedCol),
+            },
+            // The operation id itself is deliberately NOT surfaced: it is a fencing coordinate, and
+            // nothing above this layer is allowed to act on one.
+            HasPendingSecretMutation = !reader.IsDBNull(pendingCol),
+            PendingSince = reader.IsDBNull(startedCol)
+                ? null
+                : reader.GetFieldValue<DateTimeOffset>(startedCol),
+        };
+    }
+
     public async Task<ConnectorSecretMutationState?> GetSecretMutationStateAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
@@ -444,6 +498,95 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                     ConnectorConfigurationJson.Serialize(document));
                 cmd.Parameters.AddWithValue("@schema_version", NpgsqlDbType.Integer, schemaVersion);
                 cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+            }, ct);
+    }
+
+    public async Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAndBeginSecretMutationAsync(
+        string organizationId, Guid connectorId, long expectedRevision, int schemaVersion,
+        ConnectorConfigurationDocument document, Guid? secretMutationOperationId,
+        long? vaultBaseVersion, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+
+        if (secretMutationOperationId == Guid.Empty)
+            throw new ArgumentException(
+                "The empty GUID cannot own a marker. Pass null for a write that changes no secret " +
+                "material, or a real operation id.", nameof(secretMutationOperationId));
+
+        // A marker with no baseline is a mutation no compare-and-set fence can ever exclude: that is
+        // exactly the legacy unfenceable state V037 exists to stop being created. Refused here, in
+        // the one method that can create one.
+        if (secretMutationOperationId is not null && vaultBaseVersion is null)
+            throw new ArgumentException(
+                "A secret mutation must be bound to a Vault concurrency baseline; a marker without " +
+                "one is unfenceable and unrecoverable.", nameof(vaultBaseVersion));
+
+        if (secretMutationOperationId is null && vaultBaseVersion is not null)
+            throw new ArgumentException(
+                "A Vault baseline without an operation id describes no mutation.", nameof(vaultBaseVersion));
+
+        if (vaultBaseVersion < 0)
+            throw new ArgumentOutOfRangeException(nameof(vaultBaseVersion),
+                "A Vault base version is 0 (path never existed) or a real KV v2 version.");
+
+        // THE DOCUMENT, THE SCHEMA VERSION, THE EPOCH AND THE MARKER ARE ONE ROW IMAGE.
+        //
+        // Two consequences follow, and both are why this statement exists:
+        //
+        //   one epoch per request  - a mixed write never produces the intermediate N+1 that a
+        //                            replace-then-begin sequence publishes and nobody asked for
+        //   revision 0 is writable - the new image carries revision 1 AND the marker, so V036
+        //                            "pending_secret_mutation_id IS NULL OR configuration_revision > 0"
+        //                            is satisfied by the row as written. The separate begin
+        //                            primitive cannot do this: its predicate reads the OLD epoch,
+        //                            which is 0.
+        //
+        // There is deliberately no configuration_schema_version predicate - see the interface
+        // comment. pending_secret_mutation_id IS NULL is load-bearing for the same reason it is in
+        // TryReplaceConfigurationAsync: a write landing on top of an in-flight mutation would
+        // strand that marker at an epoch which no longer exists.
+        const string sql = @"
+            WITH target AS MATERIALIZED (
+                SELECT c.id, c.configuration_revision, c.pending_secret_mutation_id
+                  FROM connectors c
+                 WHERE c.id = @id AND c.organization_id = @org_id
+            ),
+            updated AS (
+                UPDATE connectors c
+                   SET configuration                = @configuration,
+                       configuration_schema_version = @schema_version,
+                       configuration_revision       = c.configuration_revision + 1,
+                       pending_secret_mutation_id   = @operation_id,
+                       pending_secret_mutation_started_at =
+                           CASE WHEN @operation_id IS NULL THEN NULL ELSE now() END,
+                       pending_secret_mutation_vault_base_version = @vault_base_version
+                  FROM target t
+                 WHERE c.id                          = t.id
+                   AND c.organization_id             = @org_id
+                   AND c.configuration_revision      = @expected_revision
+                   AND c.pending_secret_mutation_id IS NULL
+                RETURNING c.configuration_revision AS new_revision
+            )
+            SELECT (SELECT count(*)                       FROM target)    AS target_visible,
+                   (SELECT t.configuration_revision       FROM target t)  AS observed_revision,
+                   (SELECT t.pending_secret_mutation_id   FROM target t)  AS observed_pending,
+                   (SELECT u.new_revision                 FROM updated u) AS new_revision";
+
+        return await ExecuteConfigurationCasAsync(
+            sql, organizationId, connectorId, expectedRevision, requireAdoption: false, cmd =>
+            {
+                cmd.Parameters.AddWithValue("@configuration", NpgsqlDbType.Jsonb,
+                    ConnectorConfigurationJson.Serialize(document));
+                cmd.Parameters.AddWithValue("@schema_version", NpgsqlDbType.Integer, schemaVersion);
+                cmd.Parameters.AddWithValue("@expected_revision", NpgsqlDbType.Bigint, expectedRevision);
+                cmd.Parameters.Add(new NpgsqlParameter("@operation_id", NpgsqlDbType.Uuid)
+                {
+                    Value = (object?)secretMutationOperationId ?? DBNull.Value,
+                });
+                cmd.Parameters.Add(new NpgsqlParameter("@vault_base_version", NpgsqlDbType.Bigint)
+                {
+                    Value = (object?)vaultBaseVersion ?? DBNull.Value,
+                });
             }, ct);
     }
 

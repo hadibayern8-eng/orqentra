@@ -24,6 +24,7 @@ namespace OrqentraApi.Tests.Tenancy;
 ///
 /// Runs only against the disposable RLS test database; connection strings are never echoed.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class ConnectorPolicyCrossTenantRlsTests
 {
     private const string OrgA = "d4a1d4a1-0000-4000-8000-0000000000a1";

@@ -51,6 +51,69 @@ public interface IConnectorConfigurationRepository
         CancellationToken ct = default);
 
     /// <summary>
+    /// Reads the configuration state AND the pending-marker state in ONE statement.
+    ///
+    /// The two exist separately for the D3 callers that need only one of them. This read exists
+    /// because the D4 configuration GET needs BOTH, and reading them as two statements is not
+    /// merely inefficient — it is wrong. The read contract says a connector with a pending mutation
+    /// must be answered from PostgreSQL with ZERO Vault calls; if the marker were read first and a
+    /// mutation opened immediately afterwards, the caller would go on to contact Vault for a
+    /// connector that is mid-mutation. One statement, one row version, no such interleaving.
+    ///
+    /// Null when the connector does not exist OR belongs to another organization.
+    /// </summary>
+    Task<ConnectorConfigurationSnapshot?> GetConfigurationSnapshotAsync(
+        string organizationId,
+        Guid connectorId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// ONE LOGICAL CONFIGURATION WRITE = ONE EPOCH. Replaces the non-secret document AND, when the
+    /// request also changes secret material, claims the pending marker — in a single statement.
+    ///
+    /// WHY THIS EXISTS RATHER THAN CALLING THE TWO PRIMITIVES IN SEQUENCE
+    ///
+    /// A mixed write (new document + new credential) expressed as
+    /// <see cref="TryReplaceConfigurationAsync"/> followed by
+    /// <see cref="TryBeginSecretMutationAsync"/> consumes TWO epochs for one request: N -> N+1 -> N+2.
+    /// That is not cosmetic. The intermediate epoch N+1 is publicly observable, it is a state the
+    /// caller never asked for, its ETag is handed to nobody, and a failure between the two leaves a
+    /// connector at an epoch whose document is new and whose credential is old with no record that
+    /// the two halves were ever one request. One request must produce one epoch, one ETag and one
+    /// audit pair.
+    ///
+    /// IT ALSO MAKES FIRST-CREATE-WITH-SECRET POSSIBLE AT ALL. TryBeginSecretMutationAsync requires
+    /// <c>configuration_revision &gt; 0</c>, so an unadopted connector could never claim a marker:
+    /// adoption and the first credential could not happen in one request. Here the row's NEW image
+    /// carries revision 1 and the marker together, which satisfies V036's
+    /// <c>pending_secret_mutation_id IS NULL OR configuration_revision &gt; 0</c> — the constraint is
+    /// checked against the row as written, and both columns are written at once.
+    ///
+    /// <paramref name="secretMutationOperationId"/> null means "no secret material changes": no
+    /// marker is claimed and no Vault contact may follow. Non-null REQUIRES
+    /// <paramref name="vaultBaseVersion"/>, because a marker with no baseline is a mutation no fence
+    /// can ever exclude.
+    ///
+    /// <c>verified_configuration_revision</c> is deliberately absent from the SET list, so any prior
+    /// verification goes stale by itself.
+    ///
+    /// There is NO stored-schema-version predicate, and that is not an omission: the schema version
+    /// can only change through a configuration write, and every configuration write advances the
+    /// epoch — so the epoch compare-and-set already subsumes it. Adding one would also make the
+    /// revision-0 create impossible, since an unadopted row's schema version is NULL and NULL
+    /// compares equal to nothing.
+    /// </summary>
+    Task<ConnectorConfigurationWriteOutcome> TryReplaceConfigurationAndBeginSecretMutationAsync(
+        string organizationId,
+        Guid connectorId,
+        long expectedRevision,
+        int schemaVersion,
+        ConnectorConfigurationDocument document,
+        Guid? secretMutationOperationId,
+        long? vaultBaseVersion,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Opens a secret mutation: advances the epoch AND claims the pending marker, atomically.
     ///
     /// THIS REPLACES THE D2 "ADVANCE THE EPOCH" PRIMITIVE, WHICH WAS UNSAFE ON ITS OWN.

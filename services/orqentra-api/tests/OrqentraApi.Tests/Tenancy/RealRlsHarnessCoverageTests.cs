@@ -19,6 +19,7 @@ namespace OrqentraApi.Tests.Tenancy;
 /// Fixtures are seeded and removed through the admin connection because <c>orqentra_api</c>
 /// deliberately cannot write identity, membership or invitation rows.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class RealRlsHarnessCoverageTests
 {
     // Fixed, obviously-synthetic fixture identifiers. Never reuse real tenant UUIDs.

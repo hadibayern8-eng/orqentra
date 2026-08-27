@@ -65,3 +65,29 @@ public sealed record ConnectorConfigurationState
     /// </summary>
     public bool IsCurrentRevisionVerified => Revision > 0 && VerifiedRevision == Revision;
 }
+
+/// <summary>
+/// Configuration state AND pending-marker state, read as ONE row version.
+///
+/// Two facts that must be consistent with each other are read together, because the D4 read
+/// contract turns on their combination: a connector with a pending mutation is answered from
+/// PostgreSQL alone, with no Vault call at all. Reading them separately would leave a window in
+/// which the marker appeared between the two statements and Vault was contacted anyway.
+///
+/// Carries no credential reference, no Vault path, no Vault version and no pending operation id —
+/// the marker is reported as a BOOLEAN plus a diagnostic timestamp, which is everything a caller
+/// needs to know it must go to the recovery surface, and nothing it could act on directly.
+/// </summary>
+public sealed record ConnectorConfigurationSnapshot
+{
+    public required ConnectorConfigurationState State { get; init; }
+
+    /// <summary>True when a secret mutation owns the marker and the connector is blocked.</summary>
+    public required bool HasPendingSecretMutation { get; init; }
+
+    /// <summary>
+    /// When the pending mutation began. DIAGNOSTIC ONLY — age is never evidence that anything is
+    /// safe to clear, and no decision here reads it.
+    /// </summary>
+    public required DateTimeOffset? PendingSince { get; init; }
+}

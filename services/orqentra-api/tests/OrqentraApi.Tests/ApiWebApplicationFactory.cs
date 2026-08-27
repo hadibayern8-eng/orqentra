@@ -14,6 +14,7 @@ using Microsoft.IdentityModel.Tokens;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
+using OrqentraApi.Health.Platform;
 using OrqentraApi.Invitations;
 using OrqentraApi.Memberships;
 using OrqentraApi.Organizations;
@@ -244,6 +245,40 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             // to replace: Phase D removed the AES path from the API entirely.
             services.RemoveAll<ISecretStore>();
             services.AddSingleton<ISecretStore, InMemorySecretStore>();
+
+            // ── Kafka telemetry warm-up: removed from the TEST host only ──────────────
+            //
+            // KafkaTelemetryWarmup is a fire-and-forget startup optimisation. In production it pays
+            // the one-off AdminClient construction and first metadata fetch in the background so
+            // neither lands on a request thread. Nothing asserts it, and the platform-health tests
+            // drive IKafkaTelemetry directly through their own doubles.
+            //
+            // In the TEST host it is actively harmful. Every WebApplicationFactory starts another
+            // one, each builds a native librdkafka handle, and past roughly a hundred hosts in one
+            // run the process dies with
+            //
+            //     System.AccessViolationException at Confluent.Kafka.Impl.NativeMethods
+            //         .rd_kafka_metadata(...)
+            //
+            // which ABORTS the whole test run mid-suite. The failure is in native memory, so it
+            // reports as a crashed test host rather than as a failing test, and the summary line
+            // printed just before it says "Passed!" - which is how a truncated run can look green.
+            //
+            // Removing it changes no behaviour under test: IKafkaTelemetry stays registered, and a
+            // request that needs Kafka telemetry still constructs it on demand.
+            //
+            // Only these two implementations are removed. RemoveAll<IHostedService>() would ALSO
+            // remove GenericWebHostService - the hosted service that starts the web host and builds
+            // the request pipeline - leaving a factory with no server behind it.
+            foreach (var descriptor in services
+                         .Where(d => d.ServiceType == typeof(IHostedService)
+                                  && d.ImplementationType is not null
+                                  && (d.ImplementationType == typeof(KafkaTelemetryWarmup)
+                                   || d.ImplementationType == typeof(OdooSchedulerService)))
+                         .ToList())
+            {
+                services.Remove(descriptor);
+            }
         });
 
         return base.CreateHost(builder);

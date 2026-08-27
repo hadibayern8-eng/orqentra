@@ -18,6 +18,7 @@ namespace OrqentraApi.Tests.Tenancy;
 ///
 /// When the environment is absent or unsafe, every test is reported as Skipped with a reason.
 /// </summary>
+[Collection(RealPostgresCollection.Name)]
 public sealed class RealRlsHarnessTests
 {
     // ── Role posture ──────────────────────────────────────────────────────────

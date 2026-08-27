@@ -51,4 +51,7 @@ public sealed class InMemoryConnectorRepository : IConnectorRepository
     }
 
     public int Count => _store.Count;
+
+    /// <summary>Empties the repository, for suites that share one host across tests.</summary>
+    public void Clear() => _store.Clear();
 }

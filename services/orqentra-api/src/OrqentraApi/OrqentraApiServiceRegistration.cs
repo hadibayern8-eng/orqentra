@@ -1,0 +1,496 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using Microsoft.AspNetCore.Authorization;
+using OrqentraApi.Auth;
+using OrqentraApi.Common;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Health;
+using OrqentraApi.Health.Platform;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Events;
+using OrqentraApi.Filters;
+using OrqentraApi.Middleware;
+using OrqentraApi.Invitations;
+using OrqentraApi.Memberships;
+using OrqentraApi.Organizations;
+using OrqentraApi.Secrets;
+using OrqentraApi.Users;
+
+namespace OrqentraApi;
+
+/// <summary>
+/// THE registration pipeline for orqentra-api. There is exactly one, and both the running host and
+/// the composition-validation test call it.
+///
+/// WHY THIS IS A METHOD AND NOT A BLOCK INSIDE Program.cs
+///
+/// D3C-C shipped a captive dependency: IConnectorSecretCoordinationStore was a SINGLETON whose
+/// factory resolved a SCOPED ISecretStore. Every test host masked it by replacing both
+/// registrations with doubles, so the defect first appeared as a 409 on the first real recovery
+/// request. The lesson is not "write a test that builds a service collection" - a test that
+/// assembles its OWN registrations validates a parallel graph and proves nothing about this one.
+/// It is that the graph under test must BE the production graph, which is only possible if there
+/// is a single callable definition of it.
+///
+/// NOTHING ABOUT RUNTIME BEHAVIOUR CHANGES BY MOVING THESE LINES. The order of registration, the
+/// lifetimes, the options binding, the startup guards and the authorization policies are exactly as
+/// they were; only their location moved. The middleware PIPELINE stays in Program.cs, because a
+/// pipeline is not a service registration and building one needs a WebApplication.
+/// </summary>
+public static class OrqentraApiServiceRegistration
+{
+    /// <summary>
+    /// Registers every orqentra-api service, and applies the STARTUP GUARDS that must fail closed:
+    /// the PostgreSQL runtime-identity checks and the JWT public-key/issuer checks. Those guards
+    /// belong here rather than in Program.cs precisely so the validation test exercises them too - a
+    /// gate that skipped them would let a configuration the runtime refuses pass validation.
+    /// </summary>
+    public static IServiceCollection AddOrqentraApiServices(
+        this IServiceCollection services, IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        // ── Controllers ──────────────────────────────────────────────────────────────
+        services.AddControllers(options =>
+        {
+            options.Filters.Add<GlobalExceptionFilter>();
+        });
+
+        // Return validation failures in the standard ApiResponse envelope (not ProblemDetails).
+        services.Configure<ApiBehaviorOptions>(opts =>
+        {
+            opts.InvalidModelStateResponseFactory = ctx =>
+            {
+                var requestId = ctx.HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string
+                                ?? Guid.NewGuid().ToString();
+                var orgId = ctx.HttpContext.Items[OrganizationContextKeys.OrganizationId] as string;
+
+                var errors = ctx.ModelState
+                    .Where(kv => kv.Value?.Errors.Count > 0)
+                    .SelectMany(kv => kv.Value!.Errors.Select(e =>
+                        new ApiError("VALIDATION_ERROR", e.ErrorMessage, kv.Key)))
+                    .ToList();
+
+                var envelope = new ApiResponse<object>(
+                    Data: null,
+                    Meta: new ApiMeta(requestId, DateTimeOffset.UtcNow, "1", orgId),
+                    Pagination: null,
+                    Errors: errors);
+
+                return new UnprocessableEntityObjectResult(envelope);
+            };
+        });
+
+        // ── PostgreSQL runtime identity ───────────────────────────────────────────────
+        // The API must connect as the least-privilege runtime role (orqentra_api): non-superuser,
+        // non-BYPASSRLS, and therefore fully subject to Row-Level Security.
+        //
+        // There is no committed connection string to fall back to. appsettings previously shipped a
+        // WORKING privileged Development credential, so a developer who started the API without
+        // scripts/run-api-local.ps1 silently connected as a SUPERUSER + BYPASSRLS role and every tenant
+        // boundary in the database quietly stopped applying. Deleting that value is the primary fix; this
+        // check is what turns the resulting absence into an immediate, explicable failure instead of an
+        // opaque Npgsql error on the first query.
+        var postgresConnectionString = configuration.GetConnectionString("Postgres");
+
+        if (string.IsNullOrWhiteSpace(postgresConnectionString))
+            throw new InvalidOperationException(
+                "ConnectionStrings:Postgres is not configured. The API connects as the least-privilege " +
+                "role 'orqentra_api', whose password is supplied out-of-band and is deliberately absent " +
+                "from source and appsettings. Supply it via the ConnectionStrings__Postgres environment " +
+                "variable — scripts/run-api-local.ps1 assembles it from the local operator credential " +
+                "store. There is no development fallback.");
+
+        // Belt and braces. The absence of a committed credential is the real control, but a developer
+        // can still paste one into their own environment, and connecting as the schema owner would
+        // silently disable RLS for the whole process. Naming the role explicitly makes that mistake loud.
+        if (postgresConnectionString.Contains("orqentra_dev", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "ConnectionStrings:Postgres names the privileged role 'orqentra_dev'. That role is the " +
+                "schema owner and migration identity: it is SUPERUSER and BYPASSRLS, so running the API " +
+                "as it would disable Row-Level Security for every tenant query. Use 'orqentra_api'.");
+
+        // ── Services ──────────────────────────────────────────────────────────────────
+        // Organization repository — scoped (one DB connection per request).
+        // Tests override with InMemoryOrganizationRepository via WebApplicationFactory.
+        services.AddScoped<IOrganizationRepository, PostgresOrganizationRepository>();
+
+        // User repository — read-only for Step 6B (list users per org, no auth endpoints yet).
+        // Tests override with InMemoryUserRepository via WebApplicationFactory.
+        services.AddScoped<IUserRepository, PostgresUserRepository>();
+
+        // Invitation repository — read-only for Step 6D (list invitations per org, no POST/accept yet).
+        // Tests override with InMemoryInvitationRepository via WebApplicationFactory.
+        services.AddScoped<IInvitationRepository, PostgresInvitationRepository>();
+
+        // Membership repository — read-only for Step 6E2 (list/get memberships per org).
+        // Tests override with InMemoryMembershipRepository via WebApplicationFactory.
+        services.AddScoped<IMembershipRepository, PostgresMembershipRepository>();
+
+        // IConnectorRepository is scoped (one DB connection per request).
+        // In production this is PostgresConnectorRepository.
+        // Tests override this binding with InMemoryConnectorRepository via WebApplicationFactory.
+        //
+        // PostgresConnectorRepository implements TWO interfaces, so it is registered as a concrete scoped
+        // service FIRST and both interfaces then resolve to that same instance. Registering the two
+        // interfaces independently would build two separate repositories per request — each with its own
+        // connection and its own RLS context — which is not what "scoped" is supposed to mean here.
+        services.AddScoped<PostgresConnectorRepository>();
+        services.AddScoped<IConnectorRepository>(
+            sp => sp.GetRequiredService<PostgresConnectorRepository>());
+        services.AddScoped<IConnectorConfigurationRepository>(
+            sp => sp.GetRequiredService<PostgresConnectorRepository>());
+        services.AddScoped<IConnectorService, ConnectorService>();
+
+        // Generic secret routing. INTERNAL: no controller resolves it, and the generic configuration HTTP
+        // surface does not exist yet. Registered so the coordination semantics are wired and testable
+        // before anything can reach them from outside.
+        services.AddScoped<ConnectorSecretRoutingService>();
+
+        // Operator secret recovery. Reachable since D3C-C, through ConnectorSecretRecoveryController and
+        // nothing else.
+        //
+        // The recovery store is registered SEPARATELY from PostgresConnectorRepository rather than folded
+        // into it: a recovery lease owns its connection and transaction across a Vault round-trip, which is
+        // a different lifetime from the repository's open-per-method methods, and keeping them apart means
+        // no ordinary CRUD path can acquire a long-held row lock by accident.
+        services.AddScoped<IConnectorSecretRecoveryStore, PostgresConnectorSecretRecoveryStore>();
+        services.AddScoped<IConnectorSecretRecoveryAudit, ConnectorSecretRecoveryAuditWriter>();
+        services.AddScoped<ConnectorSecretRecoveryService>();
+
+        // Generic connector configuration (Phase D4). THE first source-agnostic way to configure a
+        // connector: describe, read, replace. Reachable through ConnectorConfigurationController and
+        // nothing else.
+        //
+        // Scoped, like every request-path service here, and specifically like the secret store and
+        // coordination store it composes - a longer lifetime would capture a per-request PostgreSQL
+        // connection and a per-request Vault client, which is the defect class the
+        // production-composition gate exists to catch.
+        //
+        // The audit writer is registered SEPARATELY from the service so the ordering it enforces
+        // (request record before ANY credential-store contact) can be driven without a database.
+        services.AddScoped<IConnectorConfigurationAudit, ConnectorConfigurationAuditWriter>();
+        services.AddScoped<ConnectorConfigurationService>();
+
+        // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
+        // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
+        // only from code that is supposed to touch it.
+        //
+        // SCOPED, AND IT MUST MATCH ISecretStore'S LIFETIME EXACTLY. This was registered as a singleton
+        // until D3C-C, which was a captive dependency: a singleton factory resolving a SCOPED ISecretStore
+        // runs against the ROOT provider and throws "Cannot resolve scoped service ... from root provider".
+        // Nothing noticed, because until this phase no HTTP route reached the coordination store at all —
+        // the routing and recovery services were registered but unreachable. The first request to the
+        // operator recovery surface failed on it. A lifetime mismatch here is not a style question: the two
+        // registrations must resolve the SAME per-request VaultSecretStore, or the reserved-namespace
+        // surface and the ordinary secret surface would diverge.
+        services.AddScoped<IConnectorSecretCoordinationStore>(
+            sp => (VaultSecretStore)sp.GetRequiredService<ISecretStore>());
+
+        // Phase D retired the legacy PostgreSQL/AES connector-secret path entirely. The API no longer
+        // binds, reads, validates or requires ANY AES key form (Secrets:EncryptionKey,
+        // ORQENTRA__SECRETS__ENCRYPTIONKEY, or the flat ORQENTRA_SECRET_ENCRYPTION_KEY), and
+        // PostgresSecretStore no longer exists. The AES crypto now lives ONLY inside the standalone
+        // operator migration tool (tools/OrqentraConnectorSecretMigration/Legacy), which is never part
+        // of this DI graph. Vault is the sole runtime source of connector credentials.
+
+        // ── Vault-backed secret store (THE runtime ISecretStore) ──
+        // AuthMode selects the token source: EnvironmentToken (local dev, ORQENTRA_VAULT_APP_TOKEN) or
+        // AgentSinkFile (production preparation — a Vault Agent sidecar manages auth/token rotation;
+        // the API only ever reads the current token from the sink file, never performs its own login).
+        //
+        // There is deliberately NO fallback to any legacy store: a Vault failure must fail
+        // the affected connector operation closed rather than silently reading a legacy secret.
+        services.Configure<VaultClientOptions>(configuration.GetSection("Vault"));
+        services.AddSingleton<IVaultTokenProvider>(sp =>
+        {
+            var opts = sp.GetRequiredService<IOptions<VaultClientOptions>>().Value;
+            return opts.AuthMode switch
+            {
+                VaultAuthMode.AgentSinkFile => new SinkFileVaultTokenProvider(opts.AgentSinkFilePath),
+                _ => new EnvironmentVariableVaultTokenProvider(opts.EnvironmentTokenVariable),
+            };
+        });
+        services.AddSingleton<IVaultClient, VaultSharpClient>();
+        services.AddScoped<VaultSecretStore>();
+        services.AddScoped<ISecretStore, VaultSecretStore>();
+
+        // Named HTTP client used by VaultSharpClient. The explicit timeout is the only bound on an
+        // in-flight Vault request — VaultSharp 1.17.x has no cancellation-aware KV v2 overloads, so a
+        // caller's CancellationToken cannot abort a request already sent. Without this an unreachable or
+        // sealed Vault would hold the caller for HttpClient's 100-second default.
+        // ResolveRequestTimeout() validates the configured value and fails fast on a bad setting.
+        services.AddHttpClient("vault", (sp, client) =>
+        {
+            var vaultOptions = sp.GetRequiredService<IOptions<VaultClientOptions>>().Value;
+            client.Timeout = vaultOptions.ResolveRequestTimeout();
+        });
+
+        // Odoo connector — API client factory (singleton; stateless) + scoped services.
+        services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();
+        services.AddScoped<IOdooSyncHistoryRepository, PostgresOdooSyncHistoryRepository>();
+        services.AddScoped<OdooModelSyncOrchestrator>();
+        services.AddScoped<IOdooConnectorService, OdooConnectorService>();
+        services.AddScoped<IOdooDiscoveryRepository, PostgresOdooDiscoveryRepository>();
+        services.AddScoped<IOdooDiscoveryService, OdooDiscoveryService>();
+
+        services.AddScoped<IOdooBackfillService, OdooBackfillService>();
+
+        // ── Generic connector framework (Phase A — execution contracts) ──
+        // Adapters are SCOPED because they delegate to the scoped Odoo services above; a singleton would
+        // capture one request's database connection. The resolver is scoped for the same reason — it holds
+        // adapters, never tenant data, so sharing it per-request is safe.
+        // Registering a second IConnectorAdapter for a source system already claimed makes
+        // ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
+        services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
+        services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
+
+        // ── Connector configuration definitions (Phase D1 — describe/validate only) ──
+        // SINGLETON, unlike the adapters above: a configuration definition is immutable global metadata
+        // about a connector TYPE — no tenant, no connector instance, no credentials — so one instance is
+        // shared safely across every request. Providers are optional; an adapter with no user-configurable
+        // fields simply has none registered, which is why there is no Configure capability flag.
+        // Nothing here reads or writes configuration yet: persistence is D2, Vault routing D3.
+        services.AddSingleton<IConnectorConfigurationProvider, OdooConfigurationProvider>();
+        services.AddSingleton<IConnectorConfigurationProviderResolver, ConnectorConfigurationProviderResolver>();
+
+        // Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.
+        services.Configure<OdooPollingOptions>(configuration.GetSection("Odoo"));
+        services.AddHostedService<OdooSchedulerService>();
+
+        // ── ClickHouse event store ────────────────────────────────────────────────────
+        // Reads CLICKHOUSE_* env vars (flat names) for compatibility with the Docker Compose
+        // pipeline stack. Falls back to local-dev defaults when env vars are absent.
+        // Tests override IEventRepository with InMemoryEventRepository via WebApplicationFactory.
+        services.AddHttpClient();
+        services.Configure<ClickHouseOptions>(opts =>
+        {
+            opts.Url          = configuration["CLICKHOUSE_URL"]          ?? "http://localhost:8123";
+            opts.Username     = configuration["CLICKHOUSE_USERNAME"]     ?? "default";
+            opts.Password     = configuration["CLICKHOUSE_PASSWORD"]     ?? "";
+            opts.Database     = configuration["CLICKHOUSE_DATABASE"]     ?? "orqentra";
+            opts.EventsTable  = configuration["CLICKHOUSE_EVENTS_TABLE"] ?? "events";
+        });
+        services.AddScoped<IEventRepository, ClickHouseEventRepository>();
+        services.AddScoped<IEventService, EventService>();
+
+        // ── Health: liveness, readiness, platform health ──────────────────────────────
+        // Readiness covers ONLY what this API itself needs: PostgreSQL, Vault, ClickHouse.
+        // Kafka and Redis are deliberately absent - orqentra-api has no client for either
+        // (it dispatches events to orqentra-ingest over HTTP), so their outage must not make
+        // the API "not ready". Kafka appears in PLATFORM health only.
+        services.Configure<HealthOptions>(configuration.GetSection("Health"));
+        services.AddScoped<IReadinessProbe, PostgresReadinessProbe>();
+        services.AddScoped<IReadinessProbe, VaultReadinessProbe>();
+        services.AddScoped<IReadinessProbe, ClickHouseReadinessProbe>();
+        services.AddScoped<ReadinessService>();
+
+        services.Configure<PlatformHealthOptions>(opts =>
+        {
+            configuration.GetSection("PlatformHealth").Bind(opts);
+            if (opts.Stages.Count == 0) opts.Stages = PlatformHealthOptions.DefaultStages();
+        });
+        // Singleton: the Kafka admin/watermark clients are expensive to build and are reused.
+        services.AddSingleton<IKafkaTelemetry, KafkaAdminTelemetry>();
+        // Pays the one-off AdminClient construction + first metadata fetch in the background at
+        // startup, so it never lands on a request thread and starves the parallel HTTP probes.
+        services.AddHostedService<KafkaTelemetryWarmup>();
+        services.AddScoped<IPipelineServiceProbe, PipelineServiceProbe>();
+        services.AddScoped<IPlatformHealthService, PlatformHealthService>();
+
+        // Short-timeout clients so a hung dependency can never hold a health request open for
+        // HttpClient's 100-second default.
+        services.AddHttpClient("health-vault",      c => c.Timeout = TimeSpan.FromSeconds(5));
+        services.AddHttpClient("health-clickhouse", c => c.Timeout = TimeSpan.FromSeconds(5));
+        services.AddHttpClient("health-pipeline",   c => c.Timeout = TimeSpan.FromSeconds(5));
+
+        // ── JWT Authentication (RS256) ────────────────────────────────────────────────
+        // Tokens are issued exclusively by orqentra-iam and validated here with the matching PUBLIC key.
+        // This service never holds private signing material and never mints tokens.
+        //
+        // There is no signature bypass. The previous Auth:BypassSignatureValidation escape hatch —
+        // which accepted any well-formed token, alg:none included — has been removed entirely rather
+        // than merely defaulted off, so no configuration value can resurrect it.
+        var jwtConfig = configuration.GetSection("Jwt");
+        var publicKeyPem = jwtConfig["PublicKey"];
+        var jwtIssuer = jwtConfig["Issuer"];
+
+        // Fail closed at STARTUP, not on the first request: an API that boots without usable
+        // authentication configuration is worse than one that refuses to boot, because it looks healthy
+        // while rejecting (or worse, mis-accepting) every caller.
+        if (string.IsNullOrWhiteSpace(publicKeyPem))
+            throw new InvalidOperationException(
+                "Jwt:PublicKey is not configured. The API validates RS256 tokens issued by orqentra-iam " +
+                "and cannot start without its PUBLIC key. Supply it via the Jwt__PublicKey environment " +
+                "variable (scripts/run-api-local.ps1 loads it from the local operator key store). " +
+                "There is no signature-bypass fallback.");
+
+        if (string.IsNullOrWhiteSpace(jwtIssuer))
+            throw new InvalidOperationException(
+                "Jwt:Issuer is not configured. It must exactly match orqentra-iam's JWT_ISSUER, or every " +
+                "token IAM mints will be rejected.");
+
+        // Parse the key at startup so a malformed PEM is a boot failure with a clear message rather than
+        // an opaque 401 on every request.
+        var signingKey = System.Security.Cryptography.RSA.Create();
+        try
+        {
+            signingKey.ImportFromPem(publicKeyPem);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                "Jwt:PublicKey is not a valid PEM public key. Note the API requires the PUBLIC half only; " +
+                "private signing material must never be given to this service.", ex);
+        }
+
+        services
+            .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(options =>
+            {
+                options.MapInboundClaims = false; // preserve raw claim names, including 'org'
+                options.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidateIssuerSigningKey = true,
+                    IssuerSigningKey = new RsaSecurityKey(signingKey),
+                    // Pinned: accepting a second algorithm would permit downgrade, and 'none' would make
+                    // signatures optional.
+                    ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+                    ValidateIssuer = true,
+                    ValidIssuer = jwtIssuer,
+                    // No approved audience value exists in Orqentra, so audience is not validated rather
+                    // than validated against an invented one.
+                    ValidateAudience = false,
+                    ValidateLifetime = true,
+                    ClockSkew = TimeSpan.Zero,
+                };
+            });
+
+        // PlatformAdmin gates /v1/platform/* on the platform_role claim issued by orqentra-iam.
+        // It is NOT an organization role: an organization admin without platform_role gets 403.
+        services.AddSingleton<IAuthorizationHandler, PlatformAdminHandler>();
+
+        // OrganizationAdmin gates the operator secret-recovery surface on the organization `role` claim.
+        // It is the FIRST tenant RBAC policy in this service and is deliberately applied to that surface
+        // only — the wider connector-surface hardening is Phase D3D.
+        services.AddSingleton<IAuthorizationHandler, OrganizationAdminHandler>();
+
+        // The three connector-surface policies share ONE handler; the allowed-role set travels on the
+        // requirement. A handler per policy - or per endpoint - would multiply the places a role set can be
+        // got wrong.
+        services.AddSingleton<IAuthorizationHandler, OrganizationRoleHandler>();
+
+        services.AddSingleton<TenantOrganizationResolver>();
+
+        services.AddAuthorization(options =>
+        {
+            options.AddPolicy(PlatformAuthorization.PolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new PlatformAdminRequirement());
+            });
+
+            // Organization-admin-only tenant actions. Requires BOTH an authenticated user and the exact
+            // organization role claim — platform_role does not satisfy it under any circumstance.
+            options.AddPolicy(OrganizationAuthorization.AdminPolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationAdminRequirement());
+            });
+
+            // ── Connector surface (Phase D3D) ────────────────────────────────────────
+            //
+            // THE ROLE SETS ARE STATED HERE, ONCE, AND NOWHERE ELSE. Controllers name a policy; they never
+            // spell a role. That is what makes the effective authorization of the whole connector surface
+            // readable in one place instead of reconstructed from twenty-seven attributes.
+            //
+            // There is deliberately no rank arithmetic. Nothing computes that admin outranks manager: each
+            // policy carries an explicit set, so a role added to the vocabulary later inherits nothing by
+            // accident.
+            options.AddPolicy(ConnectorAuthorization.ReadPolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.ReadRoles));
+            });
+
+            options.AddPolicy(ConnectorAuthorization.OperatePolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.OperateRoles));
+            });
+
+            options.AddPolicy(ConnectorAuthorization.ManagePolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.ManageRoles));
+            });
+
+            // Every endpoint requires an authenticated user unless it opts out with [AllowAnonymous].
+            //
+            // This replaces the transitional TenantResourceAccess policy, whose only reason to exist was
+            // to permit anonymous tenant access in Development. With that gone the requirement is plain
+            // authentication, so the standard ASP.NET model expresses it — a custom policy and handler
+            // here would be dead complexity that obscures what is actually enforced.
+            //
+            // As a fallback it also covers endpoints carrying no authorization attribute at all, which is
+            // precisely how several tenant endpoints once became anonymous by omission.
+            options.FallbackPolicy = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .Build();
+
+            // Same requirement, applied explicitly where an action needs to override a controller-level
+            // attribute. Kept as a named policy purely so controllers read consistently.
+            options.DefaultPolicy = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .Build();
+        });
+
+        // ── OpenAPI / Swagger ─────────────────────────────────────────────────────────
+        services.AddEndpointsApiExplorer();
+        services.AddSwaggerGen(c =>
+        {
+            c.SwaggerDoc("v1", new OpenApiInfo
+            {
+                Title = "Orqentra API",
+                Version = "v1",
+                Description = "Orqentra Organizational Intelligence Platform — REST API",
+            });
+
+            c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            {
+                Name = "Authorization",
+                Type = SecuritySchemeType.Http,
+                Scheme = "bearer",
+                BearerFormat = "JWT",
+                In = ParameterLocation.Header,
+                Description = "JWT RS256 access token (15-minute expiry). Format: Bearer {token}",
+            });
+
+            c.AddSecurityRequirement(new OpenApiSecurityRequirement
+            {
+                {
+                    new OpenApiSecurityScheme
+                    {
+                        Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
+                    },
+                    []
+                }
+            });
+        });
+
+        // ── CORS (Development only — allows local dashboard origin) ───────────────────
+        services.AddCors(options =>
+            options.AddPolicy("LocalDashboard", policy =>
+                policy.WithOrigins("http://localhost:5174")
+                      .AllowAnyMethod()
+                      .AllowAnyHeader()));
+
+        return services;
+    }
+}

@@ -281,6 +281,17 @@ public sealed class ConnectorAuthorizationGuardTests
     [InlineData("OdooConnectorController", "Configure", "ConnectorManage")]
     [InlineData("OdooConnectorController", "Backfill", "ConnectorManage")]
     // ── OrganizationAdmin (D3C-C, unchanged) ──
+    // ── D4 generic configuration ─────────────────────────────────────────
+    //
+    // The schema is Read and the values are Manage, and the asymmetry is deliberate. A schema is
+    // metadata about a connector TYPE and discloses nothing about the tenant, so anyone who can see
+    // the connector may see what it needs. The stored VALUES are operational detail - hosts,
+    // databases, service accounts - and the set of people who should read them is the set who may
+    // change them.
+    [InlineData("ConnectorConfigurationController", "GetSchema", "ConnectorRead")]
+    [InlineData("ConnectorConfigurationController", "GetConfiguration", "ConnectorManage")]
+    [InlineData("ConnectorConfigurationController", "ReplaceConfiguration", "ConnectorManage")]
+
     [InlineData("ConnectorSecretRecoveryController", "ListPending", "OrganizationAdmin")]
     [InlineData("ConnectorSecretRecoveryController", "GetStatus", "OrganizationAdmin")]
     [InlineData("ConnectorSecretRecoveryController", "Recover", "OrganizationAdmin")]
@@ -327,7 +338,8 @@ public sealed class ConnectorAuthorizationGuardTests
     {
         var total = ConnectorControllers().Sum(c => ActionsOf(c).Count());
 
-        total.Should().Be(27,
+        // 27 through D3D, plus the three D4 generic configuration routes.
+        total.Should().Be(30,
             "adding or removing a connector action must force a deliberate policy decision here");
     }
 

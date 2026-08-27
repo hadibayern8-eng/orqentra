@@ -178,9 +178,10 @@ public sealed class ConnectorConfigurationBypassGuardTests
         // The one legitimate form is PostgreSQL computing it inside the CAS.
         var increments = Regex.Matches(
             source, @"configuration_revision\s*=\s*[^@\r\n]*?configuration_revision\s*\+\s*1");
-        increments.Count.Should().Be(2,
-            "exactly TWO statements advance the epoch — the configuration replace and the " +
-            "secret-only advance. The verification CAS deliberately does not, because recording a " +
+        increments.Count.Should().Be(3,
+            "exactly THREE statements advance the epoch — the D2 configuration replace, the D3 " +
+            "secret-only advance, and the D4 combined write that carries a document AND a marker " +
+            "in one epoch. The verification CAS deliberately does not, because recording a " +
             "verification is not a configuration change");
 
         // A parameterised assignment would mean the value came from application memory.
@@ -310,7 +311,10 @@ public sealed class ConnectorConfigurationBypassGuardTests
     [Fact]
     public void BothRepositoryInterfaces_ResolveToOneSharedScopedInstance()
     {
-        var program = StripComments(ReadSource("src/OrqentraApi/Program.cs"));
+        // The registrations moved out of Program.cs into the single callable pipeline both the
+        // host and the production-composition gate use. The invariant is unchanged; only its
+        // address is.
+        var program = StripComments(ReadSource(RegistrationSourcePath));
 
         program.Should().Contain("AddScoped<PostgresConnectorRepository>()",
             "the concrete repository must be registered once so both interfaces can share it");
@@ -453,12 +457,13 @@ public sealed class ConnectorConfigurationBypassGuardTests
     {
         var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
 
-        // The operation id appears exactly twice: assigned in the begin CAS, tested in the
-        // completion CAS. A third occurrence would mean some other statement can claim or release
-        // a marker.
+        // The operation id appears exactly three times: assigned in the D3 begin CAS, assigned in
+        // the D4 combined write, and tested in the completion CAS. A fourth occurrence would mean
+        // some other statement can claim or release a marker.
         Regex.Matches(source, "pending_secret_mutation_id\\s*=\\s*@operation_id")
-            .Count.Should().Be(2,
-                "one assignment in the begin CAS, one predicate in the completion CAS");
+            .Count.Should().Be(3,
+                "one assignment in the begin CAS, one in the combined configuration write, and one " +
+                "predicate in the completion CAS");
 
         Regex.Matches(source, "pending_secret_mutation_id\\s*=\\s*NULL")
             .Count.Should().Be(1, "exactly one statement clears the marker");
@@ -475,6 +480,23 @@ public sealed class ConnectorConfigurationBypassGuardTests
                 "[\\s\\S]{0,400}?pending_secret_mutation_id\\s*=\\s*@operation_id")
             .Should().BeTrue(
                 "the epoch advance and the marker claim must be in the SAME UPDATE statement");
+
+        // The D4 combined write carries the same atomicity, and one more besides: the DOCUMENT and
+        // the schema version travel with the epoch and the marker, so one request produces one
+        // epoch. Split into replace-then-begin it would produce N -> N+2, publishing an
+        // intermediate epoch with the new document and the old credential that nobody asked for.
+        var combinedStart = source.IndexOf(
+            "TryReplaceConfigurationAndBeginSecretMutationAsync", StringComparison.Ordinal);
+        combinedStart.Should().BeGreaterThan(0, "the combined write must be locatable");
+        var combined = source[combinedStart..source.IndexOf(
+            "TryBeginSecretMutationAsync", combinedStart, StringComparison.Ordinal)];
+
+        Regex.IsMatch(combined,
+                "SET[\\s\\S]{0,600}?configuration\\s*=\\s*@configuration" +
+                "[\\s\\S]{0,600}?configuration_revision\\s*=\\s*c\\.configuration_revision \\+ 1" +
+                "[\\s\\S]{0,600}?pending_secret_mutation_id\\s*=\\s*@operation_id")
+            .Should().BeTrue(
+                "the document, the epoch advance and the marker claim must be ONE UPDATE statement");
     }
 
     [Fact]
@@ -483,8 +505,10 @@ public sealed class ConnectorConfigurationBypassGuardTests
         var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
 
         Regex.Matches(source, "pending_secret_mutation_id\\s*IS NULL")
-            .Count.Should().Be(3,
-                "the replace CAS, the begin CAS and the verification CAS each require it");
+            .Count.Should().Be(4,
+                "the replace CAS, the begin CAS, the verification CAS and the D4 combined write " +
+                "each require it - a write landing on top of an in-flight mutation would strand " +
+                "that marker at an epoch which no longer exists");
     }
 
     [Fact]
@@ -971,14 +995,14 @@ public sealed class ConnectorConfigurationBypassGuardTests
     [Fact]
     public void TheCoordinationStore_SharesALifetimeWithTheSecretStore()
     {
-        var program = StripComments(ReadSource("src/OrqentraApi/Program.cs"));
+        var program = StripComments(ReadSource(RegistrationSourcePath));
 
         var secretStore = Regex.Match(program,
-            @"builder\.Services\.Add(?<lifetime>Scoped|Singleton|Transient)<ISecretStore,");
+            @"services\.Add(?<lifetime>Scoped|Singleton|Transient)<ISecretStore,");
         secretStore.Success.Should().BeTrue("the ISecretStore registration must be locatable");
 
         var coordination = Regex.Match(program,
-            @"builder\.Services\.Add(?<lifetime>Scoped|Singleton|Transient)<IConnectorSecretCoordinationStore>");
+            @"services\.Add(?<lifetime>Scoped|Singleton|Transient)<IConnectorSecretCoordinationStore>");
         coordination.Success.Should().BeTrue("the coordination-store registration must be locatable");
 
         coordination.Groups["lifetime"].Value.Should().Be(secretStore.Groups["lifetime"].Value,
@@ -1017,6 +1041,13 @@ public sealed class ConnectorConfigurationBypassGuardTests
         var withoutLineComments = Regex.Replace(sql, "--.*?$", "", RegexOptions.Multiline);
         return Regex.Replace(withoutLineComments, "'(?:[^']|'')*'", "''", RegexOptions.Singleline);
     }
+
+    /// <summary>
+    /// THE registration pipeline. Program.cs now contains only the host and the middleware
+    /// pipeline; every service registration lives here, in the one definition the
+    /// production-composition gate also validates.
+    /// </summary>
+    private const string RegistrationSourcePath = "src/OrqentraApi/OrqentraApiServiceRegistration.cs";
 
     private static string ReadSource(string relativePath)
         => File.ReadAllText(Path.Combine(RepoRoot(), relativePath));

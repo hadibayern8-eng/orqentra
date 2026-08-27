@@ -1,0 +1,291 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using FluentAssertions;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using OrqentraApi.Secrets;
+
+namespace OrqentraApi.Tests.Composition;
+
+/// <summary>
+/// THE D4 ENTRY GATE — proof that the REAL registration graph can actually be resolved.
+///
+/// WHAT WENT WRONG BEFORE, AND WHY NO EXISTING TEST CAUGHT IT
+///
+/// D3C-C registered <c>IConnectorSecretCoordinationStore</c> as a SINGLETON whose factory resolved a
+/// SCOPED <c>ISecretStore</c>. That is a captive dependency: the singleton factory runs against the
+/// ROOT provider, and a scoped service cannot be resolved there. The existing test-host composition
+/// did not detect this because both registrations were replaced with doubles. The defect surfaced as
+/// a 409 on the first real operator-recovery request.
+///
+/// THIS TEST VALIDATES THE PRODUCTION GRAPH, NOT A COPY OF IT
+///
+/// It calls <c>AddOrqentraApiServices</c> — the same method Program.cs calls, and the only
+/// definition of the graph that exists. A test that assembled its own registrations would validate a
+/// parallel graph and prove nothing; that was the flaw in the first design of this gate and it is
+/// why the pipeline was EXTRACTED rather than duplicated.
+///
+/// The ONLY services registered here that do not come from that method are the ones a HOST supplies
+/// and an application never registers for itself: hosting environment, logging and configuration.
+/// Every application service — every lifetime, every factory, every options binding — comes from the
+/// production method.
+///
+/// WHY EXPLICIT RESOLUTION IS REQUIRED, AND ValidateOnBuild IS NOT ENOUGH
+///
+/// <c>ValidateOnBuild</c> checks constructor-injected graphs. It does NOT execute factory lambdas,
+/// and the D3C-C defect WAS a factory lambda. Only actually resolving the service runs it. So every
+/// service is resolved from a REQUEST SCOPE with <c>ValidateScopes</c> on, which is the condition
+/// under which a captive dependency throws.
+///
+/// NOTHING IS CONTACTED. PostgreSQL is a never-dialled address, Vault is unreachable, and no Odoo
+/// call is possible: constructing a service is not using it, and every dependency here defers its
+/// I/O to first use.
+/// </summary>
+public sealed class ProductionCompositionTests
+{
+    // ── The gate ──────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void TheProductionGraph_BuildsWithScopeValidation()
+    {
+        // ValidateOnBuild surfaces missing constructor dependencies at build time rather than on
+        // the request that first needed them.
+        using var provider = BuildProductionProvider();
+
+        provider.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void EveryController_CanBeActivatedFromARequestScope()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var controllers = DiscoverControllers();
+        controllers.Should().NotBeEmpty("controller discovery must actually find the API's controllers");
+
+        var failures = new List<string>();
+        foreach (var controller in controllers)
+        {
+            try
+            {
+                // ActivatorUtilities is exactly how ASP.NET Core's default controller activator
+                // builds a controller: constructor parameters come from the REQUEST scope.
+                ActivatorUtilities.CreateInstance(scope.ServiceProvider, controller);
+            }
+            catch (Exception ex)
+            {
+                failures.Add(controller.Name + ": " + Innermost(ex).Message);
+            }
+        }
+
+        failures.Should().BeEmpty(
+            "every controller must be constructible from a request scope against the REAL " +
+            "registration graph; a failure here is a lifetime or missing-registration defect that " +
+            "would otherwise appear as a 500 on the first request to that route");
+    }
+
+    /// <summary>
+    /// The broadest sweep, and the one that would have caught D3C-C at the time.
+    ///
+    /// <c>IConnectorSecretCoordinationStore</c> was reachable from NO controller when it was
+    /// registered — the routing service that used it had no HTTP surface. Resolving only controllers
+    /// would therefore have missed it. Every application service is resolved instead, so a captive
+    /// dependency is caught the moment it is REGISTERED rather than the moment it is first REACHED.
+    /// </summary>
+    [Fact]
+    public void EveryRegisteredService_ResolvesFromARequestScope()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var serviceTypes = ApplicationServiceTypes();
+        serviceTypes.Should().NotBeEmpty("the sweep must actually find the API's own registrations");
+
+        var failures = new List<string>();
+        foreach (var serviceType in serviceTypes)
+        {
+            try
+            {
+                scope.ServiceProvider.GetService(serviceType);
+            }
+            catch (Exception ex)
+            {
+                failures.Add(serviceType.FullName + ": " + Innermost(ex).Message);
+            }
+        }
+
+        failures.Should().BeEmpty(
+            "every registered service must resolve from a request scope. A SINGLETON whose factory " +
+            "resolves a SCOPED dependency throws here and nowhere else — ValidateOnBuild does not " +
+            "execute factory lambdas, which is precisely how the D3C-C captive dependency shipped");
+    }
+
+    [Fact]
+    public void EveryHostedService_CanBeConstructed()
+    {
+        using var provider = BuildProductionProvider();
+
+        // Hosted services are resolved from the ROOT provider by the real host, so that is where
+        // they are resolved here. A hosted service that captured a scoped dependency would throw.
+        var hosted = provider.GetServices<IHostedService>().ToList();
+
+        hosted.Should().NotBeEmpty("the API registers background services and they must be constructible");
+    }
+
+    // ── The lifetimes this phase depends on ───────────────────────────────────
+
+    /// <summary>
+    /// A behavioural companion to the structural lifetime guard in
+    /// <c>ConnectorConfigurationBypassGuardTests</c>: that one asserts the two registrations SAY the
+    /// same lifetime; this asserts they RESOLVE to the same object, which is the property the
+    /// reserved coordination namespace actually depends on.
+    /// </summary>
+    [Fact]
+    public void TheCoordinationStore_IsTheSameInstanceAsTheSecretStore_WithinOneScope()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var secretStore = scope.ServiceProvider.GetRequiredService<ISecretStore>();
+        var coordination = scope.ServiceProvider.GetRequiredService<IConnectorSecretCoordinationStore>();
+
+        coordination.Should().BeSameAs(secretStore,
+            "the reserved __orqentra_ coordination surface and the ordinary secret surface must be " +
+            "one per-request VaultSecretStore, or they could observe different Vault state");
+    }
+
+    [Fact]
+    public void TwoScopes_GetDifferentSecretStores()
+    {
+        using var provider = BuildProductionProvider();
+        using var first = provider.CreateScope();
+        using var second = provider.CreateScope();
+
+        first.ServiceProvider.GetRequiredService<ISecretStore>()
+            .Should().NotBeSameAs(
+                second.ServiceProvider.GetRequiredService<ISecretStore>(),
+                "a scoped store shared across requests would carry one request's state into another");
+    }
+
+    // ── Fixture ───────────────────────────────────────────────────────────────
+
+    private static ServiceProvider BuildProductionProvider()
+        => BuildProductionServices().BuildServiceProvider(new ServiceProviderOptions
+        {
+            ValidateScopes = true,
+            ValidateOnBuild = true,
+        });
+
+    private static ServiceCollection BuildProductionServices()
+    {
+        var services = new ServiceCollection();
+
+        // Host-supplied services only. WebApplication.CreateBuilder registers these; an application
+        // never registers them for itself, so supplying them here is completing the host, not
+        // rewriting the application graph.
+        services.AddSingleton<IWebHostEnvironment>(CompositionHostEnvironment.Instance);
+        services.AddSingleton<IHostEnvironment>(CompositionHostEnvironment.Instance);
+        services.AddLogging();
+
+        // MVC's own internals take a DiagnosticListener/DiagnosticSource, which the WEB HOST
+        // registers - not the application. Without them ValidateOnBuild fails on framework
+        // descriptors (ControllerActionInvokerProvider and friends) and the gate would be reporting
+        // an incomplete host rather than a defect in this graph.
+        var diagnosticListener = new DiagnosticListener("Microsoft.AspNetCore");
+        services.AddSingleton(diagnosticListener);
+        services.AddSingleton<DiagnosticSource>(diagnosticListener);
+
+        var configuration = SafeConfiguration();
+        services.AddSingleton<IConfiguration>(configuration);
+
+        // THE production pipeline. Everything below this line came from Program.cs's own call.
+        services.AddOrqentraApiServices(configuration);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Configuration that satisfies every startup guard and reaches nothing.
+    ///
+    /// The PostgreSQL host is port 1 on loopback and names <c>orqentra_api</c>, because the startup
+    /// guard rejects the privileged schema owner and a fixture must never model a configuration the
+    /// runtime forbids. Vault points at an unreachable address. The RSA key is REAL — the startup
+    /// guard parses the PEM, and a fake one would fail for the wrong reason.
+    /// </summary>
+    private static IConfiguration SafeConfiguration()
+        => new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] =
+                    "Host=127.0.0.1;Port=1;Database=orqentra_composition_never_dialled;" +
+                    "Username=orqentra_api;Password=not-used;",
+                ["Jwt:PublicKey"] = CompositionKeys.PublicKeyPem,
+                ["Jwt:Issuer"] = "orqentra-iam-composition-test",
+                ["Vault:Address"] = "http://127.0.0.1:1",
+                ["Vault:EnvironmentSegment"] = "development",
+            })
+            .Build();
+
+    private static List<Type> DiscoverControllers()
+        => typeof(OrqentraApiServiceRegistration).Assembly
+            .GetTypes()
+            .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
+            .OrderBy(t => t.FullName, StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>
+    /// Every service type the API itself registers, minus the ones a HOST owns.
+    ///
+    /// Open generics are skipped because there is no closed type to resolve, and framework
+    /// registrations (MVC, authentication, options, logging, HTTP clients) are skipped because they
+    /// are not this application's composition — filtering to the OrqentraApi namespace is what makes
+    /// the sweep about THIS graph.
+    /// </summary>
+    private static List<Type> ApplicationServiceTypes()
+        => BuildProductionServices()
+            .Where(d => !d.ServiceType.IsGenericTypeDefinition)
+            .Select(d => d.ServiceType)
+            .Where(t => t.FullName != null
+                     && t.FullName.StartsWith("OrqentraApi.", StringComparison.Ordinal))
+            .Distinct()
+            .OrderBy(t => t.FullName, StringComparer.Ordinal)
+            .ToList();
+
+    private static Exception Innermost(Exception ex)
+        => ex.InnerException is null ? ex : Innermost(ex.InnerException);
+}
+
+/// <summary>A real RSA public key, generated once — the startup guard parses it for real.</summary>
+internal static class CompositionKeys
+{
+    private static readonly RSA Rsa = RSA.Create(2048);
+    public static readonly string PublicKeyPem = Rsa.ExportSubjectPublicKeyInfoPem();
+}
+
+/// <summary>
+/// The hosting environment WebApplication.CreateBuilder would supply. ApplicationName must be the
+/// API assembly's name, or MVC's application-part discovery finds no controllers — which would make
+/// the controller sweep pass vacuously.
+/// </summary>
+internal sealed class CompositionHostEnvironment : IWebHostEnvironment
+{
+    public static readonly CompositionHostEnvironment Instance = new();
+
+    public string ApplicationName { get; set; } =
+        typeof(OrqentraApiServiceRegistration).Assembly.GetName().Name!;
+
+    public string EnvironmentName { get; set; } = Environments.Production;
+    public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+    public string WebRootPath { get; set; } = AppContext.BaseDirectory;
+
+    public IFileProvider ContentRootFileProvider { get; set; } =
+        new PhysicalFileProvider(AppContext.BaseDirectory);
+
+    public IFileProvider WebRootFileProvider { get; set; } =
+        new PhysicalFileProvider(AppContext.BaseDirectory);
+}
