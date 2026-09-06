@@ -22,7 +22,8 @@ export interface Connector {
   connector_type: string;
   source_system: string;
   auth_method: string;
-  credentials_configured: boolean;
+  // credentials_configured: REMOVED in D5. Reference presence is not secret presence;
+  // GET /v1/connectors/{id}/configuration is authoritative.
   transport_mode: string;
   polling_interval_sec: number | null;
   version: string;

@@ -31,7 +31,7 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task Register_SetsOrganizationIdFromToken_NotFromBody()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = ClientFor(orgId);
 
         var resp = await client.PostAsJsonAsync("/v1/connectors", ConnectorTestData.ValidPollingRequest());
@@ -47,8 +47,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_ReturnsOnlyCallerOrgConnectors()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var clientA = ClientFor(orgA);
         var clientB = ClientFor(orgB);
 
@@ -71,8 +71,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetById_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var clientA = ClientFor(orgA);
         var clientB = ClientFor(orgB);
 
@@ -86,8 +86,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task Enable_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).PostAsync($"/v1/connectors/{connectorId}/enable", null);
@@ -97,8 +97,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task Disable_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).PostAsync($"/v1/connectors/{connectorId}/disable", null);
@@ -108,8 +108,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task Update_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).PutAsJsonAsync(
@@ -121,8 +121,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetHealth_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).GetAsync($"/v1/connectors/{connectorId}/health");
@@ -132,8 +132,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetLogs_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).GetAsync($"/v1/connectors/{connectorId}/logs");
@@ -143,8 +143,8 @@ public sealed class ConnectorOrgIsolationTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task TestConnection_Returns404_WhenCallerIsWrongOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var connectorId = await RegisterAsync(ClientFor(orgA));
 
         var resp = await ClientFor(orgB).PostAsync($"/v1/connectors/{connectorId}/test", null);

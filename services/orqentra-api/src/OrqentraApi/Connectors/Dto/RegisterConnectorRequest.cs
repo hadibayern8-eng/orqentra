@@ -21,10 +21,22 @@ public sealed class RegisterConnectorRequest
     [JsonPropertyName("auth_method")]
     public string AuthMethod { get; init; } = "";
 
-    [Required]
-    [VaultRef]
+    /// <summary>
+    /// SERVER-OWNED SINCE D5-B. Omit it.
+    ///
+    /// This was <c>[Required] [VaultRef]</c>, and the change from mandatory to forbidden is a
+    /// deliberate breaking change to the registration contract. The old contract could not
+    /// actually work: a canonical reference embeds the connector id, and the id is minted INSIDE
+    /// RegisterAsync — so no caller could ever supply one that
+    /// <see cref="OrqentraApi.Secrets.CredentialReference.Parse"/> would accept. The only code
+    /// that minted a usable reference was the legacy Odoo configure route, as a side effect.
+    ///
+    /// A non-empty value is REJECTED rather than ignored. A caller who sends a reference believes
+    /// it will be used; silently overriding it would send their secret somewhere they did not
+    /// choose, discovered later as a missing credential.
+    /// </summary>
     [JsonPropertyName("credential_ref")]
-    public string CredentialRef { get; init; } = "";
+    public string? CredentialRef { get; init; }
 
     [Required]
     [AllowedValues("polling", "webhook", "grpc_stream")]

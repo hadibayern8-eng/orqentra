@@ -56,7 +56,9 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, Resolver(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, Resolver(),
+            OrqentraApi.Tests.Secrets.TestVaultConfig.Build(),
+            NullLogger<ConnectorService>.Instance);
     }
 
     /// <summary>Registers a connector and gives it a server-owned config entry, as Odoo configure would.</summary>
@@ -263,16 +265,64 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
     // ── 8. The Odoo configuration path is still the writer ────────────────────────────────────
 
     [Fact]
-    public void OdooConfigurationPath_RemainsTheOnlyWriterOfTheReservedEntry()
+    public void TheLegacySnapshot_HasZeroProductionWriters()
     {
-        // ConfigureAsync writes connector.UesMapping["_odoo_config"] directly on the record; the
-        // generic guard only constrains what a CLIENT may send through Register/Update. This is a
-        // structural assertion that the Odoo writer still exists and was not disabled by D0.
-        var odooSource = File.ReadAllText(Path.Combine(
-            RepoRoot(), "src/OrqentraApi/Connectors/Odoo/OdooConnectorService.cs"));
+        // THE INVARIANT INVERTED IN D5-B. This test used to assert that a writer still EXISTS
+        // (D0 protected it from generic overwrites); it now asserts that none does.
+        //
+        // Retiring the configure route alone would NOT have achieved this. Detection output was
+        // written into the same key from five execution call sites, so an ordinary sync or
+        // test-connection wrote the legacy snapshot — which made "freeze it" impossible and, worse,
+        // could CREATE the key on a never-legacy connector and flip it from UNCONFIGURED_GENERIC to
+        // LEGACY_MANAGED just by running. Relocating those hints to their own reserved keys is what
+        // reduced this to zero.
+        //
+        // The snapshot is RETAINED, deliberately: it is the one-release rollback artifact that
+        // keeps a previous application build able to read this database. D6 owns its removal.
+        var productionRoot = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
-        odooSource.Should().Contain($"UesMapping[\"{Reserved}\"]",
-            "the Odoo configuration path must still be able to write its own compatibility payload");
+        var writers = Directory
+            .EnumerateFiles(productionRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(f => StripComments(File.ReadAllText(f)).Contains($"UesMapping[\"{Reserved}\"] ="))
+            .Select(f => Path.GetFileName(f))
+            .ToList();
+
+        writers.Should().BeEmpty(
+            "the frozen legacy snapshot must never be written again by any production path; "
+            + "it is a rollback artifact, and a writable rollback artifact is a second source of truth");
+    }
+
+    /// <summary>
+    /// READS survive, and only where ownership genuinely requires them.
+    ///
+    /// The resolver owns interpretation of the snapshot (states 4 and 6), and adoption projects it
+    /// into the generic model. No execution service reaches it directly any more — that indirection
+    /// is what makes the eligibility gate impossible to bypass.
+    /// </summary>
+    [Fact]
+    public void TheLegacySnapshot_IsReadOnlyThroughTheApprovedSurfaces()
+    {
+        var productionRoot = Path.Combine(RepoRoot(), "src/OrqentraApi");
+
+        // Comments are stripped before scanning, so this list names only files whose CODE touches
+        // the key. Explaining in prose why the snapshot must never be written is not a read of it.
+        var allowed = new[]
+        {
+            "ReservedConnectorMetadataKeys.cs",        // the constant itself
+            "PostgresConnectorRepository.cs",          // the single-row ownership read
+            "OdooExecutionConfigurationResolver.cs",   // owns legacy interpretation
+            "OdooLegacyConfigurationProjection.cs",    // adoption projection
+        };
+
+        var offenders = Directory
+            .EnumerateFiles(productionRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(f => StripComments(File.ReadAllText(f)).Contains(Reserved))
+            .Select(Path.GetFileName)
+            .Where(name => !allowed.Contains(name))
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "a service that reads the legacy snapshot directly has bypassed the ownership gate");
     }
 
     [Fact]
@@ -284,8 +334,24 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
             ReservedConnectorMetadataKeys.IsReserved(variant).Should().BeFalse(
                 $"'{variant}' is a different key — no fuzzy matching");
 
-        ReservedConnectorMetadataKeys.All.Should().BeEquivalentTo([Reserved],
-            "this list must shrink to empty when Odoo configuration migrates, never grow");
+        // D5-B: three keys, and the two new ones are the reason the count grew rather than shrank.
+        //
+        // Detection output (detected_api_mode / detected_odoo_version) used to live INSIDE
+        // _odoo_config, written by five execution call sites. That made "freeze the legacy
+        // snapshot" impossible and let an ordinary sync CREATE the key on a never-legacy connector,
+        // flipping it from UNCONFIGURED_GENERIC to LEGACY_MANAGED just by running. Moving those
+        // hints to their own reserved keys is what reduced _odoo_config to ZERO writers.
+        //
+        // The original intent still stands: this list shrinks to empty when D6 removes the frozen
+        // snapshot and its hints. It is a staging area, not a home.
+        ReservedConnectorMetadataKeys.All.Should().BeEquivalentTo(
+            [Reserved, "_odoo_runtime_legacy", "_odoo_runtime_generic"],
+            "the reserved set is exact; every member is temporary and D6 owns its removal");
+
+        ReservedConnectorMetadataKeys.IsReserved("_odoo_runtime_legacy").Should().BeTrue();
+        ReservedConnectorMetadataKeys.IsReserved("_odoo_runtime_generic").Should().BeTrue();
+        ReservedConnectorMetadataKeys.IsReserved("_odoo_runtime").Should().BeFalse(
+            "matching stays exact and ordinal - a prefix is a different key");
     }
 
     // ── 10. The reserved entry is no longer exposed as a UES mapping ──────────────────────────
@@ -319,7 +385,7 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task ListAndGetEndpoints_DoNotExposeTheReservedEntry()
     {
-        var org = $"org-{Guid.NewGuid():N}";
+        var org = Guid.NewGuid().ToString();
         var repo = factory.Services.GetRequiredService<IConnectorRepository>();
         var record = new ConnectorRecord
         {
@@ -360,7 +426,7 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
     [Fact]
     public async Task ApiUpdate_SupplyingTheReservedEntry_Returns422_WithTheEstablishedEnvelope()
     {
-        var org = $"org-{Guid.NewGuid():N}";
+        var org = Guid.NewGuid().ToString();
         var client = factory.CreateClientForOrg(org);
 
         var created = await client.PostAsJsonAsync(
@@ -382,6 +448,17 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
         using var errDoc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         errDoc.RootElement.GetProperty("errors")[0].GetProperty("code").GetString()
             .Should().Be("VALIDATION_ERROR");
+    }
+
+    /// <summary>Removes comments so a structural guard scans CODE rather than prose.</summary>
+    private static string StripComments(string source)
+    {
+        source = System.Text.RegularExpressions.Regex.Replace(
+            source, @"/\*.*?\*/", string.Empty,
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+        return System.Text.RegularExpressions.Regex.Replace(
+            source, @"^\s*//.*$", string.Empty,
+            System.Text.RegularExpressions.RegexOptions.Multiline);
     }
 
     private static string RepoRoot()

@@ -1,15 +1,9 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   fetchConnectors,
-  getOdooConfig,
-  configureOdooConnector,
-  testOdooConnection,
-  syncNowOdoo,
   getSyncHistoryOdoo,
-  runOdooDiscovery,
   getOdooDiscovery,
   getOdooSyncPlan,
-  backfillOdoo,
 } from '@/services/connectorsApi';
 import { setAccessToken, clearAccessToken } from '@/auth/accessTokenStore';
 import { resetRefreshCoordinatorForTests } from '@/auth/apiClient';
@@ -52,18 +46,15 @@ describe('connectorsApi', () => {
     const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
 
     await fetchConnectors();
-    await getOdooConfig();
-    await testOdooConnection();
-    await syncNowOdoo();
     await getSyncHistoryOdoo();
-    await runOdooDiscovery();
     await getOdooDiscovery();
     await getOdooSyncPlan();
-    await configureOdooConnector({} as never);
-    await backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never);
 
+    // 4, not 8: all FOUR execution helpers moved to connectorExecutionApi in the D5-B2
+    // correction, because they addressed operations by source system and so could not name which
+    // connector instance to run. Their tenant-authority invariant is asserted in that suite.
     const urls = spy.mock.calls.map((c) => c[0] as string);
-    expect(urls).toHaveLength(10);
+    expect(urls).toHaveLength(4);
     for (const url of urls) {
       expect(url).not.toContain('organization_id');
     }
@@ -107,7 +98,6 @@ describe('connectorsApi', () => {
   });
 
   it.each([
-    ['getOdooConfig', getOdooConfig],
     ['getOdooDiscovery', getOdooDiscovery],
     ['getOdooSyncPlan', getOdooSyncPlan],
   ])('%s returns null on 404 rather than throwing', async (_name, fn) => {
@@ -115,22 +105,41 @@ describe('connectorsApi', () => {
     await expect((fn as () => Promise<unknown>)()).resolves.toBeNull();
   });
 
-  it('configureOdooConnector POSTs a JSON body', async () => {
-    const spy = stubFetch({ json: () => Promise.resolve({ data: { id: 'c1' } }) });
+  it('exposes NO helper that calls a retired legacy configuration route', async () => {
+    // SUPERSEDES the configureOdooConnector POST test. Configuration moved to the generic,
+    // connector-id-addressed API; both legacy routes answer 410. A helper surviving here would be
+    // a live path to a tombstone, so its ABSENCE is the assertion.
+    const api = await import('@/services/connectorsApi');
 
-    await configureOdooConnector({ url: 'https://example.odoo.com' } as never);
+    expect(Object.keys(api)).not.toContain('configureOdooConnector');
+    expect(Object.keys(api)).not.toContain('getOdooConfig');
 
-    const [url, init] = lastCall(spy);
-    expect(url).toContain('/v1/connectors/odoo/configure');
-    expect(init?.method).toBe('POST');
-    expect((init?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    // And no SOURCE-WIDE EXECUTION helper either. These three moved to connectorExecutionApi
+    // because `/v1/connectors/odoo/test-connection` cannot say WHICH Odoo connector to run.
+    expect(Object.keys(api)).not.toContain('testOdooConnection');
+    expect(Object.keys(api)).not.toContain('syncNowOdoo');
+    expect(Object.keys(api)).not.toContain('runOdooDiscovery');
+    expect(Object.keys(api)).not.toContain('backfillOdoo');
+
+    const source = Object.values(api)
+      .filter(v => typeof v === 'function')
+      .map(fn => fn.toString())
+      .join(' ');
+    expect(source).not.toContain('/v1/connectors/odoo/configure');
+    expect(source).not.toContain("/v1/connectors/odoo/config'");
+
+    // No sole-instance EXECUTION route may survive in this module.
+    expect(source).not.toContain('/v1/connectors/odoo/test-connection');
+    expect(source).not.toContain('/v1/connectors/odoo/sync-now');
+    expect(source).not.toContain('/v1/connectors/odoo/discovery/run');
+    expect(source).not.toContain('/v1/connectors/odoo/backfill');
   });
 
   it('never places credentials in a connector URL', async () => {
     const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
 
     await fetchConnectors();
-    await getOdooConfig();
+    await getSyncHistoryOdoo();
 
     for (const [url] of spy.mock.calls as Array<[string, unknown]>) {
       expect(url).not.toContain('credential_ref');
@@ -140,26 +149,8 @@ describe('connectorsApi', () => {
   });
 
   /**
-   * Backfill surfaces the server's own message because it names which models failed. The test
-   * pins that behaviour so a refactor cannot silently reduce it to a bare status code.
+   * SUPERSEDED. The two backfill error-surfacing tests moved with the helper to
+   * connectorExecutionApi.test.ts, which asserts the same behaviour — server message preferred,
+   * status code as fallback — against the connector-id addressed route.
    */
-  it('backfillOdoo surfaces the server error message when present', async () => {
-    stubFetch({
-      ok: false,
-      status: 400,
-      json: () => Promise.resolve({ errors: [{ message: 'Model account.move is not syncable' }] }),
-    });
-
-    await expect(
-      backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never),
-    ).rejects.toThrow('Model account.move is not syncable');
-  });
-
-  it('backfillOdoo falls back to the status when no message is returned', async () => {
-    stubFetch({ ok: false, status: 500, json: () => Promise.reject(new Error('not json')) });
-
-    await expect(
-      backfillOdoo({ mode: 'rebuild_missing_events', dry_run: true } as never),
-    ).rejects.toThrow('500');
-  });
 });

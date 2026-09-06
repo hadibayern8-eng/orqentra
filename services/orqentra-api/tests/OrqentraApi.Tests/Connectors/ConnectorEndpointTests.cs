@@ -37,7 +37,7 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_ReturnsConnectorsForTheTokensOrg()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = AuthedClient(orgId);
         await RegisterAsync(client);
 
@@ -61,8 +61,8 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_IsOrgScoped_DoesNotReturnOtherOrgConnectors()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         await RegisterAsync(AuthedClient(orgA));
 
         var resp = await AuthedClient(orgB).GetAsync("/v1/connectors");
@@ -80,8 +80,8 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_QueryParameterCannotSelectAnotherOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         await RegisterAsync(AuthedClient(orgA));
 
         var resp = await AuthedClient(orgB).GetAsync($"/v1/connectors?organization_id={orgA}");
@@ -98,7 +98,7 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_DoesNotReturnCredentialRef()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = AuthedClient(orgId);
         await RegisterAsync(client);
 
@@ -111,9 +111,19 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     }
 
     [Fact]
-    public async Task List_ReturnsCredentialsConfigured_AsBool()
+    public async Task List_DoesNotClaimToKnowWhetherASecretIsStored()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        // SUPERSEDES List_ReturnsCredentialsConfigured_AsBool.
+        //
+        // credentials_configured was defined as "a credential_ref string exists". Since D5-B
+        // derives that reference at registration, it would be permanently true for every connector
+        // and would say nothing at all.
+        //
+        // It was REMOVED rather than redefined, because the honest definition — "a required secret
+        // is actually present" — cannot be answered from the connectors table. Answering it here
+        // would mean one Vault read PER CONNECTOR behind a listing, and an N+1 credential lookup is
+        // a worse outcome than not showing a badge.
+        var orgId = Guid.NewGuid().ToString();
         var client = AuthedClient(orgId);
         await RegisterAsync(client);
 
@@ -122,8 +132,11 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         using var doc = JsonDocument.Parse(body);
 
         var first = doc.RootElement.GetProperty("data").EnumerateArray().First();
-        first.TryGetProperty("credentials_configured", out var credProp).Should().BeTrue();
-        credProp.ValueKind.Should().Be(JsonValueKind.True);
+        first.TryGetProperty("credentials_configured", out _).Should().BeFalse(
+            "the list route must not carry a field that only pretends to know about secrets; "
+            + "GET /v1/connectors/{id}/configuration is authoritative");
+        first.TryGetProperty("credential_ref", out _).Should().BeFalse(
+            "and it must never carry the reference itself");
     }
 
     // ── GET /v1/connectors/{id} ───────────────────────────────────────────────
@@ -131,7 +144,7 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetById_ReturnsConnector_ForTheTokensOrg()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = AuthedClient(orgId);
         var id = await RegisterAsync(client);
 
@@ -147,8 +160,8 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetById_DifferentOrg_Returns404()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var id = await RegisterAsync(AuthedClient(orgA));
 
         // Reported as missing rather than forbidden, so the response cannot confirm it exists.
@@ -159,7 +172,7 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetById_Returns401_WhenUnauthenticated()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var id = await RegisterAsync(AuthedClient(orgId));
 
         var resp = await AnonClient().GetAsync($"/v1/connectors/{id}");
@@ -171,7 +184,7 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task List_ResponseContainsExpectedFields()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = AuthedClient(orgId);
         await RegisterAsync(client);
 
@@ -184,7 +197,8 @@ public sealed class ConnectorEndpointTests(ApiWebApplicationFactory factory)
         first.TryGetProperty("source_system",        out _).Should().BeTrue();
         first.TryGetProperty("connector_type",       out _).Should().BeTrue();
         first.TryGetProperty("health",               out _).Should().BeTrue();
-        first.TryGetProperty("credentials_configured", out _).Should().BeTrue();
+        first.TryGetProperty("credentials_configured", out _).Should().BeFalse(
+            "removed in D5-B — see List_DoesNotClaimToKnowWhetherASecretIsStored");
         first.TryGetProperty("enabled",              out _).Should().BeTrue();
     }
 }

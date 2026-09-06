@@ -24,6 +24,7 @@ public sealed class OdooBackfillService(
     IEventRepository            eventRepository,
     IHttpClientFactory          httpClientFactory,
     IConfiguration              configuration,
+    IOdooExecutionConfigurationResolver resolver,
     ILogger<OdooBackfillService> logger) : IOdooBackfillService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -140,13 +141,23 @@ public sealed class OdooBackfillService(
         List<string> warnings,
         DateTimeOffset startedAt, CancellationToken ct)
     {
-        // Resolve Odoo API auth — reads api_key from secret store, never logs it.
-        var config    = GetOdooConfig(connector);
-        var reference = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
-        var hasKey    = reference is not null
-            && await secretStore.HasSecretAsync(reference, "api_key", ct);
+        // OPERATIONAL resolver. Backfill republishes historical records into the real pipeline,
+        // so it is the LAST place an unverified configuration should be allowed to run.
+        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
+        if (!resolution.IsRunnable)
+        {
+            logger.LogWarning(
+                "Odoo backfill blocked by state org={OrgId} connector={ConnectorId} status={Status}",
+                organizationId, connectorId, resolution.Status);
+            throw new InvalidOperationException(
+                resolution.Reason ?? "Configuration is not eligible for execution.");
+        }
 
-        if (!hasKey || config is null)
+        var runtime   = resolution.Configuration!;
+        var reference = runtime.CredentialReference;
+        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
+
+        if (!hasKey)
         {
             logger.LogWarning(
                 "Odoo backfill attempted without credentials org={OrgId} connector={ConnectorId}",
@@ -156,12 +167,13 @@ public sealed class OdooBackfillService(
                 "Configure the connector with a real API key before running backfill.");
         }
 
-        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
-        var url      = config["url"];
-        var db       = config["database"];
-        var username = config["username"];
-        var connTz   = config.GetValueOrDefault("connector_timezone");
-        var connFmt  = config.GetValueOrDefault("date_format");
+        var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
+        var config   = RuntimeAsLegacyMap(runtime);
+        var url      = runtime.Url;
+        var db       = runtime.Database;
+        var username = runtime.Username;
+        var connTz   = runtime.Timezone;
+        var connFmt  = runtime.DateFormat;
 
         var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
             config, url, db, username, apiKey, ct);
@@ -522,10 +534,26 @@ public sealed class OdooBackfillService(
         return new HashSet<string>(StringComparer.Ordinal);
     }
 
-    private static Dictionary<string, string>? GetOdooConfig(ConnectorRecord connector)
+    // GetOdooConfig was REMOVED in D5-B — see OdooDiscoveryService for the reasoning.
+
+    /// <summary>
+    /// The resolved configuration in the flat shape ResolveClientAndAuthAsync still reads.
+    /// A translation at the boundary, not a store: the helper keeps its signature while its INPUT
+    /// stops being "whatever happened to be in ues_mapping".
+    /// </summary>
+    private static Dictionary<string, string> RuntimeAsLegacyMap(OdooRuntimeConfiguration runtime)
     {
-        connector.UesMapping.TryGetValue("_odoo_config", out var cfg);
-        return cfg;
+        var map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["url"] = runtime.Url,
+            ["database"] = runtime.Database,
+            ["username"] = runtime.Username,
+            ["api_mode"] = runtime.ApiMode,
+        };
+        if (runtime.DetectedApiMode is { } dm) map["detected_api_mode"] = dm;
+        if (runtime.Timezone is { } tz) map["connector_timezone"] = tz;
+        if (runtime.DateFormat is { } df) map["date_format"] = df;
+        return map;
     }
 
     private static string ComputeIdempotencyKey(

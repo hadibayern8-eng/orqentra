@@ -178,6 +178,12 @@ public static class OrqentraApiServiceRegistration
         services.AddScoped<IConnectorConfigurationAudit, ConnectorConfigurationAuditWriter>();
         services.AddScoped<ConnectorConfigurationService>();
 
+        // D5 ownership. All SCOPED: the resolver and the adoption service both take the scoped
+        // configuration repository and the scoped secret store, so a singleton here would be the
+        // captive-dependency defect D3C-C shipped and the composition gate now catches.
+        services.AddScoped<IOdooExecutionConfigurationResolver, OdooExecutionConfigurationResolver>();
+        services.AddScoped<IOdooLegacyAdoptionService, OdooLegacyAdoptionService>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.

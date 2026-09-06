@@ -71,9 +71,13 @@ public sealed class OdooVaultRuntimeStoreTests
             history, new VaultRuntimeNoOpDiscoveryRepo(), httpFactory, cfg,
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
+        var d5 = D5TestWiring.BuildResolver(repo, cfg);
+
         var svc = new OdooConnectorService(
             repo, store, new VaultRuntimeOdooApiClientFactory(), httpFactory, cfg, history,
             orchestrator, new InMemoryEventRepository(),
+            d5.Resolver,
+            d5.Configuration,
             NullLogger<OdooConnectorService>.Instance);
 
         return new Harness(svc, repo, vault, store, history, ingest, cfg);
@@ -104,7 +108,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -120,7 +124,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -140,7 +144,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -157,7 +161,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -171,7 +175,7 @@ public sealed class OdooVaultRuntimeStoreTests
         // (VaultSecretStore uses a server-side KV v2 patch, never a read-merge-overwrite).
         await h.Store.StoreSecretAsync(reference, "unrelated_field", "keep-me");
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = "second-synthetic-key",
@@ -192,7 +196,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var patchesBefore = h.Vault.PatchCallCount;
 
         // Non-secret update only — no api_key submitted.
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com/changed", Database = "odoo_db",
             Username = "admin",
@@ -212,7 +216,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -233,7 +237,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -257,7 +261,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -278,7 +282,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -301,7 +305,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -356,10 +360,19 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var readsBefore = h.Vault.ReadCallCount;
 
-        var act = async () => await h.Service.TestConnectionAsync(OrgId);
+        // THE SECURITY PROPERTY IS UNCHANGED AND IS STILL THE POINT OF THIS TEST: a reference
+        // that cannot be trusted must be refused BEFORE any Vault request is issued.
+        //
+        // What changed is the MECHANISM. It used to surface as a CredentialReferenceException
+        // thrown from deep inside execution; the resolver now catches it and returns a typed
+        // Invalid resolution instead. A typed refusal is what lets the caller distinguish "this
+        // connector's configuration is broken" from "the credential service is down" without
+        // catching exceptions by type — and it is why a blocked connector no longer produces a 500.
+        var result = await h.Service.TestConnectionAsync(OrgId);
 
-        await act.Should().ThrowAsync<CredentialReferenceException>(
-            "an invalid credential reference is a configuration fault, not a Vault outage");
+        result.Success.Should().BeFalse("an unusable credential reference is a configuration fault");
+        result.MockMode.Should().BeFalse(
+            "and it must never be softened into a mock success, which is what would hide it");
 
         h.Vault.ReadCallCount.Should().Be(readsBefore,
             "validation must reject the reference BEFORE any Vault request is issued");
@@ -373,7 +386,7 @@ public sealed class OdooVaultRuntimeStoreTests
     {
         var h = BuildHarness();
         await SeedConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = TestApiKey,
@@ -403,9 +416,11 @@ public sealed class OdooVaultRuntimeStoreTests
             h.History, new VaultRuntimeNoOpDiscoveryRepo(), httpFactory, h.Config,
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
+        var d5 = D5TestWiring.BuildResolver(h.Repo, h.Config);
         return new OdooConnectorService(
             h.Repo, new VaultSecretStore(vault), new VaultRuntimeOdooApiClientFactory(),
             httpFactory, h.Config, h.History, orchestrator, new InMemoryEventRepository(),
+            d5.Resolver, d5.Configuration,
             NullLogger<OdooConnectorService>.Instance);
     }
 }

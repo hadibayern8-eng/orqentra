@@ -137,6 +137,46 @@ public sealed record ConnectorBackfillRequest
     public bool ConfirmForceRepublish { get; init; }
 }
 
+/// <summary>
+/// Per-unit detail for an operation that processes several logical units and can partially
+/// succeed. ADAPTER-AGNOSTIC BY CONSTRUCTION: every field is either an identity, a status, or an
+/// event counter this framework already defines at the aggregate level, so a second connector
+/// populates the same record for whatever ITS execution unit is.
+///
+/// <see cref="Key"/> is that unit, named by the adapter — an Odoo model, and for another source
+/// system whatever it processes independently. The framework never interprets it, so no source
+/// system's vocabulary leaks into the generic contract.
+///
+/// The counters deliberately reuse the aggregate names on
+/// <see cref="ConnectorBackfillOutcome"/>: same meaning, narrower scope. A caller that understands
+/// the total already understands the row.
+/// </summary>
+public sealed record ConnectorOperationItemResult
+{
+    /// <summary>The adapter's logical execution unit. Never a credential, path or configuration value.</summary>
+    public required string Key { get; init; }
+
+    public ConnectorOperationStatus Status { get; init; }
+
+    public int RecordsScanned { get; init; }
+    public int EventsMissing { get; init; }
+    public int EventsPublished { get; init; }
+    public int EventsAlreadyPresent { get; init; }
+    public int FailedRecords { get; init; }
+
+    /// <summary>
+    /// Start of the window this unit was actually processed from, when the adapter derived one
+    /// rather than being given it. Null means "no prior position — everything in range".
+    /// </summary>
+    public DateTimeOffset? DetectedFrom { get; init; }
+
+    /// <summary>
+    /// Safe, already-sanitised failure text for this unit, or null. Adapters must not place
+    /// credentials, secrets, connection strings or configuration values here.
+    /// </summary>
+    public string? Error { get; init; }
+}
+
 public sealed record ConnectorBackfillOutcome : ConnectorOperationOutcome
 {
     public ConnectorBackfillMode Mode { get; init; }
@@ -146,6 +186,12 @@ public sealed record ConnectorBackfillOutcome : ConnectorOperationOutcome
     public int EventsPublished { get; init; }
     public int EventsAlreadyPresent { get; init; }
     public int FailedRecords { get; init; }
+
+    /// <summary>
+    /// Per-unit breakdown. EMPTY IS VALID and means the adapter reported totals only — callers
+    /// must render the aggregate without it rather than treating absence as zero work.
+    /// </summary>
+    public IReadOnlyList<ConnectorOperationItemResult> ItemResults { get; init; } = [];
 }
 
 public sealed record ConnectorHealthSnapshot : ConnectorOperationOutcome

@@ -1,0 +1,56 @@
+using Microsoft.Extensions.Configuration;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Tests.Events;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// Builds the D5 execution resolver the Odoo services now depend on.
+///
+/// The resolver is deliberately NOT a stub here. It is the real
+/// <see cref="OdooExecutionConfigurationResolver"/> over a configuration repository backed by the
+/// SAME records as the connector repository — so a legacy fixture seeded through
+/// <see cref="LegacyOdooSeed"/> derives to LEGACY_MANAGED exactly as it would in production, and
+/// every existing Odoo test keeps proving what it was written to prove.
+///
+/// Stubbing the resolver would have been easier and would have quietly removed the eligibility
+/// gate from every one of those tests.
+/// </summary>
+public static class D5TestWiring
+{
+    /// <summary>The real provider set, so schema-version checks are genuine.</summary>
+    public static ConnectorConfigurationProviderResolver Providers { get; } =
+        new([new OdooConfigurationProvider()]);
+
+    public static (IOdooExecutionConfigurationResolver Resolver, LegacyBackedConfigurationRepository Configuration)
+        BuildResolver(InMemoryConnectorRepository repository, IConfiguration configuration)
+    {
+        var configRepo = new LegacyBackedConfigurationRepository(repository);
+        return (new OdooExecutionConfigurationResolver(configRepo, Providers, configuration), configRepo);
+    }
+
+    /// <summary>
+    /// Builds the Odoo service with its D5 dependencies wired to ONE configuration repository.
+    ///
+    /// The single instance matters: the resolver reads the columns and the detection writer patches
+    /// the hints, and in production those are the same row. Two instances would let a test observe
+    /// a hint the resolver cannot see.
+    /// </summary>
+    public static OdooConnectorService BuildOdooService(
+        InMemoryConnectorRepository repository,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IHttpClientFactory httpClientFactory,
+        IConfiguration configuration,
+        IOdooSyncHistoryRepository history,
+        OdooModelSyncOrchestrator orchestrator)
+    {
+        var (resolver, configRepo) = BuildResolver(repository, configuration);
+        return new OdooConnectorService(
+            repository, secretStore, apiClientFactory, httpClientFactory, configuration,
+            history, orchestrator, new InMemoryEventRepository(),
+            resolver, configRepo,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+    }
+}

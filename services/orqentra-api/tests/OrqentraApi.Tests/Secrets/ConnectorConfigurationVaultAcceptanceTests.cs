@@ -96,6 +96,9 @@ public sealed class ConnectorConfigurationVaultAcceptanceTests
         {
             ConnectorId = connectorId,
             OrganizationId = OrgA,
+            SourceSystem = Connectors.D4TestConfigurationProvider.TestSourceSystem,
+            CredentialRef = CredentialReference.Create(
+                "development", Guid.Parse(OrgA), connectorId).ToString(),
         };
         if (revision > 0)
         {
@@ -217,6 +220,116 @@ public sealed class ConnectorConfigurationVaultAcceptanceTests
         h.Store.Rows[0].Document.Values["endpoint"].StringValue.Should().Be("https://moved.example");
         (await h.Vault.GetSecretAsync(h.Reference, "api_key")).Should().Be(credential);
         h.Store.CombinedWrites.Should().Be(1);
+    }
+
+    // ── T4: THE CANDIDATE CREDENTIAL FREEZE ───────────────────────────────────
+
+    /// <summary>
+    /// T4 — A FROZEN LEGACY ADOPTION CANDIDATE MUST NOT BE ABLE TO MOVE ITS CREDENTIAL.
+    ///
+    /// This is the single most consequential Vault property in D5, and it is invisible in
+    /// PostgreSQL. Legacy fallback and generic configuration share ONE credential_ref and ONE Vault
+    /// api_key. While a candidate is frozen it is still EXECUTING on its legacy configuration, so a
+    /// generic secret Set would swap the credential underneath a connector that is live — silently,
+    /// with nothing inconsistent for the database to notice and nothing in the HTTP response to
+    /// suggest anything happened to the running configuration.
+    ///
+    /// The proof is the Vault KV VERSION. It is the only evidence that survives a refactor of the
+    /// client or the routing service: if the version has not moved, no write reached Vault,
+    /// whatever the code path believed it was doing.
+    ///
+    /// The connector here is a CANDIDATE — adopted, never verified, legacy snapshot present — which
+    /// the ownership row expresses by revision &gt; 0 with a NULL latch and a snapshot.
+    /// </summary>
+    [RequiresD4VaultFact]
+    public async Task ACandidatesCredential_IsFrozen_AndItsVaultVersionNeverMoves()
+    {
+        // Adopted at revision 1 with a credential already in Vault, exactly as the real adoption
+        // path leaves a connector: the secret was RETAINED, never re-written.
+        var h = Build(revision: 1);
+        var credential = FreshCredential();
+        await WriteAsync(h, 1, $$"""[{ "key": "api_key", "action": "set", "value": "{{credential}}" }]""");
+
+        var atAdoption = await h.Vault.ReadMutationBaselineAsync(h.Reference);
+
+        // Make it a candidate: the latch stays NULL and a frozen legacy snapshot exists.
+        var row = h.Store.Rows.Single(r => r.ConnectorId == h.ConnectorId);
+        row.VerifiedRevision = null;
+        row.LegacySnapshot = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["url"] = "https://legacy.example.com",
+            ["database"] = "legacy_db",
+            ["username"] = "legacy_user",
+            ["api_mode"] = "auto",
+        };
+
+        // 1. A generic secret Set is refused by ownership, not by validation.
+        var set = await WriteAsync(h, row.Revision,
+            $$"""[{ "key": "api_key", "action": "set", "value": "{{FreshCredential()}}" }]""");
+        set.Status.Should().Be(ConnectorConfigurationRequestStatus.AdoptionVerificationRequired,
+            "a candidate is frozen until activation");
+
+        var afterSet = await h.Vault.ReadMutationBaselineAsync(h.Reference);
+        afterSet.Version.Should().Be(atAdoption.Version,
+            "THE PROOF: no Vault write occurred, so the frozen legacy configuration is still "
+            + "executing with exactly the credential it was working with");
+
+        // 2. A Clear is refused for the same reason and moves nothing either.
+        var clear = await WriteAsync(h, row.Revision,
+            """[{ "key": "api_key", "action": "clear" }]""");
+        clear.Status.Should().Be(ConnectorConfigurationRequestStatus.AdoptionVerificationRequired);
+        (await h.Vault.ReadMutationBaselineAsync(h.Reference)).Version
+            .Should().Be(atAdoption.Version);
+
+        // 3. And the credential a frozen legacy execution would resolve is still the original one —
+        //    same reference, same value.
+        (await h.Vault.GetSecretAsync(h.Reference, "api_key")).Should().Be(credential,
+            "the credential evaluated by activation must be the one that was already working");
+
+        // 4. The row itself did not move either: no epoch was spent on a refused write.
+        h.Store.Rows.Single(r => r.ConnectorId == h.ConnectorId).Revision
+            .Should().Be(row.Revision, "a fenced write consumes no epoch");
+        h.Audit.RequestedCount.Should().Be(1,
+            "only the original adoption-era write was audited; the fenced attempts were refused "
+            + "before the audit, so they cost nothing at all");
+    }
+
+    /// <summary>
+    /// T4 — the mirror control. The SAME write is accepted once the connector is no longer a
+    /// frozen candidate, so the refusal above is a property of the STATE rather than of the
+    /// harness being unable to write.
+    ///
+    /// Without this control, a broken Vault client would make the freeze test pass.
+    /// </summary>
+    [RequiresD4VaultFact]
+    public async Task TheSameSecretWrite_SucceedsOnceTheConnectorIsNoLongerAFrozenCandidate()
+    {
+        var h = Build(revision: 1);
+        await WriteAsync(h, 1,
+            $$"""[{ "key": "api_key", "action": "set", "value": "{{FreshCredential()}}" }]""");
+
+        var row = h.Store.Rows.Single(r => r.ConnectorId == h.ConnectorId);
+        var before = await h.Vault.ReadMutationBaselineAsync(h.Reference);
+
+        // Activated: latch set to the current epoch, snapshot retained but no longer authoritative.
+        row.VerifiedRevision = row.Revision;
+        row.LegacySnapshot = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["url"] = "https://legacy.example.com",
+            ["database"] = "legacy_db",
+            ["username"] = "legacy_user",
+            ["api_mode"] = "auto",
+        };
+
+        var replacement = FreshCredential();
+        var result = await WriteAsync(h, row.Revision,
+            $$"""[{ "key": "api_key", "action": "set", "value": "{{replacement}}" }]""");
+
+        result.Status.Should().Be(ConnectorConfigurationRequestStatus.Success,
+            "an activated connector may rotate its credential normally");
+        (await h.Vault.ReadMutationBaselineAsync(h.Reference)).Version
+            .Should().BeGreaterThan(before.Version, "and the Vault version genuinely moves");
+        (await h.Vault.GetSecretAsync(h.Reference, "api_key")).Should().Be(replacement);
     }
 
     /// <summary>

@@ -68,7 +68,7 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, MultiAdapterResolver(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, MultiAdapterResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance);
     }
 
     private ConnectorRecord SeedInstance(string orgId, string sourceSystem, string label)
@@ -285,7 +285,7 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
     [Fact]
     public async Task ListReturnsEveryInstance_IncludingRepeatsOfOneSourceSystem()
     {
-        var org = $"org-{Guid.NewGuid():N}";
+        var org = Guid.NewGuid().ToString();
         SeedInstance(org, "odoo", "multi-1");
         SeedInstance(org, "odoo", "multi-2");
         SeedInstance(org, "odoo", "multi-3");

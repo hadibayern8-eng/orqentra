@@ -177,8 +177,43 @@ public sealed class OdooConnectorAdapter(
             EventsAlreadyPresent = result.TotalEventsAlreadyPresent,
             FailedRecords = result.TotalFailedRecords,
             Warnings = result.Warnings,
+
+            // Per-MODEL becomes per-ITEM. The Odoo model name is this adapter's execution unit, so
+            // it goes in Key and nowhere else — the generic contract stays free of Odoo vocabulary.
+            // Only counters, a status and the already-sanitised error travel: no credential, no
+            // configuration value, no Vault reference.
+            ItemResults = result.Models is null
+                ? []
+                : [.. result.Models.Select(m => new ConnectorOperationItemResult
+                {
+                    Key = m.Model,
+                    Status = MapModelStatus(m.Status),
+                    RecordsScanned = m.RecordsScanned,
+                    EventsMissing = m.EventsMissing,
+                    EventsPublished = m.EventsRepublished,
+                    EventsAlreadyPresent = m.EventsAlreadyPresent,
+                    FailedRecords = m.FailedRecords,
+                    DetectedFrom = m.DetectedFrom,
+                    Error = m.Error,
+                })],
         };
     }
+
+    /// <summary>
+    /// Odoo's per-model status vocabulary is wider than the generic one: dry_run and cleared are
+    /// both "this unit did what was asked without publishing", which is Skipped generically, and
+    /// partial_success is the framework's PartiallySucceeded. Mapping explicitly rather than
+    /// defaulting means a new Odoo status cannot silently arrive as Succeeded.
+    /// </summary>
+    private static ConnectorOperationStatus MapModelStatus(string status) => status switch
+    {
+        "success" => ConnectorOperationStatus.Succeeded,
+        "partial_success" => ConnectorOperationStatus.PartiallySucceeded,
+        "failed" => ConnectorOperationStatus.Failed,
+        "skipped" or "dry_run" or "cleared" => ConnectorOperationStatus.Skipped,
+        _ => ConnectorOperationStatus.Skipped,
+    };
+
 
     protected override async Task<ConnectorHealthSnapshot> GetHealthCoreAsync(
         ConnectorExecutionContext context, CancellationToken ct)

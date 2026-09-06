@@ -15,13 +15,17 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public sealed class ConnectorServiceTests
 {
-    private const string OrgA = "org-aaaaaaaaaaaa";
-    private const string OrgB = "org-bbbbbbbbbbbb";
+    // REAL UUIDs since D5-B. Registration now derives the canonical credential reference from the
+    // organization and connector ids, so an organization id has to be what production always has —
+    // a UUID. The old "org-aaaa…" placeholders were only viable while nothing parsed them, and RLS
+    // has required a UUID at the database boundary since V034.
+    private const string OrgA = "0a000000-0000-4000-8000-00000000000a";
+    private const string OrgB = "0b000000-0000-4000-8000-00000000000b";
 
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, BuildResolver(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, BuildResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance);
     }
 
     /// <summary>
@@ -67,14 +71,20 @@ public sealed class ConnectorServiceTests
     }
 
     [Fact]
-    public async Task Register_Throws_WhenCredentialRefIsNotVaultPath()
+    public async Task Register_Refuses_ARawSecretInTheCredentialRefField()
     {
+        // SUPERSEDES Register_Throws_WhenCredentialRefIsNotVaultPath.
+        //
+        // The old rule was a PREFIX check, which was strictly weaker than it looked: it would have
+        // accepted "vault:secret/orqentra/anything", including a path belonging to another tenant's
+        // connector. Refusing the field outright subsumes it — and the case that actually matters,
+        // an operator pasting a raw API key into the wrong box, is still refused.
         var svc = BuildService(out _);
-        var req = ConnectorTestData.WithCredentialRef("raw-api-key-12345");
 
-        await svc.Invoking(s => s.RegisterAsync(OrgA, req))
+        await svc.Invoking(s => s.RegisterAsync(
+                OrgA, ConnectorTestData.WithCredentialRef("raw-api-key-12345")))
             .Should().ThrowAsync<ValidationException>()
-            .WithMessage("*vault:secret/orqentra/*");
+            .WithMessage("*credential_ref*");
     }
 
     [Fact]
@@ -102,14 +112,32 @@ public sealed class ConnectorServiceTests
     // ── credential_ref security ───────────────────────────────────────────────
 
     [Fact]
-    public async Task Register_StoresCredentialRef_Internally()
+    public async Task Register_DerivesTheCredentialRef_FromTheConnectorsOwnIdentity()
+    {
+        // SUPERSEDES Register_StoresCredentialRef_Internally, whose premise was that the record
+        // echoes what the caller sent. It now stores what the SERVER derived, which is what finally
+        // makes "credential_ref is immutable" true from birth rather than from first configuration.
+        var svc = BuildService(out _);
+        var record = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest());
+
+        // A pure function of three immutable values: environment, organization, connector.
+        record.CredentialRef.Should().Be(
+            $"vault:secret/orqentra/development/organizations/{OrgA}/connectors/{record.ConnectorId}");
+    }
+
+    [Fact]
+    public async Task Register_Refuses_ACallerSuppliedCredentialRef()
     {
         var svc = BuildService(out _);
-        var req = ConnectorTestData.ValidPollingRequest();
-        var record = await svc.RegisterAsync(OrgA, req);
 
-        record.CredentialRef.Should().Be(req.CredentialRef,
-            "credential_ref is stored on the record for internal use");
+        var act = async () => await svc.RegisterAsync(
+            OrgA, ConnectorTestData.WithCredentialRef(
+                $"vault:secret/orqentra/development/organizations/{OrgA}/connectors/{Guid.NewGuid()}"));
+
+        // Refused even when the SHAPE is canonical: the connector id inside it cannot be the one
+        // registration is about to mint, so accepting it would point the connector at another
+        // connector's secret path.
+        await act.Should().ThrowAsync<ValidationException>();
     }
 
     [Fact]
@@ -121,8 +149,14 @@ public sealed class ConnectorServiceTests
 
         response.Should().NotBeNull();
         // ConnectorResponse has no CredentialRef property by design — verified at compile time.
-        // The CredentialsConfigured flag is true when a vault ref is present.
-        response.CredentialsConfigured.Should().BeTrue();
+        // credentials_configured was REMOVED in D5-B. It meant "a credential_ref string exists",
+        // and since registration now DERIVES that reference it would have been permanently true.
+        // The authoritative credential state is GET /v1/connectors/{id}/configuration -
+        // secrets_status plus secrets[].configured - which asks Vault once, for one connector.
+        // The server-derived reference is canonical and belongs to THIS connector — the property
+        // that replaces the old boolean, and a stronger one: it asserts the value, not its presence.
+        record.CredentialRef.Should().Be(
+            $"vault:secret/orqentra/development/organizations/{OrgA}/connectors/{record.ConnectorId}");
     }
 
     // ── GetById ───────────────────────────────────────────────────────────────

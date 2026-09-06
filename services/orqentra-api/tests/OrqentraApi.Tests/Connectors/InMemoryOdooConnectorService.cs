@@ -9,6 +9,16 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public sealed class InMemoryOdooConnectorService : IOdooConnectorService
 {
+    /// <summary>
+    /// D5: not modelled by this double. The suites using it exercise routing and authorization, not
+    /// external Odoo verification — throwing keeps that honest rather than letting a future test
+    /// appear to prove activation behaviour against a double that performs none.
+    /// </summary>
+    public Task<OdooTestResult> RunTestAsync(
+        OrqentraApi.Connectors.Models.ConnectorRecord connector, string organizationId,
+        OdooExecutionResolution resolution, CancellationToken ct = default)
+        => throw new NotSupportedException("This double does not model external Odoo verification.");
+
     private static readonly Guid StubRunId =
         new("bb000000-0000-0000-0000-000000000001");
 

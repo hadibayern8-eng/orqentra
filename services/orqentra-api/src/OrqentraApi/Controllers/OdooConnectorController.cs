@@ -33,25 +33,24 @@ namespace OrqentraApi.Controllers;
 public sealed class OdooConnectorController(
     IOdooConnectorService  odooService,
     IOdooDiscoveryService  discoveryService,
-    IOdooBackfillService   backfillService) : ControllerBase
+    IOdooBackfillService   backfillService,
+    ILogger<OdooConnectorController> logger) : ControllerBase
 {
     /// <summary>
-    /// Returns the non-secret Odoo config (URL, database, username, api_mode, detected state).
-    /// Used by the frontend to pre-fill the Configure form.
-    /// api_key is never returned.
+    /// RETIRED (D5-B). Was: the non-secret Odoo config, used to pre-fill the Configure form.
+    ///
+    /// Kept as a TOMBSTONE rather than deleted. A cached browser bundle or an open tab will call
+    /// this after deployment, and a deleted route answers with a generic 404 — indistinguishable
+    /// from "wrong tenant", "no Odoo connector" and "typo". A named 410 says the endpoint existed
+    /// and is intentionally gone, which is what an operator reading logs during a cutover needs.
+    ///
+    /// It also had to go rather than merely be deprecated: it read the legacy snapshot directly, so
+    /// from the adoption candidate onwards it would have returned the FROZEN document while
+    /// GET /v1/connectors/{id}/configuration returned the authoritative one — two representations
+    /// of the same thing, disagreeing.
     /// </summary>
     [HttpGet("config")]
-    public async Task<IActionResult> GetConfig()
-    {
-        var orgId = RequireOrgId();
-        var connectorId = await ResolveSoleInstanceAsync(orgId);
-        var config = connectorId is { } id ? await odooService.GetConfigAsync(orgId, id) : null;
-        if (config is null)
-            return NotFound(ResponseHelper.Error(HttpContext,
-                new ApiError("NOT_CONFIGURED", "Odoo connector has not been configured yet")));
-
-        return Ok(ResponseHelper.Ok(config, HttpContext));
-    }
+    public IActionResult GetConfig() => RetiredLegacyConfigurationRoute("GET /v1/connectors/odoo/config");
 
     /// <summary>Returns the Odoo connector record for the organization.</summary>
     [HttpGet]
@@ -78,11 +77,42 @@ public sealed class OdooConnectorController(
     // only who may call it changes.
     [Authorize(Policy = ConnectorAuthorization.ManagePolicyName)]
     [HttpPost("configure")]
-    public async Task<IActionResult> Configure([FromBody] OdooConfigureRequest req)
+    public IActionResult Configure()
+        => RetiredLegacyConfigurationRoute("POST /v1/connectors/odoo/configure");
+
+    /// <summary>
+    /// The tombstone. Writes NOTHING — not the legacy snapshot, not credential_ref, not Vault, not
+    /// generic configuration, not the epoch, not health.
+    ///
+    /// AUTHORIZATION STILL RUNS FIRST. The class-level Read policy and, for configure, the Manage
+    /// override are evaluated before this method is reached, so an unauthenticated caller still
+    /// gets 401 and an under-privileged one still gets 403. Retirement must not become a
+    /// disclosure of which routes exist.
+    ///
+    /// NO CONNECTOR LOOKUP. These routes carry no connector id and the tombstone resolves no sole
+    /// instance, so there is no connector id to log — and inventing one, or reintroducing a lookup
+    /// purely to populate telemetry, would put a database read back on a path that must do nothing.
+    ///
+    /// TELEMETRY, NOT AUDIT. A retired endpoint mutates nothing, and D4 deliberately does not audit
+    /// true no-ops. There is no rate limiter anywhere in this codebase, so one audit_log row per
+    /// 410 would let a single looping stale tab append without bound to an INSERT-only table with
+    /// no read surface. A structured log line answers the only question that matters — are there
+    /// stale clients still calling this? — and is bounded by log retention.
+    /// </summary>
+    private IActionResult RetiredLegacyConfigurationRoute(string route)
     {
-        var orgId = RequireOrgId();
-        var connector = await odooService.ConfigureAsync(orgId, await RequireSoleInstanceAsync(orgId), req);
-        return Ok(ResponseHelper.Ok(ConnectorResponse.From(connector), HttpContext));
+        logger.LogWarning(
+            "Retired legacy Odoo configuration route called route={Route} org={OrgId} actor={Actor} request_id={RequestId}",
+            route,
+            HttpContext.User.FindFirst("org")?.Value,
+            HttpContext.User.FindFirst("sub")?.Value,
+            HttpContext.TraceIdentifier);
+
+        return StatusCode(StatusCodes.Status410Gone, ResponseHelper.Error(HttpContext,
+            new ApiError(
+                "ODOO_LEGACY_CONFIGURATION_RETIRED",
+                "Odoo configuration has moved to PUT /v1/connectors/{connectorId}/configuration. " +
+                "This endpoint no longer reads or writes anything.")));
     }
 
     /// <summary>

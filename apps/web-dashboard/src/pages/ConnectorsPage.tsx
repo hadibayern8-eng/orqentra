@@ -6,27 +6,31 @@ import {
   Radio, RadioGroup, Checkbox, Input, Label,
 } from '@fluentui/react-components';
 import {
-  AddRegular, ArrowClockwiseRegular, CheckmarkCircleRegular,
-  DismissCircleRegular, PlugConnectedRegular, ArrowSyncRegular, WifiWarningRegular,
-  HistoryRegular, BeakerRegular, ChevronRightRegular, DatabaseSearchRegular,
+  AddRegular, ArrowClockwiseRegular,
+  PlugConnectedRegular, ArrowSyncRegular, WifiWarningRegular,
+  HistoryRegular, ChevronRightRegular, DatabaseSearchRegular, SettingsRegular,
   ArrowRepeatAllRegular,
 } from '@fluentui/react-icons';
 import { PageHeader } from '@/components/PageHeader';
 import { EmptyState } from '@/components/EmptyState';
 import { DetailDrawer } from '@/components/DetailDrawer';
-import { OdooConfigurePanel } from '@/components/OdooConfigurePanel';
+import { ConnectorConfigurationPanel } from '@/components/ConnectorConfigurationPanel';
 import { OdooDiscoveryPanel } from '@/components/OdooDiscoveryPanel';
 import { useConnectors } from '@/hooks/useConnectors';
 import { useConnectorPermissions } from '@/hooks/useConnectorPermissions';
 import { useOrganization } from '@/context/OrganizationContext';
 import {
-  testOdooConnection, syncNowOdoo, getSyncHistoryOdoo,
-  runOdooDiscovery, getOdooDiscovery, backfillOdoo,
+  getSyncHistoryOdoo, getOdooDiscovery,
 } from '@/services/connectorsApi';
+import {
+  testConnectorConnection, runConnectorDiscovery, syncConnectorNow, backfillConnector,
+} from '@/services/connectorExecutionApi';
 import type {
   Connector, OdooConnectorState, OdooSyncRun, OdooDiscoverySnapshot,
-  OdooBackfillMode, OdooBackfillResult,
 } from '@/types/connector';
+import type {
+  ConnectorBackfillMode, ConnectorBackfillResult,
+} from '@/types/connectorExecution';
 
 const useStyles = makeStyles({
   toolbar: {
@@ -507,8 +511,14 @@ function OdooActionRow({
     setDiscoveryError(null);
     setDiscoveryDrawerOpen(true);
     try {
-      const snap = await runOdooDiscovery();
-      setDiscoverySnapshot(snap);
+      // Execute against THIS connector instance, then read back the persisted snapshot: the
+      // generic response carries the entity summary, while the richer snapshot (modules, sync
+      // plan, timezone) still comes from the sole-instance read, which has no generic equivalent.
+      const run = await runConnectorDiscovery(c.connector_id);
+      if (run.status === 'failed') {
+        throw new Error(run.message ?? 'Discovery failed');
+      }
+      setDiscoverySnapshot(await getOdooDiscovery());
     } catch (err) {
       setDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
@@ -521,17 +531,15 @@ function OdooActionRow({
     setOdooState('testing');
     setFeedback(null);
     try {
-      const res = await testOdooConnection();
-      const mock = res.mock_mode ? ' (mock mode — configure with real credentials for live check)' : '';
-      if (res.success) {
+      const res = await testConnectorConnection(c.connector_id);
+      // Branch on the STATUS field, never on the human-readable message.
+      if (res.status === 'succeeded') {
         setOdooState('connection-healthy');
-        // Show detected API mode and version if available
-        const detail = res.detected_api_mode
-          ? ` · ${res.message}` : '';
-        showFeedback(`Connection healthy${mock}${detail}`, true);
+        const detail = res.message ? ` · ${res.message}` : '';
+        showFeedback(`Connection healthy${detail}`, true);
       } else {
         setOdooState('connection-error');
-        showFeedback(`Connection failed: ${res.message}`, false);
+        showFeedback(`Connection failed: ${res.message ?? res.status}`, false);
       }
     } catch (err) {
       setOdooState('connection-error');
@@ -546,19 +554,17 @@ function OdooActionRow({
     setFeedback(null);
     setSyncWarnings([]);
     try {
-      const res = await syncNowOdoo();
-      setOdooState('sync-complete');
-      const fetched = res.records_fetched != null
-        ? `${res.records_fetched} record(s) fetched, ` : '';
-      const skipped = (res.duplicates_skipped ?? 0) > 0
-        ? ` (${res.duplicates_skipped} skipped)` : '';
-      const failed = (res.failed_records ?? 0) > 0
-        ? ` (${res.failed_records} failed)` : '';
+      const res = await syncConnectorNow(c.connector_id);
+      setOdooState(res.status === 'failed' ? 'sync-error' : 'sync-complete');
+      const fetched = `${res.records_fetched} record(s) fetched, `;
+      const skipped = res.duplicates_skipped > 0 ? ` (${res.duplicates_skipped} skipped)` : '';
+      const failed  = res.failed_records > 0 ? ` (${res.failed_records} failed)` : '';
       showFeedback(
-        `Sync complete — ${fetched}${res.events_dispatched} dispatched${skipped}${failed} [${res.sync_mode} mode]`,
-        true,
+        `Sync ${res.status === 'succeeded' ? 'complete' : res.status.replace(/_/g, ' ')} — `
+        + `${fetched}${res.events_published} published${skipped}${failed}`,
+        res.status !== 'failed',
       );
-      if (res.warnings && res.warnings.length > 0) {
+      if (res.warnings.length > 0) {
         setSyncWarnings(res.warnings);
       }
       onRefresh();
@@ -588,17 +594,27 @@ function OdooActionRow({
 
   const isTesting     = odooState === 'testing';
   const isSyncing     = odooState === 'syncing';
-  // Until real credentials are configured, the connector runs in mock mode.
-  // Live actions are gated to prevent mock data being mistaken for production data.
-  const notConfigured = !c.credentials_configured;
+  // THERE IS NO CREDENTIAL-STATE GATE ON THIS CARD ANY MORE.
+  //
+  // It used to be `credentials_configured`, a field REMOVED from the connector response in D5-B.
+  // It meant "a credential reference string exists", and since the server now derives that
+  // reference at registration it is true for every connector from birth — believing it would mean
+  // enabling live actions on a connector that has no stored credential at all.
+  //
+  // The authoritative answer lives in the configuration response (secrets_status /
+  // secrets[].configured), which asks the credential store, and in the blocked_reason the server
+  // returns when an operation is actually refused. The list route can supply neither without one
+  // credential-store read per row, so the card no longer claims to know and no longer pre-disables
+  // on a guess. An operation that cannot run is refused by the API and reported with its reason.
 
   // ROLE GATING vs STATE GATING - these are different things and are rendered differently.
   //
   //   role forbids it   -> the control is NOT RENDERED. It is not part of that role's interface,
   //                        so there is nothing to click, nothing to explain, and no 403 to hit.
   //   role allows it,
-  //   state prevents it -> the control RENDERS DISABLED with a state explanation (notConfigured
-  //                        below), because the user could perform it once the state changes.
+  //   state prevents it -> the control RENDERS DISABLED, because the user could perform it once
+  //                        the state changes — an operation already in flight being the
+  //                        surviving example.
   //
   // Hiding is UX. The API refuses these routes regardless of what is rendered.
   const { canOperate, canManage } = useConnectorPermissions();
@@ -607,7 +623,7 @@ function OdooActionRow({
     <>
       <div className={styles.actions} data-testid="odoo-actions">
         {canManage && (
-          <OdooConfigurePanel onConfigured={onRefresh} credentialsConfigured={c.credentials_configured} />
+          <ConnectorConfigurationPanel connectorId={c.connector_id} onSaved={onRefresh} />
         )}
 
         {canOperate && (
@@ -630,9 +646,7 @@ function OdooActionRow({
 
         <Tooltip
           content={
-            notConfigured
-              ? 'Configure Odoo credentials to enable live sync'
-              : isSyncing ? 'Sync in progress — please wait' : 'Trigger an immediate sync from Odoo'
+            isSyncing ? 'Sync in progress — please wait' : 'Trigger an immediate sync from Odoo'
           }
           relationship="label"
         >
@@ -641,7 +655,7 @@ function OdooActionRow({
             size="small"
             icon={isSyncing ? <Spinner size="tiny" /> : <ArrowSyncRegular />}
             onClick={handleSync}
-            disabled={isTesting || isSyncing || notConfigured}
+            disabled={isTesting || isSyncing}
             data-testid="odoo-sync-btn"
             aria-busy={isSyncing}
           >
@@ -651,9 +665,7 @@ function OdooActionRow({
 
         <Tooltip
           content={
-            notConfigured
-              ? 'Configure Odoo credentials to enable discovery'
-              : discoveryLoading ? 'Discovering…' : 'Detect available Odoo models and build sync plan'
+            discoveryLoading ? 'Discovering…' : 'Detect available Odoo models and build sync plan'
           }
           relationship="label"
         >
@@ -662,7 +674,7 @@ function OdooActionRow({
             size="small"
             icon={discoveryLoading ? <Spinner size="tiny" /> : <DatabaseSearchRegular />}
             onClick={handleRunDiscovery}
-            disabled={isTesting || isSyncing || discoveryLoading || notConfigured}
+            disabled={isTesting || isSyncing || discoveryLoading}
             data-testid="odoo-run-discovery-btn"
           >
             {discoveryLoading ? 'Discovering…' : 'Run Discovery'}
@@ -690,9 +702,7 @@ function OdooActionRow({
         {canManage && (
         <Tooltip
           content={
-            notConfigured
-              ? 'Configure Odoo credentials to enable rebuild'
-              : 'Rebuild events missing from the event store, or reset sync state for a full re-ingest'
+            'Rebuild events missing from the event store, or reset sync state for a full re-ingest'
           }
           relationship="label"
         >
@@ -701,7 +711,7 @@ function OdooActionRow({
             size="small"
             icon={<ArrowRepeatAllRegular />}
             onClick={() => setBackfillDrawerOpen(true)}
-            disabled={isTesting || isSyncing || notConfigured}
+            disabled={isTesting || isSyncing}
             data-testid="odoo-backfill-btn"
           >
             Rebuild Events
@@ -728,17 +738,6 @@ function OdooActionRow({
         </Text>
       )}
 
-      {notConfigured && (canOperate || canManage) && (
-        <MessageBar intent="warning" className={styles.actionFeedback} data-testid="odoo-mock-hint">
-          <MessageBarBody style={{ fontSize: '12px' }}>
-            Running in mock mode — configure real credentials for live data.
-            {canOperate && ' Sync and Discovery'}
-            {canOperate && canManage && ' and'}
-            {canManage && ' Rebuild'}
-            {' '}are disabled until credentials are configured.
-          </MessageBarBody>
-        </MessageBar>
-      )}
 
       {feedback && (
         <MessageBar
@@ -776,6 +775,7 @@ function OdooActionRow({
       <OdooBackfillDrawer
         open={backfillDrawerOpen}
         onClose={() => setBackfillDrawerOpen(false)}
+        connectorId={c.connector_id}
         discoverySnapshot={discoverySnapshot}
         onRefresh={refreshAfterBackfill}
       />
@@ -804,16 +804,18 @@ function OdooActionRow({
 // ── Odoo backfill drawer ──────────────────────────────────────────────────────
 
 function OdooBackfillDrawer({
-  open, onClose, discoverySnapshot, onRefresh,
+  open, onClose, connectorId, discoverySnapshot, onRefresh,
 }: {
   open: boolean;
   onClose: () => void;
+  /** The instance to rebuild. Passed explicitly — a backfill must never be aimed by source system. */
+  connectorId: string;
   discoverySnapshot: OdooDiscoverySnapshot | null;
   onRefresh?: () => void;
 }) {
   const styles = useStyles();
   const { organization } = useOrganization();
-  const [mode, setMode]         = useState<OdooBackfillMode>('rebuild_missing_events');
+  const [mode, setMode]         = useState<ConnectorBackfillMode>('rebuild_missing');
   const [dryRun, setDryRun]     = useState(true);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate]     = useState('');
@@ -821,7 +823,7 @@ function OdooBackfillDrawer({
   // Required acknowledgement for destructive modes (force_republish, reset_sync_state).
   const [confirmDestructive, setConfirmDestructive] = useState(false);
   const [running, setRunning]   = useState(false);
-  const [result, setResult]     = useState<OdooBackfillResult | null>(null);
+  const [result, setResult]     = useState<ConnectorBackfillResult | null>(null);
   const [error, setError]       = useState<string | null>(null);
 
   // Extract the full list of accessible + recommended models from the snapshot.
@@ -866,12 +868,14 @@ function OdooBackfillDrawer({
       const modelsToSend = (selectedModels !== null && selectedModels.length !== availableModels.length)
         ? selectedModels
         : undefined;
-      const res = await backfillOdoo({
+      const res = await backfillConnector(connectorId, {
         mode,
         dry_run: dryRun,
         from: fromDate || undefined,
         to:   toDate   || undefined,
-        models: modelsToSend,
+        // `entities` in the generic contract — the adapter's own execution units, which for Odoo
+        // are model names.
+        entities: modelsToSend,
         confirm_force_republish: mode === 'force_republish' ? confirmDestructive : undefined,
       });
       setResult(res);
@@ -885,7 +889,7 @@ function OdooBackfillDrawer({
     }
   }
 
-  const isSafe   = mode === 'rebuild_missing_events';
+  const isSafe   = mode === 'rebuild_missing';
   const isForce  = mode === 'force_republish';
   const isReset  = mode === 'reset_sync_state';
   const needsConfirm = isForce || isReset;
@@ -913,11 +917,11 @@ function OdooBackfillDrawer({
           <div className={styles.backfillLabel}>Recovery mode</div>
           <RadioGroup
             value={mode}
-            onChange={(_, d) => { setMode(d.value as OdooBackfillMode); setConfirmDestructive(false); }}
+            onChange={(_, d) => { setMode(d.value as ConnectorBackfillMode); setConfirmDestructive(false); }}
             data-testid="backfill-mode-group"
           >
             <Radio
-              value="rebuild_missing_events"
+              value="rebuild_missing"
               label="Rebuild missing events (safe — checks ClickHouse first)"
               data-testid="backfill-mode-rebuild"
             />
@@ -1059,15 +1063,22 @@ function OdooBackfillDrawer({
         {result && (
           <div style={{ marginTop: '16px' }} data-testid="backfill-result">
             <MessageBar
-              intent={result.status === 'success' || result.status === 'dry_run' || result.status === 'cleared' ? 'success' : result.status === 'partial_success' ? 'warning' : 'error'}
+              // Generic status vocabulary: succeeded | partially_succeeded | failed | skipped.
+              // A dry run and a cleared reset both report `skipped` — they completed without
+              // publishing, which is a success from the operator's point of view.
+              intent={
+                result.status === 'succeeded' || result.status === 'skipped'
+                  ? 'success'
+                  : result.status === 'partially_succeeded' ? 'warning' : 'error'
+              }
               style={{ marginBottom: '12px' }}
             >
               <MessageBarBody style={{ fontSize: '12px' }}>
                 {result.dry_run
-                  ? `Dry run complete — ${result.total_events_missing} event(s) would be republished.`
+                  ? `Dry run complete — ${result.events_missing} event(s) would be republished.`
                   : result.mode === 'reset_sync_state'
-                    ? `Sync state cleared for ${result.models.length} model(s).`
-                    : `Backfill complete — ${result.total_events_republished} event(s) republished, ${result.total_events_already_present} already present.`
+                    ? `Sync state cleared for ${result.item_results.length} unit(s).`
+                    : `Backfill complete — ${result.events_published} event(s) republished, ${result.events_already_present} already present.`
                 }
               </MessageBarBody>
             </MessageBar>
@@ -1082,7 +1093,7 @@ function OdooBackfillDrawer({
               </div>
             )}
 
-            {result.models.length > 0 && (
+            {result.item_results.length > 0 && (
               <>
                 <div className={`${styles.backfillResultRow} ${styles.backfillResultHeader}`}>
                   <span>Model</span>
@@ -1092,16 +1103,16 @@ function OdooBackfillDrawer({
                   <span>Present</span>
                   <span>Failed</span>
                 </div>
-                {result.models.map(m => (
-                  <div key={m.model} className={styles.backfillResultRow} data-testid="backfill-model-row">
+                {result.item_results.map(m => (
+                  <div key={m.key} className={styles.backfillResultRow} data-testid="backfill-model-row">
                     <span>
-                      <span style={{ fontFamily: 'monospace', fontSize: '11px' }}>{m.model}</span>
+                      <span style={{ fontFamily: 'monospace', fontSize: '11px' }}>{m.key}</span>
                       {m.detected_from && (
                         <span style={{ display: 'block', fontSize: '10px', color: tokens.colorNeutralForeground4, marginTop: '1px' }}>
                           from {new Date(m.detected_from).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                         </span>
                       )}
-                      {!m.detected_from && result.mode === 'rebuild_missing_events' && (
+                      {!m.detected_from && result.mode === 'rebuild_missing' && (
                         <span style={{ display: 'block', fontSize: '10px', color: tokens.colorNeutralForeground4, marginTop: '1px' }}>
                           no prior events — full fetch
                         </span>
@@ -1109,7 +1120,7 @@ function OdooBackfillDrawer({
                     </span>
                     <span>{m.records_scanned}</span>
                     <span>{m.events_missing}</span>
-                    <span>{m.events_republished}</span>
+                    <span>{m.events_published}</span>
                     <span>{m.events_already_present}</span>
                     <span style={m.failed_records > 0 ? { color: tokens.colorStatusDangerForeground1 } : undefined}>
                       {m.failed_records > 0 ? m.failed_records : '—'}
@@ -1127,20 +1138,25 @@ function OdooBackfillDrawer({
 
 // ── Credentials cell ──────────────────────────────────────────────────────────
 
-function CredentialsCell({
-  configured, isMockMode,
-}: { configured: boolean; isMockMode?: boolean }) {
+/**
+ * THE LIST CANNOT KNOW WHETHER A CREDENTIAL IS STORED, so it no longer claims to.
+ *
+ * This cell used to render `credentials_configured`, which meant "a credential reference string
+ * exists". D5 derives that reference at registration, making it true for every connector from
+ * birth — so the badge would have read "Configured" for a connector with nothing stored at all.
+ *
+ * The honest answer needs the credential store, and answering it here would mean one Vault read
+ * PER ROW behind a listing. An N+1 credential lookup is a worse outcome than not showing a badge,
+ * so the authoritative state lives one click away in the configuration panel, where it is asked
+ * once, for one connector, when somebody is actually looking at it.
+ */
+function CredentialsCell() {
   const styles = useStyles();
-  if (isMockMode) {
-    return (
-      <span className={styles.credCheck} data-testid="cred-mock">
-        <BeakerRegular style={{ color: '#6366F1' }} /> Mock mode
-      </span>
-    );
-  }
-  return configured
-    ? <span className={styles.credCheck} data-testid="cred-yes"><CheckmarkCircleRegular style={{ color: '#16A34A' }} /> Configured</span>
-    : <span className={styles.credCheck} data-testid="cred-no"><DismissCircleRegular style={{ color: '#DC2626' }} /> Not configured</span>;
+  return (
+    <span className={styles.credCheck} data-testid="cred-unknown">
+      <SettingsRegular /> See configuration
+    </span>
+  );
 }
 
 // ── Connector row ─────────────────────────────────────────────────────────────
@@ -1187,8 +1203,6 @@ function ConnectorRow({
       </TableCell>
       <TableCell>
         <CredentialsCell
-          configured={c.credentials_configured}
-          isMockMode={isOdoo && !c.credentials_configured}
         />
       </TableCell>
       <TableCell>

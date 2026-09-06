@@ -718,6 +718,41 @@ public sealed class ConnectorSecretRecoveryTests
     /// <summary>Models the CAS predicates faithfully; the real SQL is proven against PostgreSQL.</summary>
     public sealed class FakeConfigRepo : IConnectorConfigurationRepository
     {
+    // D5 ownership, derived from the SAME fields the rest of this double already keeps — the
+    // configuration surface reads ownership on paths these suites exercise, so a throwing stub was
+    // wrong: it made unrelated recovery/routing assertions fail for a reason they do not care about.
+    public Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+        => Task.FromResult<ConnectorOwnershipRow?>(new ConnectorOwnershipRow
+        {
+            ConnectorId = connectorId,
+            OrganizationId = organizationId,
+            SourceSystem = "odoo",
+            CredentialRef = null,
+            Configuration = _doc,
+            ConfigurationSchemaVersion = _schema,
+            ConfigurationRevision = _revision,
+            VerifiedConfigurationRevision = _verified,
+            PendingSecretMutationId = _pending,
+            PendingSecretMutationStartedAt = _pendingAt,
+            // No legacy snapshot: these fixtures are generic connectors, so they derive to a
+            // generic ownership state rather than to LEGACY_MANAGED.
+            LegacySnapshot = null,
+            LegacyRuntimeHint = null,
+            GenericRuntimeHint = null,
+        });
+
+    public Task<bool> TryPatchGenericRuntimeHintAsync(
+        string organizationId, Guid connectorId, long testedRevision,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+        => Task.FromResult(_revision == testedRevision && _pending is null);
+
+    public Task<bool> TryPatchLegacyRuntimeHintAsync(
+        string organizationId, Guid connectorId,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+        => Task.FromResult(false);   // no legacy snapshot on these fixtures
+
+
         private long _revision = 1;
         private int? _schema = 1;
         private long? _verified = 1;

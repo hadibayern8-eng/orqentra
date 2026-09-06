@@ -15,6 +15,7 @@ public sealed class OdooDiscoveryService(
     IOdooDiscoveryRepository    discoveryRepo,
     ISecretStore                secretStore,
     IConfiguration              configuration,
+    IOdooExecutionConfigurationResolver resolver,
     ILogger<OdooDiscoveryService> logger) : IOdooDiscoveryService
 {
     // ── Model catalog ─────────────────────────────────────────────────────────
@@ -165,22 +166,30 @@ public sealed class OdooDiscoveryService(
             return FailSnapshot(organizationId, Guid.Empty, "Odoo connector not configured");
 
         var connectorId = connector.ConnectorId;
-        var config      = GetOdooConfig(connector);
-        var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
-        var hasKey      = reference is not null
-            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
-        if (!hasKey || config is null)
+        // OPERATIONAL resolver — the same gate sync uses, applied where this service used to read
+        // ues_mapping["_odoo_config"] directly. Discovery enumerates a live external system with a
+        // stored credential, so it is operational execution in every sense that matters.
+        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
+        if (!resolution.IsRunnable)
+            return FailSnapshot(organizationId, connectorId,
+                resolution.Reason ?? "Configuration is not eligible for execution.");
+
+        var runtime   = resolution.Configuration!;
+        var reference = runtime.CredentialReference;
+        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
+
+        if (!hasKey)
             return FailSnapshot(organizationId, connectorId,
                 "No API key configured — cannot run discovery");
 
-        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
-        var url      = config["url"];
-        var db       = config["database"];
-        var username = config["username"];
-        var apiMode  = config.GetValueOrDefault("api_mode") ?? OdooApiMode.Auto;
-        var connTz   = config.GetValueOrDefault("connector_timezone");
-        var connFmt  = config.GetValueOrDefault("date_format");
+        var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
+        var url      = runtime.Url;
+        var db       = runtime.Database;
+        var username = runtime.Username;
+        var apiMode  = runtime.ApiMode;
+        var connTz   = runtime.Timezone;
+        var connFmt  = runtime.DateFormat;
 
         // Resolve real API mode (first successful auth wins)
         var (client, resolvedMode) = await ResolveClientAsync(url, db, username, apiKey, apiMode, ct);
@@ -401,11 +410,11 @@ public sealed class OdooDiscoveryService(
         return (null, null);
     }
 
-    private static Dictionary<string, string>? GetOdooConfig(
-        OrqentraApi.Connectors.Models.ConnectorRecord connector)
-    {
-        return connector.UesMapping.TryGetValue("_odoo_config", out var cfg) ? cfg : null;
-    }
+    // GetOdooConfig was REMOVED in D5-B. Configuration now arrives through
+    // IOdooExecutionConfigurationResolver, which decides ownership from one row version and refuses
+    // to hand back a configuration that is not eligible to run. Reading the legacy snapshot
+    // directly here would bypass that decision entirely — which is exactly what the structural
+    // guard now forbids.
 
     private static OdooDiscoverySnapshot FailSnapshot(
         string organizationId, Guid connectorId, string error) =>

@@ -86,10 +86,7 @@ public sealed class OdooMissingCredentialTests
             history, new NoOpDiscoveryRepository(), httpFactory, cfg,
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
 
         return new Harness(svc, repo, store, history, ingestHandler, cfg, odooFactory);
     }
@@ -122,7 +119,7 @@ public sealed class OdooMissingCredentialTests
     {
         var connectorId = await SeedUnconfiguredConnectorAsync(h.Repo);
 
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = FakeApiKey,
@@ -143,7 +140,7 @@ public sealed class OdooMissingCredentialTests
     private static async Task ConfigureWithSecretAsync(Harness h)
     {
         await SeedUnconfiguredConnectorAsync(h.Repo);
-        await h.Service.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await h.Repo.SeedLegacyOdooAsync(OrgId, h.Store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "odoo_db",
             Username = "admin", ApiKey = FakeApiKey,
@@ -249,16 +246,23 @@ public sealed class OdooMissingCredentialTests
     }
 
     [Fact]
-    public async Task SyncNow_NeverConfiguredConnector_StillRunsMockSync()
+    public async Task SyncNow_NeverConfiguredConnector_IsBlocked_AndDispatchesNothing()
     {
+        // SUPERSEDES SyncNow_NeverConfiguredConnector_StillRunsMockSync.
+        //
+        // The property this test has always protected is the important half and it is UNCHANGED:
+        // a connector with no credential must not put events into the real pipeline. What changed
+        // is that it no longer claims success while doing so.
         var h = BuildHarness();
         await SeedUnconfiguredConnectorAsync(h.Repo);
 
         var result = await h.Service.SyncNowAsync(OrgId);
 
-        result.SyncMode.Should().Be("mock");
-        result.Status.Should().Be("success");
-        result.EventsDispatched.Should().BeGreaterThan(0);
+        result.SyncMode.Should().Be("blocked");
+        result.Status.Should().Be("skipped");
+        result.BlockedReason.Should().Be(OdooBlockedReason.Unconfigured);
+        result.EventsDispatched.Should().Be(0);
+        h.IngestHandler.RequestCount.Should().Be(0, "no ingest call may be made at all");
     }
 
     // ── 5. Real credential path unchanged ─────────────────────────────────────
@@ -417,6 +421,7 @@ public sealed class OdooMissingCredentialTests
 
         var discovery = new OdooDiscoveryService(
             h.Service, h.OdooFactory, new NoOpDiscoveryRepository(), h.Store, h.Config,
+            D5TestWiring.BuildResolver(h.Repo, h.Config).Resolver,
             NullLogger<OdooDiscoveryService>.Instance);
 
         var snapshot = await discovery.RunDiscoveryAsync(h.Service, OrgId);
@@ -440,6 +445,7 @@ public sealed class OdooMissingCredentialTests
         var backfill = new OdooBackfillService(
             h.Repo, h.Store, h.OdooFactory, new NoOpDiscoveryRepository(), h.History,
             new InMemoryEventRepository(), httpFactory, h.Config,
+            D5TestWiring.BuildResolver(h.Repo, h.Config).Resolver,
             NullLogger<OdooBackfillService>.Instance);
 
         var act = async () => await backfill.RunBackfillAsync(

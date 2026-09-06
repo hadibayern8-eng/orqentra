@@ -20,8 +20,20 @@ public sealed class ConnectorResponse
     [JsonPropertyName("auth_method")]
     public string AuthMethod { get; init; } = "";
 
-    [JsonPropertyName("credentials_configured")]
-    public bool CredentialsConfigured { get; init; }
+    // credentials_configured was REMOVED in D5-B.
+    //
+    // It was defined as !IsNullOrEmpty(credential_ref) — "a reference string exists". Since
+    // registration now DERIVES that reference from the connector's identity, every connector has
+    // one from birth, so the field would have been permanently true and would have said nothing.
+    //
+    // It is removed rather than redefined because the honest definition — "a required secret is
+    // actually present" — cannot be answered from the connectors table. Answering it on the LIST
+    // route would mean one Vault read per connector, and an N+1 credential lookup behind a listing
+    // is a worse outcome than not showing a badge.
+    //
+    // The authoritative credential state is GET /v1/connectors/{id}/configuration:
+    // secrets_status plus secrets[].configured, which asks Vault once, for one connector, when a
+    // caller is actually looking at it.
 
     [JsonPropertyName("transport_mode")]
     public string TransportMode { get; init; } = "";
@@ -75,7 +87,6 @@ public sealed class ConnectorResponse
         ConnectorType          = r.ConnectorType,
         SourceSystem           = r.SourceSystem,
         AuthMethod             = r.AuthMethod,
-        CredentialsConfigured  = !string.IsNullOrEmpty(r.CredentialRef),
         TransportMode          = r.TransportMode,
         PollingIntervalSec     = r.PollingIntervalSec,
         EventTypeDefinitions   = r.EventTypeDefinitions,

@@ -74,6 +74,17 @@ public sealed class ConnectorRoleMatrixTests
         { "POST", $"/v1/connectors/{Absent}/backfill" },          // 14
         { "POST", "/v1/connectors/odoo/configure" },              // 17
         { "POST", "/v1/connectors/odoo/backfill" },               // 24
+
+        // D5-B: the two ownership transitions. Manage — and the reason is not "writes are
+        // admin-only". These are the operations that SURRENDER A WORKING LEGACY FALLBACK, one of
+        // them irreversibly. A never-legacy connector has no fallback to give up, so its first
+        // verification stays ordinary ConnectorOperate.
+        //
+        // Being in this list means every role below admin is refused, INCLUDING a platform
+        // super_admin holding a non-admin tenant membership — proven by the shared theories below
+        // rather than restated here.
+        { "POST", $"/v1/connectors/{Absent}/configuration/adopt-legacy" },     // 31
+        { "POST", $"/v1/connectors/{Absent}/configuration/activate-legacy" }, // 32
     };
 
     // ── Harness ───────────────────────────────────────────────────────────────

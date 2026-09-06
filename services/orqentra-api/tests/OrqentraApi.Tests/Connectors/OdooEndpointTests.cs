@@ -43,8 +43,19 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
     // ── POST /v1/connectors/odoo/configure ────────────────────────────────────
 
     [Fact]
-    public async Task Configure_Returns200_WithConnectorResponse()
+    public async Task Configure_IsRetired_AndWritesNothing()
     {
+        // SUPERSEDES Configure_Returns200_WithConnectorResponse.
+        //
+        // This route was the last unaudited writer of credential material in the system: it wrote
+        // the legacy snapshot, reassigned credential_ref bypassing the immutability guard, and
+        // stored an api_key into Vault — with no epoch, no marker, no compare-and-set and no audit
+        // record. It is now a TOMBSTONE.
+        //
+        // Kept rather than deleted because a cached browser bundle or an open tab will call it
+        // after deployment, and a deleted route answers with a generic 404 — indistinguishable from
+        // "wrong tenant", "no Odoo connector" and "typo". A named 410 says the endpoint existed and
+        // is intentionally gone, which is what an operator reading logs during a cutover needs.
         var body = new
         {
             url = "https://odoo.example.com",
@@ -52,10 +63,28 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
             username = "admin",
             api_key = "test-key",
         };
-        var resp = await Client().PostAsJsonAsync(
-            "/v1/connectors/odoo/configure",
-            body);
-        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var resp = await Client().PostAsJsonAsync("/v1/connectors/odoo/configure", body);
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Gone);
+        (await resp.Content.ReadAsStringAsync())
+            .Should().Contain("ODOO_LEGACY_CONFIGURATION_RETIRED");
+    }
+
+    /// <summary>
+    /// The legacy configuration READ is retired for the same reason, plus one of its own: from the
+    /// adoption candidate onwards it would have returned the FROZEN legacy document while
+    /// GET /v1/connectors/{id}/configuration returned the authoritative one — two representations
+    /// of the same thing, disagreeing.
+    /// </summary>
+    [Fact]
+    public async Task GetConfig_IsRetired()
+    {
+        var resp = await Client().GetAsync("/v1/connectors/odoo/config");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Gone);
+        (await resp.Content.ReadAsStringAsync())
+            .Should().Contain("ODOO_LEGACY_CONFIGURATION_RETIRED");
     }
 
     [Fact]

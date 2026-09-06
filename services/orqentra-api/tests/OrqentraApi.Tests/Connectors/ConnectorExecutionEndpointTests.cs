@@ -402,7 +402,7 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
     public async Task LegacyOdooRoutes_StillRespond_AlongsideGenericExecution()
     {
         // A tenant with exactly one Odoo connector keeps using the id-less legacy route.
-        var org = $"org-{Guid.NewGuid():N}";
+        var org = Guid.NewGuid().ToString();
         var sole = Seed(org, "legacy-sole");
         var client = factory.CreateClientForOrg(org);
 

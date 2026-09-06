@@ -231,9 +231,21 @@ public sealed class ConnectorConfigurationBypassGuardTests
     {
         var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
 
-        source.Should().NotContain("_odoo_config",
-            "D2 creates the generic store; the legacy store stays authoritative and untouched " +
-            "until the D5 cutover. Two writable configuration stores is the state to avoid");
+        // D5-B CHANGES WHAT THIS GUARDS, NOT WHY.
+        //
+        // The original rule was "the CAS must not touch the legacy store", and its purpose was to
+        // prevent TWO WRITABLE CONFIGURATION STORES. That purpose is unchanged and is now enforced
+        // more strongly: the legacy snapshot has ZERO production writers at all.
+        //
+        // The repository does now NAME the key, because ownership derivation needs the snapshot's
+        // PRESENCE and must read it in the SAME statement as the four durable columns — reading
+        // them apart would derive ownership across a row-version boundary. That is a READ.
+        source.Should().NotContain("ues_mapping[\"_odoo_config\"] =",
+            "the repository may READ the legacy snapshot for ownership derivation, but nothing may " +
+            "write it: a writable rollback artifact is a second source of truth");
+
+        source.Should().Contain("ues_mapping -> '_odoo_config'",
+            "and the read must be part of the single-statement ownership read, not a second query");
     }
 
     [Fact]
@@ -262,10 +274,14 @@ public sealed class ConnectorConfigurationBypassGuardTests
         var repo = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
         var casRegion = repo[repo.IndexOf("GetConfigurationStateAsync", StringComparison.Ordinal)..];
 
-        casRegion.Should().NotContain("ISecretStore").And.NotContain("VaultSecretStore")
-            .And.NotContain("credential_ref",
-                "the configuration compare-and-set statements must never touch the credential " +
-                "reference; secrets are Vault's, and routing them is D3");
+        // The CAS statements themselves still touch no secret storage. The ownership READ added
+        // in D5-B does SELECT credential_ref — deliberately, because the resolver must decide
+        // eligibility from one row version and a second lookup for the reference would reintroduce
+        // exactly the split-read this guard exists to prevent. It selects the REFERENCE, never a
+        // secret, and still reaches no secret store.
+        casRegion.Should().NotContain("ISecretStore").And.NotContain("VaultSecretStore",
+            "the configuration statements must never reach the credential STORE; routing secrets " +
+            "is D3's job and belongs nowhere near a compare-and-set");
     }
 
     [Fact]
@@ -281,9 +297,24 @@ public sealed class ConnectorConfigurationBypassGuardTests
             .Select(f => f.Name)
             .ToList();
 
-        consumers.Should().BeEmpty(
-            "the new persistence must be DORMANT: Odoo continues to read _odoo_config, and moving " +
-            "it onto the generic model is a later, separately approved cutover");
+        // SUPERSEDED BY D5-B, and this is the phase the old comment was waiting for.
+        //
+        // The rule was "the new persistence must be DORMANT" — correct while no eligibility gate
+        // existed, because a consumer would have been reading configuration nothing had proven.
+        // D5 built that gate, so consumption is now REQUIRED and constrained instead of forbidden:
+        // the resolver decides ownership, and the three Odoo services consume only through it.
+        //
+        // The replacement guarantee is stronger than dormancy and lives in the behavioural suite
+        // (T17): generic execution EXISTS, and is eligible only in GENERIC_ACTIVE.
+        consumers.Should().BeEquivalentTo(
+            new[]
+            {
+                "OdooExecutionConfigurationResolver.cs",  // owns the eligibility decision
+                "OdooLegacyAdoptionService.cs",           // adoption + activation CAS
+                "OdooConnectorService.cs",                // consumes the resolver; patches hints
+            },
+            "generic configuration has a CLOSED set of Odoo consumers, and every one of them goes " +
+            "through the ownership resolver rather than reading columns for itself");
     }
 
     [Fact]
@@ -505,10 +536,40 @@ public sealed class ConnectorConfigurationBypassGuardTests
         var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
 
         Regex.Matches(source, "pending_secret_mutation_id\\s*IS NULL")
-            .Count.Should().Be(4,
-                "the replace CAS, the begin CAS, the verification CAS and the D4 combined write " +
-                "each require it - a write landing on top of an in-flight mutation would strand " +
-                "that marker at an epoch which no longer exists");
+            .Count.Should().Be(6,
+                "the replace CAS, the begin CAS, the verification CAS, the D4 combined write " +
+                "and BOTH D5 runtime-hint patches each require it - a write landing on top of " +
+                "an in-flight mutation would strand that marker at an epoch which no longer " +
+                "exists, and a hint written mid-mutation would describe a connector nobody " +
+                "may act on");
+    }
+
+    /// <summary>
+    /// The GENERIC runtime-hint patch must be compare-and-set bound to the revision it was
+    /// observed for.
+    ///
+    /// This structural detector exists because injection I22 — deleting
+    /// <c>configuration_revision = @tested_revision</c> from that statement — went UNDETECTED. The
+    /// behavioural hint tests run against a double that reproduces the predicate faithfully, and
+    /// the real-RLS test that would have caught it is infrastructure-skipped in the ordinary suite,
+    /// so nothing in an ordinary run looked at the actual SQL.
+    ///
+    /// Without the predicate a test that began at revision 5 and finished after the admin saved
+    /// revision 6 would install revision 5's observed dialect as revision 6's hint — an
+    /// observation made against a configuration that may point at an entirely different endpoint.
+    /// </summary>
+    [Fact]
+    public void TheGenericRuntimeHintPatch_IsBoundToTheRevisionItWasObservedFor()
+    {
+        var source = StripComments(ReadSource("src/OrqentraApi/Connectors/PostgresConnectorRepository.cs"));
+
+        var patchRegion = source[source.IndexOf(
+            "TryPatchGenericRuntimeHintAsync", StringComparison.Ordinal)..];
+
+        patchRegion.Should().Contain("configuration_revision      = @tested_revision",
+            "the generic hint write must refuse a superseded revision AT THE WRITE; filtering it " +
+            "on the read afterwards leaves the stale hint stored and every future reader " +
+            "responsible for remembering to compare");
     }
 
     [Fact]

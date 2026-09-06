@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
@@ -405,6 +406,188 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                 ? null
                 : reader.GetFieldValue<DateTimeOffset>(startedCol),
         };
+    }
+
+    // ── D5: ownership ─────────────────────────────────────────────────────────
+
+    public async Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return null;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        // ONE statement. The seven-state derivation reads the four durable values AND the presence
+        // of the legacy snapshot inside ues_mapping; splitting them across two reads would let
+        // ownership be derived across a row-version boundary. The three reserved subtrees are
+        // extracted here rather than deserializing the whole mapping, so an unrelated UES mapping
+        // entry can never affect what this returns.
+        cmd.CommandText = @"
+            SELECT c.source_system,
+                   c.credential_ref,
+                   c.configuration,
+                   c.configuration_schema_version,
+                   c.configuration_revision,
+                   c.verified_configuration_revision,
+                   c.pending_secret_mutation_id,
+                   c.pending_secret_mutation_started_at,
+                   c.ues_mapping -> '_odoo_config'          AS legacy_snapshot,
+                   c.ues_mapping -> '_odoo_runtime_legacy'  AS legacy_hint,
+                   c.ues_mapping -> '_odoo_runtime_generic' AS generic_hint
+              FROM connectors c
+             WHERE c.id = @id AND c.organization_id = @org_id";
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;   // missing OR another tenant, deliberately the same answer
+
+        var schemaCol   = reader.GetOrdinal("configuration_schema_version");
+        var verifiedCol = reader.GetOrdinal("verified_configuration_revision");
+        var pendingCol  = reader.GetOrdinal("pending_secret_mutation_id");
+        var startedCol  = reader.GetOrdinal("pending_secret_mutation_started_at");
+        var credCol     = reader.GetOrdinal("credential_ref");
+
+        return new ConnectorOwnershipRow
+        {
+            ConnectorId    = connectorId,
+            OrganizationId = organizationId,
+            SourceSystem   = reader.GetString(reader.GetOrdinal("source_system")),
+            CredentialRef  = reader.IsDBNull(credCol) ? null : reader.GetString(credCol),
+            Configuration  = ConnectorConfigurationJson.Deserialize(
+                                 reader.GetString(reader.GetOrdinal("configuration"))),
+            ConfigurationSchemaVersion    = reader.IsDBNull(schemaCol) ? null : reader.GetInt32(schemaCol),
+            ConfigurationRevision         = reader.GetInt64(reader.GetOrdinal("configuration_revision")),
+            VerifiedConfigurationRevision = reader.IsDBNull(verifiedCol) ? null : reader.GetInt64(verifiedCol),
+            PendingSecretMutationId       = reader.IsDBNull(pendingCol) ? null : reader.GetGuid(pendingCol),
+            PendingSecretMutationStartedAt = reader.IsDBNull(startedCol)
+                ? null
+                : reader.GetFieldValue<DateTimeOffset>(startedCol),
+            LegacySnapshot     = ReadStringMap(reader, "legacy_snapshot"),
+            LegacyRuntimeHint  = ReadStringMap(reader, "legacy_hint"),
+            GenericRuntimeHint = ReadStringMap(reader, "generic_hint"),
+        };
+    }
+
+    /// <summary>
+    /// A reserved ues_mapping subtree as a flat string map, or null when the key is absent.
+    ///
+    /// NULL AND EMPTY ARE DIFFERENT HERE and the difference decides ownership: an absent
+    /// _odoo_config means "never legacy" (states 5 and 7), while a present-but-empty one is still a
+    /// legacy connector. A malformed subtree is treated as ABSENT rather than throwing — this read
+    /// sits underneath every execution decision, and a single corrupt entry must not take the
+    /// connector offline for reads.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string>? ReadStringMap(
+        NpgsqlDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        if (reader.IsDBNull(ordinal)) return null;
+
+        var raw = reader.GetString(ordinal);
+        if (string.IsNullOrWhiteSpace(raw) || raw == "null") return null;
+
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(raw, JsonOpts);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> TryPatchGenericRuntimeHintAsync(
+        string organizationId, Guid connectorId, long testedRevision,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+    {
+        // The stamp is written INSIDE the hint as well as being the CAS predicate, so a later
+        // reader can tell what the hint describes even if it forgets to compare revisions.
+        var stamped = new Dictionary<string, string>(hint, StringComparer.Ordinal)
+        {
+            [OdooRuntimeHintKeys.ConfigurationRevision] =
+                testedRevision.ToString(CultureInfo.InvariantCulture),
+        };
+
+        return await PatchRuntimeHintAsync(
+            organizationId, connectorId,
+            ReservedConnectorMetadataKeys.OdooRuntimeGeneric, stamped,
+            extraPredicates: @"
+               AND c.configuration_revision      = @tested_revision
+               AND c.pending_secret_mutation_id IS NULL",
+            bind: cmd => cmd.Parameters.AddWithValue(
+                "@tested_revision", NpgsqlDbType.Bigint, testedRevision),
+            ct);
+    }
+
+    public async Task<bool> TryPatchLegacyRuntimeHintAsync(
+        string organizationId, Guid connectorId,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+        => await PatchRuntimeHintAsync(
+            organizationId, connectorId,
+            ReservedConnectorMetadataKeys.OdooRuntimeLegacy, hint,
+            // The latch unset + snapshot present is exactly "legacy may still own execution"
+            // (states 4 and 6). The marker clause is separate and load-bearing: recovery has
+            // precedence over every ownership state, so a connector holding a marker must not
+            // receive a hint even though its ownership columns still look legacy.
+            extraPredicates: @"
+               AND c.verified_configuration_revision IS NULL
+               AND c.ues_mapping ? '_odoo_config'
+               AND c.pending_secret_mutation_id      IS NULL",
+            bind: null,
+            ct);
+
+    /// <summary>
+    /// Patches exactly ONE top-level ues_mapping key and nothing else.
+    ///
+    /// jsonb_set on a single-element path cannot reach _odoo_config, the sibling runtime hint, any
+    /// other mapping entry, credential_ref, or any of the seven generic configuration columns —
+    /// which is the whole reason this exists instead of routing through UpdateAsync, whose
+    /// whole-row rewrite would carry an in-memory ues_mapping read at some earlier moment.
+    /// </summary>
+    private async Task<bool> PatchRuntimeHintAsync(
+        string organizationId, Guid connectorId, string reservedKey,
+        IReadOnlyDictionary<string, string> hint, string extraPredicates,
+        Action<NpgsqlCommand>? bind, CancellationToken ct)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return false;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        // The reserved key is a compile-time constant from ReservedConnectorMetadataKeys, never
+        // caller input — but it is still passed as a PARAMETER inside a jsonb path array rather
+        // than interpolated, so this statement has no string-built identifier at all.
+        cmd.CommandText = $@"
+            UPDATE connectors c
+               SET ues_mapping = jsonb_set(
+                       COALESCE(c.ues_mapping, '{{}}'::jsonb),
+                       ARRAY[@reserved_key],
+                       @hint::jsonb,
+                       true)
+             WHERE c.id              = @id
+               AND c.organization_id = @org_id
+               {extraPredicates}
+            RETURNING c.id";
+
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@reserved_key", NpgsqlDbType.Text, reservedKey);
+        cmd.Parameters.AddWithValue("@hint", NpgsqlDbType.Jsonb,
+            JsonSerializer.Serialize(hint, JsonOpts));
+        bind?.Invoke(cmd);
+
+        // No rows updated is the ordinary "this hint is stale" answer, not a fault.
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct);
     }
 
     public async Task<ConnectorSecretMutationState?> GetSecretMutationStateAsync(

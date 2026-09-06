@@ -88,6 +88,9 @@ public sealed class ConnectorConfigurationEndpointTests
         /// <summary>The host outlives every test; only the state is per-test.</summary>
         public void Dispose() { }
 
+        /// <summary>Ties the ownership double to the connector records, so they cannot diverge.</summary>
+        public Fixture AttachIdentity() { Store.Connectors = Connectors; return this; }
+
         public StubConfigurationRepository.Row RowFor(Guid id, string org = OrgA)
             => Store.Rows.Single(r => r.ConnectorId == id && r.OrganizationId == org);
 
@@ -166,7 +169,7 @@ public sealed class ConnectorConfigurationEndpointTests
                 Secrets = (InMemorySecretStore)factory.Services.GetRequiredService<ISecretStore>(),
                 Connectors = (InMemoryConnectorRepository)
                     factory.Services.GetRequiredService<IConnectorRepository>(),
-            };
+            }.AttachIdentity();
         }
     }
 
@@ -196,10 +199,16 @@ public sealed class ConnectorConfigurationEndpointTests
             Enabled = true,
         }).GetAwaiter().GetResult();
 
+        // The ownership row carries the SAME identity written to the connector record above.
+        // In production these are one row, and the service reads source_system and credential_ref
+        // from the ownership read — so a rig that let them diverge would be testing a state
+        // PostgreSQL cannot hold.
         f.Store.Rows.Add(new StubConfigurationRepository.Row
         {
             ConnectorId = id,
             OrganizationId = org,
+            SourceSystem = sourceSystem,
+            CredentialRef = credentialRef ?? CredRef(id, org),
         });
     }
 
@@ -359,7 +368,7 @@ public sealed class ConnectorConfigurationEndpointTests
         response.Headers.ETag!.ToString().Should().Be("\"cfg-1:0\"");
 
         var data = (await BodyOf(response)).GetProperty("data");
-        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.Unadopted);
+        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.Unconfigured);
         data.GetProperty("configuration_revision").GetInt64().Should().Be(0);
         data.GetProperty("configuration_schema_version").ValueKind.Should().Be(JsonValueKind.Null);
         data.GetProperty("configuration_verified").GetBoolean().Should().BeFalse();
@@ -367,15 +376,24 @@ public sealed class ConnectorConfigurationEndpointTests
     }
 
     [Fact]
-    public async Task LegacyManagedRead_SaysSo()
+    public async Task OwnershipState_IsReportedFromTheRowRatherThanTheSourceSystem()
     {
-        using var f = Fixture.Build();
+        // SUPERSEDES LegacyManagedRead_SaysSo, which asserted that EVERY Odoo connector reads as
+        // legacy_managed. That was true of D4's source-wide fence and is now wrong: ownership is a
+        // property of the connector's own row, so two Odoo connectors can legitimately report
+        // different states.
+        using var f = Fixture.Build(x => MakeLegacy(x, Legacy, revision: 0));
 
-        var data = (await BodyOf(await f.Client().GetAsync(ConfigRoute(Legacy)))).GetProperty("data");
-
-        data.GetProperty("adoption_state").GetString()
+        var legacy = (await BodyOf(await f.Client().GetAsync(ConfigRoute(Legacy)))).GetProperty("data");
+        legacy.GetProperty("adoption_state").GetString()
             .Should().Be(ConnectorAdoptionState.LegacyManaged,
-                "the operative fact about this connector is that its configuration lives elsewhere");
+                "this one still has a frozen legacy snapshot and has never been adopted");
+
+        // Same source system, no snapshot, nothing configured — and a different answer.
+        var generic = (await BodyOf(await f.Client().GetAsync(ConfigRoute(Generic)))).GetProperty("data");
+        generic.GetProperty("adoption_state").GetString()
+            .Should().Be(ConnectorAdoptionState.Unconfigured,
+                "source_system no longer decides ownership; the row does");
     }
 
     [Fact]
@@ -387,7 +405,7 @@ public sealed class ConnectorConfigurationEndpointTests
         response.Headers.ETag!.ToString().Should().Be("\"cfg-1:7\"");
 
         var data = (await BodyOf(response)).GetProperty("data");
-        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.Adopted);
+        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.GenericInitialUnverified);
         data.GetProperty("configuration_revision").GetInt64().Should().Be(7);
         data.GetProperty("values").GetProperty("endpoint").GetString().Should().Be("https://one.example");
         data.GetProperty("values").GetProperty("database").GetString().Should().Be("main");
@@ -408,7 +426,7 @@ public sealed class ConnectorConfigurationEndpointTests
 
         data.GetProperty("values").ValueKind.Should().Be(JsonValueKind.Object);
         data.GetProperty("values").EnumerateObject().Should().BeEmpty();
-        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.Adopted);
+        data.GetProperty("adoption_state").GetString().Should().Be(ConnectorAdoptionState.GenericInitialUnverified);
     }
 
     [Fact]
@@ -496,6 +514,32 @@ public sealed class ConnectorConfigurationEndpointTests
         var secrets = data.GetProperty("secrets").EnumerateArray().ToList();
         secrets.Should().HaveCount(2);
         secrets.Should().OnlyContain(s => s.GetProperty("configured").GetBoolean() == false);
+    }
+
+    [Fact]
+    public async Task ACanonicalReferenceWithNothingStored_StillReadsAsNotConfigured()
+    {
+        // THE §21 RE-DERIVATION, and the reason it was needed.
+        //
+        // Since registration DERIVES a canonical credential reference, every connector has one from
+        // birth — so the old "reference is null -> not_configured" arm now only ever fires for rows
+        // created before that change. Without re-deriving, two connectors in IDENTICAL states would
+        // report differently depending on WHEN they were registered: an old one not_configured, a
+        // new one available-with-everything-false.
+        //
+        // Vault answering with none of the declared keys present IS "nothing is stored", which is
+        // exactly what not_configured has always meant. Deriving it from the ANSWER rather than
+        // from the reference makes the vocabulary independent of registration date.
+        using var f = Fixture.Build(x => Adopt(x, Generic));
+
+        var data = (await BodyOf(await f.Client().GetAsync(ConfigRoute(Generic)))).GetProperty("data");
+
+        data.GetProperty("secrets_status").GetString()
+            .Should().Be(ConnectorSecretsStatus.NotConfigured,
+                "a canonical reference is a PATH, not evidence that a credential was ever written");
+
+        data.GetProperty("secrets").EnumerateArray()
+            .Should().OnlyContain(e => e.GetProperty("configured").GetBoolean() == false);
     }
 
     [Fact]
@@ -593,43 +637,164 @@ public sealed class ConnectorConfigurationEndpointTests
     //  WRITE — the fence
     // ═════════════════════════════════════════════════════════════════════════
 
-    [Fact]
-    public async Task ALegacyManagedConnector_RefusesEveryGenericWrite()
+    /// <summary>
+    /// T16 — THE COMPLETE SEVEN-STATE GENERIC-PUT FENCE.
+    ///
+    /// This REPLACES the D4 source-wide Odoo fence, which refused every generic write to every Odoo
+    /// connector unconditionally. That rule was correct for a RACE reason, not a policy one: the
+    /// legacy configure route could create an _odoo_config between a check and a write, having no
+    /// epoch, no marker and no compare-and-set to coordinate with. Both of that rule's premises are
+    /// gone — the route is a tombstone that writes nothing, and detection output moved to its own
+    /// reserved key — so the fence is now a property of the connector's OWNERSHIP STATE.
+    ///
+    /// Every state is named explicitly, including the ones that ALLOW the write. A table listing
+    /// only refusals would silently permit any state added later, and "which states may be written"
+    /// is precisely the question this phase exists to answer.
+    /// </summary>
+    [Theory]
+    // state 6: configuration still lives in the frozen snapshot and has never been projected.
+    // An ordinary write must not perform that ownership transition.
+    [InlineData(0L, null, false, true,  HttpStatusCode.Conflict, "ODOO_LEGACY_ADOPTION_REQUIRED")]
+    // state 4: adopted, never verified, FROZEN. Legacy fallback and generic configuration share one
+    // credential, so a write here would move the credential underneath the configuration that is
+    // still executing.
+    [InlineData(1L, null, false, true,  HttpStatusCode.Conflict, "ODOO_ADOPTION_VERIFICATION_REQUIRED")]
+    // state 7: never legacy, nothing configured - freely writable.
+    [InlineData(0L, null, false, false, HttpStatusCode.OK,       null)]
+    // state 5: never legacy, configured, unverified. Identical columns to state 4 and its opposite:
+    // there is no frozen legacy state to protect, so editing is allowed.
+    [InlineData(1L, null, false, false, HttpStatusCode.OK,       null)]
+    // state 3: activated previously, configuration since changed.
+    [InlineData(5L, 4L,   false, false, HttpStatusCode.OK,       null)]
+    // state 2: activated and current.
+    [InlineData(5L, 5L,   false, false, HttpStatusCode.OK,       null)]
+    // state 1: a secret mutation owns the marker. Left to the D3 compare-and-set, which names the
+    // condition precisely and points at the recovery surface.
+    [InlineData(5L, 5L,   true,  false, HttpStatusCode.Conflict, "CONFIGURATION_SECRET_MUTATION_PENDING")]
+    public async Task TheGenericPutFence_AnswersFromOwnershipState(
+        long revision, long? verified, bool pending, bool legacySnapshot,
+        HttpStatusCode expectedStatus, string? expectedCode)
     {
-        using var f = Fixture.Build();
+        using var f = Fixture.Build(x =>
+        {
+            var row = x.RowFor(Generic);
+            row.Revision = revision;
+            row.VerifiedRevision = verified;
+            row.Pending = pending ? Guid.NewGuid() : null;
+            row.PendingSince = pending ? DateTimeOffset.UtcNow : null;
+            row.LegacySnapshot = legacySnapshot
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["url"] = "https://odoo.example.com",
+                    ["database"] = "db",
+                    ["username"] = "admin",
+                    ["api_mode"] = "auto",
+                }
+                : null;
+            if (revision > 0)
+            {
+                row.SchemaVersion = D4TestConfigurationProvider.CurrentSchemaVersion;
+                row.Document = Document(
+                    (D4TestConfigurationProvider.Keys.Endpoint, "https://one.example"),
+                    (D4TestConfigurationProvider.Keys.Database, "main"),
+                    (D4TestConfigurationProvider.Keys.Region, "eu"));
+            }
+        });
 
-        var response = await f.Client().SendAsync(Put(Legacy, "\"cfg-1:0\"", ValidBody()));
+        // At epoch 0 the write is a CREATE, so every required secret must be supplied; above it,
+        // an omitted secret means Retain. Sending the right shape for each keeps this test about
+        // the FENCE rather than about validation.
+        var body = revision == 0 ? ValidBody(secrets: SetApiKey) : ValidBody();
 
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
-        ErrorCode(await BodyOf(response)).Should().Be("CONFIGURATION_LEGACY_MANAGED");
-        f.RowFor(Legacy).Revision.Should().Be(0);
-        f.Audit.RequestedCount.Should().Be(0, "the fence precedes the audit; nothing was attempted");
+        var response = await f.Client().SendAsync(
+            Put(Generic, $"\"cfg-1:{revision}\"", body));
+
+        response.StatusCode.Should().Be(expectedStatus);
+        if (expectedCode is not null)
+            ErrorCode(await BodyOf(response)).Should().Be(expectedCode);
     }
 
     /// <summary>
-    /// The fence is a property of the TARGET, so it must answer identically however malformed the
+    /// A refused state changes NOTHING and reaches no audit — the fence precedes both.
+    /// </summary>
+    [Theory]
+    [InlineData(0L, "ODOO_LEGACY_ADOPTION_REQUIRED")]         // state 6
+    [InlineData(1L, "ODOO_ADOPTION_VERIFICATION_REQUIRED")]   // state 4
+    public async Task AFencedWrite_ChangesNothingAndIsNeverAudited(long revision, string expectedCode)
+    {
+        using var f = Fixture.Build(x => MakeLegacy(x, Generic, revision));
+
+        var response = await f.Client().SendAsync(
+            Put(Generic, $"\"cfg-1:{revision}\"", ValidBody()));
+
+        ErrorCode(await BodyOf(response)).Should().Be(expectedCode);
+        f.RowFor(Generic).Revision.Should().Be(revision, "the epoch must not move");
+        f.RowFor(Generic).VerifiedRevision.Should().BeNull();
+        f.Audit.RequestedCount.Should().Be(0,
+            "the fence precedes the audit, so nothing was even attempted");
+    }
+
+    /// <summary>
+    /// The fence is a property of the TARGET, so it answers identically however malformed the
     /// request is. Anything else would leak that a differently-shaped request might have worked.
     /// </summary>
     [Theory]
     [InlineData(null, "{}")]
     [InlineData("\"cfg-1:99\"", "{}")]
-    [InlineData("garbage", "not json at all")]
-    public async Task TheLegacyFence_AnswersTheSameRegardlessOfTheRequest(string? ifMatch, string body)
+    public async Task TheOwnershipFence_AnswersTheSameRegardlessOfTheRequest(string? ifMatch, string body)
     {
-        using var f = Fixture.Build();
+        using var f = Fixture.Build(x => MakeLegacy(x, Generic, revision: 0));
 
-        var response = await f.Client().SendAsync(Put(Legacy, ifMatch, body));
+        var response = await f.Client().SendAsync(Put(Generic, ifMatch, body));
 
-        // A body that is not JSON at all is rejected by MODEL BINDING, before any action runs. That
-        // is the one boundary the fence cannot sit in front of, and it is the same 422 every route
-        // in this API gives for an unparseable body - so it discloses nothing about this connector.
-        // Every request that reaches an action reaches the fence, whatever else is wrong with it.
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        ErrorCode(await BodyOf(response)).Should().Be("ODOO_LEGACY_ADOPTION_REQUIRED");
+        f.RowFor(Generic).Revision.Should().Be(0);
+    }
+
+    /// <summary>
+    /// MODEL BINDING IS THE ONE BOUNDARY THE FENCE CANNOT PRECEDE, and that is worth stating
+    /// rather than hiding.
+    ///
+    /// A body that is not JSON at all is rejected by ASP.NET before any action code runs, so a
+    /// fenced connector answers 400/422 instead of 409. That leaks nothing about the connector —
+    /// the same answer comes back for every id, real or invented, and no state is touched.
+    /// </summary>
+    [Fact]
+    public async Task AnUnparseableBody_IsRefusedBeforeTheFenceIsEvenReached()
+    {
+        using var f = Fixture.Build(x => MakeLegacy(x, Generic, revision: 0));
+
+        var response = await f.Client().SendAsync(Put(Generic, "garbage", "not json at all"));
+
         response.StatusCode.Should().BeOneOf(
-            HttpStatusCode.Conflict, HttpStatusCode.UnprocessableEntity);
-        if (response.StatusCode == HttpStatusCode.Conflict)
-            ErrorCode(await BodyOf(response)).Should().Be("CONFIGURATION_LEGACY_MANAGED");
+            HttpStatusCode.BadRequest, HttpStatusCode.UnsupportedMediaType,
+            HttpStatusCode.UnprocessableEntity);
+        f.RowFor(Generic).Revision.Should().Be(0, "nothing was touched either way");
+        f.Audit.RequestedCount.Should().Be(0);
+    }
 
-        f.RowFor(Legacy).Revision.Should().Be(0, "no shape of request may advance a fenced epoch");
+    /// <summary>Puts a connector into a legacy-owned state (6 at epoch 0, 4 above it).</summary>
+    private static void MakeLegacy(Fixture f, Guid id, long revision)
+    {
+        var row = f.RowFor(id);
+        row.Revision = revision;
+        row.VerifiedRevision = null;
+        row.LegacySnapshot = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["url"] = "https://odoo.example.com",
+            ["database"] = "db",
+            ["username"] = "admin",
+            ["api_mode"] = "auto",
+        };
+        if (revision > 0)
+        {
+            row.SchemaVersion = D4TestConfigurationProvider.CurrentSchemaVersion;
+            row.Document = Document(
+                (D4TestConfigurationProvider.Keys.Endpoint, "https://one.example"),
+                (D4TestConfigurationProvider.Keys.Database, "main"),
+                (D4TestConfigurationProvider.Keys.Region, "eu"));
+        }
     }
 
     [Fact]

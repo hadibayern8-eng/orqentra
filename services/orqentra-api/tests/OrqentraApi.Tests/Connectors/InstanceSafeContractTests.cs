@@ -22,11 +22,11 @@ public sealed class InstanceSafeContractTests
     private static readonly string[] CoreExecutionMethods =
     [
         nameof(IOdooConnectorService.GetConnectorAsync),
-        nameof(IOdooConnectorService.ConfigureAsync),
         nameof(IOdooConnectorService.TestConnectionAsync),
         nameof(IOdooConnectorService.SyncNowAsync),
-        nameof(IOdooConnectorService.GetConfigAsync),
         nameof(IOdooConnectorService.GetSyncHistoryAsync),
+        // ConfigureAsync and GetConfigAsync were RETIRED in D5-B. They are absent rather than
+        // excluded: configuration is no longer part of the Odoo execution contract at all.
     ];
 
     /// <summary>The two sanctioned legacy escape hatches, by name. Nothing else may resolve a sole instance.</summary>

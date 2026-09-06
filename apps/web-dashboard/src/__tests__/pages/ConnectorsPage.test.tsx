@@ -7,6 +7,7 @@ import { FluentProvider, createLightTheme } from '@fluentui/react-components';
 import { ConnectorsPage } from '@/pages/ConnectorsPage';
 import { useConnectors } from '@/hooks/useConnectors';
 import * as connectorsApi from '@/services/connectorsApi';
+import * as executionApi from '@/services/connectorExecutionApi';
 
 vi.mock('@/hooks/useConnectors', () => ({
   useConnectors: vi.fn(),
@@ -53,29 +54,20 @@ vi.mock('@/context/AuthContext', () => ({
   AuthProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
+vi.mock('@/services/connectorExecutionApi', () => ({
+  testConnectorConnection: vi.fn(),
+  runConnectorDiscovery:   vi.fn(),
+  syncConnectorNow:        vi.fn(),
+  backfillConnector:       vi.fn(),
+}));
+
 vi.mock('@/services/connectorsApi', () => ({
   fetchConnectors:        vi.fn(),
   configureOdooConnector: vi.fn(),
-  testOdooConnection:     vi.fn(),
-  syncNowOdoo:            vi.fn(),
   getSyncHistoryOdoo:     vi.fn(),
   getOdooConfig:          vi.fn().mockResolvedValue(null),
   getOdooDiscovery:       vi.fn().mockResolvedValue(null),
-  runOdooDiscovery:       vi.fn().mockResolvedValue(null),
   getOdooSyncPlan:        vi.fn().mockResolvedValue(null),
-  backfillOdoo:           vi.fn().mockResolvedValue({
-    mode: 'rebuild_missing_events',
-    dry_run: true,
-    models: [],
-    total_records_scanned: 0,
-    total_events_missing: 0,
-    total_events_republished: 0,
-    total_events_already_present: 0,
-    total_failed_records: 0,
-    status: 'dry_run',
-    started_at: new Date().toISOString(),
-    completed_at: new Date().toISOString(),
-  }),
 }));
 
 const minimalTheme = createLightTheme({
@@ -102,7 +94,6 @@ const mockConnector = {
   connector_type: 'erp',
   source_system: 'odoo',
   auth_method: 'api_key',
-  credentials_configured: true,
   transport_mode: 'polling',
   polling_interval_sec: 300,
   version: '1.0.0',
@@ -140,11 +131,72 @@ const mockRun = {
   error_message: null,
 };
 
+// ── generic execution result builders ────────────────────────────────────────
+// Execution moved to connector-id addressed routes in the D5-B2 correction, and the generic
+// envelope replaced the Odoo-specific payloads: `status` instead of `success`, `events_published`
+// instead of `events_dispatched`, and no `mock_mode` (mock mode was retired with D5).
+const CONNECTOR_A = '11111111-0000-0000-0000-000000000001';
+
+function execEnvelope(operation: string, status = 'succeeded', message: string | null = null) {
+  return {
+    connector_id: CONNECTOR_A,
+    source_system: 'odoo',
+    operation,
+    status,
+    started_at: new Date().toISOString(),
+    completed_at: new Date().toISOString(),
+    message,
+    warnings: [] as string[],
+  };
+}
+
+const testResult = (o: Record<string, unknown> = {}) =>
+  ({ ...execEnvelope('test_connection'), source_version: 'saas~19.3+e', ...o }) as never;
+
+const backfillResult = (o: Record<string, unknown> = {}) =>
+  ({
+    ...execEnvelope('backfill', 'skipped'),
+    mode: 'rebuild_missing',
+    dry_run: true,
+    records_scanned: 0,
+    events_missing: 0,
+    events_published: 0,
+    events_already_present: 0,
+    failed_records: 0,
+    item_results: [] as Array<Record<string, unknown>>,
+    ...o,
+  }) as never;
+
+const itemResult = (o: Record<string, unknown> = {}) => ({
+  key: 'sale.order',
+  status: 'skipped',
+  records_scanned: 0,
+  events_missing: 0,
+  events_published: 0,
+  events_already_present: 0,
+  failed_records: 0,
+  detected_from: null,
+  error: null,
+  ...o,
+});
+
+const syncResult = (o: Record<string, unknown> = {}) =>
+  ({
+    ...execEnvelope('sync'),
+    run_id: 'run-001',
+    records_fetched: 0,
+    events_published: 0,
+    duplicates_skipped: 0,
+    failed_records: 0,
+    ...o,
+  }) as never;
+
 beforeEach(() => {
   vi.mocked(useConnectors).mockReset();
-  vi.mocked(connectorsApi.testOdooConnection).mockReset();
-  vi.mocked(connectorsApi.syncNowOdoo).mockReset();
+  vi.mocked(executionApi.testConnectorConnection).mockReset();
+  vi.mocked(executionApi.syncConnectorNow).mockReset();
   vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
   mockReload.mockReset();
 });
 
@@ -229,21 +281,24 @@ it('renders health status for each connector', () => {
   expect(screen.getByText('Healthy')).toBeInTheDocument();
 });
 
-it('renders credentials_configured as Configured when true', () => {
+/**
+ * The cell used to render Configured / Not configured / Mock mode from
+ * `credentials_configured`. D5 removed that field: it reported that a credential REFERENCE string
+ * existed, which the server now derives at registration, so it was true for every connector from
+ * birth whether or not a secret had ever been stored. The list route cannot answer the real
+ * question without a credential-store read per row, so the cell now says only where the answer
+ * lives.
+ */
+it('renders the credentials cell without claiming to know the secret state', () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
   renderPage();
-  expect(screen.getByTestId('cred-yes')).toBeInTheDocument();
-});
 
-it('renders Mock mode for an unconfigured Odoo connector', () => {
-  const missingCred = { ...mockConnector, credentials_configured: false };
-  vi.mocked(useConnectors).mockReturnValue({
-    connectors: [missingCred], loading: false, error: null, reload: mockReload,
-  });
-  renderPage();
-  expect(screen.getByTestId('cred-mock')).toBeInTheDocument();
+  expect(screen.getByTestId('cred-unknown')).toBeInTheDocument();
+  expect(screen.queryByTestId('cred-yes')).toBeNull();
+  expect(screen.queryByTestId('cred-no')).toBeNull();
+  expect(screen.queryByTestId('cred-mock')).toBeNull();
 });
 
 it('does not render credential_ref value anywhere in the page', () => {
@@ -275,12 +330,12 @@ it('shows the page title Connectors', () => {
 
 // ── Odoo action buttons ────────────────────────────────────────────────────
 
-it('renders Configure button for Odoo connector', () => {
+it('renders the configuration trigger for a connector', () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
   renderPage();
-  expect(screen.getByTestId('odoo-configure-btn')).toBeInTheDocument();
+  expect(screen.getByTestId('configure-connector')).toBeInTheDocument();
 });
 
 it('renders Test Connection button for Odoo connector', () => {
@@ -313,12 +368,7 @@ it('shows success feedback after successful test connection', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.testOdooConnection).mockResolvedValue({
-    success: true,
-    message: 'Connection healthy',
-    checked_at: new Date().toISOString(),
-    mock_mode: true,
-  });
+  vi.mocked(executionApi.testConnectorConnection).mockResolvedValue(testResult({ message: 'Connection healthy' }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-test-btn'));
@@ -332,12 +382,7 @@ it('shows error feedback when test connection fails', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.testOdooConnection).mockResolvedValue({
-    success: false,
-    message: 'Cannot reach Odoo',
-    checked_at: new Date().toISOString(),
-    mock_mode: false,
-  });
+  vi.mocked(executionApi.testConnectorConnection).mockResolvedValue(testResult({ status: 'failed', message: 'Cannot reach Odoo' }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-test-btn'));
@@ -352,14 +397,7 @@ it('calls reload after successful sync', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-001',
-    events_dispatched: 3,
-    sync_mode: 'mock',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({ events_published: 3 }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
@@ -373,38 +411,23 @@ it('shows sync feedback after successful sync', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-001',
-    events_dispatched: 3,
-    sync_mode: 'mock',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({ events_published: 3 }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
 
   await waitFor(() => {
     expect(screen.getByTestId('odoo-feedback')).toBeInTheDocument();
-    expect(screen.getByText(/3 dispatched/)).toBeInTheDocument();
+    // "published", not "dispatched": the generic envelope names the field events_published.
+    expect(screen.getByText(/3 published/)).toBeInTheDocument();
   });
 });
 
-it('shows records_fetched and events_dispatched in sync feedback when real mode', async () => {
+it('shows records_fetched and events_published in sync feedback', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-001',
-    events_dispatched: 2,
-    sync_mode: 'real',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    records_fetched: 2,
-    failed_records: 0,
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({ events_published: 2, records_fetched: 2 }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
@@ -412,7 +435,10 @@ it('shows records_fetched and events_dispatched in sync feedback when real mode'
   await waitFor(() => {
     expect(screen.getByTestId('odoo-feedback')).toBeInTheDocument();
     expect(screen.getByText(/2 record/)).toBeInTheDocument();
-    expect(screen.getByText(/real mode/)).toBeInTheDocument();
+    expect(screen.getByText(/2 published/)).toBeInTheDocument();
+    // No "[... mode]" suffix any more: the generic sync response carries no sync_mode, and mock
+    // mode was retired with D5. Reporting a mode the server never sent would be invention.
+    expect(screen.queryByText(/mock mode|real mode/)).toBeNull();
   });
 });
 
@@ -420,16 +446,9 @@ it('shows failed_records count when some records failed', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-001',
-    events_dispatched: 1,
-    sync_mode: 'real',
-    status: 'partial_success',
-    completed_at: new Date().toISOString(),
-    records_fetched: 2,
-    failed_records: 1,
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({
+    status: 'partially_succeeded', events_published: 1, records_fetched: 2, failed_records: 1,
+  }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
@@ -446,17 +465,9 @@ it('shows duplicates_skipped in feedback when dedup occurred', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-002',
-    events_dispatched: 0,
-    sync_mode: 'mock',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    records_fetched: 3,
-    duplicates_skipped: 3,
-    failed_records: 0,
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({
+    run_id: 'run-002', records_fetched: 3, duplicates_skipped: 3,
+  }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
@@ -472,9 +483,9 @@ it('Sync Now button is disabled while syncing to prevent double-click', async ()
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
 
-  let resolveSync!: (v: import('@/types/connector').OdooSyncResult) => void;
-  vi.mocked(connectorsApi.syncNowOdoo).mockReturnValue(
-    new Promise<import('@/types/connector').OdooSyncResult>(res => { resolveSync = res; }),
+  let resolveSync!: (v: never) => void;
+  vi.mocked(executionApi.syncConnectorNow).mockReturnValue(
+    new Promise<never>(res => { resolveSync = res; }),
   );
 
   renderPage();
@@ -483,17 +494,7 @@ it('Sync Now button is disabled while syncing to prevent double-click', async ()
 
   expect(btn).toBeDisabled();
 
-  resolveSync({
-    sync_run_id: 'run-003',
-    events_dispatched: 0,
-    sync_mode: 'mock',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    records_fetched: 0,
-    duplicates_skipped: 0,
-    failed_records: 0,
-    error: null,
-  });
+  resolveSync(syncResult({ run_id: 'run-003' }));
 });
 
 // ── Sync History panel ─────────────────────────────────────────────────────
@@ -503,6 +504,7 @@ it('does not render sync history panel when history is empty', async () => {
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
   vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
 
   renderPage();
   await waitFor(() => {
@@ -556,17 +558,9 @@ it('getSyncHistoryOdoo is called again after sync completes', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.syncNowOdoo).mockResolvedValue({
-    sync_run_id: 'run-004',
-    events_dispatched: 3,
-    sync_mode: 'mock',
-    status: 'success',
-    completed_at: new Date().toISOString(),
-    records_fetched: 3,
-    duplicates_skipped: 0,
-    failed_records: 0,
-    error: null,
-  });
+  vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult({
+    run_id: 'run-004', events_published: 3, records_fetched: 3,
+  }));
 
   renderPage();
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
@@ -595,6 +589,7 @@ it('does not render history cue when history is empty', async () => {
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
   vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
 
   renderPage();
   await waitFor(() => {
@@ -777,100 +772,33 @@ describe('Trigger column in sync history', () => {
 
 // ── Credentials / mock mode ────────────────────────────────────────────────
 
+/**
+ * SUPERSEDED IN D5-B2.
+ *
+ * "Credentials display" asserted cred-yes / cred-no / cred-mock, all driven by
+ * `credentials_configured` — a field REMOVED from the connector response because it meant "a
+ * credential reference string exists", which the server now derives at registration and is
+ * therefore true for every connector. The list route cannot answer the honest question without one
+ * Vault read per row, so the cell no longer claims to know.
+ *
+ * "Configure panel API key persistence" exercised OdooConfigurePanel, which is deleted. The
+ * property it protected — an existing secret is retained when the field is left blank — is now the
+ * explicit Retain action, covered directly in ConnectorConfigurationPanel.test.tsx.
+ */
 describe('Credentials display', () => {
-  it('shows Configured when credentials_configured is true', () => {
+  it('no longer claims to know whether a credential is stored', () => {
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [mockConnector], loading: false, error: null, reload: mockReload,
     });
     renderPage();
-    expect(screen.getByTestId('cred-yes')).toBeInTheDocument();
-    expect(screen.getByText('Configured')).toBeInTheDocument();
-  });
 
-  it('shows Mock mode for an unconfigured Odoo connector', () => {
-    vi.mocked(useConnectors).mockReturnValue({
-      connectors: [{ ...mockConnector, credentials_configured: false }],
-      loading: false, error: null, reload: mockReload,
-    });
-    renderPage();
-    expect(screen.getByTestId('cred-mock')).toBeInTheDocument();
-    expect(screen.getByText('Mock mode')).toBeInTheDocument();
-  });
-
-  it('shows Not configured for an unconfigured non-Odoo connector', () => {
-    const sap = { ...mockConnector, source_system: 'sap', credentials_configured: false };
-    vi.mocked(useConnectors).mockReturnValue({
-      connectors: [sap], loading: false, error: null, reload: mockReload,
-    });
-    renderPage();
-    expect(screen.getByTestId('cred-no')).toBeInTheDocument();
-    expect(screen.getByText('Not configured')).toBeInTheDocument();
+    expect(screen.getByTestId('cred-unknown')).toBeInTheDocument();
+    expect(screen.queryByTestId('cred-yes')).toBeNull();
+    expect(screen.queryByTestId('cred-no')).toBeNull();
+    expect(screen.queryByTestId('cred-mock')).toBeNull();
   });
 });
 
-// ── Configure panel — credential persistence behavior ─────────────────────
-
-describe('Configure panel API key persistence', () => {
-  function setupConfigured(credentialsConfigured = true) {
-    vi.mocked(useConnectors).mockReturnValue({
-      connectors: [{ ...mockConnector, credentials_configured: credentialsConfigured }],
-      loading: false, error: null, reload: mockReload,
-    });
-    vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
-    renderPage();
-  }
-
-  async function openConfigureDialog() {
-    await userEvent.click(screen.getByTestId('odoo-configure-btn'));
-  }
-
-  it('shows "Leave blank to keep existing API key" placeholder when credentials are configured', async () => {
-    setupConfigured(true);
-    await openConfigureDialog();
-    await waitFor(() => {
-      const apiKeyInput = screen.getByTestId('odoo-apikey-input');
-      expect(apiKeyInput).toHaveAttribute('placeholder', 'Leave blank to keep existing API key');
-    });
-  });
-
-  it('shows "Odoo API key" placeholder when credentials are NOT yet configured', async () => {
-    setupConfigured(false);
-    await openConfigureDialog();
-    await waitFor(() => {
-      const apiKeyInput = screen.getByTestId('odoo-apikey-input');
-      expect(apiKeyInput).toHaveAttribute('placeholder', 'Odoo API key');
-    });
-  });
-
-  it('shows keep-note when credentials already configured', async () => {
-    setupConfigured(true);
-    await openConfigureDialog();
-    await waitFor(() => {
-      expect(screen.getByTestId('apikey-keep-note')).toBeInTheDocument();
-    });
-  });
-
-  it('allows saving with empty API key when credentials already configured', async () => {
-    setupConfigured(true);
-    vi.mocked(connectorsApi.configureOdooConnector).mockResolvedValue({} as never);
-    await openConfigureDialog();
-
-    await waitFor(() => screen.getByTestId('odoo-url-input'));
-    await userEvent.type(screen.getByTestId('odoo-url-input'), 'https://odoo.example.com');
-    await userEvent.type(screen.getByTestId('odoo-database-input'), 'mydb');
-    await userEvent.type(screen.getByTestId('odoo-username-input'), 'admin');
-    // Leave API key empty (keeping existing key)
-    await userEvent.click(screen.getByTestId('odoo-configure-save-btn'));
-
-    await waitFor(() => {
-      expect(connectorsApi.configureOdooConnector).toHaveBeenCalledWith(
-        expect.objectContaining({ api_key: '' }),
-      );
-    });
-  });
-});
-
-// ── Connector metrics: Events Today ───────────────────────────────────────────
 
 describe('Connector events_today metrics', () => {
   it('renders events_ingested_today as the Events Today count', () => {
@@ -1012,33 +940,13 @@ describe('Rebuild Events button and drawer', () => {
     expect(screen.getByTestId('backfill-run-btn')).toHaveTextContent('Rebuild Events');
   });
 
-  it('clicking Preview calls backfillOdoo and shows result', async () => {
-    const mockResult: import('@/types/connector').OdooBackfillResult = {
-      mode: 'rebuild_missing_events',
-      dry_run: true,
-      models: [
-        {
-          model: 'sale.order',
-          records_scanned: 5,
-          events_missing: 2,
-          events_republished: 0,
-          events_already_present: 3,
-          failed_records: 0,
-          status: 'dry_run',
-        },
-      ],
-      total_records_scanned: 5,
-      total_events_missing: 2,
-      total_events_republished: 0,
-      total_events_already_present: 3,
-      total_failed_records: 0,
-      status: 'dry_run',
-      started_at: new Date().toISOString(),
-      completed_at: new Date().toISOString(),
-      warnings: [],
-    };
-
-    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue(mockResult);
+  it('clicking Preview calls backfillConnector and shows result', async () => {
+    vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult({
+      item_results: [itemResult({
+        key: 'sale.order', records_scanned: 5, events_missing: 2, events_already_present: 3,
+      })],
+      records_scanned: 5, events_missing: 2, events_already_present: 3,
+    }));
 
     renderPage();
     await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
@@ -1051,32 +959,12 @@ describe('Rebuild Events button and drawer', () => {
   });
 
   it('shows per-model result rows after successful backfill', async () => {
-    const mockResult: import('@/types/connector').OdooBackfillResult = {
-      mode: 'rebuild_missing_events',
-      dry_run: false,
-      models: [
-        {
-          model: 'sale.order',
-          records_scanned: 10,
-          events_missing: 4,
-          events_republished: 4,
-          events_already_present: 6,
-          failed_records: 0,
-          status: 'success',
-        },
-      ],
-      total_records_scanned: 10,
-      total_events_missing: 4,
-      total_events_republished: 4,
-      total_events_already_present: 6,
-      total_failed_records: 0,
-      status: 'success',
-      started_at: new Date().toISOString(),
-      completed_at: new Date().toISOString(),
-      warnings: [],
-    };
-
-    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue(mockResult);
+    vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult({
+      item_results: [itemResult({
+        key: 'sale.order', records_scanned: 5, events_missing: 2, events_already_present: 3,
+      })],
+      records_scanned: 5, events_missing: 2, events_already_present: 3,
+    }));
 
     renderPage();
     await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
@@ -1090,7 +978,7 @@ describe('Rebuild Events button and drawer', () => {
   });
 
   it('shows error message when backfill API call fails', async () => {
-    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockRejectedValue(
+    vi.mocked(executionApi.backfillConnector).mockRejectedValue(
       new Error('Odoo connector is not configured with credentials.'),
     );
 
@@ -1130,12 +1018,9 @@ describe('Rebuild Events button and drawer', () => {
   });
 
   it('refreshes connector data after a successful non-dry-run backfill', async () => {
-    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue({
-      mode: 'rebuild_missing_events', dry_run: false, models: [],
-      total_records_scanned: 0, total_events_missing: 0, total_events_republished: 2,
-      total_events_already_present: 0, total_failed_records: 0,
-      status: 'success', started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
-    });
+    vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult({
+      status: 'succeeded', dry_run: false, events_published: 2,
+    }));
 
     renderPage();
     await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
@@ -1145,18 +1030,15 @@ describe('Rebuild Events button and drawer', () => {
 
     await waitFor(() => expect(mockReload).toHaveBeenCalled());
     // No tenant argument: the org comes from the access token, not the caller.
-    expect(connectorsApi.backfillOdoo).toHaveBeenCalledWith(
+    // Connector-id FIRST: a backfill is aimed at an instance, never at a source system.
+    expect(executionApi.backfillConnector).toHaveBeenCalledWith(
+      mockConnector.connector_id,
       expect.objectContaining({ dry_run: false }),
     );
   });
 
   it('does not refresh connector data on a dry-run preview', async () => {
-    vi.mocked(connectorsApi).backfillOdoo = vi.fn().mockResolvedValue({
-      mode: 'rebuild_missing_events', dry_run: true, models: [],
-      total_records_scanned: 0, total_events_missing: 0, total_events_republished: 0,
-      total_events_already_present: 0, total_failed_records: 0,
-      status: 'dry_run', started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
-    });
+    vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
 
     renderPage();
     await userEvent.click(screen.getByTestId('odoo-backfill-btn'));
@@ -1168,36 +1050,25 @@ describe('Rebuild Events button and drawer', () => {
   });
 });
 
-// ── Mock-mode visibility & unconfigured action safety ─────────────────────────
+// ── Unconfigured-connector action safety ─────────────────────────
 
 describe('Unconfigured Odoo connector safety', () => {
-  it('shows the mock-mode hint and disables live actions when not configured', () => {
-    vi.mocked(useConnectors).mockReturnValue({
-      connectors: [{ ...mockConnector, credentials_configured: false }],
-      loading: false, error: null, reload: mockReload,
-    });
-    renderPage();
-
-    expect(screen.getByTestId('odoo-mock-hint')).toBeInTheDocument();
-    // Live actions gated…
-    expect(screen.getByTestId('odoo-sync-btn')).toBeDisabled();
-    expect(screen.getByTestId('odoo-run-discovery-btn')).toBeDisabled();
-    expect(screen.getByTestId('odoo-backfill-btn')).toBeDisabled();
-    // …but Configure and Test Connection remain available.
-    expect(screen.getByTestId('odoo-configure-btn')).not.toBeDisabled();
-    expect(screen.getByTestId('odoo-test-btn')).not.toBeDisabled();
-  });
-
-  it('does not show the mock-mode hint and enables Sync Now when configured', () => {
-    vi.mocked(useConnectors).mockReturnValue({
-      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
-    });
-    renderPage();
-
-    expect(screen.queryByTestId('odoo-mock-hint')).not.toBeInTheDocument();
-    expect(screen.getByTestId('odoo-sync-btn')).not.toBeDisabled();
-  });
-
+  /**
+   * SUPERSEDED IN D5-B2. Two tests here asserted the mock-mode hint and the live actions it
+   * disabled, both driven by `credentials_configured` — a removed field, for a mock execution mode
+   * D5 retired. The page no longer pre-disables live actions on a guess about credentials, so
+   * there is no rendered state left for them to assert.
+   *
+   * What replaced them is enforced elsewhere, deliberately closer to the decision:
+   *   - whether a secret is actually stored     → connectorConfigurationState.test.ts
+   *                                               ('authoritative secret state')
+   *   - what the UI may offer per ownership     → ConnectorConfigurationPanel.test.tsx
+   *                                               ('ownership states')
+   *   - why an operation was refused            → blockedReasonMessage, same state suite
+   *   - role-hidden vs state-disabled           → ConnectorsPageRoles.test.tsx
+   *
+   * The action-row explanation below is unrelated to credential state and is unchanged.
+   */
   it('shows the Sync-Now-vs-Rebuild action-row explanation', () => {
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [mockConnector], loading: false, error: null, reload: mockReload,

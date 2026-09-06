@@ -35,11 +35,7 @@ internal static class LegacySoleInstanceTestExtensions
             : null;
     }
 
-    public static async Task<ConnectorRecord> ConfigureAsync(
-        this IOdooConnectorService service, string organizationId,
-        OdooConfigureRequest req, CancellationToken ct = default)
-        => await service.ConfigureAsync(
-            organizationId, await service.RequireSoleConnectorIdAsync(organizationId, ct), req, ct);
+    // ConfigureAsync wrapper REMOVED in D5-B — the underlying member is retired.
 
     public static async Task<OdooTestResult> TestConnectionAsync(
         this IOdooConnectorService service, string organizationId, CancellationToken ct = default)
@@ -52,14 +48,7 @@ internal static class LegacySoleInstanceTestExtensions
         => await service.SyncNowAsync(
             organizationId, await service.RequireSoleConnectorIdAsync(organizationId, ct), trigger, ct);
 
-    public static async Task<OdooConfigResponse?> GetConfigAsync(
-        this IOdooConnectorService service, string organizationId, CancellationToken ct = default)
-    {
-        var id = await service.TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return id is { } connectorId
-            ? await service.GetConfigAsync(organizationId, connectorId, ct)
-            : null;
-    }
+    // GetConfigAsync wrapper REMOVED in D5-B — the underlying member is retired.
 
     public static async Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
         this IOdooConnectorService service, string organizationId, CancellationToken ct = default)

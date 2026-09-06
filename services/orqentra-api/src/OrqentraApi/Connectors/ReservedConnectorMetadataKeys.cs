@@ -34,9 +34,39 @@ public static class ReservedConnectorMetadataKeys
     /// </summary>
     public const string OdooConfig = "_odoo_config";
 
+    /// <summary>
+    /// Odoo API-dialect detection observed while LEGACY configuration owned execution.
+    ///
+    /// RUNTIME HINT, NOT CONFIGURATION. It is produced by the system during an authenticated
+    /// round-trip, not supplied by an operator, so it deliberately has no home in the D1
+    /// configuration schema. Mixing the two was one of the findings the configuration framework
+    /// exists to correct.
+    ///
+    /// FLAT, not nested. <c>ConnectorRecord.UesMapping</c> is
+    /// <c>Dictionary&lt;string, Dictionary&lt;string,string&gt;&gt;</c>, so an object-of-objects
+    /// under one key fails to deserialize — and it would fail on EVERY read of that connector row,
+    /// including the connector list and the scheduler, not merely on a configuration read. Two flat
+    /// sibling keys keep the column's declared shape honest.
+    /// </summary>
+    public const string OdooRuntimeLegacy = "_odoo_runtime_legacy";
+
+    /// <summary>
+    /// Odoo API-dialect detection observed while GENERIC configuration owned execution, STAMPED
+    /// WITH THE EXACT CONFIGURATION REVISION IT WAS OBSERVED FOR.
+    ///
+    /// The revision stamp is the whole point. A generic desired test may run against a different
+    /// URL than the one currently executing, so an unversioned hint could steer traffic to a
+    /// dialect detected somewhere else entirely. A consumer uses this hint ONLY when its stamp
+    /// equals the connector's current <c>configuration_revision</c>; otherwise it re-detects.
+    /// </summary>
+    public const string OdooRuntimeGeneric = "_odoo_runtime_generic";
+
     /// <summary>Every reserved key, ordinal-compared.</summary>
     public static readonly IReadOnlySet<string> All =
-        new HashSet<string>(StringComparer.Ordinal) { OdooConfig };
+        new HashSet<string>(StringComparer.Ordinal)
+        {
+            OdooConfig, OdooRuntimeLegacy, OdooRuntimeGeneric,
+        };
 
     /// <summary>True if <paramref name="key"/> is EXACTLY a reserved server-owned entry.</summary>
     public static bool IsReserved(string key) => All.Contains(key);

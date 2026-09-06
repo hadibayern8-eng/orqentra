@@ -210,6 +210,46 @@ public sealed class ConnectorSyncResponse : ConnectorOperationResponse
     };
 }
 
+/// <summary>
+/// Wire form of <see cref="ConnectorOperationItemResult"/>. Source-agnostic: `key` is whatever the
+/// adapter calls its execution unit, and nothing here is specific to any one connector.
+/// </summary>
+public sealed class ConnectorOperationItemResultDto
+{
+    [JsonPropertyName("key")]                    public string Key { get; init; } = "";
+    [JsonPropertyName("status")]                 public string Status { get; init; } = "";
+    [JsonPropertyName("records_scanned")]        public int RecordsScanned { get; init; }
+    [JsonPropertyName("events_missing")]         public int EventsMissing { get; init; }
+    [JsonPropertyName("events_published")]       public int EventsPublished { get; init; }
+    [JsonPropertyName("events_already_present")] public int EventsAlreadyPresent { get; init; }
+    [JsonPropertyName("failed_records")]         public int FailedRecords { get; init; }
+    [JsonPropertyName("detected_from")]          public DateTimeOffset? DetectedFrom { get; init; }
+    [JsonPropertyName("error")]                  public string? Error { get; init; }
+
+    public static ConnectorOperationItemResultDto From(ConnectorOperationItemResult item) => new()
+    {
+        Key = item.Key,
+        Status = Describe(item.Status),
+        RecordsScanned = item.RecordsScanned,
+        EventsMissing = item.EventsMissing,
+        EventsPublished = item.EventsPublished,
+        EventsAlreadyPresent = item.EventsAlreadyPresent,
+        FailedRecords = item.FailedRecords,
+        DetectedFrom = item.DetectedFrom,
+        Error = item.Error,
+    };
+
+    // Same vocabulary as the operation-level status, so a row and its total never disagree.
+    private static string Describe(ConnectorOperationStatus status) => status switch
+    {
+        ConnectorOperationStatus.Succeeded => "succeeded",
+        ConnectorOperationStatus.PartiallySucceeded => "partially_succeeded",
+        ConnectorOperationStatus.Failed => "failed",
+        ConnectorOperationStatus.Skipped => "skipped",
+        _ => status.ToString().ToLowerInvariant(),
+    };
+}
+
 public sealed class ConnectorBackfillResponse : ConnectorOperationResponse
 {
     [JsonPropertyName("mode")]                   public string Mode { get; init; } = "";
@@ -219,6 +259,13 @@ public sealed class ConnectorBackfillResponse : ConnectorOperationResponse
     [JsonPropertyName("events_published")]       public int EventsPublished { get; init; }
     [JsonPropertyName("events_already_present")] public int EventsAlreadyPresent { get; init; }
     [JsonPropertyName("failed_records")]         public int FailedRecords { get; init; }
+
+    /// <summary>
+    /// Per-unit breakdown, or empty when the adapter reported totals only. The aggregate above is
+    /// always authoritative — this is detail, never a replacement for it.
+    /// </summary>
+    [JsonPropertyName("item_results")]
+    public IReadOnlyList<ConnectorOperationItemResultDto> ItemResults { get; init; } = [];
 
     public static ConnectorBackfillResponse From(
         Guid connectorId, string sourceSystem, ConnectorBackfillOutcome outcome) => new()
@@ -244,5 +291,6 @@ public sealed class ConnectorBackfillResponse : ConnectorOperationResponse
         EventsPublished = outcome.EventsPublished,
         EventsAlreadyPresent = outcome.EventsAlreadyPresent,
         FailedRecords = outcome.FailedRecords,
+        ItemResults = [.. outcome.ItemResults.Select(ConnectorOperationItemResultDto.From)],
     };
 }

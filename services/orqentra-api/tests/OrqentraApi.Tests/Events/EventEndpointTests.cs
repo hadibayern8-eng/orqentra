@@ -46,7 +46,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_ReturnsEvents_ViaJwtOrgClaim()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId)]);
 
         var client = factory.CreateClient();
@@ -70,7 +70,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_Returns401_WhenOnlyQueryParamOrgIdIsSupplied()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId)]);
 
         var resp = await factory.CreateClient().GetAsync($"/v1/events?organization_id={orgId}");
@@ -89,8 +89,8 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_ReturnsOnlyCallerOrgEvents()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgA), MakeRecord(orgB)]);
 
         var client = factory.CreateClient();
@@ -112,7 +112,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [InlineData(200)]
     public async Task GetEvents_RespectsLimitParameter(int limit)
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed(Enumerable.Range(0, 250).Select(_ => MakeRecord(orgId)));
 
         var client = factory.CreateClient();
@@ -129,7 +129,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_ClampsLimitAboveMax()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed(Enumerable.Range(0, 250).Select(_ => MakeRecord(orgId)));
 
         var client = factory.CreateClient();
@@ -148,7 +148,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetRecentEvents_AliasWorks()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId)]);
 
         var client = factory.CreateClient();
@@ -163,7 +163,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsEvent_WhenFound()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString())]);
 
@@ -182,8 +182,8 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_Returns404_WhenEventBelongsToDifferentOrg()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgA, eventId.ToString())]);
 
@@ -197,7 +197,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_Returns404_WhenEventDoesNotExist()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = factory.CreateClient();
         TestJwtBuilder.SetOrg(client, orgId);
 
@@ -217,7 +217,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsPayloadAsJsonObject_NotString()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString())]);
 
@@ -238,7 +238,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsEntitiesAsJsonArray_NotString()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString())]);
 
@@ -260,7 +260,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsSourceRaw_WhenPresent()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString(), sourceRaw: "raw-payload-body")]);
 
@@ -279,7 +279,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsDepartmentAndLocation_WhenPresent()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString(), department: "Engineering", location: "BH-MN-DC1")]);
 
@@ -299,7 +299,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvent_ReturnsEntityResolutionStatus_WhenPresent()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid();
         factory.EventRepository.Seed([MakeRecord(orgId, eventId.ToString(), entityResolutionStatus: "resolved")]);
 
@@ -320,7 +320,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_WithSearch_ReturnsMatchingEvents()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([
             MakeRecord(orgId) with { SourceSystem = "odoo"       },
             MakeRecord(orgId) with { SourceSystem = "sap-hana"   },
@@ -342,7 +342,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_WithSearch_DoesNotReturnNonMatchingEvents()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId) with { SourceSystem = "sap-hana" }]);
 
         var client = factory.CreateClient();
@@ -359,8 +359,8 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_WithSearch_IsAlwaysOrgScoped()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([
             MakeRecord(orgA) with { SourceSystem = "odoo" },
             MakeRecord(orgB) with { SourceSystem = "odoo" },
@@ -382,7 +382,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_WithEmptySearch_ReturnsAllRecentEvents()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId), MakeRecord(orgId)]);
 
         var client = factory.CreateClient();
@@ -401,7 +401,7 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_MetaIncludesOrganizationId_ViaJwt()
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgId)]);
 
         var client = factory.CreateClient();
@@ -423,8 +423,8 @@ public sealed class EventEndpointTests(ApiWebApplicationFactory factory)
     [Fact]
     public async Task GetEvents_MetaReportsTokenOrg_NotQueryParam()
     {
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         factory.EventRepository.Seed([MakeRecord(orgA)]);
 
         var client = factory.CreateClientForOrg(orgA);

@@ -188,4 +188,62 @@ public interface IConnectorConfigurationRepository
         long expectedRevision,
         int expectedSchemaVersion,
         CancellationToken ct = default);
+
+    // ── D5: ownership ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Reads everything ownership derivation needs, from ONE row version.
+    ///
+    /// This exists instead of composing <see cref="GetConfigurationSnapshotAsync"/> with
+    /// <c>IConnectorRepository.FindAsync</c>, and the reason is correctness rather than round
+    /// trips: ownership turns on four values plus the presence of a key inside
+    /// <c>ues_mapping</c>, and reading those across two statements yields two row versions. A
+    /// marker that appears between them, or a snapshot deleted between them, produces a derived
+    /// state the database was never actually in — and that state would then decide whether a
+    /// connector executes on legacy or generic configuration.
+    ///
+    /// Returns null when the connector does not exist OR belongs to another organization.
+    /// Deliberately the same answer: a caller must not be able to tell which.
+    /// </summary>
+    Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
+        string organizationId,
+        Guid connectorId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Patches ONLY <c>ues_mapping.__odoo_runtime_generic</c>, compare-and-set bound to the exact
+    /// configuration revision the detection was observed for.
+    ///
+    /// WHY A CAS AND NOT A PLAIN WRITE. A test against revision 5 can still be in flight when an
+    /// admin saves revision 6. An unconditional write would install revision 5's observed dialect
+    /// as revision 6's hint — a hint produced against one endpoint steering traffic to another.
+    /// Refusing at the WRITE is what makes that impossible; a consumer-side revision check is
+    /// defence in depth, not the mechanism.
+    ///
+    /// Returns false when the revision moved or a marker appeared. That is a NORMAL outcome, not an
+    /// error: the caller discards the hint and must not fail the operation that produced it.
+    /// </summary>
+    Task<bool> TryPatchGenericRuntimeHintAsync(
+        string organizationId,
+        Guid connectorId,
+        long testedRevision,
+        IReadOnlyDictionary<string, string> hint,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Patches ONLY <c>ues_mapping.__odoo_runtime_legacy</c>, permitted solely while legacy may
+    /// still own execution.
+    ///
+    /// The predicates encode exactly that: the latch must be unset (generic ownership has never
+    /// activated), the legacy snapshot must be present, and no secret mutation may hold the marker.
+    /// The marker clause is not redundant — recovery has precedence over every ownership state, and
+    /// without it a stale caller could write a legacy hint onto a connector that is blocked.
+    ///
+    /// Returns false when any of those no longer hold. Also a normal outcome.
+    /// </summary>
+    Task<bool> TryPatchLegacyRuntimeHintAsync(
+        string organizationId,
+        Guid connectorId,
+        IReadOnlyDictionary<string, string> hint,
+        CancellationToken ct = default);
 }

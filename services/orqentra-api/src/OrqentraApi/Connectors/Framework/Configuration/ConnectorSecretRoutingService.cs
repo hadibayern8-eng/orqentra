@@ -24,6 +24,19 @@ public enum ConnectorSecretRoutingStatus
     /// <summary>Another secret mutation owns the pending marker.</summary>
     SecretMutationInProgress,
 
+    /// <summary>
+    /// The connector is a FROZEN legacy adoption candidate: adopted, never verified, and still
+    /// executing on its legacy configuration.
+    ///
+    /// THIS IS THE SECOND ENFORCEMENT POINT, and it is not a duplicate of the configuration
+    /// service's fence. A secret write never passes through the configuration write path, and the
+    /// gate immediately below this one keys on <c>revision &gt; 0</c> — which is TRUE for a
+    /// candidate. Without this arm, a Set would swap the api_key that frozen legacy execution is
+    /// still resolving, through the same credential_ref, with nothing inconsistent for PostgreSQL
+    /// to notice.
+    /// </summary>
+    AdoptionVerificationRequired,
+
     /// <summary>Vault provably applied nothing. The marker was released; the epoch stays consumed.</summary>
     VaultRejected,
 
@@ -145,6 +158,22 @@ public sealed class ConnectorSecretRoutingService(
             return new ConnectorSecretRoutingResult
             {
                 Status = ConnectorSecretRoutingStatus.ConfigurationNotAdopted,
+                PreviousRevision = state.Revision,
+                ChangedKeys = changedKeys,
+            };
+
+        // ── 4b. CANDIDATE IMMUTABILITY. The gate above is satisfied by any epoch above zero, and a
+        //        legacy adoption candidate has one — so it would sail through and mutate the very
+        //        credential its frozen legacy execution is still using. Ownership, not epoch, is
+        //        the question that matters here.
+        var ownership = await configuration.GetOwnershipRowAsync(organizationId, connectorId, ct);
+        if (ownership is null)
+            return new ConnectorSecretRoutingResult { Status = ConnectorSecretRoutingStatus.NotFound };
+
+        if (ownership.Ownership == ConnectorOwnershipState.LegacyAdoptionCandidate)
+            return new ConnectorSecretRoutingResult
+            {
+                Status = ConnectorSecretRoutingStatus.AdoptionVerificationRequired,
                 PreviousRevision = state.Revision,
                 ChangedKeys = changedKeys,
             };

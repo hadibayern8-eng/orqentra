@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Reflection;
 using FluentAssertions;
 using OrqentraApi.Connectors;
@@ -196,10 +197,50 @@ public sealed class ConnectorContractSafetyTests
             typeof(IOdooConnectorService),
             typeof(IOdooDiscoveryService),
             typeof(IOdooBackfillService),
+            // D5-B: the retired legacy configuration routes are 410 tombstones, and their one
+            // remaining behaviour is to record that a stale client called them. That evidence goes
+            // to structured telemetry rather than to audit_log — a retired endpoint mutates
+            // nothing, and there is no rate limiter anywhere in this codebase to keep an
+            // append-only, read-surface-less table usable under a looping browser tab.
+            typeof(ILogger<OdooConnectorController>),
         });
 
         dependencies.Should().NotContain(typeof(IConnectorAdapter));
         dependencies.Should().NotContain(typeof(IConnectorAdapterResolver));
+    }
+
+    /// <summary>
+    /// THE RETIRED ROUTES MUST NOT LOOK ANYTHING UP.
+    ///
+    /// This detector exists because injection I31 — adding a sole-instance resolution to the
+    /// tombstone purely to enrich its telemetry — went UNDETECTED.
+    ///
+    /// A retired endpoint must do nothing but authorize, log safely, and answer 410. A connector
+    /// lookup there puts a database read back on a path whose entire contract is that it performs
+    /// no work, and it would let the response time of a retired route disclose whether a connector
+    /// exists — an existence oracle on a route that is supposed to be inert.
+    /// </summary>
+    [Fact]
+    public void TheRetiredLegacyRoutes_ResolveNoConnector()
+    {
+        var source = File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers/OdooConnectorController.cs"));
+
+        var start = source.IndexOf("RetiredLegacyConfigurationRoute(string route)", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0, "the tombstone helper must exist");
+        var body = source[start..(source.IndexOf("\n    }", start, StringComparison.Ordinal))];
+
+        foreach (var forbidden in new[]
+                 {
+                     "ResolveSoleInstanceAsync", "RequireSoleInstanceAsync",
+                     "TryResolveSoleConnectorIdAsync", "RequireSoleConnectorIdAsync",
+                     "GetConnectorAsync", "odooService",
+                 })
+        {
+            body.Should().NotContain(forbidden,
+                $"the tombstone must not call {forbidden}: it answers 410 without touching the " +
+                "database, and there is no connector id for it to log");
+        }
     }
 
     [Fact]

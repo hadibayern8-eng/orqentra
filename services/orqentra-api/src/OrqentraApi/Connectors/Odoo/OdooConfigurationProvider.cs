@@ -5,10 +5,10 @@ namespace OrqentraApi.Connectors.Odoo;
 /// <summary>
 /// The Odoo configuration schema — the first real consumer of the generic configuration framework.
 ///
-/// THIS DESCRIBES AND VALIDATES ONLY. It changes nothing about how Odoo is configured today:
-/// runtime still reads and writes <c>ues_mapping["_odoo_config"]</c> plus the Vault <c>api_key</c>,
-/// and <c>POST /v1/connectors/odoo/configure</c> is untouched. Migrating Odoo onto this schema is a
-/// later phase; describing the shape first is what makes that migration checkable.
+/// SINCE D5-B THIS IS THE ONLY WAY ODOO IS CONFIGURED. The legacy
+/// <c>POST /v1/connectors/odoo/configure</c> route is a 410 tombstone that writes nothing, and
+/// runtime configuration is resolved through <c>IOdooExecutionConfigurationResolver</c>, which reads
+/// the frozen <c>ues_mapping["_odoo_config"]</c> snapshot only while legacy still owns execution.
 ///
 /// EVERY FIELD AND VALUE BELOW COMES FROM THE AUDITED CURRENT BEHAVIOUR — the api_mode values are
 /// <see cref="OdooApiMode"/>'s own constants, and date_format's values are the two the date
@@ -99,7 +99,7 @@ public sealed class OdooConfigurationProvider : IConnectorConfigurationProvider
                 {
                     Key = Keys.ApiKey,
                     Label = "API Key",
-                    Description = "Odoo API key or password for the user above. Stored in Vault; never returned.",
+                    Description = "Odoo API key or password for the user above. Stored securely; the existing value is never displayed.",
                     Type = ConnectorConfigurationFieldType.String,
                     Required = true,
                     // Secret is a CHARACTERISTIC of an ordinary string field, not a separate type.
@@ -170,15 +170,53 @@ public sealed class OdooConfigurationProvider : IConnectorConfigurationProvider
     {
         var errors = new List<ConnectorConfigurationError>();
 
-        // A trailing-slash or path-bearing base URL silently produces malformed endpoints once the
-        // client appends /xmlrpc/2/common. OdooUrlNormalizer repairs this at configure time today,
-        // so this reports rather than rejects outright — but the operator should know.
-        if (document.TryGetValue(Keys.Url, out var url) && url?.StringValue is { } raw
-            && Uri.TryCreate(raw, UriKind.Absolute, out var parsed)
-            && parsed.AbsolutePath.Trim('/').Length > 0)
+        // THE URL MUST BE AN INSTANCE ROOT — rejected, not repaired.
+        //
+        // A path-bearing base URL silently produces malformed endpoints once the client appends
+        // /xmlrpc/2/common. The legacy configure route repaired that at write time; this one
+        // refuses it, because the generic PUT is a FULL REPLACEMENT whose contract is "what was
+        // accepted is what was stored". A server that quietly stores something else breaks the
+        // ETag premise: the client's next GET returns a document it did not write, and it cannot
+        // tell whether that was normalization or another writer.
+        //
+        // TWO INDEPENDENT CONDITIONS, AND BOTH ARE LOAD-BEARING.
+        //
+        //   A. Normalize(submitted) != submitted    catches a trailing slash and the four known
+        //                                           Odoo UI suffixes.
+        //   B. any non-root path segment            catches EVERYTHING ELSE.
+        //
+        // Condition B is not redundant. OdooUrlNormalizer only strips a trailing "/" and four
+        // specific suffixes, so "https://odoo.example.com/some/path" survives it UNCHANGED and
+        // condition A alone accepts it — which is precisely the malformed-endpoint case this check
+        // exists to prevent. An earlier D5-B draft had only condition A and was strictly weaker
+        // than the rule it replaced.
+        //
+        // Query and fragment are refused for the same reason: neither can appear in a base URL the
+        // client appends an RPC path to.
+        //
+        // Adoption of an EXISTING legacy connector is deliberately asymmetrical — it NORMALIZES
+        // rather than refusing, because there it is recording what execution was already dialling
+        // rather than altering what an operator just submitted.
+        //
+        // The message names the field and the shape. It NEVER echoes the submitted value: a
+        // configuration value must not reach an error body, a log or an audit row.
+        if (document.TryGetValue(Keys.Url, out var url) && url?.StringValue is { } raw)
         {
-            errors.Add(new ConnectorConfigurationError(Keys.Url,
-                "Odoo URL should be the instance root, without a path segment."));
+            var notCanonical =
+                !string.Equals(OdooUrlNormalizer.Normalize(raw), raw, StringComparison.Ordinal);
+
+            var carriesMoreThanAHost = Uri.TryCreate(raw, UriKind.Absolute, out var parsed)
+                && (parsed.AbsolutePath.Trim('/').Length > 0
+                    || !string.IsNullOrEmpty(parsed.Query)
+                    || !string.IsNullOrEmpty(parsed.Fragment));
+
+            if (notCanonical || carriesMoreThanAHost)
+            {
+                errors.Add(new ConnectorConfigurationError(Keys.Url,
+                    "Provide the Odoo instance base URL only — no path, query or fragment, and no "
+                    + "trailing slash. Paths such as /web, /web/login or /web/database/selector "
+                    + "belong to the Odoo UI, not to the API base URL."));
+            }
         }
 
         return errors;

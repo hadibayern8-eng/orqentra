@@ -8,21 +8,8 @@ namespace OrqentraApi.Connectors.Framework.Configuration;
 // Small, explicit and stable. Every one of these is a CLOSED set whose members mean exactly one
 // thing, because a client branches on them.
 
-/// <summary>Where a connector's configuration actually lives.</summary>
-public static class ConnectorAdoptionState
-{
-    /// <summary>Generic configuration exists and is authoritative for this connector.</summary>
-    public const string Adopted = "adopted";
-
-    /// <summary>No generic configuration has ever been written.</summary>
-    public const string Unadopted = "unadopted";
-
-    /// <summary>
-    /// The connector is configured through its legacy source-specific route, which remains
-    /// authoritative. Generic writes are refused; generic reads are permitted.
-    /// </summary>
-    public const string LegacyManaged = "legacy_managed";
-}
+// ConnectorAdoptionState moved to ConnectorOwnershipState.cs in D5-B: it is now derived from
+// the seven-state ownership model rather than from source_system membership.
 
 /// <summary>
 /// What a read was able to determine about stored secret material — never anything ABOUT the
@@ -103,8 +90,17 @@ public sealed record ConnectorConfigurationReadResult
     public IConnectorConfigurationProvider? Provider { get; init; }
     public ConnectorConfigurationSnapshot? Snapshot { get; init; }
     public string SourceSystem { get; init; } = string.Empty;
-    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unadopted;
+    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unconfigured;
     public string SecretsStatus { get; init; } = ConnectorSecretsStatus.NotConfigured;
+
+    /// <summary>
+    /// The single-row ownership view this read was derived from. Present on every Success.
+    ///
+    /// Carried so that a caller needing the full seven-state picture — the frontend state gate, the
+    /// activation route — does not re-read and risk deriving ownership from a different row
+    /// version than the one it is reporting.
+    /// </summary>
+    public ConnectorOwnershipRow? Ownership { get; init; }
 
     /// <summary>Per-declared-secret-field booleans, or null when the state could not be determined.</summary>
     public IReadOnlyList<ConnectorSecretFieldState>? Secrets { get; init; }
@@ -128,8 +124,31 @@ public enum ConnectorConfigurationRequestStatus
 
     NotFound,
 
-    /// <summary>Legacy source-managed connector. Generic writes are fenced until D5.</summary>
+    /// <summary>
+    /// LEGACY_MANAGED: configuration still lives in the legacy snapshot and has never been
+    /// projected into the generic model. An ordinary write must not perform that projection — the
+    /// ownership transition is an explicit, audited, Manage-gated act.
+    /// </summary>
     LegacyManaged,
+
+    /// <summary>
+    /// LEGACY_ADOPTION_CANDIDATE: adopted but never verified, and therefore FROZEN.
+    ///
+    /// Legacy fallback and generic configuration share one credential_ref and one Vault api_key, so
+    /// a secret write here would swap the credential underneath the frozen legacy configuration
+    /// that is still executing — silently, and with nothing inconsistent for PostgreSQL to notice.
+    /// The only way out is activation.
+    /// </summary>
+    AdoptionVerificationRequired,
+
+    /// <summary>The connector is not in a state this action can act on (adopt/activate).</summary>
+    AdoptionNotCandidate,
+
+    /// <summary>Vault answered, and the required secret is not there. Adoption refuses.</summary>
+    AdoptionCredentialMissing,
+
+    /// <summary>The frozen legacy snapshot will not project into the current D1 schema.</summary>
+    AdoptionLegacyConfigurationInvalid,
 
     SourceUnsupported,
 
@@ -255,18 +274,10 @@ public sealed class ConnectorConfigurationService(
     IConfiguration appConfiguration,
     ILogger<ConnectorConfigurationService> logger)
 {
-    /// <summary>
-    /// Source systems whose configuration is owned by a legacy, source-specific route, and whose
-    /// generic writes are therefore fenced.
-    ///
-    /// THE FENCE IS SOURCE-WIDE AND UNCONDITIONAL, NOT PER-INSTANCE. The obvious narrower rule —
-    /// "fence a connector that HAS an _odoo_config" — is not race-safe: the legacy configure route
-    /// writes that key through an ordinary update with no epoch, no marker and no compare-and-set,
-    /// so it can create one in the window between the check and the write. Fencing the SOURCE needs
-    /// no coordination with a path that has none to offer.
-    /// </summary>
-    private static readonly IReadOnlySet<string> LegacyManagedSourceSystems =
-        new HashSet<string>(StringComparer.Ordinal) { OdooConnectorAdapter.OdooSourceSystem };
+    // D4's source-wide LegacyManagedSourceSystems fence was REPLACED in D5-B by the per-instance
+    // ownership fence in OwnershipWriteFence. It was unconditional for a race reason, not a policy
+    // one: the legacy configure route could create an _odoo_config between a check and a write.
+    // That route now writes nothing, so the race it guarded against no longer exists.
 
     // ── Schema ────────────────────────────────────────────────────────────────
 
@@ -277,76 +288,93 @@ public sealed class ConnectorConfigurationService(
     public async Task<ConnectorConfigurationReadResult> GetSchemaAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await connectors.FindAsync(connectorId, organizationId, ct);
-        if (connector is null)
+        // ONE row read. Tenancy, source system, ownership and state all come from the same row
+        // version - see IConnectorConfigurationRepository.GetOwnershipRowAsync for why composing
+        // two reads here would be wrong rather than merely slower.
+        var row = await configuration.GetOwnershipRowAsync(organizationId, connectorId, ct);
+        if (row is null)
             return new ConnectorConfigurationReadResult { Status = ConnectorConfigurationReadStatus.NotFound };
 
         // The provider comes from the PERSISTED source system. A client cannot name one.
-        if (!providers.TryResolve(connector.SourceSystem, out var provider) || provider is null)
+        if (!providers.TryResolve(row.SourceSystem, out var provider) || provider is null)
             return new ConnectorConfigurationReadResult
             {
                 Status = ConnectorConfigurationReadStatus.SourceUnsupported,
-                SourceSystem = connector.SourceSystem,
+                SourceSystem = row.SourceSystem,
             };
-
-        var snapshot = await configuration.GetConfigurationSnapshotAsync(organizationId, connectorId, ct);
-        if (snapshot is null)
-            return new ConnectorConfigurationReadResult { Status = ConnectorConfigurationReadStatus.NotFound };
 
         return new ConnectorConfigurationReadResult
         {
             Status = ConnectorConfigurationReadStatus.Success,
             Provider = provider,
-            Snapshot = snapshot,
-            SourceSystem = connector.SourceSystem,
-            AdoptionState = DescribeAdoption(connector.SourceSystem, snapshot.State),
+            Snapshot = SnapshotOf(row),
+            SourceSystem = row.SourceSystem,
+            AdoptionState = ConnectorAdoptionState.From(row),
+            Ownership = row,
         };
     }
+
+    /// <summary>
+    /// The D2/D3-shaped snapshot view of an ownership row, so existing response projection keeps
+    /// working unchanged. Both come from the SAME row version — this is a re-shaping, not a read.
+    /// </summary>
+    private static ConnectorConfigurationSnapshot SnapshotOf(ConnectorOwnershipRow row)
+        => new()
+        {
+            State = new ConnectorConfigurationState
+            {
+                Configuration    = row.Configuration,
+                SchemaVersion    = row.ConfigurationSchemaVersion,
+                Revision         = row.ConfigurationRevision,
+                VerifiedRevision = row.VerifiedConfigurationRevision,
+            },
+            HasPendingSecretMutation = row.PendingSecretMutationId is not null,
+            PendingSince = row.PendingSecretMutationStartedAt,
+        };
 
     // ── Configuration read ────────────────────────────────────────────────────
 
     public async Task<ConnectorConfigurationReadResult> GetConfigurationAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
-        var connector = await connectors.FindAsync(connectorId, organizationId, ct);
-        if (connector is null)
+        var row = await configuration.GetOwnershipRowAsync(organizationId, connectorId, ct);
+        if (row is null)
             return new ConnectorConfigurationReadResult { Status = ConnectorConfigurationReadStatus.NotFound };
 
-        if (!providers.TryResolve(connector.SourceSystem, out var provider) || provider is null)
+        if (!providers.TryResolve(row.SourceSystem, out var provider) || provider is null)
             return new ConnectorConfigurationReadResult
             {
                 Status = ConnectorConfigurationReadStatus.SourceUnsupported,
-                SourceSystem = connector.SourceSystem,
+                SourceSystem = row.SourceSystem,
             };
 
-        var snapshot = await configuration.GetConfigurationSnapshotAsync(organizationId, connectorId, ct);
-        if (snapshot is null)
-            return new ConnectorConfigurationReadResult { Status = ConnectorConfigurationReadStatus.NotFound };
+        var snapshot = SnapshotOf(row);
 
         // A document written by a NEWER definition than this deployment holds cannot be interpreted:
         // a key this build does not know might be required, typed differently, or secret. Refusing is
         // the only honest answer; rendering it against the older schema would silently drop fields.
-        if (snapshot.State.SchemaVersion is { } stored && stored > provider.Definition.SchemaVersion)
+        if (row.ConfigurationSchemaVersion is { } stored && stored > provider.Definition.SchemaVersion)
             return new ConnectorConfigurationReadResult
             {
                 Status = ConnectorConfigurationReadStatus.SchemaUnsupported,
                 Provider = provider,
                 Snapshot = snapshot,
-                SourceSystem = connector.SourceSystem,
+                SourceSystem = row.SourceSystem,
+                Ownership = row,
             };
 
-        var (status, states) = await ReadSecretStateAsync(
-            connector, provider, snapshot, organizationId, connectorId, ct);
+        var (status, states) = await ReadSecretStateAsync(row, provider, organizationId, connectorId, ct);
 
         return new ConnectorConfigurationReadResult
         {
             Status = ConnectorConfigurationReadStatus.Success,
             Provider = provider,
             Snapshot = snapshot,
-            SourceSystem = connector.SourceSystem,
-            AdoptionState = DescribeAdoption(connector.SourceSystem, snapshot.State),
+            SourceSystem = row.SourceSystem,
+            AdoptionState = ConnectorAdoptionState.From(row),
             SecretsStatus = status,
             Secrets = states,
+            Ownership = row,
         };
     }
 
@@ -359,14 +387,13 @@ public sealed class ConnectorConfigurationService(
     /// source of truth for that state.
     /// </summary>
     private async Task<(string Status, IReadOnlyList<ConnectorSecretFieldState>? States)> ReadSecretStateAsync(
-        Models.ConnectorRecord connector,
+        ConnectorOwnershipRow row,
         IConnectorConfigurationProvider provider,
-        ConnectorConfigurationSnapshot snapshot,
         string organizationId,
         Guid connectorId,
         CancellationToken ct)
     {
-        if (snapshot.HasPendingSecretMutation)
+        if (row.PendingSecretMutationId is not null)
             return (ConnectorSecretsStatus.RecoveryRequired, null);
 
         var declaredSecretKeys = provider.Definition.Fields
@@ -377,7 +404,8 @@ public sealed class ConnectorConfigurationService(
         CredentialReference? reference;
         try
         {
-            reference = CredentialReferenceResolver.TryResolve(connector, appConfiguration, organizationId);
+            reference = CredentialReferenceResolver.TryResolve(
+                row.CredentialRef, appConfiguration, organizationId, connectorId);
         }
         catch (CredentialReferenceException ex)
         {
@@ -403,14 +431,28 @@ public sealed class ConnectorConfigurationService(
         try
         {
             var configured = await secrets.GetConfiguredSecretKeysAsync(reference, ct);
-            return (ConnectorSecretsStatus.Available,
-                declaredSecretKeys
-                    .Select(k => new ConnectorSecretFieldState
-                    {
-                        Key = k,
-                        Configured = configured.Contains(k),
-                    })
-                    .ToList());
+            var states = declaredSecretKeys
+                .Select(k => new ConnectorSecretFieldState
+                {
+                    Key = k,
+                    Configured = configured.Contains(k),
+                })
+                .ToList();
+
+            // D5: a credential REFERENCE is no longer evidence of a stored SECRET.
+            //
+            // Since registration derives a canonical reference from the connector's own identity,
+            // every connector has one from birth — so the "reference is null" arm above now only
+            // ever fires for rows created before that change. Without this, two connectors in
+            // IDENTICAL states would report differently depending on WHEN they were registered:
+            // an old one not_configured, a new one available-with-everything-false.
+            //
+            // Vault answering with none of the declared keys present IS "nothing is stored", which
+            // is exactly what not_configured has always meant. Deriving it from the answer rather
+            // than from the reference makes the vocabulary independent of registration date.
+            return states.Any(state => state.Configured)
+                ? (ConnectorSecretsStatus.Available, states)
+                : (ConnectorSecretsStatus.NotConfigured, states);
         }
         catch (Exception ex)
         {
@@ -439,11 +481,22 @@ public sealed class ConnectorConfigurationService(
         if (connector is null)
             return Failed(ConnectorConfigurationRequestStatus.NotFound);
 
-        // ── 2. LEGACY SOURCE FENCE. Before the precondition, before the body: this is a property of
-        //       the TARGET, and a legacy connector's answer must not depend on how well-formed the
-        //       request was.
-        if (LegacyManagedSourceSystems.Contains(connector.SourceSystem))
-            return Failed(ConnectorConfigurationRequestStatus.LegacyManaged);
+        var ownership = await configuration.GetOwnershipRowAsync(organizationId, connectorId, ct);
+        if (ownership is null)
+            return Failed(ConnectorConfigurationRequestStatus.NotFound);
+
+        // ── 2. OWNERSHIP FENCE. Before the precondition, before the body: this is a property of
+        //       the TARGET, and the answer must not depend on how well-formed the request was.
+        //
+        //       This REPLACES D4's source-wide fence. That fence was unconditional because the
+        //       legacy configure route could create an _odoo_config between a check and a write,
+        //       having no epoch, marker or compare-and-set to coordinate with. That route is now a
+        //       tombstone that writes nothing, and detection output has moved to its own reserved
+        //       key — so there is no longer a writer to race, and ownership can be decided
+        //       per-instance from the row itself.
+        var fence = OwnershipWriteFence(ownership.Ownership);
+        if (fence is { } refusal)
+            return Failed(refusal);
 
         if (!providers.TryResolve(connector.SourceSystem, out var provider) || provider is null)
             return Failed(ConnectorConfigurationRequestStatus.SourceUnsupported);
@@ -899,16 +952,41 @@ public sealed class ConnectorConfigurationService(
     }
 
     /// <summary>
-    /// LEGACY WINS. A connector whose source system is legacy-managed reports legacy_managed
-    /// whatever its generic epoch says, because that is the operative fact: its generic writes are
-    /// refused and its real configuration lives somewhere else.
+    /// Which ownership states refuse an ORDINARY generic write, and with what.
+    ///
+    /// All seven are named explicitly, including the ones that allow the write. A switch that
+    /// listed only refusals would silently permit any state added later, and "which states may be
+    /// written" is precisely the question this phase exists to answer.
+    ///
+    /// RECOVERY_REQUIRED is deliberately NOT refused here: the pending marker is enforced further
+    /// down by the D3 compare-and-set, which reports SecretMutationPending with the recovery
+    /// guidance attached. Refusing it early would replace a precise answer with a coarser one.
     /// </summary>
-    private static string DescribeAdoption(string sourceSystem, ConnectorConfigurationState state)
-        => LegacyManagedSourceSystems.Contains(sourceSystem)
-            ? ConnectorAdoptionState.LegacyManaged
-            : state.HasGenericConfiguration
-                ? ConnectorAdoptionState.Adopted
-                : ConnectorAdoptionState.Unadopted;
+    private static ConnectorConfigurationRequestStatus? OwnershipWriteFence(
+        ConnectorOwnershipState state) => state switch
+    {
+        // Ownership transitions are explicit, audited and Manage-gated. An ordinary PUT must never
+        // perform one, however well-formed it is.
+        ConnectorOwnershipState.LegacyManaged =>
+            ConnectorConfigurationRequestStatus.LegacyManaged,
+
+        // Frozen until activation. See the status comment for why a secret write here is unsafe
+        // rather than merely premature.
+        ConnectorOwnershipState.LegacyAdoptionCandidate =>
+            ConnectorConfigurationRequestStatus.AdoptionVerificationRequired,
+
+        // No legacy state to protect: these are freely editable. GENERIC_INITIAL_UNVERIFIED looks
+        // identical to a candidate in the columns and is its operational opposite.
+        ConnectorOwnershipState.GenericInitialUnverified => null,
+        ConnectorOwnershipState.GenericUnverifiedUpdate  => null,
+        ConnectorOwnershipState.GenericActive            => null,
+        ConnectorOwnershipState.UnconfiguredGeneric      => null,
+
+        // Left to the CAS, which distinguishes it precisely.
+        ConnectorOwnershipState.RecoveryRequired => null,
+
+        _ => null,
+    };
 
     private static ConnectorConfigurationWriteResult Failed(
         ConnectorConfigurationRequestStatus status,

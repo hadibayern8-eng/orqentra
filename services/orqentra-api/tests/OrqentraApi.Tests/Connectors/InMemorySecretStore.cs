@@ -84,12 +84,22 @@ public sealed class InMemorySecretStore : ISecretStore
         lock (_lock) _store.Clear();
     }
 
+    /// <summary>Counts existence probes, so a test can prove Vault was not contacted at all.</summary>
+    public int HasSecretCallCount { get; private set; }
+
+    /// <summary>Set to model an unreachable credential service — distinct from an absent secret.</summary>
+    public Exception? ThrowOnHasSecret { get; set; }
+
     public Task<bool> HasSecretAsync(
         CredentialReference reference, string secretName,
         CancellationToken ct = default)
     {
         lock (_lock)
+        {
+            HasSecretCallCount++;
+            if (ThrowOnHasSecret is not null) throw ThrowOnHasSecret;
             return Task.FromResult(_store.ContainsKey(Key(reference, secretName)));
+        }
     }
 
     // ── Cross-org safety helper (for RLS tests) ───────────────────────────────

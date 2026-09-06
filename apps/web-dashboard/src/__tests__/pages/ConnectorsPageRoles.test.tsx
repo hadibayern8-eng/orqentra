@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { ReactNode } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { FluentProvider, createLightTheme } from '@fluentui/react-components';
 import { ConnectorsPage } from '@/pages/ConnectorsPage';
 import { useConnectors } from '@/hooks/useConnectors';
+import * as executionApi from '@/services/connectorExecutionApi';
 import * as AuthModule from '@/context/AuthContext';
 
 /**
@@ -39,15 +40,16 @@ vi.mock('@/context/OrganizationContext', () => ({
   OrganizationProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
+vi.mock('@/services/connectorExecutionApi', () => ({
+  testConnectorConnection: vi.fn(),
+  runConnectorDiscovery:   vi.fn(),
+  syncConnectorNow:        vi.fn(),
+}));
+
 vi.mock('@/services/connectorsApi', () => ({
   fetchConnectors:        vi.fn(),
-  configureOdooConnector: vi.fn(),
-  testOdooConnection:     vi.fn(),
-  syncNowOdoo:            vi.fn(),
   getSyncHistoryOdoo:     vi.fn().mockResolvedValue([]),
-  getOdooConfig:          vi.fn().mockResolvedValue(null),
   getOdooDiscovery:       vi.fn().mockResolvedValue(null),
-  runOdooDiscovery:       vi.fn().mockResolvedValue(null),
   getOdooSyncPlan:        vi.fn().mockResolvedValue(null),
   backfillOdoo:           vi.fn(),
 }));
@@ -72,7 +74,6 @@ function connector(overrides: Record<string, unknown> = {}) {
     connector_type: 'erp',
     source_system: 'odoo',
     auth_method: 'api_key',
-    credentials_configured: true,
     transport_mode: 'polling',
     polling_interval_sec: 300,
     version: '1.0.0',
@@ -137,7 +138,7 @@ function renderAs(role: string | null, opts: { platformRole?: string | null; con
 const OPERATE_CONTROLS = ['odoo-test-btn', 'odoo-sync-btn', 'odoo-run-discovery-btn'];
 
 /** Every control the API gates behind ConnectorManage. */
-const MANAGE_CONTROLS = ['odoo-configure-btn', 'odoo-backfill-btn'];
+const MANAGE_CONTROLS = ['configure-connector', 'odoo-backfill-btn'];
 
 function expectAbsent(testIds: string[]) {
   for (const id of testIds) {
@@ -154,7 +155,7 @@ function expectPresent(testIds: string[]) {
 /** The read surface every valid role keeps. D3D-C must not narrow it. */
 function expectReadSurfaceIntact() {
   expect(screen.getByTestId('connectors-table')).toBeInTheDocument();
-  expect(screen.getByTestId('cred-yes')).toBeInTheDocument();
+  expect(screen.getByTestId('cred-unknown')).toBeInTheDocument();
   expect(screen.getByTestId('events-today-count')).toBeInTheDocument();
   expect(screen.getByTestId('connectors-reload')).toBeInTheDocument();
 }
@@ -284,34 +285,45 @@ describe('admin (read + operate + manage)', () => {
   });
 });
 
-// ── Role-hidden vs state-disabled ───────────────────────────────────────────
+// ── Role-hidden vs state-disabled ───────────────────────────
 
 describe('role-forbidden is hidden; state-prevented is disabled', () => {
   /**
-   * THE DISTINCTION THIS PHASE TURNS ON.
+   * THE DISTINCTION THIS PHASE TURNS ON, RE-BASED IN D5-B2.
    *
-   * `credentials_configured: false` is an EXISTING connector-state condition — the connector runs in
-   * mock mode until real credentials are configured, and the page already disabled Sync and Rebuild
-   * for it long before D3D-C. No new state rule was invented for this test.
+   * It used to be demonstrated with a connector whose credentials were not configured — one
+   * "running in mock mode" until they were. D5 removed the field that claimed to know (a derived
+   * reference is true from birth and proves nothing about a stored secret) and retired mock mode
+   * with it, so the page no longer pre-disables anything on a guess. An operation that cannot run
+   * is refused by the API and reported with its blocked reason.
    *
-   * An authorized admin therefore SEES those controls, disabled, with a state explanation: the
-   * action becomes available once the state changes. An analyst does not see them at all, because
-   * no change of connector state would ever make the action available to that role.
+   * THE PROPERTY IS UNCHANGED and still has a real state to demonstrate it: an operation already
+   * in flight. An authorized admin SEES the other controls, disabled, because the action becomes
+   * available again once the state clears. An analyst does not see them at all, because no change
+   * of connector state would ever make the action available to that role.
    */
-  it('shows an authorized admin the control disabled when connector state prevents it', () => {
-    renderAs('admin', { connectorOverrides: { credentials_configured: false } });
+  it('shows an authorized admin the control disabled when connector state prevents it', async () => {
+    // A call that never settles holds the page in its in-flight state for the assertion.
+    vi.mocked(executionApi.testConnectorConnection).mockReturnValue(new Promise(() => {}) as never);
+    renderAs('admin');
 
-    expect(screen.getByTestId('odoo-sync-btn')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('odoo-test-btn'));
+
+    await waitFor(() => expect(screen.getByTestId('odoo-sync-btn')).toBeDisabled());
+    // Rendered and disabled — not hidden. That is the whole distinction.
+    expect(screen.getByTestId('odoo-sync-btn')).toBeInTheDocument();
     expect(screen.getByTestId('odoo-backfill-btn')).toBeDisabled();
-    expect(screen.getByTestId('odoo-mock-hint')).toBeInTheDocument();
   });
 
   it('shows an unauthorized analyst nothing at all in the same state', () => {
-    renderAs('analyst', { connectorOverrides: { credentials_configured: false } });
+    vi.mocked(executionApi.testConnectorConnection).mockReturnValue(new Promise(() => {}) as never);
+    renderAs('analyst');
 
+    // There is no control to click, so the in-flight state is unreachable — and the controls are
+    // absent, not merely disabled.
+    expect(screen.queryByTestId('odoo-test-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('odoo-sync-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('odoo-backfill-btn')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('odoo-mock-hint')).not.toBeInTheDocument();
   });
 });
 

@@ -241,6 +241,51 @@ public sealed class ConnectorConfigurationValidationTests
 
     // ── Layer 3: adapter semantics, and only after shape is sound ─────────────────────────────
 
+    [Theory]
+    // Condition A — canonicalization. OdooUrlNormalizer strips a trailing slash and the four Odoo
+    // UI suffixes, so these are what it repairs and this rule now refuses.
+    [InlineData("https://x/")]
+    [InlineData("https://x/web")]
+    [InlineData("https://x/web/login")]
+    [InlineData("https://x/web/database/selector")]
+    [InlineData("https://x/web/database/manager")]
+    // Condition B — ANY other path segment. These survive Normalize UNCHANGED, so condition A alone
+    // accepts them. That is precisely the gap that made an earlier D5-B draft strictly weaker than
+    // the rule it replaced: a path-bearing base URL produces a malformed /xmlrpc/2/common endpoint.
+    [InlineData("https://x/some/path")]
+    [InlineData("https://x/a/b")]
+    // Neither can appear in a base URL the client appends an RPC path to.
+    [InlineData("https://x?foo=bar")]
+    [InlineData("https://x#fragment")]
+    public void OnlyAnInstanceRootUrl_IsAccepted(string url)
+    {
+        var doc = Doc(
+            Str(OdooConfigurationProvider.Keys.Url, url),
+            Str(OdooConfigurationProvider.Keys.Database, "orqentra_db"),
+            Str(OdooConfigurationProvider.Keys.Username, "admin"));
+
+        var errors = ((Action)(() => ValidateCreate(doc)))
+            .Should().Throw<ConnectorConfigurationValidationException>().Which.Errors;
+
+        errors.Should().Contain(e => e.FieldKey == OdooConfigurationProvider.Keys.Url);
+
+        // The submitted value must never be echoed back — a configuration value has no business in
+        // an error body, a log line or an audit row.
+        errors.Should().NotContain(e => e.Message.Contains(url, StringComparison.Ordinal),
+            "the refusal names the field and the shape, never the value");
+    }
+
+    [Fact]
+    public void ACanonicalInstanceRoot_IsAccepted()
+    {
+        var doc = Doc(
+            Str(OdooConfigurationProvider.Keys.Url, "https://x"),
+            Str(OdooConfigurationProvider.Keys.Database, "orqentra_db"),
+            Str(OdooConfigurationProvider.Keys.Username, "admin"));
+
+        ((Action)(() => ValidateCreate(doc))).Should().NotThrow();
+    }
+
     [Fact]
     public void AdapterSemantics_CatchWhatTheSchemaCannot()
     {
@@ -250,9 +295,20 @@ public sealed class ConnectorConfigurationValidationTests
             Str(OdooConfigurationProvider.Keys.Username, "admin"));
 
         // A syntactically perfect URI that Odoo still cannot use as a base.
+        //
+        // Asserted on the RULE rather than on a phrase: which field was refused, and that the
+        // refusal does not echo the submitted value back. Pinning prose made this test fail for a
+        // wording change while a genuinely WEAKENED rule went unnoticed — which is exactly what
+        // happened when the arbitrary-path check was briefly reduced to a canonicalization
+        // comparison that "https://odoo.example.com/some/path" survives unchanged.
         var act = () => ValidateCreate(doc);
-        act.Should().Throw<ConnectorConfigurationValidationException>()
-            .Which.Errors.Should().Contain(e => e.Message.Contains("instance root"));
+        var errors = act.Should().Throw<ConnectorConfigurationValidationException>()
+            .Which.Errors;
+
+        errors.Should().Contain(e => e.FieldKey == OdooConfigurationProvider.Keys.Url,
+            "an arbitrary path segment makes the appended /xmlrpc/2/common endpoint malformed");
+        errors.Should().NotContain(e => e.Message.Contains("odoo.example.com"),
+            "a configuration value must never be echoed into an error body");
     }
 
     [Fact]

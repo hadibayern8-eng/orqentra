@@ -87,10 +87,7 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg         = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator= BuildOrchestrator(history, httpFactory, cfg);
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
         return (svc, repo, store, history);
     }
 
@@ -129,10 +126,7 @@ public sealed class OdooConnectorServiceTests
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
         return (svc, repo, store, history);
     }
 
@@ -163,7 +157,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetConnector_ReturnsOdooConnector_WhenExists()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.GetConnectorAsync(OrgId);
@@ -174,7 +168,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetConnector_ReturnsNull_WhenNoOdooConnector()
     {
-        var (svc, _, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         var result = await svc.GetConnectorAsync(OrgId);
         result.Should().BeNull();
     }
@@ -184,10 +178,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_StoresNonSecretConfigInUesMapping()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "orqentra_db",
             Username = "admin", ApiKey = "secret-key",
@@ -203,10 +197,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_NormalizesUrl()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com/web/", Database = "db",
             Username = "admin", ApiKey = "key",
@@ -220,10 +214,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_StoresApiMode_InConfig()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "key", ApiMode = OdooApiMode.XmlRpc,
@@ -236,10 +230,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_DefaultApiMode_IsAuto()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "key",
@@ -253,10 +247,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_DoesNotStoreApiKeyInUesMapping()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "super-secret",
@@ -271,10 +265,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_SetsCredentialRef_ToVaultPath()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        var result = await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        var result = await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "key",
@@ -290,7 +284,7 @@ public sealed class OdooConnectorServiceTests
         var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "runtime-key",
@@ -310,13 +304,13 @@ public sealed class OdooConnectorServiceTests
         var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "original-key",
         });
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "",
@@ -342,7 +336,7 @@ public sealed class OdooConnectorServiceTests
         seeded.CredentialRef = legacyRef;
         await repo.UpdateAsync(seeded);
 
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "legacy-key",
@@ -361,10 +355,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task Configure_EnablesConnector_AndSetsHealthy()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        var result = await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        var result = await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
         {
             Url = "https://odoo.example.com", Database = "db",
             Username = "admin", ApiKey = "key",
@@ -374,24 +368,18 @@ public sealed class OdooConnectorServiceTests
         result.Health.HealthStatus.Should().Be("healthy");
     }
 
-    [Fact]
-    public async Task Configure_Throws_WhenNoOdooConnectorForOrg()
-    {
-        var (svc, _, _, _) = BuildService();
-
-        await svc.Invoking(s => s.ConfigureAsync(OtherOrgId, new OdooConfigureRequest
-        {
-            Url = "https://odoo.example.com", Database = "db",
-            Username = "admin", ApiKey = "key",
-        })).Should().ThrowAsync<KeyNotFoundException>();
-    }
+    // Configure_Throws_WhenNoOdooConnectorForOrg was REMOVED in D5-B along with the writer it
+    // exercised. The property it protected — a configuration write cannot reach another
+    // organization's connector — did not go away with it: it now lives on the generic surface,
+    // where ConnectorConfigurationEndpointTests and the real-RLS tenancy suites prove the same
+    // thing against the route that actually performs configuration writes today.
 
     // ── TestConnection — mock mode ─────────────────────────────────────────────
 
     [Fact]
     public async Task TestConnection_ReturnsMockSuccess_WhenNoApiKeyConfigured()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.TestConnectionAsync(OrgId);
@@ -404,7 +392,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task TestConnection_MockResult_ContainsHint_ToConfigureCredentials()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.TestConnectionAsync(OrgId);
@@ -414,7 +402,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task TestConnection_Throws_WhenNoConnectorForOrg()
     {
-        var (svc, _, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await svc.Invoking(s => s.TestConnectionAsync(OtherOrgId))
             .Should().ThrowAsync<KeyNotFoundException>();
     }
@@ -424,9 +412,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task TestConnection_RealMode_Auto_ReturnsDetectedApiMode()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db",
               Username = "admin", ApiKey = "key", ApiMode = OdooApiMode.Auto });
 
@@ -440,24 +428,32 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task TestConnection_RealMode_Auto_SavesDetectedApiMode()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db",
               Username = "admin", ApiKey = "key", ApiMode = OdooApiMode.Auto });
 
         await svc.TestConnectionAsync(OrgId);
 
         var connector = await svc.GetConnectorAsync(OrgId);
-        connector!.UesMapping["_odoo_config"].Should().ContainKey("detected_api_mode");
+        // D5-B: detection is a RUNTIME HINT, not configuration, and it now has its own reserved
+        // key. Five execution call sites used to write it into _odoo_config, which is what made
+        // "freeze the legacy snapshot" impossible and let an ordinary sync CREATE that key on a
+        // never-legacy connector — flipping it from UNCONFIGURED_GENERIC to LEGACY_MANAGED just by
+        // running. The relocation is what reduced _odoo_config to zero writers.
+        connector!.UesMapping.Should().ContainKey("_odoo_runtime_legacy");
+        connector.UesMapping["_odoo_runtime_legacy"].Should().ContainKey("detected_api_mode");
+        connector.UesMapping["_odoo_config"].Should().NotContainKey("detected_api_mode",
+            "the frozen legacy snapshot must never be written again");
     }
 
     [Fact]
     public async Task TestConnection_RealMode_Explicit_XmlRpc_UsesXmlRpc()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db",
               Username = "admin", ApiKey = "key", ApiMode = OdooApiMode.XmlRpc });
 
@@ -470,9 +466,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task TestConnection_RealMode_AuthFails_ReturnsFailure()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders(authSuccess: false);
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders(authSuccess: false);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db",
               Username = "admin", ApiKey = "bad-key" });
 
@@ -485,21 +481,38 @@ public sealed class OdooConnectorServiceTests
     // ── SyncNow — mock mode ───────────────────────────────────────────────────
 
     [Fact]
-    public async Task SyncNow_ReturnsMockSync_WhenNoApiKeyConfigured()
+    public async Task SyncNow_OnAnUnconfiguredConnector_IsBlocked_NotSilentlyMocked()
     {
-        var (svc, repo, _, _) = BuildService();
+        // SUPERSEDES SyncNow_ReturnsMockSync_WhenNoApiKeyConfigured.
+        //
+        // The old contract was "no credential -> mock", which reported "we could not run this for
+        // real" and "we ran this for real" identically — and, worse, dispatched fabricated events
+        // into the real pipeline while doing it. Under D5 an unconfigured connector is a STATE
+        // (UNCONFIGURED_GENERIC), not an execution mode.
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.SyncNowAsync(OrgId);
 
-        result.SyncMode.Should().Be("mock");
+        result.SyncMode.Should().Be("blocked");
+        result.Status.Should().Be("skipped");
+        result.BlockedReason.Should().Be(OdooBlockedReason.Unconfigured,
+            "the reason must be machine-readable so a caller can branch without parsing prose");
+        result.EventsDispatched.Should().Be(0, "nothing may be fabricated into the real pipeline");
         result.CompletedAt.Should().BeCloseTo(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5));
+
+        // BLOCKED IS NOT UNHEALTHY. A connector waiting for an operator must not accumulate
+        // failures, or every quiet weekend would look like an outage.
+        var connector = await svc.GetConnectorAsync(OrgId);
+        connector.Health.ConsecutiveFailures.Should().Be(0);
+        connector.Health.LastError.Should().BeNull();
+        connector.Health.HealthStatus.Should().NotBe("failed");
     }
 
     [Fact]
     public async Task SyncNow_ReturnsSyncRunId_InResult()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -510,7 +523,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_ReturnsStatus_InResult()
     {
-        var (svc, repo, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -519,26 +532,37 @@ public sealed class OdooConnectorServiceTests
     }
 
     [Fact]
-    public async Task SyncNow_MockMode_SecondRun_SkipsAllDuplicates()
+    public async Task SyncNow_SecondRun_SkipsAllDuplicates()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        // SUPERSEDES SyncNow_MockMode_SecondRun_SkipsAllDuplicates.
+        //
+        // The PROPERTY under test is idempotency — a second sync over unchanged records must
+        // dispatch nothing — and it is unchanged. Only the execution mode it was demonstrated on
+        // has gone: the implicit no-credential mock path is retired, so the same property is now
+        // proven on a real (legacy-owned) run, which is the path that actually ships.
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        // Don't configure — stays in mock mode
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "db",
+            Username = "admin", ApiKey = "key",
+        });
 
         var first = await svc.SyncNowAsync(OrgId);
-        first.SyncMode.Should().Be("mock");
+        first.SyncMode.Should().Be("real");
+        first.BlockedReason.Should().BeNull("a legacy-owned connector is eligible to execute");
         first.DuplicatesSkipped.Should().Be(0, "first run — nothing synced yet");
 
         var second = await svc.SyncNowAsync(OrgId);
-        second.SyncMode.Should().Be("mock");
-        second.DuplicatesSkipped.Should().Be(3, "mock records have stable ids/write_dates");
+        second.SyncMode.Should().Be("real");
+        second.DuplicatesSkipped.Should().Be(2, "the two fetched records have stable ids/write_dates");
         second.EventsDispatched.Should().Be(0, "all records were already synced");
     }
 
     [Fact]
     public async Task SyncNow_Throws_WhenNoConnectorForOrg()
     {
-        var (svc, _, _, _) = BuildService();
+        var (svc, repo, store, _) = BuildService();
         await svc.Invoking(s => s.SyncNowAsync(OtherOrgId))
             .Should().ThrowAsync<KeyNotFoundException>();
     }
@@ -548,9 +572,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_ReturnsSyncModeReal_WhenApiKeyConfigured()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -561,9 +585,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_RecordsFetchedMatchesOdooOrders()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -574,9 +598,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_DispatchesEventsToIngest()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -588,9 +612,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_SecondRun_SkipsDuplicates_WhenWriteDateUnchanged()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var first = await svc.SyncNowAsync(OrgId);
@@ -608,7 +632,7 @@ public sealed class OdooConnectorServiceTests
         // First sync: dispatch both orders.
         var (svc, repo, store, history) = BuildServiceWithOdooOrders(TwoOrders);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var first = await svc.SyncNowAsync(OrgId);
@@ -624,10 +648,7 @@ public sealed class OdooConnectorServiceTests
             new Dictionary<string, System.Net.Http.HttpClient> { ["ingest"] = ingestHttp });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = new OdooConnectorService(
-            repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
-            new InMemoryEventRepository(),
-            NullLogger<OdooConnectorService>.Instance);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.DuplicatesSkipped.Should().Be(1, "order 1043 unchanged");
@@ -637,9 +658,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_SyncHistoryIsSaved()
     {
-        var (svc, repo, _, history) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId);
@@ -650,9 +671,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_AuthFailure_ReturnsErrorResult()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders(authSuccess: false);
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders(authSuccess: false);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "bad" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -666,9 +687,9 @@ public sealed class OdooConnectorServiceTests
     {
         // When all models fail to fetch, the sync status should be "failed"
         // and no events dispatched. Per-model errors do not bubble to top-level Error.
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders(fetchError: "Access Denied");
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders(fetchError: "Access Denied");
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "bad" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -680,10 +701,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_RealMode_IngestFailure_CountsAsFailedRecords()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders(
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders(
             ingestStatus: HttpStatusCode.InternalServerError);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -700,9 +721,9 @@ public sealed class OdooConnectorServiceTests
     public async Task SyncNow_AutoMode_UsesXmlRpc_WhenNoDetectedModeAndXmlRpcWorks()
     {
         // FakeOdooApiClient returns xmlrpc as ApiMode for the first Create call (xmlrpc)
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin",
               ApiKey = "key", ApiMode = OdooApiMode.Auto });
 
@@ -715,16 +736,24 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_SavesDetectedApiMode_AfterAutoDetect()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin",
               ApiKey = "key", ApiMode = OdooApiMode.Auto });
 
         await svc.SyncNowAsync(OrgId);
 
         var connector = await svc.GetConnectorAsync(OrgId);
-        connector!.UesMapping["_odoo_config"].Should().ContainKey("detected_api_mode");
+        // D5-B: detection is a RUNTIME HINT, not configuration, and it now has its own reserved
+        // key. Five execution call sites used to write it into _odoo_config, which is what made
+        // "freeze the legacy snapshot" impossible and let an ordinary sync CREATE that key on a
+        // never-legacy connector — flipping it from UNCONFIGURED_GENERIC to LEGACY_MANAGED just by
+        // running. The relocation is what reduced _odoo_config to zero writers.
+        connector!.UesMapping.Should().ContainKey("_odoo_runtime_legacy");
+        connector.UesMapping["_odoo_runtime_legacy"].Should().ContainKey("detected_api_mode");
+        connector.UesMapping["_odoo_config"].Should().NotContainKey("detected_api_mode",
+            "the frozen legacy snapshot must never be written again");
     }
 
     // ── Trigger field ─────────────────────────────────────────────────────────
@@ -732,9 +761,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_DefaultTrigger_IsManual()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId);
@@ -747,9 +776,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_ExplicitScheduledTrigger_IsRecorded()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId, trigger: "scheduled");
@@ -758,17 +787,34 @@ public sealed class OdooConnectorServiceTests
         runs[0].Trigger.Should().Be("scheduled");
     }
 
+    // SyncNow_MockMode_DefaultTrigger_IsManual was RETIRED: the trigger property it proved is
+    // already covered by SyncNow_DefaultTrigger_IsManual on a real legacy-owned run, so restating
+    // it would add a duplicate rather than coverage. What the mock variant uniquely exercised —
+    // what happens when the connector is NOT configured — is proven below instead.
+
+    /// <summary>
+    /// A STATE-BLOCKED sync records NO sync run, and that is deliberate.
+    ///
+    /// The scheduler ticks on a fixed interval. If every tick against an unconfigured or unverified
+    /// connector wrote a history row, a single connector awaiting an operator would bury real sync
+    /// history under identical entries — turning the one place an operator looks to see what
+    /// happened into the noisiest thing on the page.
+    ///
+    /// The refusal is still visible: the caller gets sync_mode=blocked with a machine-readable
+    /// blocked_reason, and the scheduler logs it.
+    /// </summary>
     [Fact]
-    public async Task SyncNow_MockMode_DefaultTrigger_IsManual()
+    public async Task SyncNow_BlockedByState_RecordsNoSyncRun()
     {
-        var (svc, repo, _, _) = BuildService();
-        await SeedOdooConnectorAsync(repo, OrgId);
+        var (svc, repo, store, _) = BuildService();
+        await SeedOdooConnectorAsync(repo, OrgId);   // state 7: no legacy snapshot, no generic config
 
-        await svc.SyncNowAsync(OrgId);
+        var result = await svc.SyncNowAsync(OrgId);
 
-        var runs = await svc.GetSyncHistoryAsync(OrgId);
-        runs.Should().HaveCount(1);
-        runs[0].Trigger.Should().Be("manual");
+        result.SyncMode.Should().Be("blocked");
+        result.BlockedReason.Should().Be(OdooBlockedReason.Unconfigured);
+        (await svc.GetSyncHistoryAsync(OrgId)).Should().BeEmpty(
+            "a connector waiting for an operator must not fill sync history on every tick");
     }
 
     // ── GetSyncHistory ────────────────────────────────────────────────────────
@@ -776,9 +822,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetSyncHistory_ReturnsRunsAfterSync()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId);
@@ -793,7 +839,7 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetSyncHistory_ReturnsEmpty_WhenNoSyncsRun()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
 
         var runs = await svc.GetSyncHistoryAsync(OrgId);
@@ -806,9 +852,9 @@ public sealed class OdooConnectorServiceTests
     public async Task SyncNow_RealMode_AllFieldsAvailable_SyncSucceeds()
     {
         // Adapter uses required + optional fields; no discovery → full field list requested
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -821,9 +867,9 @@ public sealed class OdooConnectorServiceTests
     public async Task SyncNow_RealMode_PartialFieldsAvailable_SyncStillSucceeds()
     {
         // Adapter can cope with missing optional fields; sync still completes
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -836,9 +882,9 @@ public sealed class OdooConnectorServiceTests
     public async Task SyncNow_RealMode_RequiredFieldsOnly_SyncSucceeds()
     {
         // All optional fields missing — sync should still complete with required fields only
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -865,13 +911,10 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -902,13 +945,10 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var result = await svc.SyncNowAsync(OrgId);
@@ -941,9 +981,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_DuplicateIdempotencyKey_SkippedWithoutDispatch()
     {
-        var (svc, repo, _, history) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // First sync claims and dispatches both records.
@@ -960,9 +1000,9 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_ConcurrentSyncs_SameConnector_TotalDispatchedNotDuplicated()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Fire two syncs as genuinely concurrent tasks on thread-pool threads.
@@ -999,13 +1039,10 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            new InMemoryEventRepository(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Start first sync — it will block at the first ingest POST.
@@ -1032,7 +1069,7 @@ public sealed class OdooConnectorServiceTests
         var (svc1, repo, store, history) = BuildServiceWithOdooOrders(
             ingestStatus: HttpStatusCode.InternalServerError);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc1.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var first = await svc1.SyncNowAsync(OrgId);
@@ -1050,10 +1087,7 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = new OdooConnectorService(
-            repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
-            new InMemoryEventRepository(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.EventsDispatched.Should().Be(2,
@@ -1063,27 +1097,34 @@ public sealed class OdooConnectorServiceTests
     }
 
     [Fact]
-    public async Task SyncNow_MockMode_RepeatedSync_SkipsDuplicates_AtomicClaim()
+    public async Task SyncNow_RepeatedSync_SkipsDuplicates_AtomicClaim()
     {
-        var (svc, repo, _, _) = BuildService();
+        // SUPERSEDES SyncNow_MockMode_RepeatedSync_SkipsDuplicates_AtomicClaim. Same property —
+        // the atomic dedup claim — proven on a real legacy-owned run.
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
+        {
+            Url = "https://odoo.example.com", Database = "db",
+            Username = "admin", ApiKey = "key",
+        });
 
         var first = await svc.SyncNowAsync(OrgId);
-        first.SyncMode.Should().Be("mock");
+        first.SyncMode.Should().Be("real");
         first.DuplicatesSkipped.Should().Be(0);
 
         var second = await svc.SyncNowAsync(OrgId);
-        second.SyncMode.Should().Be("mock");
-        second.DuplicatesSkipped.Should().Be(3, "mock records have stable idempotency keys");
+        second.SyncMode.Should().Be("real");
+        second.DuplicatesSkipped.Should().Be(2, "the two fetched records have stable idempotency keys");
         second.EventsDispatched.Should().Be(0);
     }
 
     [Fact]
     public async Task SyncNow_RealMode_RepeatedSync_SyncResultReportsDuplicatesSkipped()
     {
-        var (svc, repo, _, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId); // first: dispatches 2
@@ -1101,7 +1142,7 @@ public sealed class OdooConnectorServiceTests
     {
         var (svc, repo, store, history) = BuildServiceWithOdooOrders(TwoOrders);
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         var first = await svc.SyncNowAsync(OrgId);
@@ -1118,10 +1159,7 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = new OdooConnectorService(
-            repo, store, factory2, httpFactory2, cfg2, history, orchestrator2,
-            new InMemoryEventRepository(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.DuplicatesSkipped.Should().Be(1, "order 1043 is unchanged");
@@ -1152,13 +1190,16 @@ public sealed class OdooConnectorServiceTests
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
+        var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
             eventRepo,
+            d5.Resolver,
+            d5.Configuration,
             NullLogger<OdooConnectorService>.Instance);
 
         await SeedOdooConnectorAsync(repo, OrgId);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // First sync claims + dispatches both records (ingest succeeds, but eventRepo stays empty).
@@ -1214,9 +1255,12 @@ public sealed class OdooConnectorServiceTests
 
         // Reuse the same history so the first sync's claims persist.
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
+        var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
             repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
             eventRepo,
+            d5.Resolver,
+            d5.Configuration,
             NullLogger<OdooConnectorService>.Instance);
 
         // Seed a connector matching the eventRepo's connector_id so the count query is correct.
@@ -1234,7 +1278,7 @@ public sealed class OdooConnectorServiceTests
             UpdatedAt      = DateTimeOffset.UtcNow,
         };
         await repo.CreateAsync(connRecord);
-        await svc.ConfigureAsync(OrgId, new OdooConfigureRequest
+        await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // First sync dispatches.

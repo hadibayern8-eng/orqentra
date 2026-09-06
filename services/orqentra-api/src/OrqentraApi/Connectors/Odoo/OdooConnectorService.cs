@@ -17,6 +17,8 @@ public sealed class OdooConnectorService(
     IOdooSyncHistoryRepository    historyRepository,
     OdooModelSyncOrchestrator     orchestrator,
     IEventRepository              eventRepository,
+    IOdooExecutionConfigurationResolver resolver,
+    IConnectorConfigurationRepository   configurationRepository,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -86,75 +88,70 @@ public sealed class OdooConnectorService(
             $"No Odoo connector registered for organization {organizationId}");
     }
 
-    public async Task<ConnectorRecord> ConfigureAsync(
-        string organizationId, Guid connectorId, OdooConfigureRequest req,
-        CancellationToken ct = default)
-    {
-        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
-
-        var normalizedUrl = OdooUrlNormalizer.Normalize(req.Url);
-
-        var configDict = new Dictionary<string, string>
-        {
-            ["url"]      = normalizedUrl,
-            ["database"] = req.Database,
-            ["username"] = req.Username,
-            ["api_mode"] = string.IsNullOrWhiteSpace(req.ApiMode)
-                           ? OdooApiMode.Auto : req.ApiMode,
-        };
-        if (!string.IsNullOrWhiteSpace(req.Timezone))
-            configDict["connector_timezone"] = req.Timezone.Trim();
-        if (!string.IsNullOrWhiteSpace(req.DateFormat))
-            configDict["date_format"] = req.DateFormat.Trim().ToUpperInvariant();
-
-        connector.UesMapping["_odoo_config"] = configDict;
-
-        // Resolve the credential reference used to store the api_key.
-        //   • Fresh/canonical connector  → mint the canonical reference and persist it.
-        //   • Existing valid LEGACY ref  → preserve it untouched during Phase A. Converting legacy
-        //     references to canonical is Phase B's job, not configure's, so we must not rewrite
-        //     credential_ref here or we would silently orphan the existing Phase A/B secret path.
-        var environment = VaultEnvironmentSegment.Resolve(configuration);
-        var organization = Guid.Parse(organizationId);
-
-        // Phase D: only the canonical reference is minted or accepted. A row still carrying the
-        // legacy shape must be converted by the operator migration tool, not silently by configure.
-        var reference = CredentialReference.Create(
-            environment, organization, connector.ConnectorId);
-        connector.CredentialRef = reference.ToString();
-
-        connector.Enabled        = true;
-        connector.Health.HealthStatus        = "healthy";
-        connector.Health.ConsecutiveFailures = 0;
-        connector.Health.LastError           = null;
-        connector.UpdatedAt = DateTimeOffset.UtcNow;
-
-        if (!string.IsNullOrWhiteSpace(req.ApiKey))
-        {
-            await secretStore.StoreSecretAsync(reference, "api_key", req.ApiKey, ct);
-        }
-
-        var updated = await repository.UpdateAsync(connector, ct);
-        logger.LogInformation(
-            "Odoo connector configured connector_id={ConnectorId} org={OrgId} url={Url} api_mode={Mode}",
-            connector.ConnectorId, organizationId, normalizedUrl, req.ApiMode);
-        return updated;
-    }
+    // ConfigureAsync is RETIRED — see IOdooConnectorService for why it is deleted rather than
+    // left unused. Its three writes (the legacy snapshot, credential_ref, and the Vault api_key)
+    // are now respectively: the generic configuration document, a server-owned reference minted at
+    // registration, and an audited CAS-fenced secret mutation.
 
     public async Task<OdooTestResult> TestConnectionAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
         var connector = await GetConnectorAsync(organizationId, connectorId, ct);
-        var config    = GetOdooConfig(connector);
-        var reference = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
-        var hasKey    = reference is not null
-            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
-        // A connector that HAS a credential reference is a real, configured connector. If its
-        // required secret is absent from the store, that is a hard credential failure — it must
-        // never be reported as a successful mock connection. Only a connector that was never
-        // configured (no credential reference) may fall back to the local-dev mock result.
-        if (reference is not null && !hasKey)
+        // ORDINARY test-connection uses the DESIRED resolver, which is not the same as the
+        // operational one: a connector whose configuration changed after activation is
+        // operationally blocked, and this test is precisely the way out of that state. The mirror
+        // case matters just as much — a frozen adoption candidate is RUNNING on legacy, so this
+        // tests legacy and comes back with CanVerify=false, which is what stops an Operate-role
+        // caller from surrendering legacy ownership by pressing Test.
+        var resolution = await resolver.ResolveDesiredAsync(organizationId, connectorId, ct);
+        return await RunTestAsync(connector, organizationId, resolution, ct);
+    }
+
+    /// <summary>
+    /// ONE external-test implementation, shared by ordinary test-connection and by first
+    /// activation. Activation must prove the same thing in the same way — forking it would let the
+    /// two drift, and the ownership transition is the worst place for a divergence to hide.
+    /// </summary>
+    public async Task<OdooTestResult> RunTestAsync(
+        ConnectorRecord connector, string organizationId,
+        OdooExecutionResolution resolution, CancellationToken ct)
+    {
+        switch (resolution.Status)
+        {
+            case OdooExecutionResolutionStatus.NotFound:
+                throw new KeyNotFoundException(
+                    $"Connector {connector.ConnectorId} not found for organization {organizationId}");
+
+            case OdooExecutionResolutionStatus.BlockedRecovery:
+            case OdooExecutionResolutionStatus.SchemaUnsupported:
+            case OdooExecutionResolutionStatus.Invalid:
+            case OdooExecutionResolutionStatus.NotCandidate:
+                // Blocked by STATE, not by a failure. Health is deliberately untouched: a connector
+                // waiting for an operator is not an unhealthy connector, and marking it so would
+                // burn consecutive_failures and trip whatever later alerts on it.
+                return new OdooTestResult(
+                    Success:   false,
+                    Message:   resolution.Reason ?? "This connector cannot be tested in its current state.",
+                    CheckedAt: DateTimeOffset.UtcNow,
+                    MockMode:  false);
+
+            case OdooExecutionResolutionStatus.Unconfigured:
+                return new OdooTestResult(
+                    Success:  true,
+                    Message:  "[LOCAL DEV MOCK] No API key configured. " +
+                              "Configure the connector with real credentials to test real connectivity.",
+                    CheckedAt: DateTimeOffset.UtcNow,
+                    MockMode:  true);
+        }
+
+        var config = resolution.Configuration!;
+        var reference = config.CredentialReference;
+        var hasKey = await secretStore.HasSecretAsync(reference, "api_key", ct);
+
+        // A configured connector whose required secret is absent is a hard credential failure. It
+        // must never be reported as a successful mock connection.
+        if (!hasKey)
         {
             logger.LogError(
                 "Odoo test connection aborted — credential missing connector_id={ConnectorId} org={OrgId}",
@@ -167,28 +164,15 @@ public sealed class OdooConnectorService(
                 MockMode:  false);
         }
 
-        if (!hasKey || config is null)
-            return new OdooTestResult(
-                Success:  true,
-                Message:  "[LOCAL DEV MOCK] No API key configured. " +
-                          "Configure the connector with real credentials to test real connectivity.",
-                CheckedAt: DateTimeOffset.UtcNow,
-                MockMode:  true);
+        var apiKey = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
 
-        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
-        var url      = config["url"];
-        var db       = config["database"];
-        var username = config["username"];
-        var apiMode  = config.GetValueOrDefault("api_mode") ?? OdooApiMode.Auto;
-
-        if (apiMode == OdooApiMode.Auto)
-        {
-            return await TestWithAutoDetectAsync(
-                connector, organizationId, url, db, username, apiKey, ct);
-        }
-
-        return await TestWithExplicitModeAsync(
-            connector, organizationId, url, db, username, apiKey, apiMode, ct);
+        return config.ApiMode == OdooApiMode.Auto
+            ? await TestWithAutoDetectAsync(
+                connector, organizationId, config, config.Url, config.Database,
+                config.Username, apiKey, ct)
+            : await TestWithExplicitModeAsync(
+                connector, organizationId, config, config.Url, config.Database,
+                config.Username, apiKey, config.ApiMode, ct);
     }
 
     public async Task<OdooSyncResult> SyncNowAsync(
@@ -197,18 +181,51 @@ public sealed class OdooConnectorService(
     {
         // requestedConnectorId = what the caller addressed; connectorId below = what was resolved.
         var connector   = await GetConnectorAsync(organizationId, requestedConnectorId, ct);
-        var config      = GetOdooConfig(connector);
         var connectorId = connector.ConnectorId;
-        var reference   = CredentialReferenceResolver.TryResolve(connector, configuration, organizationId);
-        var hasKey      = reference is not null
-            && await secretStore.HasSecretAsync(reference, "api_key", ct);
 
-        // A configured connector (credential reference present) whose secret is missing must FAIL.
-        // It must never silently degrade into a mock sync, because that would fabricate events into
-        // the real pipeline (Kafka -> ClickHouse). The run is still recorded as "real" so sync
-        // history shows a failed real sync rather than a successful mock one.
-        var credentialMissing = reference is not null && !hasKey;
-        var syncMode = credentialMissing || (hasKey && config is not null) ? "real" : "mock";
+        // OPERATIONAL resolver. This is the binding D4 -> D5 eligibility gate, and it sits here
+        // rather than in a controller because three different entry points reach this method: the
+        // legacy route, the generic execution route through OdooConnectorAdapter, and
+        // OdooSchedulerService, which is not a route at all.
+        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
+
+        if (!resolution.IsRunnable)
+        {
+            // Blocked by STATE, and deliberately recorded NOWHERE but the log.
+            //
+            // No sync run is started: the scheduler ticks on a fixed interval, and a history row
+            // per tick would bury real sync history under identical entries for one connector
+            // awaiting an operator.
+            //
+            // Not a failure either: health is not verification, so an unverified connector must not
+            // accumulate consecutive_failures or a LastError while it waits.
+            logger.LogInformation(
+                "Sync skipped — {Status} connector_id={ConnectorId} org={OrgId}",
+                resolution.Status, connectorId, organizationId);
+            // HEALTH IS DELIBERATELY UNTOUCHED. A connector waiting for an operator is not an
+            // unhealthy connector; marking it so would burn consecutive_failures and trip whatever
+            // later alerts on it, every time an admin saves a configuration and tests it tomorrow.
+            return new OdooSyncResult(
+                SyncRunId:        Guid.NewGuid(),
+                EventsDispatched: 0,
+                SyncMode:         "blocked",
+                Status:           "skipped",
+                CompletedAt:      DateTimeOffset.UtcNow,
+                Error:            resolution.Reason ?? "Configuration is not eligible for execution.",
+                BlockedReason:    OdooBlockedReason.From(resolution.Status));
+        }
+
+        var runtime   = resolution.Configuration!;
+        var config    = RuntimeAsLegacyMap(runtime);
+        var reference = runtime.CredentialReference;
+        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
+
+        // A configured connector whose secret is missing must FAIL. It must never silently degrade
+        // into a mock sync, because that would fabricate events into the real pipeline
+        // (Kafka -> ClickHouse). The run is still recorded as "real" so sync history shows a failed
+        // real sync rather than a successful mock one.
+        var credentialMissing = !hasKey;
+        var syncMode = "real";
 
         // Fast in-process guard: if this connector is already syncing, return immediately.
         // The atomic DB claim (TryClaimSyncedRecordAsync) handles cross-instance safety.
@@ -228,8 +245,8 @@ public sealed class OdooConnectorService(
         try
         {
             return await RunSyncAsync(
-                connector, config, connectorId, organizationId, syncMode, trigger, reference,
-                credentialMissing, ct);
+                connector, runtime, config, connectorId, organizationId, syncMode, trigger,
+                reference, credentialMissing, ct);
         }
         finally
         {
@@ -245,28 +262,13 @@ public sealed class OdooConnectorService(
             organizationId, connector.ConnectorId, 20, ct);
     }
 
-    public async Task<OdooConfigResponse?> GetConfigAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-    {
-        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
-        var config = GetOdooConfig(connector);
-        if (config is null) return null;
-        return new OdooConfigResponse(
-            Url:                  config.GetValueOrDefault("url")                  ?? "",
-            Database:             config.GetValueOrDefault("database")             ?? "",
-            Username:             config.GetValueOrDefault("username")             ?? "",
-            ApiMode:              config.GetValueOrDefault("api_mode")             ?? OdooApiMode.Auto,
-            DetectedApiMode:      config.GetValueOrDefault("detected_api_mode"),
-            DetectedOdooVersion:  config.GetValueOrDefault("detected_odoo_version"),
-            Timezone:             config.GetValueOrDefault("connector_timezone"),
-            DateFormat:           config.GetValueOrDefault("date_format")
-        );
-    }
+    // GetConfigAsync is RETIRED — see IOdooConnectorService.
 
     // ── Core sync logic ───────────────────────────────────────────────────────
 
     private async Task<OdooSyncResult> RunSyncAsync(
         ConnectorRecord connector,
+        OdooRuntimeConfiguration runtime,
         Dictionary<string, string>? config,
         Guid connectorId,
         string organizationId,
@@ -313,7 +315,7 @@ public sealed class OdooConnectorService(
         var username = config["username"];
 
         var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
-            connector, organizationId, config, url, db, username, apiKey, ct);
+            connector, organizationId, runtime, config, url, db, username, apiKey, ct);
 
         if (resolveError is not null)
         {
@@ -502,7 +504,7 @@ public sealed class OdooConnectorService(
     // ── Connection test helpers ───────────────────────────────────────────────
 
     private async Task<OdooTestResult> TestWithAutoDetectAsync(
-        ConnectorRecord connector, string organizationId,
+        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
         string url, string db, string username, string apiKey,
         CancellationToken ct)
     {
@@ -512,7 +514,7 @@ public sealed class OdooConnectorService(
         if (xmlAuth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
+                connector, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
             await UpdateHealthAsync(connector, organizationId, "healthy", ct);
             return new OdooTestResult(
                 Success:  true,
@@ -529,7 +531,7 @@ public sealed class OdooConnectorService(
         if (j2Auth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
+                connector, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
             await UpdateHealthAsync(connector, organizationId, "healthy", ct);
             return new OdooTestResult(
                 Success:  true,
@@ -548,7 +550,7 @@ public sealed class OdooConnectorService(
     }
 
     private async Task<OdooTestResult> TestWithExplicitModeAsync(
-        ConnectorRecord connector, string organizationId,
+        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
         string url, string db, string username, string apiKey,
         string apiMode, CancellationToken ct)
     {
@@ -558,7 +560,7 @@ public sealed class OdooConnectorService(
         if (auth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, apiMode, auth.OdooVersion, ct);
+                connector, organizationId, runtime, apiMode, auth.OdooVersion, ct);
             await UpdateHealthAsync(connector, organizationId, "healthy", ct);
             return new OdooTestResult(
                 Success:  true,
@@ -580,7 +582,7 @@ public sealed class OdooConnectorService(
 
     private async Task<(IOdooApiClient? Client, int Uid, string? Error)>
         ResolveClientAndAuthAsync(
-            ConnectorRecord connector, string organizationId,
+            ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
             Dictionary<string, string> config,
             string url, string db, string username, string apiKey,
             CancellationToken ct)
@@ -605,7 +607,7 @@ public sealed class OdooConnectorService(
         if (xmlAuth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
+                connector, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
             return (xmlClient, xmlAuth.Uid, null);
         }
 
@@ -614,7 +616,7 @@ public sealed class OdooConnectorService(
         if (j2Auth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
+                connector, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
             return (j2Client, j2Auth.Uid, null);
         }
 
@@ -734,20 +736,80 @@ public sealed class OdooConnectorService(
 
     // ── Config helpers ────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Records the dialect that actually authenticated — into a RUNTIME HINT, never into
+    /// configuration.
+    ///
+    /// THIS METHOD USED TO WRITE ues_mapping["_odoo_config"], AND THAT IS THE POINT OF D5-B.
+    /// Retiring the configure route alone would not have retired the legacy writer: five execution
+    /// call sites reached this method, so an ordinary sync or test wrote the legacy snapshot. That
+    /// made "freeze _odoo_config" impossible, and worse, it could CREATE the key on a
+    /// never-legacy connector and flip it from UNCONFIGURED_GENERIC to LEGACY_MANAGED just by
+    /// being run.
+    ///
+    /// Detection is not configuration: it is produced by the system during an authenticated round
+    /// trip, not supplied by an operator, which is why the D1 schema deliberately excludes it.
+    ///
+    /// A refused patch is a NORMAL outcome — the revision moved, or a marker appeared — and must
+    /// never fail the connection that produced the hint. The hint is simply dropped and the next
+    /// run re-detects.
+    /// </summary>
     private async Task SaveDetectedApiModeAsync(
-        ConnectorRecord connector, string organizationId,
+        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
         string apiMode, string? odooVersion, CancellationToken ct)
     {
-        var config = GetOdooConfig(connector);
-        if (config is null) return;
-
-        config["detected_api_mode"] = apiMode;
+        var hint = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [OdooRuntimeHintKeys.DetectedApiMode] = apiMode,
+        };
         if (odooVersion is not null)
-            config["detected_odoo_version"] = odooVersion;
+            hint[OdooRuntimeHintKeys.DetectedOdooVersion] = odooVersion;
 
-        connector.UesMapping["_odoo_config"] = config;
-        connector.UpdatedAt = DateTimeOffset.UtcNow;
-        await repository.UpdateAsync(connector, ct);
+        var stored = runtime.Scope == OdooConfigurationScope.Generic
+            // CAS-bound to the revision this detection was observed FOR. A test against revision 5
+            // that finishes after an admin saved revision 6 must not install revision 5's dialect
+            // as revision 6's hint: revision 5 may have pointed at an entirely different endpoint.
+            ? await configurationRepository.TryPatchGenericRuntimeHintAsync(
+                  organizationId, connector.ConnectorId, runtime.ConfigurationRevision, hint, ct)
+            // Permitted only while legacy may still own execution — the latch unset, the snapshot
+            // present, and no marker held.
+            : await configurationRepository.TryPatchLegacyRuntimeHintAsync(
+                  organizationId, connector.ConnectorId, hint, ct);
+
+        if (!stored)
+        {
+            logger.LogDebug(
+                "Odoo runtime hint discarded as stale connector_id={ConnectorId} scope={Scope} revision={Revision}",
+                connector.ConnectorId, runtime.Scope, runtime.ConfigurationRevision);
+        }
+    }
+
+    /// <summary>
+    /// A resolved runtime configuration in the flat shape the sync/discovery helpers still take.
+    ///
+    /// A TRANSLATION, not a store. It exists so the orchestrator and the client-resolution helpers
+    /// keep their current signatures while their INPUT stops being "whatever was in
+    /// ues_mapping". The legacy key names are used because those helpers read them; the rename
+    /// from connector_timezone to timezone happens once, in the resolver and in adoption.
+    /// </summary>
+    private static Dictionary<string, string> RuntimeAsLegacyMap(OdooRuntimeConfiguration runtime)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [OdooExecutionConfigurationResolver.LegacyKeys.Url] = runtime.Url,
+            [OdooExecutionConfigurationResolver.LegacyKeys.Database] = runtime.Database,
+            [OdooExecutionConfigurationResolver.LegacyKeys.Username] = runtime.Username,
+            [OdooExecutionConfigurationResolver.LegacyKeys.ApiMode] = runtime.ApiMode,
+        };
+        if (runtime.Timezone is { } tz)
+            map[OdooExecutionConfigurationResolver.LegacyKeys.Timezone] = tz;
+        if (runtime.DateFormat is { } df)
+            map[OdooExecutionConfigurationResolver.LegacyKeys.DateFormat] = df;
+        if (runtime.DetectedApiMode is { } dm)
+            map[OdooExecutionConfigurationResolver.LegacyKeys.DetectedApiMode] = dm;
+        if (runtime.DetectedOdooVersion is { } dv)
+            map[OdooExecutionConfigurationResolver.LegacyKeys.DetectedOdooVersion] = dv;
+        return map;
     }
 
     // RequireOdooConnectorAsync was removed in Phase C1. It took a NULLABLE connector id and fell
@@ -755,11 +817,10 @@ public sealed class OdooConnectorService(
     // by omitting an argument. Core execution now calls GetConnectorAsync(org, Guid) directly, and
     // sole-instance resolution is reachable only through the explicitly named legacy helpers.
 
-    private static Dictionary<string, string>? GetOdooConfig(ConnectorRecord connector)
-    {
-        connector.UesMapping.TryGetValue("_odoo_config", out var cfg);
-        return cfg;
-    }
+    // GetOdooConfig was REMOVED in D5-B. It had no callers left, but an unused direct reader of
+    // the frozen legacy snapshot is exactly the thing a future edit reaches for when the resolver
+    // seems like a detour — and reading it here would bypass the eligibility gate entirely.
+    // Legacy interpretation belongs to IOdooExecutionConfigurationResolver and nowhere else.
 
     private string IngestBaseUrl() =>
         configuration["Odoo:IngestUrl"] ?? "http://localhost:3001";

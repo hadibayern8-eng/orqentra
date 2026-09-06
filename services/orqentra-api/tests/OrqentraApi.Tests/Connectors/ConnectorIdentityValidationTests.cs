@@ -45,7 +45,7 @@ public sealed class ConnectorIdentityValidationTests(ApiWebApplicationFactory fa
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, RealResolver(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, RealResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance);
     }
 
     // ── Accepted: the exact canonical identity ────────────────────────────────────────────────

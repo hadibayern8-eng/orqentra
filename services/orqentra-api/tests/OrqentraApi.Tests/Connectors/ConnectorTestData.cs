@@ -3,7 +3,14 @@ using OrqentraApi.Connectors.Models;
 
 namespace OrqentraApi.Tests.Connectors;
 
-/// <summary>Shared valid request builders for connector tests.</summary>
+/// <summary>
+/// Shared valid request builders for connector tests.
+///
+/// NOTE: no builder supplies credential_ref. Since D5-B registration DERIVES the canonical
+/// reference from the connector's own identity, supplying one is a 422 — so a fixture that still
+/// set it would fail every registration for a reason unrelated to what the test is about.
+/// <see cref="WithCredentialRef"/> survives precisely to exercise that refusal.
+/// </summary>
 public static class ConnectorTestData
 {
     public static RegisterConnectorRequest ValidPollingRequest(string sourceSystem = "odoo") => new()
@@ -11,7 +18,6 @@ public static class ConnectorTestData
         ConnectorType = "erp",
         SourceSystem  = sourceSystem,
         AuthMethod    = "api_key",
-        CredentialRef = $"vault:secret/orqentra/test-org/connectors/{sourceSystem}",
         TransportMode = "polling",
         PollingIntervalSec = 60,
         EventTypeDefinitions =
@@ -70,7 +76,6 @@ public static class ConnectorTestData
         ConnectorType        = "erp",
         SourceSystem         = "odoo",
         AuthMethod           = "api_key",
-        CredentialRef        = "vault:secret/orqentra/test-org/connectors/odoo",
         TransportMode        = "polling",
         PollingIntervalSec   = null,          // intentionally omitted
         EventTypeDefinitions =
@@ -92,7 +97,6 @@ public static class ConnectorTestData
         ConnectorType        = "erp",
         SourceSystem         = "odoo",
         AuthMethod           = "api_key",
-        CredentialRef        = "vault:secret/orqentra/test-org/connectors/odoo",
         TransportMode        = "polling",
         PollingIntervalSec   = 60,
         EventTypeDefinitions = [],            // intentionally empty

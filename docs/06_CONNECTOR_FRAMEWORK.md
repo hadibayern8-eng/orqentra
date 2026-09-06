@@ -851,3 +851,175 @@ What actually contains this risk is unchanged and remains critical: least privil
 Separately, a root/operator identity can mutate a connector credential outside Orqentra entirely. No
 application-level epoch or marker can prevent that, and none tries to; Vault's own audit log is the
 control for that boundary.
+
+---
+
+## Phase D5-B — Generic configuration ownership and connector-id execution (implemented)
+
+D4 made generic connector configuration *writable*. D5-B makes it *authoritative* for Odoo and moves
+operational execution onto connector-instance addressing. The Odoo connector is not yet cut over —
+that is D5-C, a controlled operator action — so this model and the frozen legacy path are live
+simultaneously, by design.
+
+### The three identities
+
+| Identity | Means | Comes from |
+|---|---|---|
+| `organization_id` | tenant | the validated JWT — never the request |
+| `connector_id` | the exact configured instance | the ROUTE — the only identity a client chooses |
+| `source_system` | adapter implementation | the persisted connector row — never the request |
+| `credential_ref` | that instance's credential identity | derived by the server at registration |
+
+**No operational execution may identify a connector by `source_system` when a `connectorId` exists.**
+A source-addressed route is unambiguous only while a tenant has exactly one connector of that
+system; the day a second is registered it silently picks a row — the worst possible failure mode for
+an operation that spends a credential and contacts an external system.
+
+### Ownership states
+
+Seven states, **derived** — there is no ownership column. Precedence is strict, and the order is not
+stylistic: each arm excludes every arm below it.
+
+| # | State | Condition |
+|---|---|---|
+| 1 | `RECOVERY_REQUIRED` | pending secret-mutation marker present |
+| 2 | `GENERIC_ACTIVE` | latch set, `verified == configuration_revision` |
+| 3 | `GENERIC_UNVERIFIED_UPDATE` | latch set, `verified != configuration_revision` |
+| 4 | `LEGACY_ADOPTION_CANDIDATE` | latch unset, `revision > 0`, legacy snapshot present |
+| 5 | `GENERIC_INITIAL_UNVERIFIED` | latch unset, `revision > 0`, no snapshot |
+| 6 | `LEGACY_MANAGED` | latch unset, `revision == 0`, legacy snapshot present |
+| 7 | `UNCONFIGURED_GENERIC` | latch unset, `revision == 0`, no snapshot |
+
+Two properties carry the design:
+
+- **The marker outranks everything.** A connector mid-credential-change must not execute, whatever
+  its ownership columns say.
+- **The latch outranks the snapshot.** `verified_configuration_revision` is a one-way latch with
+  exactly one writer and nothing that resets it to NULL. Checking it *before* snapshot presence is
+  what closes the activation crash window: without it, a post-activation stale revision would
+  silently revert to legacy execution.
+
+States 4/5 and 6/7 are pairwise identical in every column *except* legacy-snapshot presence. The
+snapshot is the only thing distinguishing "has a working fallback" from "has nothing to fall back
+to", which is why it cannot be deleted while any connector still depends on it.
+
+Generic configuration may be consumed **operationally** only when all four hold: no pending marker,
+latch set, `verified == configuration_revision`, and stored schema version equal to the provider's.
+The schema clause is not decoration — a verification certifies a document against the contract it was
+tested under, so a provider version bump must block execution rather than silently reinterpret a
+stored document. There is no fallback from state 3 or 5 to legacy: the first is excluded by the
+latch, the second by the absent snapshot.
+
+### Execution routes
+
+All four operations are connector-id addressed, backend and frontend agreeing exactly:
+
+```
+POST /v1/connectors/{connectorId}/test-connection    Operate
+POST /v1/connectors/{connectorId}/discovery          Operate
+POST /v1/connectors/{connectorId}/sync               Operate
+POST /v1/connectors/{connectorId}/backfill           Manage
+```
+
+Resolution order is the security property: validated JWT to organization, connector loaded by
+`(connectorId, organization)` *together*, then that connector's persisted `source_system`, then the
+adapter. A connector owned by another organization is indistinguishable from one that does not
+exist — both are 404, and nothing runs afterwards.
+
+Backfill's generic response carries `item_results[]`, a per-unit breakdown whose `key` is whatever
+the adapter calls its execution unit (for Odoo, a model name). The framework never interprets it, so
+the contract stays free of any one source system's vocabulary. An empty array is valid and means
+"totals only", never "nothing happened".
+
+### Credential and secret authority
+
+- `credential_ref` is **derived by the server** from deployment environment, organization and
+  connector id. Registration accepts it omitted or null and **rejects any non-empty value**.
+- `credentials_configured` **no longer exists**. It reported that a reference *string* existed,
+  which — now that the server derives the reference at registration — is true for every connector
+  from birth and proves nothing about a stored secret.
+- The authoritative answer is `secrets_status` plus `secrets[].configured` on
+  `GET /v1/connectors/{connectorId}/configuration`, which asks the credential store. "Could not be
+  checked" is never rendered as "there is none": one sends an operator to investigate, the other to
+  reconfigure.
+- **Candidate secret immutability** is enforced at *two* surfaces — the configuration service and
+  the secret routing service — because legacy fallback and the generic document share one
+  `credential_ref` and one Vault `api_key`. A secret write in the candidate state would swap the
+  credential underneath live frozen-legacy execution.
+
+### Legacy configuration is retired
+
+```
+GET  /v1/connectors/odoo/config       410 ODOO_LEGACY_CONFIGURATION_RETIRED
+POST /v1/connectors/odoo/configure    410 ODOO_LEGACY_CONFIGURATION_RETIRED
+```
+
+Authorization still runs first, so an unauthenticated caller gets 401 and an under-privileged one
+403 — retirement must not become a disclosure of which routes exist. The tombstones write nothing
+and perform **no connector lookup**: reintroducing a read purely to populate telemetry would put a
+database query back on a path that must do nothing. They emit a structured log line, not an audit
+row, because a retired endpoint mutates nothing and an unbounded 410 loop must not append to an
+INSERT-only table.
+
+### Adoption and activation are controlled operator actions
+
+```
+POST /v1/connectors/{connectorId}/configuration/adopt-legacy      Manage
+POST /v1/connectors/{connectorId}/configuration/activate-legacy   Manage
+```
+
+Both exist backend-side and are Manage-gated. **The ordinary dashboard has no path to either** — no
+call, no control. Audit ordering is deliberate: the pre-action record is written **fail-closed**
+before the first Vault contact (adoption) and before any external Odoo contact (activation), so a
+one-way ownership transition leaves a durable record even if the process dies mid-call. The
+completion record is best-effort and structurally cannot propagate — reporting an *applied*
+activation as a failure because a log row could not be written would be strictly worse than losing
+the row. Audit payloads carry changed field **keys only**; configuration values never reach a row.
+
+### Runtime hints
+
+Two reserved keys, `_odoo_runtime_legacy` and `_odoo_runtime_generic`, both **flat** — a nested
+shape would break `Dictionary<string, Dictionary<string,string>>` deserialization on every row read.
+Each is patched with a single-element `jsonb_set` path that cannot reach `_odoo_config`, its sibling
+hint, `credential_ref`, or any generic configuration column. The generic hint is revision-bound by a
+compare-and-set on `configuration_revision`, so a stale hint is refused *at the write*. Neither hint
+can influence the other's execution path.
+
+### The retained legacy snapshot
+
+`_odoo_config` has **zero production writers** after D5-B. It is read for ownership resolution, the
+frozen legacy operational path, the adoption projection, and backward-compatible legacy runtime
+detection — nothing else. Generic-active execution never consumes it.
+
+It is **deliberately retained** so a one-release deployment rollback stays possible. This supersedes
+the D1-era expectation, recorded above under *Phase D1 limitations*, that the snapshot would be
+removed at D5: **D6 owns that cleanup**, and only once no connector depends on the fallback.
+
+### Frontend
+
+Configuration is **schema-driven** from `GET /v1/connectors/{connectorId}/configuration/schema`; the
+Odoo-specific configure form is deleted. Ownership state is read from the backend's `adoption_state`
+and never recomputed in React — a UI that derived it independently would agree with a broken mapping
+for the same reason the mapping was broken. Secret values are never prefilled, never displayed, never
+written to browser storage, and are dropped from component state after a single send. Legacy and
+candidate states render genuinely read-only with **no secret mutation affordance at all**, not a
+disabled one: a disabled Replace still advertises that the screen changes the secret, which is the
+wrong model when the generic document does not own the credential.
+
+### What remains for D5-C
+
+The real Odoo connector is still `LEGACY_MANAGED`: revision 0, latch NULL, generic configuration
+empty, snapshot intact. D5-C is the controlled adoption and activation of that connector.
+
+### Carried debt
+
+- **Source-wide GET reads, not multi-instance-correct** — `GET /v1/connectors/odoo/sync-history` and
+  `GET /v1/connectors/odoo/discovery` are live; `GET /v1/connectors/odoo/sync-plan` exists in source
+  but has no production caller and is tree-shaken out of the bundle. All three are reads: no external
+  execution, no credential selection, no state mutation. They must become connector-id addressed
+  before complete multi-instance observability and history can be claimed.
+- Connector list shows a stale `version` value and a truncated sync-run count.
+- `GlobalSearch.test.tsx` hangs a Vitest worker and is excluded from suite runs.
+- 13 pre-existing TypeScript errors across 5 files.
+- SSRF / private-host / DNS-rebinding validation on connector URLs.
+- Secret-field `MaxLength` is not enforced.

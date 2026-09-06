@@ -339,7 +339,7 @@ public sealed class ConnectorAuthorizationGuardTests
         var total = ConnectorControllers().Sum(c => ActionsOf(c).Count());
 
         // 27 through D3D, plus the three D4 generic configuration routes.
-        total.Should().Be(30,
+        total.Should().Be(32,
             "adding or removing a connector action must force a deliberate policy decision here");
     }
 

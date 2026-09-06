@@ -2,12 +2,14 @@ using System.ComponentModel.DataAnnotations;
 using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors;
 
 public sealed class ConnectorService(
     IConnectorRepository repository,
     IConnectorAdapterResolver adapters,
+    IConfiguration configuration,
     ILogger<ConnectorService> logger) : IConnectorService
 {
     public async Task<ConnectorRecord> RegisterAsync(
@@ -20,19 +22,31 @@ public sealed class ConnectorService(
         // HTTP controller.
         AssertSupportedSourceSystem(req.SourceSystem);
         AssertNoReservedMetadataKeys(req.UesMapping);
-        AssertVaultRef(req.CredentialRef);
+        AssertCredentialRefNotSupplied(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
         AssertEventTypeDefinitions(req.EventTypeDefinitions);
 
         var now = DateTimeOffset.UtcNow;
+        var connectorId = Guid.NewGuid();
+
+        // THE CREDENTIAL REFERENCE IS DERIVED, NOT ACCEPTED. It is a pure function of three
+        // immutable values — deployment environment, organization, connector — so it can only be
+        // minted here, after the id exists. Deriving it at registration is what finally makes
+        // "credential_ref is immutable" true from birth rather than from first configuration.
+        //
+        // ZERO Vault contact: this creates a PATH, not a secret. Nothing is stored until a secret
+        // mutation actually writes one.
+        var credentialRef = CredentialReference.Create(
+            VaultEnvironmentSegment.Resolve(configuration), Guid.Parse(organizationId), connectorId);
+
         var record = new ConnectorRecord
         {
-            ConnectorId              = Guid.NewGuid(),
+            ConnectorId              = connectorId,
             OrganizationId           = organizationId,
             ConnectorType            = req.ConnectorType,
             SourceSystem             = req.SourceSystem,
             AuthMethod               = req.AuthMethod,
-            CredentialRef            = req.CredentialRef,
+            CredentialRef            = credentialRef.ToString(),
             TransportMode            = req.TransportMode,
             PollingIntervalSec       = req.PollingIntervalSec,
             EventTypeDefinitions     = req.EventTypeDefinitions,
@@ -87,8 +101,9 @@ public sealed class ConnectorService(
         // than silently ignored — a caller that believed it repointed a credential must find out.
         if (req.CredentialRef is not null)
         {
-            AssertVaultRef(req.CredentialRef);
-
+            // No shape check any more: since D5-B the stored value is server-derived, so the only
+            // acceptable submitted value is that exact string. A prefix check would be strictly
+            // weaker than the equality below.
             if (!string.Equals(req.CredentialRef, record.CredentialRef, StringComparison.Ordinal))
                 throw new ValidationException(
                     "credential_ref is immutable after registration. It is derived from the " +
@@ -261,11 +276,19 @@ public sealed class ConnectorService(
         return merged;
     }
 
-    private static void AssertVaultRef(string credentialRef)
+    /// <summary>
+    /// Registration derives the credential reference; a caller must not supply one.
+    ///
+    /// This replaces AssertVaultRef, which only checked a PREFIX — it would have accepted
+    /// <c>vault:secret/orqentra/anything</c>, including a path belonging to another tenant's
+    /// connector. Refusing the field outright is strictly stronger than validating its shape.
+    /// </summary>
+    private static void AssertCredentialRefNotSupplied(string? credentialRef)
     {
-        if (!credentialRef.StartsWith("vault:secret/orqentra/", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(credentialRef))
             throw new ValidationException(
-                "credential_ref must be a Vault path starting with 'vault:secret/orqentra/'. Actual credentials must never be stored directly.");
+                "credential_ref is derived by the server from the connector's identity and must " +
+                "not be supplied. Omit it.");
     }
 
     private static void AssertPollingInterval(string transportMode, int? pollingIntervalSec)

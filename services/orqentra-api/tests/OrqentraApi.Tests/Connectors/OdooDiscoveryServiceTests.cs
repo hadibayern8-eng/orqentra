@@ -233,15 +233,20 @@ public sealed class OdooDiscoveryServiceTests
         var orchestrator = new OdooModelSyncOrchestrator(
             historyRepo, discoverRepo, httpFactory, cfg,
             NullLogger<OdooModelSyncOrchestrator>.Instance);
+        var d5 = D5TestWiring.BuildResolver(connRepo, cfg);
         var connSvc = new OdooConnectorService(
             connRepo, store, odooFactory,
             httpFactory,
             cfg, historyRepo, orchestrator,
             new InMemoryEventRepository(),
+            d5.Resolver, d5.Configuration,
             NullLogger<OdooConnectorService>.Instance);
 
+        // ONE resolver for the service and for discovery: in production they read the same row, so
+        // a rig that gave them separate state could prove eligibility behaviour that cannot occur.
         var svc = new OdooDiscoveryService(
             connSvc, odooFactory, repo, store, cfg,
+            d5.Resolver,
             NullLogger<OdooDiscoveryService>.Instance);
 
         return (svc, repo, connSvc);

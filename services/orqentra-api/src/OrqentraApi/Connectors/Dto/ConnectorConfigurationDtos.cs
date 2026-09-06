@@ -155,7 +155,7 @@ public sealed class ConnectorConfigurationSchemaResponse
     public int? ConfigurationSchemaVersion { get; init; }
 
     [JsonPropertyName("adoption_state")]
-    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unadopted;
+    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unconfigured;
 
     [JsonPropertyName("fields")]
     public IReadOnlyList<ConnectorConfigurationFieldResponse> Fields { get; init; } = [];
@@ -234,9 +234,16 @@ public sealed class ConnectorConfigurationResponse
     [JsonPropertyName("configuration_verified")]
     public bool ConfigurationVerified { get; init; }
 
-    /// <summary>adopted | unadopted | legacy_managed.</summary>
+    /// <summary>
+    /// WHO OWNS this connector's configuration:
+    /// legacy_managed | legacy_adoption_candidate | generic_initial_unverified |
+    /// generic_unverified_update | generic_active | unconfigured.
+    ///
+    /// <c>recovery_required</c> below OVERLAYS this rather than replacing it — a connector can be
+    /// generic_active AND blocked by a pending mutation, and an operator needs to see both.
+    /// </summary>
     [JsonPropertyName("adoption_state")]
-    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unadopted;
+    public string AdoptionState { get; init; } = ConnectorAdoptionState.Unconfigured;
 
     /// <summary>True when a pending secret mutation blocks this connector.</summary>
     [JsonPropertyName("recovery_required")]

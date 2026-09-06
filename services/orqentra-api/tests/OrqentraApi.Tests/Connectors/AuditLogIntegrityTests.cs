@@ -113,6 +113,7 @@ public sealed class AuditLogIntegrityTests
             new InMemoryEventRepository(),
             new ThrowingHttpClientFactory(),
             config,
+            D5TestWiring.BuildResolver(connectors, config).Resolver,
             NullLogger<OdooBackfillService>.Instance);
 
     private static OdooBackfillRequest BackfillRequestWithExplicitModels() => new()

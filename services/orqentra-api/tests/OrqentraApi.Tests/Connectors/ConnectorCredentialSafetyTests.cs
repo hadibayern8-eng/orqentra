@@ -19,7 +19,7 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
     private HttpClient Client()
     {
         var c = factory.CreateClient();
-        TestJwtBuilder.SetOrg(c, $"org-{Guid.NewGuid():N}");
+        TestJwtBuilder.SetOrg(c, Guid.NewGuid().ToString());
         return c;
     }
 
@@ -62,7 +62,89 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
     }
 
     [Fact]
-    public async Task Register_AcceptsVaultPath_AndSetsCredentialsConfiguredTrue()
+    public async Task Register_RejectsACallerSuppliedCredentialRef()
+    {
+        // THIS TEST'S PREMISE IS DELIBERATELY REVERSED (D5-B).
+        //
+        // It used to assert that registration ACCEPTS a caller-supplied Vault path. That contract
+        // could never actually work: a canonical reference embeds the connector id, and the id is
+        // minted INSIDE RegisterAsync — so no caller could supply one that CredentialReference.Parse
+        // would later accept. The only code that minted a usable reference was the legacy Odoo
+        // configure route, as a side effect, which is why retiring that route exposed the gap.
+        //
+        // A supplied value is REJECTED rather than ignored. A caller who sends a reference believes
+        // it will be used; silently overriding it would put their secret somewhere they did not
+        // choose, discovered much later as a missing credential.
+        var request = ConnectorTestData.WithCredentialRef(
+            "vault:secret/orqentra/development/organizations/"
+            + "00000000-0000-0000-0000-000000000001/connectors/"
+            + "00000000-0000-0000-0000-000000000002");
+
+        var resp = await Client().PostAsJsonAsync("/v1/connectors", request);
+
+        resp.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity,
+            "credential_ref is server-owned; supplying one is refused, never silently discarded");
+    }
+
+    /// <summary>
+    /// EXPLICIT JSON NULL ON THE WIRE — a genuinely different case from an omitted property.
+    ///
+    /// Every other registration test builds a C# object and lets the serializer decide; a nullable
+    /// property left unset may be omitted entirely depending on serializer settings, so those tests
+    /// prove the OMITTED case and say nothing about an explicit null. A client that sends
+    /// <c>"credential_ref": null</c> — which is what most generated SDKs do for an unset optional
+    /// field — must be accepted, not refused as "supplied".
+    ///
+    /// Raw JSON is used deliberately so the wire shape is exactly what is asserted.
+    /// </summary>
+    [Fact]
+    public async Task Register_AcceptsAnExplicitJsonNullCredentialRef()
+    {
+        var body = """
+            {
+              "connector_type": "erp",
+              "source_system": "odoo",
+              "auth_method": "api_key",
+              "credential_ref": null,
+              "transport_mode": "polling",
+              "polling_interval_sec": 60,
+              "version": "1.0.0",
+              "event_type_definitions": [
+                {
+                  "event_type": "inventory_threshold",
+                  "default_category": "operational",
+                  "default_subcategory": "inventory",
+                  "default_severity": "warning"
+                }
+              ],
+              "ues_mapping": { "inventory_threshold": { "event_time": "$.write_date" } },
+              "retry_policy": {
+                "max_retries": 3,
+                "backoff_strategy": "exponential",
+                "dlq_topic": "orqentra.dlq.connectors"
+              },
+              "rate_limit_policy": { "max_requests_per_minute": 60, "burst_ceiling": 10 }
+            }
+            """;
+
+        var resp = await Client().PostAsync("/v1/connectors",
+            new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Created,
+            "an explicit null is the ABSENCE of a value, not the supply of one");
+
+        var payload = await resp.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(payload);
+        var data = doc.RootElement.GetProperty("data");
+
+        // The server derived one anyway — proven by the connector being usable and by the reference
+        // never appearing on the wire.
+        data.TryGetProperty("credential_ref", out _).Should().BeFalse();
+        data.GetProperty("connector_id").GetString().Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public async Task Register_DerivesTheCanonicalCredentialRef_AndNeverSerializesIt()
     {
         var resp = await Client().PostAsJsonAsync("/v1/connectors", ConnectorTestData.ValidPollingRequest());
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
@@ -71,11 +153,16 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
         using var doc = JsonDocument.Parse(body);
         var data = doc.RootElement.GetProperty("data");
 
-        data.GetProperty("credentials_configured").GetBoolean()
-            .Should().BeTrue("a vault ref was supplied at registration");
-
         data.TryGetProperty("credential_ref", out _)
             .Should().BeFalse("credential_ref must never be serialized in API responses");
+
+        // credentials_configured was REMOVED, not merely emptied. It meant "a reference string
+        // exists", which a server-derived reference makes permanently true and therefore
+        // meaningless. The authoritative credential state is the configuration response's
+        // secrets_status — which asks Vault once, for one connector, when someone is looking at it,
+        // rather than once per row behind a listing.
+        data.TryGetProperty("credentials_configured", out _)
+            .Should().BeFalse("reference presence is not secret presence and must not masquerade as it");
     }
 
     [Theory]
@@ -83,7 +170,7 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
     [InlineData("Bearer eyJhbGci...")]
     public async Task Update_RejectsNonVaultCredentialRef(string badRef)
     {
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var client = factory.CreateClient();
         TestJwtBuilder.SetOrg(client, orgId);
 

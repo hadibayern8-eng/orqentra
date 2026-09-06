@@ -33,8 +33,8 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_ReturnsOnlyCallerOrgEvents()
     {
         var (repo, svc) = Build();
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgA), MakeRecord(orgB)]);
 
         var result = await svc.ListRecentAsync(orgA, 50);
@@ -47,7 +47,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_ReturnsEmptyList_WhenNoEventsForOrg()
     {
         var (_, svc) = Build();
-        var result = await svc.ListRecentAsync($"org-{Guid.NewGuid():N}", 50);
+        var result = await svc.ListRecentAsync(Guid.NewGuid().ToString(), 50);
         result.Should().BeEmpty();
     }
 
@@ -58,7 +58,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_ClampsLimit(int requestedLimit, int expectedLimit)
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         // Seed 250 records so the clamp is observable
         repo.Seed(Enumerable.Range(0, 250).Select(i => MakeRecord(orgId, ingestionTime: $"2026-06-10 17:0{i / 60:D2}:{i % 60:D2}.000")));
 
@@ -71,7 +71,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_OrdersByIngestionTimeDescending()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([
             MakeRecord(orgId, ingestionTime: "2026-06-10 17:01:00.000"),
             MakeRecord(orgId, ingestionTime: "2026-06-10 17:03:00.000"),
@@ -89,7 +89,7 @@ public sealed class EventServiceTests
     public async Task GetByIdAsync_ReturnsEvent_WhenOrgMatches()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         var id = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgId, eventId: id)]);
 
@@ -103,8 +103,8 @@ public sealed class EventServiceTests
     public async Task GetByIdAsync_ReturnsNull_WhenOrgDoesNotMatch()
     {
         var (repo, svc) = Build();
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         var id = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgA, eventId: id)]);
 
@@ -125,7 +125,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_ParsesPayloadAsJsonObject()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgId)]);
 
         var result = await svc.ListRecentAsync(orgId, 1);
@@ -138,7 +138,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_ParsesEntitiesAsJsonArray()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgId)]);
 
         var result = await svc.ListRecentAsync(orgId, 1);
@@ -150,7 +150,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_HandlesMalformedJson_WithFallback()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgId) with { Payload = "NOT_JSON", Entities = "NOT_JSON" }]);
 
         var result = await svc.ListRecentAsync(orgId, 1);
@@ -165,7 +165,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_WithSearch_ReturnsMatchingSourceSystem()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString(), SourceSystem = "odoo"        },
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString(), SourceSystem = "sap-hana"    },
@@ -182,7 +182,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_WithSearch_IsCaseInsensitive()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString(), SourceSystem = "Odoo" }]);
 
         var result = await svc.ListRecentAsync(orgId, 50, search: "ODOO");
@@ -194,7 +194,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_WithSearch_MatchesDepartment()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString(), Department = "Enterprise Sales" },
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString(), Department = "Finance"          },
@@ -210,7 +210,7 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_WithSearch_NullSearchReturnsAll()
     {
         var (repo, svc) = Build();
-        var orgId = $"org-{Guid.NewGuid():N}";
+        var orgId = Guid.NewGuid().ToString();
         repo.Seed([
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString() },
             MakeRecord(orgId) with { EventId = Guid.NewGuid().ToString() },
@@ -225,8 +225,8 @@ public sealed class EventServiceTests
     public async Task ListRecentAsync_WithSearch_IsAlwaysOrgScoped()
     {
         var (repo, svc) = Build();
-        var orgA = $"org-{Guid.NewGuid():N}";
-        var orgB = $"org-{Guid.NewGuid():N}";
+        var orgA = Guid.NewGuid().ToString();
+        var orgB = Guid.NewGuid().ToString();
         repo.Seed([
             MakeRecord(orgA) with { EventId = Guid.NewGuid().ToString(), SourceSystem = "odoo" },
             MakeRecord(orgB) with { EventId = Guid.NewGuid().ToString(), SourceSystem = "odoo" },

@@ -27,9 +27,47 @@ public sealed class StubConfigurationRepository : IConnectorConfigurationReposit
         public Guid? Pending { get; set; }
         public DateTimeOffset? PendingSince { get; set; }
         public long? BaseVersion { get; set; }
+
+        /// <summary>
+        /// The adapter identity this row describes. REQUIRED, and deliberately not defaulted.
+        ///
+        /// It defaulted to "odoo" in an earlier draft, and that quietly broke sixteen tests: the
+        /// suite seeds source_system onto the CONNECTOR record, production reads it from the
+        /// ownership row, and the double happily claimed a different one. A test double must not be
+        /// able to say connector.SourceSystem = "d4test" while ownershipRow.SourceSystem = "odoo" —
+        /// that is a state the database cannot produce.
+        ///
+        /// Missing identity now fails loudly rather than defaulting to a real adapter.
+        /// </summary>
+        public required string SourceSystem { get; set; }
+
+        public string? CredentialRef { get; set; }
+
+        /// <summary>
+        /// The frozen legacy snapshot. NULL and EMPTY are DIFFERENT here, exactly as in the real
+        /// row: absence is what separates "never legacy" from "legacy connector".
+        /// </summary>
+        public Dictionary<string, string>? LegacySnapshot { get; set; }
+
+        public Dictionary<string, string>? LegacyHint { get; set; }
+        public Dictionary<string, string>? GenericHint { get; set; }
     }
 
     public List<Row> Rows { get; } = [];
+
+    /// <summary>
+    /// When attached, connector IDENTITY (source system, credential reference) is read from the
+    /// connector record instead of from the stub row.
+    ///
+    /// In production these are columns of ONE row, so a fixture that mutates only one half is
+    /// describing a state PostgreSQL cannot hold. That divergence broke sixteen tests once and hid
+    /// a seventeenth behind a plausible-looking assertion, so the double now removes the whole
+    /// class of error rather than relying on every fixture to update both sides.
+    /// </summary>
+    public InMemoryConnectorRepository? Connectors { get; set; }
+
+    /// <summary>Runtime-hint patches that were ACCEPTED. Refused ones are not recorded.</summary>
+    public List<(string Key, long? Revision)> AcceptedHintPatches { get; } = [];
 
     /// <summary>How many times the combined write was called. Pins "one request, one statement".</summary>
     public int CombinedWrites { get; private set; }
@@ -42,6 +80,69 @@ public sealed class StubConfigurationRepository : IConnectorConfigurationReposit
 
     private Row? Find(string org, Guid id)
         => Rows.FirstOrDefault(r => r.ConnectorId == id && r.OrganizationId == org);
+
+    public Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
+        string org, Guid id, CancellationToken ct = default)
+    {
+        var row = Find(org, id);
+        if (row is null) return Task.FromResult<ConnectorOwnershipRow?>(null);
+
+        var record = Connectors?.FindAsync(id, org).GetAwaiter().GetResult();
+
+        return Task.FromResult<ConnectorOwnershipRow?>(new ConnectorOwnershipRow
+        {
+            ConnectorId = id,
+            OrganizationId = org,
+            SourceSystem = record?.SourceSystem ?? row.SourceSystem,
+            CredentialRef = record is not null ? record.CredentialRef : row.CredentialRef,
+            Configuration = row.Document,
+            ConfigurationSchemaVersion = row.SchemaVersion,
+            ConfigurationRevision = row.Revision,
+            VerifiedConfigurationRevision = row.VerifiedRevision,
+            PendingSecretMutationId = row.Pending,
+            PendingSecretMutationStartedAt = row.PendingSince,
+            LegacySnapshot = row.LegacySnapshot,
+            LegacyRuntimeHint = row.LegacyHint,
+            GenericRuntimeHint = row.GenericHint,
+        });
+    }
+
+    /// <summary>
+    /// The CAS predicates are reproduced FAITHFULLY, not approximated. A double that accepted every
+    /// patch would make the staleness tests vacuous — they would pass against a double that cannot
+    /// refuse anything.
+    /// </summary>
+    public Task<bool> TryPatchGenericRuntimeHintAsync(
+        string org, Guid id, long testedRevision,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+    {
+        var row = Find(org, id);
+        if (row is null) return Task.FromResult(false);
+        if (row.Revision != testedRevision) return Task.FromResult(false);
+        if (row.Pending is not null) return Task.FromResult(false);
+
+        row.GenericHint = new Dictionary<string, string>(hint, StringComparer.Ordinal)
+        {
+            [OdooRuntimeHintKeys.ConfigurationRevision] = testedRevision.ToString(),
+        };
+        AcceptedHintPatches.Add((ReservedConnectorMetadataKeys.OdooRuntimeGeneric, testedRevision));
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> TryPatchLegacyRuntimeHintAsync(
+        string org, Guid id,
+        IReadOnlyDictionary<string, string> hint, CancellationToken ct = default)
+    {
+        var row = Find(org, id);
+        if (row is null) return Task.FromResult(false);
+        if (row.VerifiedRevision is not null) return Task.FromResult(false);
+        if (row.LegacySnapshot is null) return Task.FromResult(false);
+        if (row.Pending is not null) return Task.FromResult(false);
+
+        row.LegacyHint = new Dictionary<string, string>(hint, StringComparer.Ordinal);
+        AcceptedHintPatches.Add((ReservedConnectorMetadataKeys.OdooRuntimeLegacy, null));
+        return Task.FromResult(true);
+    }
 
     public Task<ConnectorConfigurationState?> GetConfigurationStateAsync(
         string org, Guid id, CancellationToken ct = default)
