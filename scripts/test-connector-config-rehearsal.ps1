@@ -37,9 +37,15 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
+
+. "$PSScriptRoot\lib\local-postgres-credential.ps1"
 $Pg           = 'orqentra-postgres'
 $Owner        = 'orqentra_dev'
-$OwnerPw       = '12345'      # local disposable container credential, same as every other harness
+# Loaded at runtime from the gitignored infra/docker/.env. This was a committed literal
+# mislabelled 'disposable'; it is in fact the long-lived container's superuser password.
+# See scripts/lib/local-postgres-credential.ps1 for why it cannot be generated per run.
+$OwnerPw = Get-LocalPostgresOwnerPassword
+Set-LocalPostgresPassword -Password $OwnerPw
 $RealDb       = 'orqentra'
 $RepoRoot     = Split-Path -Parent $PSScriptRoot
 $MigrationsDir = Join-Path $RepoRoot 'migrations\postgresql'
@@ -68,7 +74,7 @@ function Check {
 
 function Invoke-Psql {
     param([string]$Database, [string]$Statement)
-    $a = @('exec','-e',"PGPASSWORD=$OwnerPw",$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=0','-At','-c',$Statement)
+    $a = @('exec','-e','PGPASSWORD',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=0','-At','-c',$Statement)
     return (& docker @a 2>&1 | Out-String)
 }
 
@@ -96,7 +102,7 @@ SELECT id::text
     || '|version='|| version
     || '|source=' || source_system
     || '|type='   || connector_type
-  FROM connectors ORDER BY id;
+  FROM connectors WHERE source_system <> 'rehearsal_fixture' ORDER BY id;
 "@
 
 Write-Host ''
@@ -137,7 +143,7 @@ $backupName = "orqentra-pre-v$TargetVersion-$stamp.dump"
 $backupPath = Join-Path $BackupDir $backupName
 
 # Custom format: compressed, and pg_restore can rebuild into a differently-named database.
-$dumpOut = & docker exec -e "PGPASSWORD=$OwnerPw" $Pg pg_dump -U $Owner -d $RealDb -Fc -f "/tmp/$backupName" 2>&1 | Out-String
+$dumpOut = & docker exec -e PGPASSWORD $Pg pg_dump -U $Owner -d $RealDb -Fc -f "/tmp/$backupName" 2>&1 | Out-String
 Check 'pg_dump of real development completed without error' ($dumpOut -notmatch 'error|ERROR')
 
 & docker cp "${Pg}:/tmp/$backupName" $backupPath 2>&1 | Out-Null
@@ -159,13 +165,13 @@ Write-Host '--- restore verification ---' -ForegroundColor Yellow
 Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $RehearsalDb WITH (FORCE);" | Out-Null
 Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $RehearsalDb OWNER $Owner;" | Out-Null
 
-$restoreOut = & docker exec -e "PGPASSWORD=$OwnerPw" $Pg pg_restore -U $Owner -d $RehearsalDb --no-owner "/tmp/$backupName" 2>&1 | Out-String
+$restoreOut = & docker exec -e PGPASSWORD $Pg pg_restore -U $Owner -d $RehearsalDb --no-owner "/tmp/$backupName" 2>&1 | Out-String
 Check 'pg_restore rebuilt the clone without error' ($restoreOut -notmatch '(?m)error:')
 
 $cloneHead = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
 Check "restored clone is at the same head as real development (V$cloneHead)" ($cloneHead -eq $realHead)
 
-$cloneConnectors = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT count(*) FROM connectors;").Trim()
+$cloneConnectors = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT count(*) FROM connectors WHERE source_system <> 'rehearsal_fixture';").Trim()
 Check "restored clone holds the same connector count ($cloneConnectors vs $realConnectors)" ($cloneConnectors -eq $realConnectors)
 
 # The real proof that the backup is usable: the clone's connector rows digest identically to the
@@ -217,29 +223,63 @@ Write-Host ("    V$TargetVersion columns pending on the clone: {0} (probe column
 
 Write-Host ("    captured: {0} connector row digest(s), grants, RLS, policy, indexes, relfilenode" -f $cloneConnectors)
 
+# ── Deterministic rehearsal fixture ──────────────────────────────────────────
+#
+# WHY THIS EXISTS. This harness used to assert that EVERY pre-existing connector row was still
+# {}/NULL/0/NULL after the migration - i.e. that the live development connector was unadopted.
+# That was never a property of the migration; it was an accident of the development database
+# happening to be pre-cutover. D5-C legitimately moved the real connector to GENERIC_ACTIVE, and
+# the assertion started failing for a reason that had nothing to do with the migration under test.
+#
+# A rehearsal harness must not depend on live data staying in one particular state. So the property
+# is now tested against a row this harness OWNS: a synthetic LEGACY_MANAGED connector inserted into
+# the CLONE only. Whatever the real connector's ownership state is, the migration must leave a
+# legacy row's new columns at their defaults.
+#
+# The clone is a throwaway database ($RehearsalDb). Real development is never written to - the
+# guard at the top of this script and the digest re-check at the end both cover that.
+$FixtureConnectorId = 'f1x70000-0000-4000-8000-00000000f1x7'.Replace('x','a')
+$fixtureOrg = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT id::text FROM organizations ORDER BY id LIMIT 1;").Trim()
+if ([string]::IsNullOrWhiteSpace($fixtureOrg)) { throw "The clone has no organization row to attach the rehearsal fixture to." }
+
+Invoke-Psql -Database $RehearsalDb -Statement @"
+INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref,
+                        auth_method, transport_mode, polling_interval_sec, enabled,
+                        event_type_definitions, ues_mapping, version)
+VALUES ('$FixtureConnectorId', '$fixtureOrg', 'erp', 'rehearsal_fixture',
+        'vault:secret/orqentra/rehearsal/organizations/$fixtureOrg/connectors/$FixtureConnectorId',
+        'api_key', 'polling', 300, false, '[]'::jsonb, '{}'::jsonb, '0.0.0')
+ON CONFLICT (id) DO NOTHING;
+"@ | Out-Null
+
+$fixturePresent = (Invoke-Psql -Database $RehearsalDb -Statement `
+    "SELECT count(*) FROM connectors WHERE id='$FixtureConnectorId';").Trim()
+Check 'deterministic LEGACY_MANAGED fixture seeded into the clone' ($fixturePresent -eq '1')
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 5. Apply ONLY V035 to the clone
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host "--- applying pending migrations (target V$TargetVersion) to the clone ---" -ForegroundColor Yellow
 
-$flywayArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+$flywayArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                 'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$RehearsalDb",
-                "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+                "-user=$Owner",'-connectRetries=10','migrate')
 $applyStart = Get-Date
 $flywayOut  = & docker @flywayArgs 2>&1 | Out-String
 $applyMs    = [int]((Get-Date) - $applyStart).TotalMilliseconds
 
 Check "pending migrations applied to the clone without error" ($flywayOut -notmatch '(?m)^ERROR')
-# On a first rehearsal exactly one migration is pending. On a re-run after the real apply there is
-# nothing pending, and "up to date" is the correct outcome rather than a failure.
+# Semantic, not count-pinned. On a first rehearsal there is pending work; on a re-run after the
+# real apply there is none, and "up to date" is the correct outcome rather than a failure. Either
+# way the property is that the clone ENDS AT the target version.
 Check 'flyway applied the pending migration, or found none pending' `
-    ($flywayOut -match 'Successfully applied 1 migration' -or $flywayOut -match 'already up to date|No migration necessary')
+    ((Invoke-Psql -Database $RehearsalDb -Statement "SELECT max(version) FROM flyway_schema_history WHERE success;").Trim() -eq $TargetVersion)
 Write-Host ("    wall-clock for the flyway migrate call: {0} ms (includes container start)" -f $applyMs)
 
-$validateArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+$validateArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$RehearsalDb",
-                  "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','validate')
+                  "-user=$Owner",'-connectRetries=10','validate')
 $validateOut = & docker @validateArgs 2>&1 | Out-String
 Check 'all prior migration checksums still validate' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
 
@@ -268,12 +308,17 @@ foreach ($field in @('ues=','odoocfg=','cref=','enabled=','health=','version=','
     Check "$label unchanged by the migration" ($a -eq $b -and $a -ne '')
 }
 
-$newCols = (Invoke-Psql -Database $RehearsalDb -Statement @"
-SELECT coalesce(string_agg(DISTINCT configuration::text || '|' || coalesce(configuration_schema_version::text,'NULL')
-    || '|' || configuration_revision::text || '|' || coalesce(verified_configuration_revision::text,'NULL'), ' ; '), 'NO ROWS')
-  FROM connectors;
+# The migration must leave a LEGACY row's new columns at their defaults. Asserted against the
+# fixture this harness owns, NOT against whatever the live connector happens to be - and reported
+# as a boolean, because the previous version interpolated the raw configuration document into the
+# failure label and printed the real connector's URL and username to the console.
+$fixtureCols = (Invoke-Psql -Database $RehearsalDb -Statement @"
+SELECT configuration::text || '|' || coalesce(configuration_schema_version::text,'NULL')
+    || '|' || configuration_revision::text || '|' || coalesce(verified_configuration_revision::text,'NULL')
+  FROM connectors WHERE id='$FixtureConnectorId';
 "@).Trim()
-Check "every pre-existing row is {}/NULL/0/NULL (found $newCols)" ($newCols -eq '{}|NULL|0|NULL')
+Check 'the legacy fixture still has default configuration columns after the migration' ($fixtureCols -eq '{}|NULL|0|NULL')
+
 
 # V036 adds the secret-mutation marker. Checked only when the columns exist, so the harness still
 # runs cleanly against a pre-V036 target.
@@ -287,7 +332,7 @@ SELECT coalesce(string_agg(DISTINCT coalesce(pending_secret_mutation_id::text,'N
     || '|' || coalesce(pending_secret_mutation_started_at::text,'NULL'), ' ; '), 'NO ROWS')
   FROM connectors;
 "@).Trim()
-    Check "every pre-existing row has NO pending secret mutation (found $markerCols)" ($markerCols -eq 'NULL|NULL')
+    Check 'no connector row carries a pending secret mutation after the migration' ($markerCols -eq 'NULL|NULL')
 }
 
 $afterGrants = (Invoke-Psql -Database $RehearsalDb -Statement @"
@@ -362,7 +407,7 @@ Write-Host '--- re-entrancy ---' -ForegroundColor Yellow
 # These migrations use ADD COLUMN IF NOT EXISTS / DROP CONSTRAINT IF EXISTS (the V034 convention).
 # Flyway will not re-run them, but an operator re-running the SQL by hand during a rehearsal must
 # not be punished for it.
-$replayOut = ($targetSql | & docker exec -i -e "PGPASSWORD=$OwnerPw" $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
+$replayOut = ($targetSql | & docker exec -i -e PGPASSWORD $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
 Check "V$TargetVersion SQL is re-entrant (hand re-run is a clean no-op)" ($replayOut -notmatch '(?m)^ERROR')
 
 $afterReplay = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim()

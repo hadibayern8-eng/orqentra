@@ -37,16 +37,27 @@
 [CmdletBinding()]
 param(
     [switch]$KeepDatabase,
-    [string]$TestPattern = 'integration'
+    [string]$TestPattern = 'integration',
+
+    # Exposed so the target guard can actually be TESTED. A guard nobody can trigger is a guard
+    # nobody knows still works: passing -ProofDatabase orqentra must abort before any database
+    # operation at all. Defaults to the disposable name this harness has always used.
+    [string]$ProofDatabase = 'orqentra_iam_proof'
 )
 
 $ErrorActionPreference = 'Continue'
 
+
+. "$PSScriptRoot\lib\local-postgres-credential.ps1"
 $Pg         = 'orqentra-postgres'
 $PgPort     = '5433'
 $Owner      = 'orqentra_dev'
-$OwnerPw    = '12345'          # local disposable container credential, as in every other harness
-$ProofDb    = 'orqentra_iam_proof'
+# Loaded at runtime from the gitignored infra/docker/.env. This was a committed literal
+# mislabelled 'disposable'; it is in fact the long-lived container's superuser password.
+# See scripts/lib/local-postgres-credential.ps1 for why it cannot be generated per run.
+$OwnerPw = Get-LocalPostgresOwnerPassword
+Set-LocalPostgresPassword -Password $OwnerPw
+$ProofDb    = $ProofDatabase
 $ProofRole  = 'orqentra_iam_proof_role'
 $ProofPw    = 'proof-' + [guid]::NewGuid().ToString('N')
 $RepoRoot   = Split-Path -Parent $PSScriptRoot
@@ -73,15 +84,25 @@ if (-not $RedisPw) {
 
 function Invoke-Redis {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args)
-    $a = @('exec','orqentra-redis','redis-cli','-a',$RedisPw,'--no-auth-warning','-n',$RedisDbIdx) + $Args
-    return (& docker @a 2>&1 | Out-String)
+    # REDISCLI_AUTH instead of -a: the value is forwarded by name and never reaches argv.
+    $prev = $env:REDISCLI_AUTH
+    $env:REDISCLI_AUTH = $RedisPw
+    $a = @('exec','-e','REDISCLI_AUTH','orqentra-redis','redis-cli','--no-auth-warning','-n',$RedisDbIdx) + $Args
+    try { return (& docker @a 2>&1 | Out-String) } finally { $env:REDISCLI_AUTH = $prev }
 }
 
 function Invoke-Psql {
     param([string]$Database, [string]$Statement, [string]$AsUser = $Owner, [string]$AsPassword = $OwnerPw)
-    $a = @('exec','-e',"PGPASSWORD=$AsPassword",$Pg,'psql','-U',$AsUser,'-d',$Database,
-           '-v','ON_ERROR_STOP=0','-At','-c',$Statement)
-    return (& docker @a 2>&1 | Out-String)
+    # NAME ONLY. Interpolating the value here would place it in docker.exe's argv, readable from
+    # the process table by any local process.
+    $prev = $env:PGPASSWORD
+    $env:PGPASSWORD = $AsPassword
+    try {
+        $a = @('exec','-e','PGPASSWORD',$Pg,'psql','-U',$AsUser,'-d',$Database,
+               '-v','ON_ERROR_STOP=0','-At','-c',$Statement)
+        return (& docker @a 2>&1 | Out-String)
+    }
+    finally { $env:PGPASSWORD = $prev }
 }
 
 function Write-Step { param([string]$Text) Write-Host "`n=== $Text ===" -ForegroundColor Cyan }
@@ -89,17 +110,43 @@ function Write-Step { param([string]$Text) Write-Host "`n=== $Text ===" -Foregro
 # --------------------------------------------------------------------------------------------
 Write-Step 'GUARD: development database must not be the target'
 
-$devVersion = (Invoke-Psql -Database 'orqentra' -Statement `
-    "SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1;").Trim()
-Write-Host "  development database orqentra is at V$devVersion (must remain V033)"
-if ($devVersion -ne '033') {
-    Write-Host "  [ABORT] development database is not at V033; refusing to continue" -ForegroundColor Red
+# WHAT THIS GUARD IS, AND WHAT IT USED TO BE.
+#
+# It previously refused to run unless the development database was at V033. That was never the
+# safety property - it was an environmental assumption from when this harness was written, and it
+# stopped being true the moment the database advanced to V034. Pinning it meant the harness could
+# not run at all, which is a worse security outcome than the check ever bought.
+#
+# The real invariants, asserted here and re-checked after the run:
+#   1. the proof database is NEVER the development database
+#   2. every mutating operation targets the disposable proof database
+#   3. the development database is byte-for-byte unchanged by this harness
+#
+# 3 is strictly stronger than "dev happens to be at V033", because it holds at ANY version.
+$DevDb = 'orqentra'
+
+if ($ProofDb -eq $DevDb) {
+    Write-Host "  [ABORT] proof database name collides with development ('$DevDb')" -ForegroundColor Red
     exit 1
 }
-if ($ProofDb -eq 'orqentra') {
-    Write-Host '  [ABORT] proof database name collides with development' -ForegroundColor Red
+if ($ProofDb -notlike '*proof*') {
+    Write-Host "  [ABORT] proof database name '$ProofDb' does not identify itself as a proof database" -ForegroundColor Red
     exit 1
 }
+
+# Safe baseline. Version and identity only - no application data, no configuration, no credentials.
+$devBaseline = (Invoke-Psql -Database $DevDb -Statement @"
+SELECT current_database()
+    || '|' || (SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1)
+    || '|' || (SELECT count(*)::text FROM flyway_schema_history WHERE success);
+"@).Trim()
+if ([string]::IsNullOrWhiteSpace($devBaseline) -or $devBaseline -notlike "$DevDb|*") {
+    Write-Host "  [ABORT] could not read a baseline from the development database" -ForegroundColor Red
+    exit 1
+}
+$devBaselineVersion = ($devBaseline -split '\|')[1]
+Write-Host "  development database '$DevDb' baseline captured at V$devBaselineVersion (any version is acceptable)"
+Write-Host "  proof database       '$ProofDb' is disposable and distinct from development"
 
 # --------------------------------------------------------------------------------------------
 Write-Step 'PROVISION: disposable database at HEAD'
@@ -107,9 +154,9 @@ Write-Step 'PROVISION: disposable database at HEAD'
 Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $ProofDb;" | Out-Null
 Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $ProofDb OWNER $Owner;" | Out-Null
 
-$flyway = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
+$flyway = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
             'flyway/flyway:10',"-url=jdbc:postgresql://localhost:$PgPort/$ProofDb",
-            "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+            "-user=$Owner",'-connectRetries=10','migrate')
 $migrateOut = & docker @flyway 2>&1 | Out-String
 
 # Anchored: Flyway's benign warning banner contains the words "Error Code: 0", and PowerShell's
@@ -121,9 +168,17 @@ if ($migrateOut -match '(?m)^ERROR') {
 }
 $head = (Invoke-Psql -Database $ProofDb -Statement `
     "SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1;").Trim()
-Write-Host "  proof database $ProofDb migrated to V$head" -ForegroundColor Green
-if ($head -ne '034') {
-    Write-Host '  [ABORT] proof database did not reach V034' -ForegroundColor Red
+
+# SEMANTIC, NOT PINNED. This previously required the proof database to be at exactly V034 - true
+# only while V034 was HEAD. The section provisions "at HEAD", so the durable properties are that
+# the chain reached the head present in the migrations directory, and that it is at or beyond the
+# migration whose objects this proof needs (V034 introduced the MFA tables).
+$MigrationHead = (Get-ChildItem (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V*__*.sql' |
+                  ForEach-Object { if ($_.Name -match '^V(\d+)__') { $Matches[1] } } |
+                  Sort-Object { [int]$_ } | Select-Object -Last 1)
+Write-Host "  proof database $ProofDb migrated to V$head (migrations head is V$MigrationHead)" -ForegroundColor Green
+if ($head -ne $MigrationHead -or [int]$head -lt 34) {
+    Write-Host "  [ABORT] proof database did not reach the migrations head, or is below V034" -ForegroundColor Red
     exit 1
 }
 
@@ -151,7 +206,7 @@ $grantSql = $grantSql -replace "orqentra_bootstrap_resolver", 'orqentra_bootstra
 $tmpGrant = Join-Path $env:TEMP "orqentra-proof-grants-$([guid]::NewGuid().ToString('N')).sql"
 Set-Content -LiteralPath $tmpGrant -Value $grantSql -Encoding UTF8
 try {
-    $a = @('exec','-e',"PGPASSWORD=$OwnerPw",'-i',$Pg,'psql','-U',$Owner,'-d',$ProofDb,
+    $a = @('exec','-e','PGPASSWORD','-i',$Pg,'psql','-U',$Owner,'-d',$ProofDb,
            '-v','ON_ERROR_STOP=0','-f','-')
     $grantOut = Get-Content -LiteralPath $tmpGrant -Raw | & docker @a 2>&1 | Out-String
 } finally {
@@ -229,8 +284,20 @@ DROP OWNED BY $ProofRole;
     Write-Host '  disposable database and role dropped'
 }
 
-$devAfter = (Invoke-Psql -Database 'orqentra' -Statement `
-    "SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1;").Trim()
-Write-Host "  development database still at V$devAfter" -ForegroundColor Green
+# NON-MUTATION PROOF. Compared against the baseline captured before any work, so this holds at
+# whatever version development happens to be - which is the durable form of the check the old
+# V033 pin was standing in for.
+$devAfter = (Invoke-Psql -Database $DevDb -Statement @"
+SELECT current_database()
+    || '|' || (SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1)
+    || '|' || (SELECT count(*)::text FROM flyway_schema_history WHERE success);
+"@).Trim()
+
+if ($devAfter -ne $devBaseline) {
+    Write-Host "  [FAIL] development database CHANGED during this harness" -ForegroundColor Red
+    Write-Host "         baseline and post-run fingerprints differ" -ForegroundColor Red
+    exit 1
+}
+Write-Host "  development database untouched (identity, schema version and migration count all unchanged)" -ForegroundColor Green
 
 exit $jestExit

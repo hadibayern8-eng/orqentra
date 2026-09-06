@@ -45,14 +45,27 @@ param(
 # result for most checks below.
 $ErrorActionPreference = 'Continue'
 
+
+. "$PSScriptRoot\lib\local-postgres-credential.ps1"
 $Pg          = 'orqentra-postgres'
 $Owner       = 'orqentra_dev'
-$OwnerPw     = '12345'        # local disposable container credential, same as every other harness
+# Loaded at runtime from the gitignored infra/docker/.env. This was a committed literal
+# mislabelled 'disposable'; it is in fact the long-lived container's superuser password.
+# See scripts/lib/local-postgres-credential.ps1 for why it cannot be generated per run.
+$OwnerPw = Get-LocalPostgresOwnerPassword
+Set-LocalPostgresPassword -Password $OwnerPw
 $HarnessDb   = 'orqentra_rls_test'
 $RealDb      = 'orqentra'
 $RepoRoot    = Split-Path -Parent $PSScriptRoot
 $GrantFile   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_api_grants.sql'
 $MigrationsDir = Join-Path $RepoRoot 'migrations\postgresql'
+
+# Derived from the migrations directory rather than hardcoded, so this harness keeps asserting
+# "the chain reaches HEAD" as migrations are added instead of breaking on the next one.
+$TargetVer = (Get-ChildItem $MigrationsDir -Filter 'V*__*.sql' |
+              ForEach-Object { if ($_.Name -match '^V(\d+)__') { $Matches[1] } } |
+              Sort-Object { [int]$_ } | Select-Object -Last 1)
+if (-not $TargetVer) { throw "No migrations found in $MigrationsDir." }
 
 # ── Hard guard ───────────────────────────────────────────────────────────────
 # The whole script creates and drops databases. A typo pointing it at real development would be
@@ -81,7 +94,7 @@ function Invoke-Psql {
 function Invoke-PsqlFile {
     param([string]$Database, [string]$HostPath)
     $sql = Get-Content -Raw $HostPath
-    $a = @('exec','-i','-e',"PGPASSWORD=$OwnerPw",$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1')
+    $a = @('exec','-i','-e','PGPASSWORD',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1')
     return ($sql | & docker @a 2>&1 | Out-String)
 }
 
@@ -123,13 +136,16 @@ SELECT 'connectors=' || (SELECT count(*) FROM connectors)
     Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $HarnessDb WITH (FORCE);" | Out-Null
     Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $HarnessDb OWNER $Owner;" | Out-Null
 
-    $flywayArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+    $flywayArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                     'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
-                    "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+                    "-user=$Owner",'-connectRetries=10','migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | Out-String
 
     Check 'fresh chain V001 -> V037 applied without error' ($flywayOut -notmatch '(?m)^ERROR')
-    Check 'flyway reports V037 as the last migration applied' ($flywayOut -match 'Successfully applied 37 migrations|to version 037')
+    # Semantic, not count-pinned: the number of migrations in the chain grows over time, so a
+    # literal count is a latent failure. What matters is the version the database reached.
+    Check "flyway reports V$TargetVer as the last migration applied" `
+        ((Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history WHERE success;").Trim() -eq $TargetVer)
 
     $grantOut = Invoke-PsqlFile -Database $HarnessDb -HostPath $GrantFile
     Check 'orqentra_api grant matrix applied to the rebuilt database' ($grantOut -notmatch '(?m)^ERROR|refusing')
@@ -142,7 +158,7 @@ Write-Host ''
 Write-Host '--- migration history ---' -ForegroundColor Yellow
 
 $maxVersion = (Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
-Check "flyway head is 037 (found $maxVersion)" ($maxVersion -eq "037")
+Check "flyway head is $TargetVer (found $maxVersion)" ($maxVersion -eq $TargetVer)
 
 foreach ($v in @("035", "036", "037")) {
     $rows = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$v';").Trim()
@@ -152,9 +168,9 @@ foreach ($v in @("035", "036", "037")) {
 $allOk = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE success = false;").Trim()
 Check 'every migration in history succeeded' ($allOk -eq '0')
 
-$validateArgs = @('run','--rm','--network','host','-v',"${MigrationsDir}:/flyway/sql",
+$validateArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
-                  "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','validate')
+                  "-user=$Owner",'-connectRetries=10','validate')
 $validateOut = & docker @validateArgs 2>&1 | Out-String
 Check 'flyway validate passes (no checksum drift in V001-V037)' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
 

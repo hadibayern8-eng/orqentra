@@ -336,21 +336,138 @@ function Write-VaultLocalPoliciesApi {
     return @{ Runtime = $runtimeName; Migration = $migrationName }
 }
 
+# ── Connector secret METADATA (version only) ───────────────────────────────────
+#
+# KV v2 splits a secret into two paths: secret/data/... holds the VALUE, and
+# secret/metadata/... holds only bookkeeping (current_version, timestamps, which
+# versions are deleted/destroyed). Vault treats them as separate ACL targets, so a
+# token can be granted the second without the first.
+#
+# That separation is the entire point of these helpers. An operator answering "did
+# this connector's credential change?" needs a version number, not a credential —
+# and the routine tooling for that question must be incapable of reading the value
+# even if it is misused.
+
+# Metadata READ ONLY. Deliberately NOT the data path: granting secret/data read
+# "for convenience" would make a version check indistinguishable from a credential
+# read in the Vault audit log, and would make this token worth stealing.
+#
+# No create/update/patch/delete/destroy/undelete anywhere: a metadata reader that
+# can destroy a version is not a reader.
+function Get-VaultLocalMetadataPolicyHcl {
+    param(
+        [Parameter(Mandatory)][string]$Environment,
+        [string]$MountPoint = "secret"
+    )
+    return @"
+path "$MountPoint/metadata/orqentra/$Environment/organizations/+/connectors/+" {
+  capabilities = ["read"]
+}
+"@
+}
+
+function Write-VaultLocalMetadataPolicyApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Environment,
+        [string]$MountPoint = "secret"
+    )
+    $name = "orqentra-metadata-$Environment"
+    $hcl  = Get-VaultLocalMetadataPolicyHcl -Environment $Environment -MountPoint $MountPoint
+    Invoke-VaultLocalApi -Address $Address -Path "sys/policies/acl/$name" -Method Put -TokenSecure $TokenSecure -BodyObject @{
+        policy = $hcl
+    } | Out-Null
+    return $name
+}
+
+# Builds the KV v2 metadata path for ONE connector instance from the three identities
+# the platform already uses. Operators never hand-type a Vault path: a typo that
+# happened to land on another tenant's prefix would be a cross-tenant read, and a
+# path assembled from free text cannot be validated.
+function Get-VaultLocalConnectorMetadataPath {
+    param(
+        [Parameter(Mandatory)][string]$Environment,
+        [Parameter(Mandatory)][string]$OrganizationId,
+        [Parameter(Mandatory)][string]$ConnectorId,
+        [string]$MountPoint = "secret"
+    )
+    $guid = [regex]'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    if ($Environment  -notmatch '^[a-z]+$')   { throw "Environment must be lower-case letters only." }
+    if (-not $guid.IsMatch($OrganizationId))  { throw "OrganizationId must be a UUID." }
+    if (-not $guid.IsMatch($ConnectorId))     { throw "ConnectorId must be a UUID." }
+    return "$MountPoint/metadata/orqentra/$Environment/organizations/$OrganizationId/connectors/$ConnectorId"
+}
+
+# Returns SAFE metadata only. The Vault response for a metadata path contains no
+# secret material by construction, but this projects an explicit allow-list anyway so
+# a future Vault version that adds a field cannot silently widen the output.
+function Get-VaultLocalConnectorSecretMetadataApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Environment,
+        [Parameter(Mandatory)][string]$OrganizationId,
+        [Parameter(Mandatory)][string]$ConnectorId,
+        [string]$MountPoint = "secret"
+    )
+    $path = Get-VaultLocalConnectorMetadataPath -Environment $Environment `
+                -OrganizationId $OrganizationId -ConnectorId $ConnectorId -MountPoint $MountPoint
+    $resp = Invoke-VaultLocalApi -Address $Address -Path $path -Method Get -TokenSecure $TokenSecure
+    $d    = $resp.data
+
+    $versions = @()
+    if ($d.versions) {
+        foreach ($p in $d.versions.PSObject.Properties) {
+            $versions += [pscustomobject]@{
+                Version   = [int]$p.Name
+                Destroyed = [bool]$p.Value.destroyed
+                Deleted   = -not [string]::IsNullOrEmpty($p.Value.deletion_time)
+            }
+        }
+    }
+
+    # NOTE: the resolved path is deliberately NOT returned. It embeds the organization
+    # and connector ids the caller already supplied, and echoing it invites logging a
+    # tenant-identifying Vault location beside a result that needs no such context.
+    return [pscustomobject]@{
+        CurrentVersion = [int]$d.current_version
+        OldestVersion  = [int]$d.oldest_version
+        CreatedTime    = $d.created_time
+        UpdatedTime    = $d.updated_time
+        VersionCount   = $versions.Count
+        Versions       = $versions
+    }
+}
+
 # Issues one least-privilege token bound to a single policy. Returns a SecureString.
 function New-VaultLocalTokenApi {
     param(
         [Parameter(Mandatory)][string]$Address,
         [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
-        [Parameter(Mandatory)][string]$PolicyName
+        [Parameter(Mandatory)][string]$PolicyName,
+        # Optional bounds. Defaults preserve the original renewable, server-default-TTL
+        # behaviour every existing caller relies on; a short-lived reader passes its own.
+        [string]$Ttl,
+        [bool]$Renewable = $true
     )
-    $result = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/create' -Method Post -TokenSecure $TokenSecure -BodyObject @{
+    $body = @{
         policies  = @($PolicyName)
-        renewable = $true
+        renewable = $Renewable
     }
+    if ($Ttl) { $body['ttl'] = $Ttl }
+    $result = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/create' -Method Post -TokenSecure $TokenSecure -BodyObject $body
     $plain = $result.auth.client_token
     $out   = ConvertTo-SecureString -String $plain -AsPlainText -Force
+    $script:LastVaultLocalTokenAccessor = $result.auth.accessor
     $plain = $null; $result = $null
     return $out
+}
+
+# Accessor of the most recently minted token. Exposed separately so New-VaultLocalTokenApi keeps
+# returning just the SecureString for its existing callers.
+function Get-VaultLocalLastTokenAccessor {
+    return $script:LastVaultLocalTokenAccessor
 }
 
 # ── IAM MFA Transit ───────────────────────────────────────────────────────────
@@ -594,6 +711,68 @@ function Read-VaultLocalMfaTokenAccessor {
     duplicates of their MFA counterparts on purpose - this file already accepts that duplication
     as the cost of not entangling the domains.
 #>
+# ── Metadata operator credential state ────────────────────────────────────────
+#
+# DELIBERATELY A SEPARATE FILE FROM THE API RUNTIME TOKEN STATE. Two different trust domains: the
+# API's token can read and write connector secret VALUES; this one can read version bookkeeping and
+# nothing else. Sharing a state file would mean a tool for the weaker credential could overwrite or
+# revoke the stronger one by accident.
+#
+# The token is persisted as a SecureString via Export-Clixml, which DPAPI-encrypts it to the current
+# Windows account - the same protection the operator init file and the API DB credential use.
+function Get-VaultLocalMetadataStatePath {
+    # Overridable so the disposable harness cannot clobber the real operator credential. Production
+    # callers never set this; it exists precisely so a test of this mechanism is not forced to write
+    # to the same file the live environment depends on.
+    if ($env:ORQENTRA_VAULT_METADATA_STATE_PATH) { return $env:ORQENTRA_VAULT_METADATA_STATE_PATH }
+    return (Join-Path $env:USERPROFILE '.orqentra-vault-metadata-state.xml')
+}
+
+function Save-VaultLocalMetadataToken {
+    param(
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure,
+        [Parameter(Mandatory)][string]$Accessor,
+        [Parameter(Mandatory)][string]$Environment
+    )
+    [pscustomobject]@{
+        Token       = $TokenSecure     # DPAPI-protected by Export-Clixml
+        Accessor    = $Accessor
+        Environment = $Environment
+        Issued      = (Get-Date).ToString('o')
+    } | Export-Clixml -Path (Get-VaultLocalMetadataStatePath) -Force
+}
+
+# Returns $null when no bootstrap has been performed. Callers MUST fail with an instruction rather
+# than silently escalating to root.
+function Read-VaultLocalMetadataToken {
+    param([string]$Environment)
+    $path = Get-VaultLocalMetadataStatePath
+    if (-not (Test-Path $path)) { return $null }
+    try {
+        $st = Import-Clixml -Path $path
+        if ($Environment -and $st.Environment -and $st.Environment -ne $Environment) { return $null }
+        if ($st.Token -isnot [System.Security.SecureString]) { return $null }
+        return $st.Token
+    } catch { return $null }
+}
+
+function Read-VaultLocalMetadataAccessor {
+    $path = Get-VaultLocalMetadataStatePath
+    if (-not (Test-Path $path)) { return $null }
+    try { return (Import-Clixml -Path $path).Accessor } catch { return $null }
+}
+
+# Reports the policies a token actually carries. Used to PROVE the routine credential is not root
+# rather than assuming it, and to fail closed if a bootstrap ever mints something too strong.
+function Get-VaultLocalTokenPoliciesApi {
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][System.Security.SecureString]$TokenSecure
+    )
+    $r = Invoke-VaultLocalApi -Address $Address -Path 'auth/token/lookup-self' -Method Get -TokenSecure $TokenSecure
+    return @($r.data.policies)
+}
+
 function Get-VaultLocalApiStatePath {
     return (Join-Path $env:USERPROFILE '.orqentra-vault-api-state.xml')
 }

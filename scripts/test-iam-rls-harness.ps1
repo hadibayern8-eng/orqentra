@@ -32,9 +32,15 @@ param(
 # expected result for most of these checks.
 $ErrorActionPreference = 'Continue'
 
+
+. "$PSScriptRoot\lib\local-postgres-credential.ps1"
 $Pg        = 'orqentra-postgres'
 $Owner     = 'orqentra_dev'
-$OwnerPw   = '12345'          # local disposable container credential, same as every other harness
+# Loaded at runtime from the gitignored infra/docker/.env. This was a committed literal
+# mislabelled 'disposable'; it is in fact the long-lived container's superuser password.
+# See scripts/lib/local-postgres-credential.ps1 for why it cannot be generated per run.
+$OwnerPw = Get-LocalPostgresOwnerPassword
+Set-LocalPostgresPassword -Password $OwnerPw
 # A DISPOSABLE role name, not the live runtime role.
 #
 # This used to be 'orqentra_iam' itself, which was harmless while that role was hypothetical and
@@ -73,9 +79,9 @@ function New-DisposableDatabase {
     param([string]$Name, [string]$Target)
     Invoke-Psql -Database 'postgres' -Statement "DROP DATABASE IF EXISTS $Name;" | Out-Null
     Invoke-Psql -Database 'postgres' -Statement "CREATE DATABASE $Name OWNER $Owner;" | Out-Null
-    $flywayArgs = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
+    $flywayArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
                     'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$Name",
-                    "-user=$Owner","-password=$OwnerPw",'-connectRetries=10')
+                    "-user=$Owner",'-connectRetries=10')
     if ($Target) { $flywayArgs += "-target=$Target" }
     $flywayArgs += 'migrate'
     $out = & docker @flywayArgs 2>&1 | Out-String
@@ -121,7 +127,7 @@ CREATE ROLE $RoleName LOGIN PASSWORD '$RolePw'
     # live runtime role is never touched. Every statement, table and privilege is otherwise the
     # file's own.
     $grantSql = (Get-Content -LiteralPath $GrantFile -Raw) -replace 'orqentra_iam\b', $RoleName
-    $a = @('exec','-e',"PGPASSWORD=$OwnerPw",'-i',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1','-f','-')
+    $a = @('exec','-e','PGPASSWORD','-i',$Pg,'psql','-U',$Owner,'-d',$Database,'-v','ON_ERROR_STOP=1','-f','-')
     return ($grantSql | & docker @a 2>&1 | Out-String)
 }
 
@@ -156,21 +162,33 @@ VALUES ('legacy-consumed-a0','00000000-0000-0000-0000-000000000051','$OrgA','arg
 Add-SessionFamily -Database $upDb -SessionId '00000000-0000-0000-0000-000000000052' -OrgId $OrgB -UserId $UsrB -Selector 'legacy-selector-b1'
 
 $before = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM session_refresh_tokens;").Trim()
-$flywayArgs = @('run','--rm','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
+$flywayArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"$RepoRoot\migrations\postgresql:/flyway/sql",
                 'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$upDb",
-                "-user=$Owner","-password=$OwnerPw",'-connectRetries=10','migrate')
+                "-user=$Owner",'-connectRetries=10','migrate')
 # Stepwise on purpose. Applying V033 alone proves the bootstrap-index backfill against real
 # pre-existing token history; V034 then lands on top, which is the actual upgrade path a
 # deployed database takes. Migrating straight to HEAD would conflate the two.
+# ASSERTED SEMANTICALLY, NOT BY MIGRATION COUNT. This previously pinned the literal Flyway string
+# "Successfully applied 1 migration". That is not a durable invariant: the second step migrated to
+# HEAD, so every migration added after V034 silently broke it - which is exactly what happened once
+# V035-V037 landed. What the test actually cares about is that the database REACHES the version,
+# and that the objects that version introduces are correct.
 $flywayArgs033 = $flywayArgs[0..($flywayArgs.Length - 2)] + @('-target=033', 'migrate')
 $upOut = & docker @flywayArgs033 2>&1 | Out-String
-Check 'V033 applied to an existing V032 database' ($upOut -match 'Successfully applied 1 migration' -and $upOut -notmatch '(?m)^ERROR')
+$head033 = (Invoke-Psql -Database $upDb -Statement "SELECT max(version) FROM flyway_schema_history WHERE success;").Trim()
+Check 'V033 applied to an existing V032 database' ($upOut -notmatch '(?m)^ERROR' -and $head033 -eq '033')
 
 $after = (Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM refresh_token_tenant_index;").Trim()
 Check "backfill covered every existing token ($before tokens -> $after index rows)" ($before -eq $after -and $before -ne '0')
 
-$up034 = & docker @flywayArgs 2>&1 | Out-String
-Check 'V034 applied on top of V033' ($up034 -match 'Successfully applied 1 migration' -and $up034 -notmatch '(?m)^ERROR')
+# Stepwise to V034 EXPLICITLY. The V033 -> V034 boundary is the genuine subject of this section -
+# pre-existing sessions surviving the MFA upgrade - so the step is bounded rather than run to HEAD.
+$flywayArgs034 = $flywayArgs[0..($flywayArgs.Length - 2)] + @('-target=034', 'migrate')
+$up034 = & docker @flywayArgs034 2>&1 | Out-String
+$head034 = (Invoke-Psql -Database $upDb -Statement "SELECT max(version) FROM flyway_schema_history WHERE success;").Trim()
+Check 'V034 applied on top of V033' ($up034 -notmatch '(?m)^ERROR' -and $head034 -eq '034')
+Check 'no migration in the upgrade chain failed' `
+    ((Invoke-Psql -Database $upDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE success = false;").Trim() -eq '0')
 
 $v034Shape = (Invoke-Psql -Database $upDb -Statement @"
 SELECT (SELECT count(*) FROM information_schema.tables WHERE table_name IN ('user_mfa_factors','user_mfa_recovery_codes'))

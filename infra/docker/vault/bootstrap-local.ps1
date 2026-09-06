@@ -92,7 +92,7 @@
     root. The application launcher (scripts/run-api-local.ps1) never reads this file.
 #>
 param(
-    [ValidateSet("status", "init", "unseal", "policies", "api-token", "mfa-transit", "mfa-transit-status",
+    [ValidateSet("status", "init", "unseal", "policies", "api-token", "metadata", "metadata-bootstrap", "mfa-transit", "mfa-transit-status",
                  "mfa-token-audit", "mfa-token-revoke", "mfa-token-adopt-current", "all")]
     [string]$Action        = "status",
     [string]$Environment   = "development",
@@ -107,7 +107,12 @@ param(
     [switch]$OperatorApproved,
 
     # mfa-token-revoke only: the exact token accessor to revoke.
-    [string]$Accessor
+    [string]$Accessor,
+
+    # metadata only: the connector instance whose KV metadata version to report. Both are
+    # required and are validated as UUIDs - an operator never hand-types a Vault path.
+    [string]$OrganizationId,
+    [string]$ConnectorId
 )
 
 . "$PSScriptRoot\vault-local-lib.ps1"
@@ -462,6 +467,123 @@ if ($Action -eq "api-token") {
 # -- mfa-transit-status (unprivileged: presence only, no token required) -------
 # Reports whether the IAM MFA Transit bootstrap has been done, without needing a
 # privileged token and without decrypting or displaying anything.
+# -- metadata-bootstrap --------------------------------------------------------
+#
+# ONE-TIME, ROOT. Creates the metadata trust domain and hands back a credential that is incapable of
+# anything except reading version bookkeeping. Run once per environment; re-running is idempotent
+# and simply re-issues the operator token.
+#
+# Root appears HERE and nowhere else. Vault cannot mint a token without a token, so the initial
+# issuance is unavoidably privileged - but it is a deliberate operator ceremony, not something the
+# routine command does behind the operator's back.
+if ($Action -eq "metadata-bootstrap") {
+    if ($state.sealed) {
+        Write-Error "Vault is sealed. Unseal it first: . .\infra\docker\vault\bootstrap-local.ps1 -Action unseal"
+        return
+    }
+
+    $rootSecure = Resolve-OperatorSecret -Path $InitFile -PropertyName "RootToken" `
+                     -Prompt "Vault root token (metadata bootstrap)"
+
+    $policyName = Write-VaultLocalMetadataPolicyApi -Address $address -TokenSecure $rootSecure `
+                     -Environment $Environment -MountPoint $MountPoint
+    Write-Host "Policy $policyName - READ on this environment's connector METADATA paths only."
+
+    # The operator credential carries the metadata policy and NOTHING else. It deliberately has no
+    # token-creation capability: with no ability to mint children there is no allowed_policies
+    # surface to get wrong, and the credential simply cannot be escalated.
+    $opSecure  = New-VaultLocalTokenApi -Address $address -TokenSecure $rootSecure `
+                    -PolicyName $policyName -Renewable $true
+    $opAccessor = Get-VaultLocalLastTokenAccessor
+    $rootSecure = $null
+
+    # Fail closed if the bootstrap ever produced something stronger than intended.
+    $granted = Get-VaultLocalTokenPoliciesApi -Address $address -TokenSecure $opSecure
+    if ($granted -contains 'root') {
+        Write-Error "REFUSING to persist a metadata operator token that carries root."
+        return
+    }
+    $unexpected = @($granted | Where-Object { $_ -ne 'default' -and $_ -ne $policyName })
+    if ($unexpected.Count -gt 0) {
+        Write-Error ("REFUSING to persist a metadata operator token with unexpected policies: " +
+                     ($unexpected -join ', '))
+        return
+    }
+
+    Save-VaultLocalMetadataToken -TokenSecure $opSecure -Accessor $opAccessor -Environment $Environment
+    $opSecure = $null
+
+    Write-Host ""
+    Write-Host "Metadata operator credential provisioned." -ForegroundColor Green
+    Write-Host "  policies        : $($granted -join ', ')   (no root, no secret/data)"
+    Write-Host "  stored          : $(Get-VaultLocalMetadataStatePath)  (DPAPI-protected; value not displayed)"
+    Write-Host "  separate from   : the API runtime token state, which was not read or modified"
+    Write-Host ""
+    Write-Host "  Routine reads now require no root:"
+    Write-Host "    .\infra\docker\vault\bootstrap-local.ps1 -Action metadata -OrganizationId <id> -ConnectorId <id>"
+    Write-Host ""
+    return
+}
+
+# -- metadata ------------------------------------------------------------------
+#
+# ROUTINE, AND DELIBERATELY NON-ROOT. Answers one question - "what KV version is this connector's
+# secret at?" - which is how an operator proves a maintenance action did not mutate a credential.
+#
+# It uses ONLY the credential provisioned by -Action metadata-bootstrap. There is no root path here
+# and no fallback: if the bootstrap has not been run, this fails with an instruction. A command that
+# quietly escalated to root when its narrow credential was missing would defeat the entire design,
+# because the routine case would then be indistinguishable from a privileged one.
+#
+# It also never touches the API runtime token: no mint, no revoke, no read or write of that state
+# file. Safe to run against a live stack.
+if ($Action -eq "metadata") {
+    if ([string]::IsNullOrWhiteSpace($OrganizationId) -or [string]::IsNullOrWhiteSpace($ConnectorId)) {
+        Write-Error "-Action metadata requires -OrganizationId and -ConnectorId (both UUIDs)."
+        return
+    }
+    if ($state.sealed) {
+        Write-Error "Vault is sealed. Unseal it first: . .\infra\docker\vault\bootstrap-local.ps1 -Action unseal"
+        return
+    }
+
+    $opSecure = Read-VaultLocalMetadataToken -Environment $Environment
+    if (-not $opSecure) {
+        Write-Error ("No metadata operator credential for environment '$Environment'. Run the one-time " +
+                     "bootstrap first:`n" +
+                     "    . .\infra\docker\vault\bootstrap-local.ps1 -Action metadata-bootstrap`n" +
+                     "This command does not fall back to root.")
+        return
+    }
+
+    try {
+        $meta = Get-VaultLocalConnectorSecretMetadataApi -Address $address -TokenSecure $opSecure `
+                   -Environment $Environment -OrganizationId $OrganizationId -ConnectorId $ConnectorId `
+                   -MountPoint $MountPoint
+    }
+    catch {
+        Write-Error ("Metadata read failed. If the credential has expired or been revoked, re-run " +
+                     "-Action metadata-bootstrap. Underlying status: $($_.Exception.Message)")
+        return
+    }
+    finally { $opSecure = $null }
+
+    Write-Host ""
+    Write-Host "Connector secret metadata (no secret value is read or returned)" -ForegroundColor Cyan
+    Write-Host "  environment     : $Environment"
+    Write-Host "  current version : $($meta.CurrentVersion)"
+    Write-Host "  oldest version  : $($meta.OldestVersion)"
+    Write-Host "  created         : $($meta.CreatedTime)"
+    Write-Host "  updated         : $($meta.UpdatedTime)"
+    Write-Host "  versions held   : $($meta.VersionCount)"
+    Write-Host ""
+    Write-Host "  Read with the non-root metadata operator credential. The API runtime token was"
+    Write-Host "  not read, replaced or revoked."
+    Write-Host ""
+
+    return $meta
+}
+
 if ($Action -eq "mfa-transit-status") {
     Write-Host ""
     Write-Host "IAM MFA Transit bootstrap status" -ForegroundColor Cyan

@@ -377,3 +377,143 @@ Any feature that analyzes employee-level data (Slack activity, email patterns, w
 - Per-employee transparency notification
 - Data minimization — aggregate signals only, never raw message content stored
 - GDPR-compliant deletion when employee data is deleted
+
+## Vault connector-secret metadata (operator)
+
+An operator sometimes needs to prove that a maintenance action did **not** change a connector's
+credential — most often after an ownership transition such as the D5 legacy adoption/activation
+cutover. The evidence for that is the KV version number, and reading it must not require, or risk,
+touching the credential itself.
+
+```
+. .\infra\docker\vault\bootstrap-local.ps1 -Action status      # unauthenticated seal check
+& .\infra\docker\vault\bootstrap-local.ps1 -Action metadata `
+      -OrganizationId <org-uuid> -ConnectorId <connector-uuid>
+```
+
+Dot-sourcing is unnecessary here and best avoided: unlike `api-token`, this action sets no
+environment variable, so calling it normally keeps the script's internals out of the caller's scope.
+It returns a structured object (`CurrentVersion`, `OldestVersion`, `CreatedTime`, `UpdatedTime`,
+`VersionCount`, `Versions[]`) so automation need not scrape the console.
+
+**Metadata only.** KV v2 stores a secret's value under `secret/data/...` and its version bookkeeping
+under `secret/metadata/...`, and Vault treats those as separate ACL targets. The
+`orqentra-metadata-<env>` policy grants `read` on the metadata path and **nothing else** — no data
+read, no create/update/patch, no delete/destroy/undelete, no policy or token administration.
+`secret/data` read is deliberately not granted "for convenience": it would make a routine version
+check indistinguishable from a credential read in the Vault audit log, and would make the token
+worth stealing.
+
+**Two trust levels: root bootstraps once, routine reads are non-root.**
+
+```
+& .\infra\dockeraultootstrap-local.ps1 -Action metadata-bootstrap   # ONE-TIME, uses root
+```
+
+`metadata-bootstrap` is the only place root appears. Vault cannot mint a token without a token, so
+the initial issuance is unavoidably privileged — but it is a deliberate operator ceremony. It writes
+the policy and issues one operator credential carrying **only** that policy, then refuses to persist
+it if it turns out to hold `root` or any unexpected policy.
+
+The operator credential deliberately has **no token-creation capability**. With no ability to mint
+children there is no `allowed_policies` surface to get wrong, and the credential simply cannot be
+escalated — `-Action metadata` reads with it directly.
+
+`-Action metadata` resolves **no root at all**. If the bootstrap has not been run it fails with an
+instruction; it never falls back to root, because a command that silently escalated when its narrow
+credential was missing would make the routine case indistinguishable from a privileged one.
+
+**It does not disturb a running stack.** Unlike `-Action api-token`, which mints a runtime token and
+revokes the one it replaces via accessor tracking — the token the running API holds — this action
+mints nothing durable, revokes nothing, and never reads or writes
+`%USERPROFILE%\.orqentra-vault-api-state.xml`. It is safe to run against a live API.
+
+**Addressing.** The Vault path is derived from environment + `organization_id` + `connector_id`, all
+validated (environment lower-case letters, both ids UUIDs). Operators never hand-type a Vault path:
+a typo landing on another tenant's prefix would be a cross-tenant read, and free-text paths cannot be
+validated. The resolved path is deliberately *not* returned — it embeds identifiers the caller
+already supplied, and echoing it invites logging a tenant-identifying Vault location.
+
+**Credential storage.** The operator token is persisted as a DPAPI-protected SecureString in
+`%USERPROFILE%\.orqentra-vault-metadata-state.xml` — a **separate file** from the API runtime token
+state. Two different trust domains: the API's token can read and write connector secret *values*;
+this one can read version bookkeeping and nothing else. Sharing a file would let tooling for the
+weaker credential overwrite or revoke the stronger one. The metadata tooling never reads, writes,
+revokes or renews the API token or its accessor state.
+
+Covered by `scripts/test-vault-metadata-tooling.ps1`, which runs against a **disposable** Vault
+(port 8221; 8210 is refused outright). Beyond the happy path it asserts denials: the narrow token
+cannot read secret data, write, delete metadata, destroy a version, rewrite its own policy, mint a
+token, or read another environment — and proves those denials are the policy rather than an
+impossible operation by showing root *can* destroy the same version.
+
+**Root-non-vacuity.** Proving the narrow token works would not, by itself, prove the routine command
+isn't quietly falling back to root. So the harness **discards root** after bootstrap and runs every
+remaining assertion on the persisted credential alone, then removes that credential and confirms a
+read becomes impossible. If a hidden fallback existed, neither step would fail.
+
+## Local test-harness database credentials
+
+The disposable PostgreSQL harnesses under `scripts/` (`test-connector-config-migration.ps1`,
+`test-connector-config-rehearsal.ps1`, `test-iam-rls-harness.ps1`, `test-mfa-proof-harness.ps1`)
+**must not** carry a database password in committed source. They resolve it at runtime:
+
+```powershell
+. "$PSScriptRoot\lib\local-postgres-credential.ps1"
+$OwnerPw = Get-LocalPostgresOwnerPassword     # reads POSTGRES_PASSWORD from infra/docker/.env
+Set-LocalPostgresPassword -Password $OwnerPw  # sets PGPASSWORD + FLYWAY_PASSWORD for this process
+```
+
+**Why it is read rather than generated.** These harnesses do not create the database server. They
+attach to the existing `orqentra-postgres` container and authenticate as a role whose password they
+do not control, in order to dump and clone the real development database. A per-run random value
+cannot authenticate against it. The credential therefore has to come from the existing out-of-band
+store — `infra/docker/.env`, which is gitignored and is what docker compose and
+`scripts/start-local-dev.ps1` already consume. There is no committed default and no fallback: a
+missing or empty file is a hard error, because a harness that invents a credential when it cannot
+find one is a harness that silently tests the wrong thing.
+
+**Never put the value on a command line.** `docker exec -e "PGPASSWORD=$pw"` and Flyway's
+`-password=<value>` both place the plaintext in the child process's argv, where any local process can
+read it from the process table. Pass the NAME only and let the value be inherited:
+
+```powershell
+docker exec -e PGPASSWORD <container> psql ...                     # value forwarded, not passed
+docker run --rm -e FLYWAY_PASSWORD ... flyway/flyway:10 migrate    # same, into the container
+```
+
+The container does not inherit the host environment implicitly — `-e NAME` is what forwards it.
+
+Historical note: these four scripts previously hardcoded this value as a literal, each commented
+"local disposable container credential". That comment was wrong. The value was the long-lived
+container's superuser password, identical in all four files and in `infra/docker/.env`.
+
+**Harness assertions must not depend on live connector state, or print it.** A rehearsal harness
+that asserted "every existing connector row is unadopted" broke the moment a real cutover
+legitimately adopted one — and its failure label interpolated the raw configuration document,
+printing a real instance URL and username to the console. Both are now prohibited: rehearsals assert
+against a **deterministic fixture the harness itself seeds into the disposable clone**, and failure
+messages carry booleans or field *names* only. Never emit a connector's URL, database, username,
+`credential_ref`, secret, Vault path, or full configuration JSON.
+
+**Do not pin migration counts.** Assertions like `Successfully applied 1 migration` are not durable
+invariants — they break as soon as another migration is added. Assert that Flyway exited without
+error and that the database **reached the expected version**, deriving that version from the
+migrations directory where the test is not about a specific historical boundary.
+
+**Guard the invariant, not the environment.** The MFA proof harness used to refuse to run unless the
+development database was at V033. That was an environmental assumption, not a safety property, and
+it stopped being true at V034 — leaving the harness permanently unrunnable, which is a worse
+security outcome than the check ever bought. A target guard must assert the thing that actually
+matters:
+
+- the proof database is never the development database, and must name itself as a proof database;
+- every mutating statement targets the disposable proof database (`postgres` only for administrative
+  CREATE/DROP of that database and its role);
+- the development database is fingerprinted before and after, and the run **fails** if identity,
+  schema version or successful-migration count changed.
+
+That last check is strictly stronger than pinning a version, because it holds at *any* version. The
+guard is also injectable (`-ProofDatabase`) specifically so it can be exercised: passing the
+development database name must abort before any database operation whatsoever. A guard nobody can
+trigger is a guard nobody knows still works.
