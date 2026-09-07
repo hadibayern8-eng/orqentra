@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    D6 one-time operator utility: removes the frozen ues_mapping['_odoo_config'] snapshot from ONE
+    exact connector, closing the deployment-rollback window D5-C deliberately left open. This is a
+    STANDALONE executable. It is NOT referenced by the running API host and is NEVER registered in
+    the API DI graph. It reuses the API assembly only for the ownership model itself
+    (ConnectorOwnershipRow / ConnectorOwnershipState / ReservedConnectorMetadataKeys and the Odoo
+    provider's schema version), so the eligibility rule it enforces is the SAME rule the API
+    executes under rather than a copy that can drift.
+
+    It has no Vault dependency, by construction: removing a metadata key must never read a secret.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OrqentraTools.LegacySnapshotCleanup</RootNamespace>
+    <AssemblyName>orqentra-legacy-snapshot-cleanup</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\services\orqentra-api\src\OrqentraApi\OrqentraApi.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="8.0.*" />
+  </ItemGroup>
+
+</Project>

@@ -624,7 +624,8 @@ V035 has been applied to real development. **It is never edited again.** Any SQL
   for removal at D5. It is not part of the new model.
 - **No lifecycle change.** Enable-without-configuration and `configure` asserting untested health
   remain known defects for a later phase.
-- **No frontend.** D6.
+- **No frontend at Phase C.** The generic schema-driven connector shell shipped in D5-B; D6
+  added the adapter-component registry. See *Frontend* below.
 - **Scalar secrets only.** Binary/large artifacts (certificates, private keys, service-account
   files) need a future secure-artifact concept — `ISecretStore` is string-only. Interactive OAuth
   needs a future authentication-flow design. Neither is pretended to be solved by a scalar field.
@@ -991,11 +992,86 @@ can influence the other's execution path.
 frozen legacy operational path, the adoption projection, and backward-compatible legacy runtime
 detection — nothing else. Generic-active execution never consumes it.
 
-It is **deliberately retained** so a one-release deployment rollback stays possible. This supersedes
-the D1-era expectation, recorded above under *Phase D1 limitations*, that the snapshot would be
-removed at D5: **D6 owns that cleanup**, and only once no connector depends on the fallback.
+It was **deliberately retained** through D5 so a one-release deployment rollback stayed possible.
+This superseded the D1-era expectation, recorded above under *Phase D1 limitations*, that the
+snapshot would be removed at D5.
+
+**D6 closes that window**, per connector and only for a connector that provably does not depend on
+the fallback. The mechanism is an operator utility, `tools/OrqentraLegacySnapshotCleanup`
+(`preflight`, then `cleanup --yes`), matching the existing connector-secret migration tool. It is
+not a migration and not an API:
+
+- a migration would strip the key from EVERY connector, including the `LEGACY_MANAGED` and
+  `LEGACY_ADOPTION_CANDIDATE` rows that still EXECUTE from it — those connectors would simply stop
+  working;
+- an end-user API for a one-time deployment cleanup would outlive the cleanup.
+
+The gate runs under a row lock and re-decides after taking it. It removes the snapshot only when
+ownership derives to `GENERIC_ACTIVE`, the pending secret-mutation marker is null, the verification
+latch equals the current revision, the stored document matches the current schema version, and the
+snapshot is actually present. Every other state is REFUSED. A connector that is eligible but
+already clean reports `ALREADY_CLEAN` and writes nothing, so repeated runs create no misleading
+mutation history.
+
+Removal subtracts exactly one jsonb key (`ues_mapping - '_odoo_config'`); every other reserved key,
+`credential_ref`, both revisions and the schema version are untouched. The mandatory audit row is
+written in the SAME transaction and its affected-row count is checked, so an audit that cannot be
+recorded rolls the deletion back — an irreversible deletion must not outlive its record. The audit
+carries the removed key's NAME and the durable revisions, never the snapshot's contents and nothing
+credential-shaped. **Vault is contacted zero times**: the tool has no Vault dependency at all.
+
+Deletion remains irreversible as rollback material, which is why it is gated rather than automatic.
 
 ### Frontend
+
+The generic connector shell shipped in **D5-B**. **D6** added the piece it was missing: a typed
+static **adapter-component registry**, so that source-specific screens are SELECTED rather than
+hardwired.
+
+Before D6 the connectors page contained `source_system === 'odoo' && <OdooActionRow/>` — one line
+that made an otherwise generic shell not generic, and which trapped the generic configuration panel
+inside the Odoo-only branch, so any other adapter rendered no way to configure itself at all.
+
+The registry (`apps/web-dashboard/src/connectors/`) is a frozen object literal in trusted frontend
+source mapping `source_system` to components this bundle already contains. It is **not** a plugin
+system, and that is a security property:
+
+- a `source_system` value from the API is a LOOKUP KEY only — never a module path, never a
+  component name to construct. There is no `import()`, no `eval`, no runtime `register()`. A server
+  returning `"../../evil"` selects nothing;
+- lookup is own-property only, so `"constructor"` or `"toString"` cannot resolve to a function;
+- an unregistered adapter gets the GENERIC experience — configuration panel included — and never
+  another adapter's UI. There is no default entry and no fallback to Odoo;
+- the registry is presentation composition only. Rendering a component grants no permission;
+  `ConnectorRead` / `ConnectorOperate` / `ConnectorManage` are enforced by the API regardless of
+  what the browser draws.
+
+Adapter components receive the EXACT connector instance. Nothing re-resolves a target from
+`source_system`, so two connectors of the same source system in one tenant drive independent rows.
+
+Odoo's discovery panel, backfill drawer and sync-history views stay genuinely Odoo-specific and are
+registered rather than generalized: dressing them up as generic components would produce a framework
+that fits exactly one connector.
+
+#### What D6 deliberately did NOT do
+
+The seven-state ownership architecture is unchanged, and every state, the adoption and activation
+routes, the legacy configuration projection, the frozen legacy operational path and the 410
+configuration tombstones all remain. D6 is not a retirement of the ownership machine.
+
+These stay **deferred to Phase C+**, and none of them is required by the registry or the snapshot
+cleanup:
+
+- retirement of the source-wide `/v1/connectors/odoo/*` operational routes, and generic
+  connector-id read routes to replace `sync-history` and `discovery`;
+- deletion of the unreferenced `GET /v1/connectors/odoo/sync-plan`;
+- generalization or renaming of the `odoo_*` tables (all five already carry `connector_id`, and the
+  idempotency key already includes it, so there is no multi-instance correctness defect to fix);
+- a dedicated scheduler identity and removal of the cross-tenant enumeration fence;
+- consumption of `ues_mapping`, `retry_policy`, `rate_limit_policy` and `event_type_definitions`,
+  which are stored and validated but not yet consumed by execution.
+
+D6 required **no migration**; the highest migration remains V037.
 
 Configuration is **schema-driven** from `GET /v1/connectors/{connectorId}/configuration/schema`; the
 Odoo-specific configure form is deleted. Ownership state is read from the backend's `adoption_state`

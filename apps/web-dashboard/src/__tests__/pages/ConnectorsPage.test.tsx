@@ -1092,3 +1092,48 @@ describe('Empty-state CTA', () => {
     expect(screen.getByRole('button', { name: /add connector/i })).toBeDisabled();
   });
 });
+
+// ── adapter-component registry (D6) ──────────────────────────────────────────
+//
+// The page must not know which source systems exist. It asks the registry, and an adapter it has
+// never heard of must still get the GENERIC connector experience - configuration included, because
+// a connector nobody can configure is not supported at all.
+
+describe('adapter registry composition', () => {
+  function renderWithConnector(overrides: Record<string, unknown>) {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [{ ...mockConnector, ...overrides }] as never,
+      loading: false, error: null, reload: mockReload,
+    });
+    return renderPage();
+  }
+
+  it('renders the Odoo adapter row for an Odoo connector', async () => {
+    renderWithConnector({});
+    expect(await screen.findByTestId('odoo-actions')).toBeInTheDocument();
+  });
+
+  it('renders NO adapter row for an unregistered source system', async () => {
+    renderWithConnector({ source_system: 'sap' });
+    await screen.findByTestId('generic-connector-actions');
+    expect(screen.queryByTestId('odoo-actions')).not.toBeInTheDocument();
+  });
+
+  it('still renders the generic configuration panel for an unregistered source system', async () => {
+    // The generic panel used to live INSIDE the Odoo action row, so any other adapter rendered no
+    // way to configure itself. That is the regression this pins.
+    renderWithConnector({ source_system: 'sap' });
+    expect(await screen.findByTestId('generic-connector-actions')).toBeInTheDocument();
+  });
+
+  it('renders the generic configuration panel for Odoo too, exactly once', async () => {
+    renderWithConnector({});
+    expect(await screen.findAllByTestId('generic-connector-actions')).toHaveLength(1);
+  });
+
+  it('leaks no Odoo markup into an unregistered adapter row', async () => {
+    const { container } = renderWithConnector({ source_system: 'sap' });
+    await screen.findByTestId('generic-connector-actions');
+    expect(container.querySelectorAll('[data-testid^="odoo-"]')).toHaveLength(0);
+  });
+});

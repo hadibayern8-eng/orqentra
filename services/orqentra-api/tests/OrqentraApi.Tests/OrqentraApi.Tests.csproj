@@ -25,6 +25,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\OrqentraApi\OrqentraApi.csproj" />
     <ProjectReference Include="..\..\..\..\tools\OrqentraConnectorSecretMigration\OrqentraConnectorSecretMigration.csproj" />
+    <ProjectReference Include="..\..\..\..\tools\OrqentraLegacySnapshotCleanup\OrqentraLegacySnapshotCleanup.csproj" />
   </ItemGroup>
 
 </Project>
