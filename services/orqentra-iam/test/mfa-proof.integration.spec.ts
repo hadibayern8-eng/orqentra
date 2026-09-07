@@ -13,6 +13,7 @@ import { TenantContext } from '../src/database/tenant-context.js';
 import { AuditService } from '../src/audit/audit.service.js';
 import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
+import { normalizeCompanyName } from '../src/common/company-name.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import { MfaService } from '../src/mfa/mfa.service.js';
 import { MfaSecretService } from '../src/mfa/mfa-secret.service.js';
@@ -58,6 +59,8 @@ const REDIS_PASSWORD = process.env.ORQENTRA_IAM_TEST_REDIS_PASSWORD;
 
 const describeIfInfra = CONN && ADMIN_CONN && REDIS_HOST ? describe : describe.skip;
 
+/** The seeded organization's name - the key login resolves a tenant by. */
+const COMPANY = 'Proof Org';
 const ORG = '0c0c0c0c-0000-4000-8000-00000000fa11';
 const ORG_B = '0c0c0c0c-0000-4000-8000-00000000fb22';
 const USER = '0d0d0d0d-0000-4000-8000-00000000fa11';
@@ -220,6 +223,14 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
     const orgs = {
       assertActive: async (id: string) =>
         (await admin.getRepository(OrganizationEntity).findOneByOrFail({ id })) as OrganizationEntity,
+      resolveActiveByCompanyName: async (companyName: string) => {
+        const normalized = normalizeCompanyName(companyName);
+        const rows = await admin.getRepository(OrganizationEntity).find();
+        const exact = rows.filter(
+          (o) => o.deletedAt === null && normalizeCompanyName(o.name) === normalized,
+        );
+        return exact.length === 1 ? exact[0] : null;
+      },
       findById: async (id: string) =>
         (await admin.getRepository(OrganizationEntity).findOneByOrFail({ id })) as OrganizationEntity,
     } as unknown as OrganizationsService;
@@ -839,6 +850,14 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       const orgs = {
         assertActive: async (id: string) =>
           admin.getRepository(OrganizationEntity).findOneByOrFail({ id }),
+        resolveActiveByCompanyName: async (companyName: string) => {
+          const normalized = normalizeCompanyName(companyName);
+          const rows = await admin.getRepository(OrganizationEntity).find();
+          const exact = rows.filter(
+            (o) => o.deletedAt === null && normalizeCompanyName(o.name) === normalized,
+          );
+          return exact.length === 1 ? exact[0] : null;
+        },
       } as unknown as OrganizationsService;
 
       deadAuth = new AuthService(
@@ -862,7 +881,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
     it('the password rate limiter raises rather than admitting the request', async () => {
       await expect(
-        deadAuth.login({ organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD }, META),
+        deadAuth.login({ companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD }, META),
       ).rejects.toThrow(ServiceUnavailableException);
 
       // Fails BEFORE any session could be created: no unthrottled fallback.
@@ -894,7 +913,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       await enrollActiveTotp();
 
       await expect(
-        deadAuth.login({ organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD }, META),
+        deadAuth.login({ companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD }, META),
       ).rejects.toThrow(ServiceUnavailableException);
 
       // The dangerous outcome would be an authenticated session with no second factor.
@@ -980,7 +999,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       await admin.query(`DELETE FROM user_sessions`);
 
       const result = await authService.login(
-        { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+        { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
         META,
       );
 
@@ -998,7 +1017,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
     it('a password-only account still writes exactly one session', async () => {
       const result = await authService.login(
-        { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+        { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
         META,
       );
 
@@ -1012,7 +1031,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
       await expect(
         authService.login(
-          { organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' },
+          { companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' },
           META,
         ),
       ).rejects.toThrow(UnauthorizedException);
@@ -1076,7 +1095,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
     it('password-only: no amr at login, and none after refresh', async () => {
       const result = await authService.login(
-        { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+        { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
         META,
       );
       if (result.outcome !== 'authenticated') throw new Error('unreachable');
@@ -1090,7 +1109,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
     it('a corrupted persisted mfa_method fails closed — no JWT is issued', async () => {
       const result = await authService.login(
-        { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+        { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
         META,
       );
       if (result.outcome !== 'authenticated') throw new Error('unreachable');
@@ -1138,7 +1157,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       const attempt = async (email: string, password: string): Promise<void> => {
         await redis.flushdb();
         await authService
-          .login({ organizationId: ORG, email, password }, META)
+          .login({ companyName: COMPANY, email, password }, META)
           .catch(() => undefined);
         counts.push((await bucketKeys()).length);
       };
@@ -1155,7 +1174,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
     it('Redis keys contain no email address and no organization id', async () => {
       await redis.flushdb();
       await authService
-        .login({ organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' }, META)
+        .login({ companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' }, META)
         .catch(() => undefined);
 
       const keys = await bucketKeys();
@@ -1173,7 +1192,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       await redis.flushdb();
       for (const email of ['proof@orqentra.local', 'PROOF@Orqentra.LOCAL', '  proof@orqentra.local  ']) {
         await authService
-          .login({ organizationId: ORG, email, password: 'wrong' }, META)
+          .login({ companyName: COMPANY, email, password: 'wrong' }, META)
           .catch(() => undefined);
       }
 
@@ -1188,7 +1207,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
       for (let i = 0; i < attempts; i += 1) {
         await authService
-          .login({ organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' }, META)
+          .login({ companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' }, META)
           .catch(() => undefined);
       }
 
@@ -1196,7 +1215,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       // makes it a real bound rather than a nuisance.
       await expect(
         authService.login(
-          { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+          { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
           META,
         ),
       ).rejects.toThrow(HttpException);
@@ -1208,7 +1227,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       await redis.flushdb();
       for (let i = 0; i < RateLimits.PASSWORD_PER_ACCOUNT.limit + 3; i += 1) {
         await authService
-          .login({ organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' }, META)
+          .login({ companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' }, META)
           .catch(() => undefined);
       }
 
@@ -1248,7 +1267,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       for (const spoofed of ['1.2.3.4', '5.6.7.8', '9.10.11.12']) {
         await authService
           .login(
-            { organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' },
+            { companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' },
             { ipAddress: spoofed, userAgent: 'Proof/1.0', clientIp: socketIp },
           )
           .catch(() => undefined);
@@ -1265,7 +1284,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       for (const socketIp of ['198.51.100.7', '198.51.100.8']) {
         await authService
           .login(
-            { organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' },
+            { companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' },
             { ipAddress: socketIp, userAgent: 'Proof/1.0', clientIp: socketIp },
           )
           .catch(() => undefined);
@@ -1280,7 +1299,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
       for (const raw of ['::ffff:198.51.100.7', '198.51.100.7', '::FFFF:198.51.100.7']) {
         await authService
           .login(
-            { organizationId: ORG, email: 'proof@orqentra.local', password: 'wrong' },
+            { companyName: COMPANY, email: 'proof@orqentra.local', password: 'wrong' },
             { ipAddress: raw, userAgent: 'Proof/1.0', clientIp: RateLimitService.normalizeIp(raw) },
           )
           .catch(() => undefined);
@@ -1417,7 +1436,7 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
 
       // And login must NOT demand a second factor the user cannot produce.
       const result = await authService.login(
-        { organizationId: ORG, email: 'proof@orqentra.local', password: PASSWORD },
+        { companyName: COMPANY, email: 'proof@orqentra.local', password: PASSWORD },
         META,
       );
       expect(result.outcome).toBe('authenticated');

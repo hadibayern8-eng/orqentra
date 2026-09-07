@@ -27,6 +27,8 @@ import { MfaChallengeService } from '../src/mfa/mfa-challenge.service.js';
 import { RateLimitService } from '../src/redis/rate-limit.service.js';
 
 const ORG_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
+// Login now selects the tenant by display name; the UUID stays the internal identity.
+const COMPANY_NAME = 'Acme Corp';
 const USER_ID = 'bbbbbbbb-0000-0000-0000-000000000001';
 const SESSION_ID = 'cccccccc-0000-0000-0000-000000000001';
 
@@ -127,7 +129,11 @@ describe('AuthService', () => {
         },
         {
           provide: OrganizationsService,
-          useValue: { assertActive: jest.fn(), findById: jest.fn() },
+          useValue: {
+            assertActive: jest.fn(),
+            findById: jest.fn(),
+            resolveActiveByCompanyName: jest.fn(),
+          },
         },
         {
           provide: SessionFamilyRepository,
@@ -271,14 +277,14 @@ describe('AuthService', () => {
     const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0', clientIp: '127.0.0.1' };
 
     it('returns access and refresh tokens on valid credentials', async () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
       mockArgon2Verify.mockResolvedValue(true);
       mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
       sessionFamily.createFamily.mockResolvedValue(SESSION_ID);
 
       const result = await service.login(
-        { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' },
+        { companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'correct-password' },
         META,
       );
 
@@ -302,12 +308,12 @@ describe('AuthService', () => {
     });
 
     it('throws UnauthorizedException for wrong password', async () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
       mockArgon2Verify.mockResolvedValue(false);
 
       await expect(
-        service.login({ organizationId: ORG_ID, email: 'admin@acme.com', password: 'wrong' }, META),
+        service.login({ companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'wrong' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
       expect(auditService.write).toHaveBeenCalledWith(
@@ -316,11 +322,11 @@ describe('AuthService', () => {
     });
 
     it('throws UnauthorizedException when user does not exist', async () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockRejectedValue(new UnauthorizedException());
 
       await expect(
-        service.login({ organizationId: ORG_ID, email: 'ghost@acme.com', password: 'any' }, META),
+        service.login({ companyName: COMPANY_NAME, email: 'ghost@acme.com', password: 'any' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
       expect(auditService.write).toHaveBeenCalledWith(
@@ -329,14 +335,14 @@ describe('AuthService', () => {
     });
 
     it('throws UnauthorizedException for deactivated user', async () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockResolvedValue({
         ...MOCK_USER_WITH_HASH,
         deactivatedAt: new Date('2026-03-01T00:00:00Z'),
       });
 
       await expect(
-        service.login({ organizationId: ORG_ID, email: 'admin@acme.com', password: 'any' }, META),
+        service.login({ companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'any' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
       expect(auditService.write).toHaveBeenCalledWith(
@@ -344,21 +350,38 @@ describe('AuthService', () => {
       );
     });
 
-    it('enforces org isolation — login to wrong org fails via org check', async () => {
-      const OTHER_ORG = 'ffffffff-0000-0000-0000-000000000099';
-      orgsService.assertActive.mockRejectedValue(new NotFoundException('org not found'));
+    /**
+     * REWRITTEN for company-name login. This used to assert that an unknown organization produced
+     * a NotFoundException — which was the enumeration defect, not the desired behaviour: a 404
+     * distinguishable from the credential 401 lets a caller ask "is this company a tenant?" and
+     * read the answer off the status code. With a guessable company name that is a customer
+     * directory, so an unresolvable company now fails exactly like a wrong password.
+     */
+    it('a company that does not resolve fails as generic invalid credentials', async () => {
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(null);
 
       await expect(
-        service.login({ organizationId: OTHER_ORG, email: 'admin@acme.com', password: 'any' }, META),
-      ).rejects.toThrow(NotFoundException);
+        service.login({ companyName: 'No Such Company', email: 'admin@acme.com', password: 'any' }, META),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('an ambiguous company name is refused, never resolved to a first match', async () => {
+      // The resolver returns null for 2+ matches; login must not distinguish that from anything else.
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(null);
+
+      await expect(
+        service.login({ companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'any' }, META),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(usersService.findByEmailWithCredentials).not.toHaveBeenCalled();
+      expect(jwtService.sign).not.toHaveBeenCalled();
     });
 
     it('throws UnauthorizedException for SSO-only account (no password hash)', async () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockResolvedValue({ ...MOCK_USER, passwordHash: null });
 
       await expect(
-        service.login({ organizationId: ORG_ID, email: 'admin@acme.com', password: 'any' }, META),
+        service.login({ companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'any' }, META),
       ).rejects.toThrow(UnauthorizedException);
 
       expect(auditService.write).toHaveBeenCalledWith(
@@ -571,10 +594,10 @@ describe('AuthService', () => {
     // clientIp is the rate-limit identity and is separate from ipAddress on purpose: one is
     // descriptive, the other decides whose bucket an attempt is charged to.
     const META = { ipAddress: '127.0.0.1', userAgent: 'Jest/1.0', clientIp: '127.0.0.1' };
-    const LOGIN = { organizationId: ORG_ID, email: 'admin@acme.com', password: 'correct-password' };
+    const LOGIN = { companyName: COMPANY_NAME, email: 'admin@acme.com', password: 'correct-password' };
 
     const primeValidPassword = () => {
-      orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
       usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
       mockArgon2Verify.mockResolvedValue(true);
       mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
@@ -630,16 +653,19 @@ describe('AuthService', () => {
       expect(payload.role).toBe('manager');
     });
 
-    it('cannot obtain another organization\'s claims by selecting it at login', async () => {
-      const OTHER_ORG = 'aaaaaaaa-0000-0000-0000-0000000000ff';
+    it('cannot obtain another organization\'s claims by naming it at login', async () => {
+      const OTHER_ORG: OrganizationEntity = { ...MOCK_ORG, id: 'aaaaaaaa-0000-0000-0000-0000000000ff', name: 'Other Corp' };
       primeValidPassword();
-      // No membership in the other organization.
+      // The named company resolves — but the user holds no membership in it.
+      orgsService.resolveActiveByCompanyName.mockResolvedValue(OTHER_ORG);
       membershipsService.findActive.mockResolvedValue(null);
 
       await expect(
-        service.login({ ...LOGIN, organizationId: OTHER_ORG }, META),
+        service.login({ ...LOGIN, companyName: 'Other Corp' }, META),
       ).rejects.toThrow(UnauthorizedException);
       expect(jwtService.sign).not.toHaveBeenCalled();
+      // Membership was checked against the RESOLVED organization, not the one the user belongs to.
+      expect(membershipsService.findActive).toHaveBeenCalledWith(USER_ID, OTHER_ORG.id, expect.anything());
     });
 
     it('creates the membership during org-admin registration', async () => {

@@ -99,6 +99,39 @@ export class AuthService {
   ) {}
 
   /**
+   * One prepared Argon2id hash, used to make failed logins cost what successful ones cost.
+   *
+   * Computed ONCE, lazily, from bytes nobody has ever seen — not per request, which would be a
+   * self-inflicted denial of service at 64 MiB a time, and not a checked-in constant, which would
+   * be a fixed value in source that reviewers would reasonably mistake for a credential.
+   *
+   * It is not secret material: knowing it authenticates nothing, because no account's password is
+   * its preimage and the verification result is discarded. Its only job is to consume the same work
+   * a real verification would.
+   */
+  private dummyPasswordHash: Promise<string> | null = null;
+
+  private getDummyPasswordHash(): Promise<string> {
+    this.dummyPasswordHash ??= argon2.hash(randomBytes(32).toString('hex'), ARGON2_OPTIONS);
+    return this.dummyPasswordHash;
+  }
+
+  /**
+   * Spend one password verification on a path that has no real hash to check against.
+   *
+   * Called on exactly the paths that used to return early — unresolved company, unknown user,
+   * deactivated account, SSO-only account — so that every credential failure performs one Argon2id
+   * verification and only one. The result is deliberately ignored and can never authenticate.
+   */
+  private async burnPasswordVerification(submittedPassword: string): Promise<void> {
+    try {
+      await argon2.verify(await this.getDummyPasswordHash(), submittedPassword);
+    } catch {
+      // A malformed submission must not turn a generic 401 into a 500.
+    }
+  }
+
+  /**
    * Single choke point for access-token issuance: both login and refresh call this, so the
    * claim contract cannot drift between the two paths.
    *
@@ -284,16 +317,40 @@ export class AuthService {
     // Both buckets are always charged, so exhausting one cannot suppress the other.
     await this.rateLimits.enforceAll([
       {
+        // Keyed on the email ALONE. The company name is now caller-composed free text, so including
+        // it would let an attacker win a fresh budget for the same account simply by varying it.
         rule: RateLimits.PASSWORD_PER_ACCOUNT,
-        identity: RateLimitService.accountIdentity(dto.organizationId, dto.email),
+        identity: RateLimitService.loginAccountIdentity(dto.email),
       },
       { rule: RateLimits.PASSWORD_PER_IP, identity: meta.clientIp },
     ]);
 
-    await this.orgsService.assertActive(dto.organizationId);
+    // ── Company name → exactly one active organization, or nothing ────────────────────────────
+    //
+    // Returns null for "no such company", "that name is ambiguous" and "that company is suspended"
+    // alike, and all three are answered here with the SAME generic credential failure a wrong
+    // password produces. The distinction used to be visible: an unknown organization returned 404
+    // ORG_NOT_FOUND and a suspended one 404 ORG_SUSPENDED, against 401 for bad credentials. That was
+    // survivable while the field held an unguessable UUID; a company NAME is guessable, so keeping
+    // it would have turned this endpoint into a customer directory — ask it a name, read the status
+    // code, learn whether that company is an Orqentra tenant.
+    //
+    // The dummy verification below is what stops the same answer leaking through timing instead.
+    const organization = await this.orgsService.resolveActiveByCompanyName(dto.companyName);
+    if (!organization) {
+      await this.burnPasswordVerification(dto.password);
+      // No audit row: audit_log is tenant-scoped and there is no tenant to attribute this to.
+      // Writing the submitted string somewhere tenant-less would also make the audit trail itself
+      // an enumeration source for names that are not ours.
+      throw new UnauthorizedException({
+        code: ErrorCode.AUTH_TOKEN_INVALID,
+        message: 'Invalid credentials',
+      });
+    }
+    const organizationId = organization.id;
 
-    const decision = await this.tenantContext.runInOrganization(dto.organizationId, (manager) =>
-      this.loginInTenant(dto, meta, manager),
+    const decision = await this.tenantContext.runInOrganization(organizationId, (manager) =>
+      this.loginInTenant(dto, organizationId, meta, manager),
     );
 
     if (decision.kind === 'authenticated') {
@@ -312,13 +369,16 @@ export class AuthService {
     // round trip would pin a pooled connection to an unrelated dependency's latency.
     await this.rateLimits.enforce(
       RateLimits.CHALLENGE_CREATE,
-      RateLimitService.accountIdentity(dto.organizationId, dto.email),
+      RateLimitService.loginAccountIdentity(dto.email),
     );
 
-    const challenge = await this.challenges.create(decision.userId, dto.organizationId);
+    // The RESOLVED organization, never the submitted name. The challenge binds the tenant
+    // server-side, which is why the verify leg needs no organization input and cannot be replayed
+    // against a different tenant.
+    const challenge = await this.challenges.create(decision.userId, organizationId);
 
     this.audit.write({
-      organizationId: dto.organizationId,
+      organizationId,
       action: 'auth.mfa.challenge.issued',
       resourceType: 'user',
       resourceId: decision.userId,
@@ -335,19 +395,20 @@ export class AuthService {
 
   private async loginInTenant(
     dto: LoginDto,
+    organizationId: string,
     meta: RequestMeta,
     manager: EntityManager,
   ): Promise<LoginDecision> {
     let user: UserEntity & { passwordHash: string | null };
     try {
-      user = await this.usersService.findByEmailWithCredentials(
-        dto.email,
-        dto.organizationId,
-        manager,
-      );
+      user = await this.usersService.findByEmailWithCredentials(dto.email, organizationId, manager);
     } catch {
+      // One Argon2id verification on this path too. Returning here without hashing made "no such
+      // user" hundreds of milliseconds faster than "wrong password" — a timing oracle that a
+      // guessable company name would have made worth exploiting.
+      await this.burnPasswordVerification(dto.password);
       this.audit.write({
-        organizationId: dto.organizationId,
+        organizationId,
         action: 'auth.login.failure',
         resourceType: 'user',
         resourceId: dto.email.toLowerCase(),
@@ -361,8 +422,9 @@ export class AuthService {
     }
 
     if (user.deactivatedAt !== null) {
+      await this.burnPasswordVerification(dto.password);
       this.audit.write({
-        organizationId: dto.organizationId,
+        organizationId,
         action: 'auth.login.failure',
         resourceType: 'user',
         resourceId: user.id,
@@ -376,8 +438,9 @@ export class AuthService {
     }
 
     if (!user.passwordHash) {
+      await this.burnPasswordVerification(dto.password);
       this.audit.write({
-        organizationId: dto.organizationId,
+        organizationId,
         action: 'auth.login.failure',
         resourceType: 'user',
         resourceId: user.id,
@@ -393,7 +456,7 @@ export class AuthService {
     const validPassword = await argon2.verify(user.passwordHash, dto.password);
     if (!validPassword) {
       this.audit.write({
-        organizationId: dto.organizationId,
+        organizationId,
         action: 'auth.login.failure',
         resourceType: 'user',
         resourceId: user.id,
@@ -411,7 +474,7 @@ export class AuthService {
     // membership check cannot be used to probe which organizations a user belongs to.
     const membership = await this.requireActiveMembership(
       user.id,
-      dto.organizationId,
+      organizationId,
       meta,
       'auth.login.failure',
       manager,
@@ -439,7 +502,7 @@ export class AuthService {
     // untraceable sessions. If this INSERT fails the whole transaction rolls back and no session
     // exists — the user sees an error and retries, which is the safe direction.
     await this.audit.writeInTransaction(manager, {
-      organizationId: dto.organizationId,
+      organizationId,
       action: 'auth.login.success',
       resourceType: 'user',
       resourceId: user.id,

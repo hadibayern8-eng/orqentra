@@ -221,7 +221,8 @@ paths:
     post:
       summary: Submit a password
       description: |
-        Verifies the password against an active membership in the selected organization.
+        Verifies the password against an active membership in the organization named by
+        `companyName`.
 
         This endpoint does NOT accept a TOTP code. A single-request login carrying both factors
         was removed: it forced the client to know in advance whether MFA was required, which is
@@ -243,15 +244,27 @@ paths:
           application/json:
             schema:
               type: object
-              required: [organizationId, email, password]
+              required: [companyName, email, password]
               additionalProperties: false
               properties:
-                organizationId:
+                companyName:
                   type: string
-                  format: uuid
+                  minLength: 1
+                  maxLength: 200
                   description: |
+                    The company name as the operator knows it. Replaces the tenant UUID this
+                    endpoint used to require.
+
                     A SELECTOR, not authority. Naming an organization proves nothing; an active
                     organization_memberships row is what authorizes the tenant claim.
+
+                    Compared after normalization: NFKC, whitespace runs collapsed to one space,
+                    trimmed, lowercased. Send the name as typed - do not normalize client-side.
+
+                    Resolution is ALL-OR-NOTHING and never disclosed. If the name matches no
+                    active organization, or matches more than one, the response is the same
+                    generic 401 as a wrong password. There is no endpoint that reports whether a
+                    company exists, by design: one would enumerate the customer list.
                 email:
                   type: string
                   format: email

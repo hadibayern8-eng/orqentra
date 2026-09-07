@@ -1237,6 +1237,39 @@ API Gateway (Kong)
 
 All `/v1/auth/*` endpoints are served by `orqentra-iam` and routed to it by Kong. The resource API (`orqentra-api`) issues no tokens; it only validates IAM-issued access tokens on `/v1/...` resource requests.
 
+**Tenant selection at sign-in.**
+
+`POST /v1/auth/login` takes `companyName`, `email` and `password`. It does not take an organization
+UUID: requiring one meant every new user had to be handed a 36-character identifier out of band
+before they could sign in for the first time.
+
+The company name is a SELECTOR, not authority — exactly as the UUID was. Naming an organization
+proves nothing; an active `organization_memberships` row is what authorizes the tenant claim.
+
+Three rules make the selector safe:
+
+1. **Resolution is all-or-nothing, and never disclosed.** A name that matches no active
+   organization and a name that matches more than one both produce the same generic `401` as a
+   wrong password, and login spends the same Argon2id work either way. There is no endpoint,
+   autocomplete or error message that reveals whether a company exists — one would turn the sign-in
+   form into a customer directory.
+2. **Comparison is normalized, identically in three places.** NFKC, whitespace runs collapsed to a
+   single space, trimmed, lowercased, with the Greek final sigma and `U+0130` folded explicitly
+   because JavaScript's full case mapping and .NET's simple case mapping otherwise disagree.
+   TypeScript (IAM) and C# (API) are pinned against a shared vector set in
+   `contracts/company-name-normalization.vectors.json`; the SQL form is a pre-filter only, and a
+   disagreement there can only drop a candidate, which fails login closed.
+3. **The rename cannot create an ambiguity.** Two active organizations whose names normalize alike
+   would lock BOTH tenants out, which made renaming a cross-tenant weapon. `PATCH
+   /v1/organizations/me` is therefore admin-only, serializes on a PostgreSQL advisory lock keyed on
+   the normalized target name, refuses a colliding rename with `409 ORGANIZATION_NAME_CONFLICT`,
+   and writes a fail-closed audit row in the same transaction. An organization may always restyle
+   the case or spacing of its own name.
+
+The rate-limit bucket for a password attempt is keyed on the account alone, not on
+(tenant, account): the bucket is charged before the company name is resolved, so no tenant is known
+yet, and keying it by tenant would hand an attacker a fresh budget for every name they typed.
+
 ### Role Permission Matrix
 
 | Endpoint Group | Admin | Executive | Manager | Analyst | Employee |

@@ -46,6 +46,15 @@ public sealed class OrganizationsController(IOrganizationRepository organization
     /// Updates mutable organization fields (name, timezone).
     /// slug, region, and plan_id are not tenant-editable.
     /// </summary>
+    // ADMIN ONLY. The class-level [Authorize] alone used to be the whole gate here, which meant any
+    // authenticated member — down to an `employee` — could rename the organization.
+    //
+    // That became a cross-tenant weapon the moment login started selecting a tenant by company
+    // NAME: renaming your own organization to another company's name makes that name ambiguous,
+    // and an ambiguous name is refused at login, so an unrelated tenant's least-privileged user
+    // could lock every one of that company's users out of the product. Attributes are additive, so
+    // this narrows the class policy rather than replacing it.
+    [Authorize(Policy = OrganizationAuthorization.AdminPolicyName)]
     [HttpPatch("me")]
     public async Task<IActionResult> UpdateMe([FromBody] UpdateOrganizationRequest body)
     {
@@ -71,11 +80,28 @@ public sealed class OrganizationsController(IOrganizationRepository organization
             return NotFound(ResponseHelper.Error(HttpContext,
                 new ApiError("NOT_FOUND", $"Organization {orgId} not found")));
 
-        var updated = await organizations.UpdateAsync(
-            orgGuid,
-            name:     body.Name     ?? current.Name,
-            timezone: body.Timezone ?? current.Timezone,
-            ct:       HttpContext.RequestAborted);
+        OrganizationRecord? updated;
+        try
+        {
+            updated = await organizations.UpdateAsync(
+                orgGuid,
+                name:     body.Name     ?? current.Name,
+                timezone: body.Timezone ?? current.Timezone,
+                actor:    new OrganizationActor(
+                    HttpContext.User.FindFirst("sub")?.Value,
+                    HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string ?? string.Empty),
+                ct:       HttpContext.RequestAborted);
+        }
+        catch (OrganizationNameConflictException)
+        {
+            // Telling this caller that the name is taken is safe: they are already authenticated
+            // and admin-authorized inside their own tenant, and they must be able to tell "taken"
+            // apart from "rejected" to pick another name. The message deliberately does not say
+            // WHICH organization holds it. The public login endpoint makes no such distinction.
+            return Conflict(ResponseHelper.Error(HttpContext,
+                new ApiError("ORGANIZATION_NAME_CONFLICT",
+                    "Another organization already uses that company name. Choose a different name.")));
+        }
 
         if (updated is null)
             return NotFound(ResponseHelper.Error(HttpContext,

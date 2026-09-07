@@ -14,6 +14,10 @@ import {
 } from './testUtils';
 
 const ORG = '00000000-0000-0000-0000-000000000001';
+const ORG_COMPANY_NAME = 'Acme Corp';
+/* ORG stays the JWT 'org' claim: the tenant UUID is still what the token carries.
+   Only the LOGIN FORM stopped asking a human to type it. */
+
 const CHALLENGE = 'a'.repeat(43);
 const SESSION_TOKEN = makeToken({ sub: 'u1', org: ORG, role: 'admin', amr: ['pwd', 'otp'] });
 const PASSWORD_ONLY_TOKEN = makeToken({ sub: 'u1', org: ORG, role: 'admin' });
@@ -59,7 +63,7 @@ describe('MFA login', () => {
   }
 
   async function submitPassword(): Promise<void> {
-    await userEvent.type(screen.getByLabelText(/organization id/i), ORG);
+    await userEvent.type(screen.getByLabelText(/company name/i), ORG_COMPANY_NAME);
     await userEvent.type(screen.getByLabelText(/email/i), 'admin@acme.test');
     await userEvent.type(screen.getByLabelText(/password/i), 'correct-password');
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
@@ -70,7 +74,7 @@ describe('MFA login', () => {
   it('L. a password-only account signs in exactly as before', async () => {
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ accessToken: PASSWORD_ONLY_TOKEN, expiresIn: 900 }),
@@ -88,7 +92,7 @@ describe('MFA login', () => {
   it('M. an mfaRequired response does NOT establish a session', async () => {
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ mfaRequired: true, challengeToken: CHALLENGE, expiresIn: 300 }),
@@ -104,7 +108,7 @@ describe('MFA login', () => {
   it('M2. discriminates on mfaRequired, not on a missing token field', async () => {
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     // The real server omits accessToken entirely on this response. A client that tested
     // `!response.accessToken` would behave the same here — but would break the moment a token
@@ -123,7 +127,7 @@ describe('MFA login', () => {
     const captured = captureBrowserStorage();
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ mfaRequired: true, challengeToken: CHALLENGE, expiresIn: 300 }),
@@ -140,7 +144,7 @@ describe('MFA login', () => {
   it('N2. clears the password from the form once the challenge is issued', async () => {
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ mfaRequired: true, challengeToken: CHALLENGE, expiresIn: 300 }),
@@ -159,7 +163,7 @@ describe('MFA login', () => {
   async function reachChallenge(): Promise<void> {
     noExistingSession();
     renderLogin();
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ mfaRequired: true, challengeToken: CHALLENGE, expiresIn: 300 }),
     );
@@ -252,7 +256,7 @@ describe('MFA login', () => {
     noExistingSession();
     renderLogin();
 
-    expect(await screen.findByLabelText(/organization id/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText(/company name/i)).toBeInTheDocument();
     expect(screen.queryByTestId('second-factor-code')).not.toBeInTheDocument();
   });
 
@@ -301,7 +305,7 @@ describe('MFA login', () => {
 
     // The challenge is destroyed server-side at the cap; staying on this screen would let the
     // user keep submitting against a token that can never succeed.
-    expect(await screen.findByLabelText(/organization id/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText(/company name/i)).toBeInTheDocument();
     expect(screen.getByTestId('challenge-notice')).toHaveTextContent(/sign in again/i);
     expect(screen.queryByTestId('second-factor-code')).not.toBeInTheDocument();
   });

@@ -145,7 +145,7 @@ describe('explicit sign-out routing', () => {
     await userEvent.click(screen.getByTestId('sign-out'));
 
     await waitFor(() => expect(pathname()).toBe('/login'));
-    await waitFor(() => expect(screen.getByLabelText(/organization id/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText(/company name/i)).toBeInTheDocument());
   });
 
   it('5. uses history REPLACEMENT so Back does not restore the protected route', async () => {

@@ -25,7 +25,7 @@ function Probe() {
           unhandled rejection that vitest reports separately from the assertions. */}
       <button
         onClick={() => {
-          signIn({ organizationId: 'o', email: 'e@x.test', password: 'p' }).catch(() => {});
+          signIn({ companyName: 'Contoso Global', email: 'e@x.test', password: 'p' }).catch(() => {});
         }}
       >
         sign in

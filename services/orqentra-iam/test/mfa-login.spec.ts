@@ -90,7 +90,8 @@ const ACTIVE_FACTOR = {
 } as UserMfaFactorEntity;
 
 const META = { ipAddress: '203.0.113.9', userAgent: 'Jest/1.0', clientIp: '203.0.113.9' };
-const LOGIN = { organizationId: ORG_ID, email: 'Admin@Acme.com', password: 'correct-password' };
+const COMPANY_NAME = MOCK_ORG.name;
+const LOGIN = { companyName: COMPANY_NAME, email: 'Admin@Acme.com', password: 'correct-password' };
 
 describe('login — MFA branch', () => {
   let service: AuthService;
@@ -126,7 +127,14 @@ describe('login — MFA branch', () => {
             createUser: jest.fn(),
           },
         },
-        { provide: OrganizationsService, useValue: { assertActive: jest.fn(), findById: jest.fn() } },
+        {
+          provide: OrganizationsService,
+          useValue: {
+            assertActive: jest.fn(),
+            findById: jest.fn(),
+            resolveActiveByCompanyName: jest.fn(),
+          },
+        },
         {
           provide: SessionFamilyRepository,
           useValue: {
@@ -178,7 +186,7 @@ describe('login — MFA branch', () => {
   });
 
   const primeValidPassword = (): void => {
-    orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+    orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
     usersService.findByEmailWithCredentials.mockResolvedValue(MOCK_USER_WITH_HASH);
     mockArgon2Verify.mockResolvedValue(true);
     mockArgon2Hash.mockResolvedValue('$argon2id$session-hash');
@@ -311,7 +319,7 @@ describe('login — MFA branch', () => {
   // ── V. throttling precedes existence disclosure ───────────────────────────────────────────
 
   it('V. charges both password buckets before the user is looked up', async () => {
-    orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+    orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
     usersService.findByEmailWithCredentials.mockRejectedValue(new UnauthorizedException());
 
     await expect(service.login(LOGIN, META)).rejects.toThrow(UnauthorizedException);
@@ -326,30 +334,43 @@ describe('login — MFA branch', () => {
     expect(usersService.findByEmailWithCredentials).toHaveBeenCalled();
   });
 
-  it('V2. throttles before any Argon2 work or organization lookup happens', async () => {
+  it('V2. throttles before any Argon2 work or organization resolution happens', async () => {
     const order: string[] = [];
     rateLimits.enforceAll.mockImplementation(async () => void order.push('throttle'));
-    orgsService.assertActive.mockImplementation(async () => {
-      order.push('assertActive');
+    orgsService.resolveActiveByCompanyName.mockImplementation(async () => {
+      order.push('resolveOrganization');
       return MOCK_ORG;
+    });
+    mockArgon2Verify.mockImplementation(async () => {
+      order.push('argon2');
+      return false;
     });
     usersService.findByEmailWithCredentials.mockRejectedValue(new UnauthorizedException());
 
     await expect(service.login(LOGIN, META)).rejects.toThrow();
 
-    expect(order).toEqual(['throttle', 'assertActive']);
-    expect(mockArgon2Verify).not.toHaveBeenCalled();
+    // Ordering, not absence. Argon2 DOES run on a miss - that is the deliberate decoy
+    // verification which keeps a nonexistent account costing what a real one costs. What must
+    // never happen is spending that work before the request has been charged to a bucket, which
+    // would make the endpoint an amplifier.
+    expect(order[0]).toBe('throttle');
+    expect(order.slice(0, 2)).toEqual(['throttle', 'resolveOrganization']);
+    expect(order.indexOf('argon2')).toBeGreaterThan(order.indexOf('throttle'));
   });
 
   it('V3. normalises the account identity so casing cannot buy a fresh budget', async () => {
-    orgsService.assertActive.mockResolvedValue(MOCK_ORG);
+    orgsService.resolveActiveByCompanyName.mockResolvedValue(MOCK_ORG);
     usersService.findByEmailWithCredentials.mockRejectedValue(new UnauthorizedException());
 
     await expect(service.login(LOGIN, META)).rejects.toThrow();
 
     const checks = rateLimits.enforceAll.mock.calls[0][0];
     // 'Admin@Acme.com' as submitted; the bucket identity is lower-cased.
-    expect(checks[0].identity).toBe(`${ORG_ID}|admin@acme.com`);
+    //
+    // The identity is NOT namespaced by organization any more. The bucket is charged before
+    // the company name is resolved, so no tenant is known yet - and keying it by tenant would
+    // hand an attacker a fresh budget for every company name they cared to type.
+    expect(checks[0].identity).toBe('login|admin@acme.com');
     // The IP bucket uses the socket-derived address supplied by the controller, verbatim.
     expect(checks[1].identity).toBe('203.0.113.9');
   });
@@ -362,7 +383,7 @@ describe('login — MFA branch', () => {
 
     await expect(service.login(LOGIN, META)).rejects.toThrow(HttpException);
 
-    expect(orgsService.assertActive).not.toHaveBeenCalled();
+    expect(orgsService.resolveActiveByCompanyName).not.toHaveBeenCalled();
     expect(usersService.findByEmailWithCredentials).not.toHaveBeenCalled();
     expect(sessionFamily.createFamily).not.toHaveBeenCalled();
   });
@@ -394,7 +415,10 @@ describe('refresh — session assurance', () => {
           provide: UsersService,
           useValue: { findById: jest.fn().mockResolvedValue(MOCK_USER), findByEmailWithCredentials: jest.fn() },
         },
-        { provide: OrganizationsService, useValue: { assertActive: jest.fn() } },
+        {
+          provide: OrganizationsService,
+          useValue: { assertActive: jest.fn(), resolveActiveByCompanyName: jest.fn() },
+        },
         { provide: SessionFamilyRepository, useValue: { rotate: jest.fn(), createFamily: jest.fn() } },
         { provide: MembershipsService, useValue: { findActive: jest.fn().mockResolvedValue(MOCK_MEMBERSHIP) } },
         { provide: AuditService, useValue: { write: jest.fn(), writeInTransaction: jest.fn().mockResolvedValue(undefined), writeAndWait: jest.fn().mockResolvedValue(undefined) } },

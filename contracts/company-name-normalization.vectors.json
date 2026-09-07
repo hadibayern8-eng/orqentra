@@ -1,0 +1,159 @@
+{
+  "$comment": [
+    "Shared normalization vectors for the company-name login key.",
+    "Read by services/orqentra-iam/test/company-name.spec.ts and by",
+    "services/orqentra-api/tests/OrqentraApi.Tests/Organizations/CompanyNameParityTests.cs.",
+    "Both implementations must produce 'expected' for every 'input'. A disagreement means a",
+    "company can be resolved at login through one code path and not the other, so it is a",
+    "release blocker, not a test to relax.",
+    "Encoded with ASCII escapes on purpose: several vectors carry characters that are invisible,",
+    "or that terminate a line in a source file."
+  ],
+  "vectors": [
+    {
+      "name": "ascii passthrough",
+      "input": "acme",
+      "expected": "acme"
+    },
+    {
+      "name": "uppercase folds down",
+      "input": "ACME Corp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "leading and trailing spaces trimmed",
+      "input": "  Acme  ",
+      "expected": "acme"
+    },
+    {
+      "name": "internal run collapses to one space",
+      "input": "Acme    Holdings",
+      "expected": "acme holdings"
+    },
+    {
+      "name": "tab newline cr ff vt are whitespace",
+      "input": "Acme\t\nHoldings\u000b\f\rLtd",
+      "expected": "acme holdings ltd"
+    },
+    {
+      "name": "nbsp is whitespace",
+      "input": "Acme\u00a0Corp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "ideographic space is whitespace",
+      "input": "Acme\u3000Corp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "ogham space mark is whitespace",
+      "input": "Acme\u1680Corp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "en quad and hair space are whitespace",
+      "input": "Acme\u2000\u200aCorp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "line and paragraph separators are whitespace",
+      "input": "Acme\u2028Corp\u2029Ltd",
+      "expected": "acme corp ltd"
+    },
+    {
+      "name": "narrow and medium math space are whitespace",
+      "input": "Acme\u202f\u205fCorp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "bom is whitespace",
+      "input": "\ufeffAcme\ufeffCorp",
+      "expected": "acme corp"
+    },
+    {
+      "name": "NEL is NOT whitespace and survives",
+      "input": "Acme\u0085Corp",
+      "expected": "acme\u0085corp"
+    },
+    {
+      "name": "ZWSP is NOT whitespace and survives",
+      "input": "Acme\u200bCorp",
+      "expected": "acme\u200bcorp"
+    },
+    {
+      "name": "fullwidth letter reduces under NFKC",
+      "input": "\uff21cme",
+      "expected": "acme"
+    },
+    {
+      "name": "ligature reduces under NFKC",
+      "input": "\ufb01nance Group",
+      "expected": "finance group"
+    },
+    {
+      "name": "combining diaeresis composes under NFKC",
+      "input": "Mu\u0308ller",
+      "expected": "m\u00fcller"
+    },
+    {
+      "name": "precomposed umlaut is unchanged",
+      "input": "M\u00dcLLER",
+      "expected": "m\u00fcller"
+    },
+    {
+      "name": "dotted capital I folds to i",
+      "input": "\u0130stanbul Ticaret",
+      "expected": "istanbul ticaret"
+    },
+    {
+      "name": "capital sharp s lowercases to sharp s",
+      "input": "\u1e9eeta",
+      "expected": "\u00dfeta"
+    },
+    {
+      "name": "sharp s is preserved",
+      "input": "Stra\u00dfe AG",
+      "expected": "stra\u00dfe ag"
+    },
+    {
+      "name": "greek capital sigma at word end folds to medial",
+      "input": "\u039f\u03a3",
+      "expected": "\u03bf\u03c3"
+    },
+    {
+      "name": "greek explicit final sigma folds to medial",
+      "input": "\u039f\u03c2",
+      "expected": "\u03bf\u03c3"
+    },
+    {
+      "name": "greek medial sigma unchanged",
+      "input": "\u039f\u03c3",
+      "expected": "\u03bf\u03c3"
+    },
+    {
+      "name": "punctuation is preserved",
+      "input": "Acme, Ltd.",
+      "expected": "acme, ltd."
+    },
+    {
+      "name": "diacritics are not stripped",
+      "input": "M\u00fcller",
+      "expected": "m\u00fcller"
+    },
+    {
+      "name": "empty string",
+      "input": "",
+      "expected": ""
+    },
+    {
+      "name": "whitespace only becomes empty",
+      "input": "  \t\n ",
+      "expected": ""
+    },
+    {
+      "name": "single character",
+      "input": "A",
+      "expected": "a"
+    }
+  ]
+}

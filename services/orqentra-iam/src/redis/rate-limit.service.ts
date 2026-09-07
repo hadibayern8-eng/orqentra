@@ -285,6 +285,27 @@ export class RateLimitService {
   }
 
   /**
+   * Account identity for the LOGIN path specifically: the email alone.
+   *
+   * WHY LOGIN CANNOT KEY ON THE ORGANIZATION ANY MORE. Login now takes a company NAME, which the
+   * caller composes freely. If the tenant were part of the key, an attacker could submit a
+   * different company string on every attempt and receive a fresh budget each time for the same
+   * account — the bucket would be trivially evaded by varying a field that has no bearing on which
+   * account is being attacked.
+   *
+   * Keying on email alone is sound here because users.email is UNIQUE across the whole database,
+   * so one email is exactly one account regardless of tenant. It is also why the bucket must not be
+   * keyed on the company: throttling by tenant would let one attacker lock every user of a company
+   * out of their own product.
+   *
+   * Kept separate from {@link accountIdentity} rather than changing it, so any caller with
+   * different semantics keeps the identity it was written against.
+   */
+  static loginAccountIdentity(email: string): string {
+    return `login|${email.trim().toLowerCase()}`;
+  }
+
+  /**
    * Canonical identity for throttling an ALREADY AUTHENTICATED caller.
    *
    * Keyed on the user id from the verified token rather than on anything in the request body, so

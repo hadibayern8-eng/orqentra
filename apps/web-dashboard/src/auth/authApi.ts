@@ -20,7 +20,15 @@ export interface AccessTokenResponse {
 }
 
 export interface LoginCredentials {
-  organizationId: string;
+  /**
+   * The company name as the operator knows it - NOT a tenant UUID.
+   *
+   * Sent verbatim. Normalization (NFKC, whitespace, case) is the server's decision and must
+   * stay there: a client that pre-normalized would be a second implementation of a rule that
+   * has to hold identically in three places, and the browser is the one place it cannot be
+   * enforced.
+   */
+  companyName: string;
   email: string;
   password: string;
 }

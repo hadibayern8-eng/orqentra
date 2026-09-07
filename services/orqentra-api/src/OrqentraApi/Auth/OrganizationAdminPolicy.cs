@@ -5,12 +5,19 @@ namespace OrqentraApi.Auth;
 /// <summary>
 /// Authorization for ORGANIZATION-LEVEL privileged actions inside a tenant.
 ///
-/// THIS IS THE FIRST TENANT RBAC POLICY IN orqentra-api, and its scope is deliberately narrow: it
-/// gates the operator secret-recovery surface and nothing else. Every other tenant endpoint still
-/// carries plain <c>[Authorize]</c>, which means any authenticated member of the organization —
-/// including <c>employee</c> — may register, update and test connectors today. That is a real
-/// pre-existing gap, tracked as Phase D3D (connector-surface RBAC hardening), and it is NOT
-/// something this policy quietly fixes by being applied more widely than it says.
+/// THIS IS THE FIRST TENANT RBAC POLICY IN orqentra-api, and its scope is deliberately narrow. It
+/// gates exactly two surfaces:
+///   • the operator secret-recovery endpoints, and
+///   • <c>PATCH /v1/organizations/me</c>, because once login resolves a tenant by COMPANY NAME the
+///     rename becomes a cross-tenant weapon: renaming your own organization to another company's
+///     name makes that name ambiguous, and an ambiguous name is refused at login, so an unrelated
+///     tenant's least-privileged user could lock every one of that company's users out.
+///
+/// Every other tenant endpoint still carries plain <c>[Authorize]</c>, which means any
+/// authenticated member of the organization — including <c>employee</c> — may register, update and
+/// test connectors today. That is a real pre-existing gap, tracked as Phase D3D (connector-surface
+/// RBAC hardening), and it is NOT something this policy quietly fixes by being applied more widely
+/// than the two surfaces named above.
 ///
 /// THE DECISION IS MADE ENTIRELY FROM THE VALIDATED JWT, exactly as
 /// <see cref="PlatformAuthorization"/> does. The <c>role</c> claim is minted by orqentra-iam from

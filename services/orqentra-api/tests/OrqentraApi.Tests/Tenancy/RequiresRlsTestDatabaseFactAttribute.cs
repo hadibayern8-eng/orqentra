@@ -36,6 +36,37 @@ public sealed class RequiresBothRlsConnectionsFactAttribute : FactAttribute
 }
 
 /// <summary>
+/// A <see cref="FactAttribute"/> that runs only when the admin/seed connection to a DISPOSABLE
+/// test database is configured.
+///
+/// Used by tests whose subject is database CONCURRENCY rather than RLS posture — the organization
+/// rename lock, for example. Those need a real PostgreSQL, real transactions and the ability to
+/// seed rows, but they are not proving anything about the restricted runtime role, so requiring
+/// the orqentra_api connection as well would only make them skip more often than they need to.
+/// The same disposable-database name guard still applies: they never touch the ordinary dev DB.
+/// </summary>
+public sealed class RequiresRlsAdminConnectionFactAttribute : FactAttribute
+{
+    public RequiresRlsAdminConnectionFactAttribute()
+    {
+        var reason = RlsHarnessEnvironment.AdminSkipReason;
+        if (reason is not null)
+            Skip = reason;
+    }
+}
+
+/// <summary>Theory counterpart of <see cref="RequiresRlsAdminConnectionFactAttribute"/>.</summary>
+public sealed class RequiresRlsAdminConnectionTheoryAttribute : TheoryAttribute
+{
+    public RequiresRlsAdminConnectionTheoryAttribute()
+    {
+        var reason = RlsHarnessEnvironment.AdminSkipReason;
+        if (reason is not null)
+            Skip = reason;
+    }
+}
+
+/// <summary>
 /// Reads the real-RLS harness connection settings from environment variables only.
 /// Never returns, logs, or echoes the connection-string values themselves.
 /// </summary>

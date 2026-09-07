@@ -84,6 +84,56 @@ describe('IAM HTTP log redaction (real pino-http middleware)', () => {
     });
   }
 
+  /** Posts a login body, the way a real sign-in attempt arrives. */
+  function postLoginBody(body: object): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const payload = JSON.stringify(body);
+      const req = httpRequest(
+        `${baseUrl}/v1/auth/login`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          res.on('data', () => undefined);
+          res.on('end', resolve);
+        },
+      );
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
+  it('never writes the submitted company name to the log', async () => {
+    // Login resolves a tenant by company name, and a FAILED attempt carries a name that may not
+    // belong to any customer at all. Logging it would build, in a durable file, exactly the
+    // enumeration list the generic 401 exists to withhold - including names an attacker chose.
+    //
+    // The req serializer emits method and url only. This test pins that: the guarantee is
+    // structural, not a redact path that a future field name could slip past.
+    const SUBMITTED_COMPANY = 'Sentinel-Company-Name-Must-Not-Be-Logged';
+
+    await postLoginBody({
+      companyName: SUBMITTED_COMPANY,
+      email: 'attacker@example.test',
+      password: 'sentinel-password-value',
+    });
+
+    const text = capture.text();
+
+    // Non-vacuity first: a capture that logged NOTHING would satisfy every assertion below while
+    // proving nothing at all.
+    expect(text).toContain('/v1/auth/login');
+    expect(text).toContain('POST');
+
+    expect(text).not.toContain(SUBMITTED_COMPANY);
+    expect(text).not.toContain('sentinel-password-value');
+    expect(text).not.toContain('attacker@example.test');
+  });
+
   it('never writes the Authorization bearer value anywhere in the log output', async () => {
     await requestWithAuthMaterial();
     const text = capture.text();

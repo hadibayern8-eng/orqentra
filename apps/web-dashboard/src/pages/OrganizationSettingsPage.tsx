@@ -12,6 +12,7 @@ import {
 import { PageHeader } from '@/components/PageHeader';
 import { useOrganization } from '@/context/OrganizationContext';
 import { updateOrganization } from '@/services/organizationsApi';
+import { ApiError } from '@/auth/apiClient';
 
 const useStyles = makeStyles({
   card: {
@@ -99,7 +100,17 @@ export function OrganizationSettingsPage() {
       setSaveSuccess(true);
       refresh();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Failed to save changes');
+      // 409 is the one failure here an admin can actually act on: another organization already
+      // uses that company name. Since login resolves a tenant BY name, allowing the collision
+      // would make the name ambiguous and lock both companies out - so the server refuses it, and
+      // the generic "Request failed: 409" would leave the admin with no idea what to change.
+      //
+      // Deliberately does not say WHICH organization holds the name.
+      if (err instanceof ApiError && err.status === 409) {
+        setSaveError('Another organization already uses that company name. Choose a different name.');
+      } else {
+        setSaveError(err instanceof Error ? err.message : 'Failed to save changes');
+      }
     } finally {
       setSaving(false);
     }

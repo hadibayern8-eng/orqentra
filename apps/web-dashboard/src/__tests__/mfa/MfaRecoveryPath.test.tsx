@@ -19,6 +19,10 @@ import { jsonResponse, makeToken, renderWithProviders } from './testUtils';
  */
 
 const ORG = '00000000-0000-0000-0000-000000000001';
+const ORG_COMPANY_NAME = 'Acme Corp';
+/* ORG stays the JWT 'org' claim: the tenant UUID is still what the token carries.
+   Only the LOGIN FORM stopped asking a human to type it. */
+
 const CHALLENGE = 'a'.repeat(43);
 const RECOVERY_TOKEN = makeToken({ sub: 'u1', org: ORG, role: 'admin', amr: ['pwd', 'mfa'] });
 const RECOVERY_CODE = 'A1B2-C3D4-E5F6-G7H8';
@@ -57,12 +61,12 @@ describe('recovery-code login path', () => {
         <Harness />
       </AuthProvider>,
     );
-    await screen.findByLabelText(/organization id/i);
+    await screen.findByLabelText(/company name/i);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ mfaRequired: true, challengeToken: CHALLENGE, expiresIn: 300 }),
     );
-    await userEvent.type(screen.getByLabelText(/organization id/i), ORG);
+    await userEvent.type(screen.getByLabelText(/company name/i), ORG_COMPANY_NAME);
     await userEvent.type(screen.getByLabelText(/email/i), 'admin@acme.test');
     await userEvent.type(screen.getByLabelText(/password/i), 'correct-password');
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));

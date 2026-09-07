@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { FluentProvider, createLightTheme } from '@fluentui/react-components';
 import { OrganizationSettingsPage } from '@/pages/OrganizationSettingsPage';
 import * as organizationsApi from '@/services/organizationsApi';
+import { ApiError } from '@/auth/apiClient';
 
 const TEST_ORG = {
   id:       '00000000-0000-0000-0000-000000000001',
@@ -201,6 +202,41 @@ describe('Save', () => {
       expect(screen.getByTestId('save-error')).toHaveTextContent('Failed to save organization: 500'),
     );
     expect(screen.queryByTestId('save-success')).not.toBeInTheDocument();
+  });
+
+  it('explains a 409 as a company-name collision', async () => {
+    // Since login resolves a tenant BY company name, two active organizations sharing a
+    // normalized name would lock both of them out - so the server refuses the rename with 409.
+    // The generic "Request failed: 409" would leave the admin with nothing to act on.
+    vi.mocked(organizationsApi.updateOrganization).mockRejectedValue(
+      new ApiError('Request failed: 409', 409),
+    );
+    renderPage();
+
+    fireEvent.change(screen.getByTestId('org-name-input'), { target: { value: 'Contoso Global' } });
+    fireEvent.click(screen.getByTestId('save-changes-btn'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('save-error')).toHaveTextContent(
+        /another organization already uses that company name/i,
+      ),
+    );
+    expect(screen.queryByTestId('save-success')).not.toBeInTheDocument();
+  });
+
+  it('the collision message does not name the other organization', async () => {
+    vi.mocked(organizationsApi.updateOrganization).mockRejectedValue(
+      new ApiError('Request failed: 409', 409),
+    );
+    renderPage();
+
+    fireEvent.change(screen.getByTestId('org-name-input'), { target: { value: 'Contoso Global' } });
+    fireEvent.click(screen.getByTestId('save-changes-btn'));
+
+    const banner = await screen.findByTestId('save-error');
+    expect(banner.textContent).not.toMatch(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+    );
   });
 });
 

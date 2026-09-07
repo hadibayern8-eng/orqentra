@@ -67,6 +67,8 @@ const MOCK_ORG: OrganizationEntity = {
   createdAt: new Date('2026-01-01T00:00:00Z'),
 };
 
+const COMPANY_NAME = MOCK_ORG.name;
+
 const MOCK_USER: UserEntity = {
   id: USER_ID,
   organizationId: ORG_ID,
@@ -155,7 +157,13 @@ describe('MFA HTTP integration', () => {
             findByEmailWithCredentials: jest.fn(),
           },
         },
-        { provide: OrganizationsService, useValue: { assertActive: jest.fn().mockResolvedValue(MOCK_ORG) } },
+        {
+          provide: OrganizationsService,
+          useValue: {
+            assertActive: jest.fn().mockResolvedValue(MOCK_ORG),
+            resolveActiveByCompanyName: jest.fn().mockResolvedValue(MOCK_ORG),
+          },
+        },
         {
           provide: SessionFamilyRepository,
           useValue: { createFamily: jest.fn().mockResolvedValue(SESSION_ID), rotate: jest.fn() },
@@ -285,7 +293,7 @@ describe('MFA HTTP integration', () => {
       const res = responseDouble();
 
       const body = await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble() as never,
         res as never,
       );
@@ -306,7 +314,7 @@ describe('MFA HTTP integration', () => {
       const res = responseDouble();
 
       await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble() as never,
         res as never,
       );
@@ -324,7 +332,7 @@ describe('MFA HTTP integration', () => {
       const res = responseDouble();
 
       const body = await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble() as never,
         res as never,
       );
@@ -354,7 +362,7 @@ describe('MFA HTTP integration', () => {
       const res = responseDouble();
 
       const body = await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble() as never,
         res as never,
       );
@@ -375,7 +383,7 @@ describe('MFA HTTP integration', () => {
       const res = responseDouble();
 
       const body = await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble() as never,
         res as never,
       );
@@ -460,7 +468,7 @@ describe('MFA HTTP integration', () => {
       });
 
       await authController.login(
-        { organizationId: ORG_ID, email: 'a@b.com', password: 'x' },
+        { companyName: COMPANY_NAME, email: 'a@b.com', password: 'x' },
         requestDouble({
           headers: { 'x-forwarded-for': '1.2.3.4, 5.6.7.8', 'x-real-ip': '9.9.9.9' },
           remoteAddress: '198.51.100.7',
@@ -1368,7 +1376,7 @@ describe('MFA request validation', () => {
   it('still rejects a totp_code field on login — the field is gone, not merely undocumented', async () => {
     await expect(
       run(LoginDto, {
-        organizationId: ORG_ID,
+        companyName: COMPANY_NAME,
         email: 'admin@acme.com',
         password: 'correct-password',
         totp_code: '123456',
@@ -1396,5 +1404,77 @@ describe('OpenAPI contract', () => {
     expect(openapi).toContain('/auth/mfa/enroll:');
     expect(openapi).toContain('/auth/mfa/enroll/confirm:');
     expect(openapi).toContain('/auth/mfa/disable:');
+  });
+
+  // ── the login body, documented and implemented ────────────────────────────────────────────
+  //
+  // openapi.yaml is hand-maintained: nothing generates it and nothing regenerates the clients
+  // from it, so it can drift from the DTO silently and the only cost is that whoever integrates
+  // against the document is wrong. These tests read the login requestBody out of the file and
+  // check the SAME claims against the real validation pipe, so a change to either side that is
+  // not made to the other fails here.
+
+  /** The /auth/login requestBody block, isolated so an assertion cannot match another endpoint. */
+  const loginRequestBlock = (): string => {
+    const start = openapi.indexOf('  /auth/login:');
+    expect(start).toBeGreaterThan(-1);
+    const body = openapi.indexOf('requestBody:', start);
+    const responses = openapi.indexOf('      responses:', body);
+    expect(body).toBeGreaterThan(-1);
+    expect(responses).toBeGreaterThan(body);
+    return openapi.slice(body, responses);
+  };
+
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+  const runLogin = (value: unknown): Promise<unknown> =>
+    pipe.transform(value, { type: 'body', metatype: LoginDto as never });
+
+  it('U3. documents companyName as required, and the DTO agrees', async () => {
+    const block = loginRequestBlock();
+    expect(block).toContain('required: [companyName, email, password]');
+    expect(block).toContain('companyName:');
+
+    await expect(
+      runLogin({ companyName: 'Contoso Global', email: 'a@b.com', password: 'x' }),
+    ).resolves.toBeInstanceOf(LoginDto);
+    await expect(runLogin({ email: 'a@b.com', password: 'x' })).rejects.toThrow(BadRequestException);
+  });
+
+  it('U4. no longer documents organizationId on login, and the DTO refuses it', async () => {
+    expect(loginRequestBlock()).not.toContain('organizationId');
+
+    // additionalProperties: false is only a promise until something enforces it.
+    await expect(
+      runLogin({
+        organizationId: '00000000-0000-0000-0000-000000000001',
+        companyName: 'Contoso Global',
+        email: 'a@b.com',
+        password: 'x',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('U5. the documented maxLength is the one the DTO enforces', async () => {
+    expect(loginRequestBlock()).toContain('maxLength: 200');
+
+    await expect(
+      runLogin({ companyName: 'c'.repeat(200), email: 'a@b.com', password: 'x' }),
+    ).resolves.toBeInstanceOf(LoginDto);
+    await expect(
+      runLogin({ companyName: 'c'.repeat(201), email: 'a@b.com', password: 'x' }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('U6. documents that resolution failures are indistinguishable', () => {
+    // The anti-enumeration property is a CONTRACT, not an implementation detail: an integrator who
+    // assumes a distinct "no such company" error would build a customer-enumeration tool by
+    // accident. It has to be written down.
+    const block = loginRequestBlock();
+    expect(block).toMatch(/generic 401/i);
+    expect(block).toMatch(/more than one/i);
+  });
+
+  it('U7. the login body forbids unknown properties in the document too', () => {
+    expect(loginRequestBlock()).toContain('additionalProperties: false');
   });
 });

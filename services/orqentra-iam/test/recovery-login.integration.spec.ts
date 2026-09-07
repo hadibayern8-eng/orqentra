@@ -13,6 +13,7 @@ import { TenantContext } from '../src/database/tenant-context.js';
 import { AuditService } from '../src/audit/audit.service.js';
 import { UsersService } from '../src/users/users.service.js';
 import { OrganizationsService } from '../src/organizations/organizations.service.js';
+import { normalizeCompanyName } from '../src/common/company-name.js';
 import { MembershipsService } from '../src/memberships/memberships.service.js';
 import { MfaService } from '../src/mfa/mfa.service.js';
 import { MfaSecretService } from '../src/mfa/mfa-secret.service.js';
@@ -56,6 +57,8 @@ const ENTITIES = [
   UserMfaFactorEntity, UserMfaRecoveryCodeEntity,
 ];
 
+/** The V018 seed organization's name - the key login resolves a tenant by. */
+const COMPANY = 'Integration Test Org';
 const ORG = '00000000-0000-0000-0000-000000000001';
 const USER = '10000000-0000-0000-0000-000000000001';
 const META = { ipAddress: '198.51.100.7', userAgent: 'Recovery/1.0', clientIp: '198.51.100.7' };
@@ -118,6 +121,14 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
     const memberships = new MembershipsService(restricted.getRepository(OrganizationMembershipEntity));
     const orgs = {
       assertActive: async (id: string) => admin.getRepository(OrganizationEntity).findOneByOrFail({ id }),
+      resolveActiveByCompanyName: async (companyName: string) => {
+        const normalized = normalizeCompanyName(companyName);
+        const rows = await admin.getRepository(OrganizationEntity).find();
+        const exact = rows.filter(
+          (o) => o.deletedAt === null && normalizeCompanyName(o.name) === normalized,
+        );
+        return exact.length === 1 ? exact[0] : null;
+      },
     } as unknown as OrganizationsService;
     const audit = new AuditService(tenantContext);
     const rateLimits = new RateLimitService(redis);
@@ -342,7 +353,7 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
 
       await expect(
         authService.login(
-          { organizationId: ORG, email: 'analyst@integration-test.local', password: ANALYST_PASSWORD },
+          { companyName: COMPANY, email: 'analyst@integration-test.local', password: ANALYST_PASSWORD },
           META,
         ),
       ).rejects.toThrow();
@@ -536,7 +547,7 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
 
     it('password login is NOT challenged, because no active factor exists', async () => {
       const result = await authService.login(
-        { organizationId: ORG, email: DRIFTED_EMAIL, password: DRIFT_PASSWORD },
+        { companyName: COMPANY, email: DRIFTED_EMAIL, password: DRIFT_PASSWORD },
         META,
       );
 
@@ -549,7 +560,7 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
 
     it('the session records password-only assurance', async () => {
       await authService.login(
-        { organizationId: ORG, email: DRIFTED_EMAIL, password: DRIFT_PASSWORD }, META,
+        { companyName: COMPANY, email: DRIFTED_EMAIL, password: DRIFT_PASSWORD }, META,
       );
       const [row] = await admin.query(
         'SELECT mfa_method FROM user_sessions WHERE user_id = $1 ORDER BY issued_at DESC LIMIT 1',

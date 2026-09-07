@@ -41,19 +41,19 @@ const useStyles = makeStyles({
   hint: { color: tokens.colorNeutralForeground3, fontSize: tokens.fontSizeBase200 },
 });
 
-/** Matches the backend's IsPostgresUuid rule so the field rejects obvious typos client-side. */
-const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Mirrors COMPANY_NAME_MAX_LENGTH in the IAM DTO so an absurd paste is caught before the network. */
+const COMPANY_NAME_MAX_LENGTH = 200;
 
 export function LoginPage() {
   const styles = useStyles();
   const { signIn, signOutWarning, sessionNotice } = useAuth();
 
-  const [organizationId, setOrganizationId] = useState('');
+  const [companyName, setCompanyName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<{ organizationId?: string; email?: string; password?: string }>({});
+  const [fieldErrors, setFieldErrors] = useState<{ companyName?: string; email?: string; password?: string }>({});
 
   /**
    * The live MFA challenge, held in component state ONLY.
@@ -68,8 +68,11 @@ export function LoginPage() {
 
   function validate(): boolean {
     const next: typeof fieldErrors = {};
-    if (!organizationId.trim()) next.organizationId = 'Organization ID is required';
-    else if (!UUID_TEXT.test(organizationId.trim())) next.organizationId = 'Enter a valid organization ID';
+    // Presence and length only. Whether the company EXISTS is deliberately not knowable here:
+    // an unauthenticated existence check would turn this form into a customer directory.
+    if (!companyName.trim()) next.companyName = 'Company name is required';
+    else if (companyName.trim().length > COMPANY_NAME_MAX_LENGTH)
+      next.companyName = `Company name must be ${COMPANY_NAME_MAX_LENGTH} characters or fewer`;
     if (!email.trim()) next.email = 'Email is required';
     if (!password) next.password = 'Password is required';
     setFieldErrors(next);
@@ -83,7 +86,7 @@ export function LoginPage() {
 
     setSubmitting(true);
     try {
-      const result = await signIn({ organizationId: organizationId.trim(), email: email.trim(), password });
+      const result = await signIn({ companyName: companyName.trim(), email: email.trim(), password });
 
       if (!result.authenticated) {
         // A correct password on an MFA account. This is NOT a sign-in: no session exists yet, and
@@ -166,19 +169,22 @@ export function LoginPage() {
         {/* Native form so Enter submits without extra key handling. */}
         <form className={styles.form} onSubmit={handleSubmit} noValidate>
           <Field
-            label="Organization ID"
+            label="Company name"
             required
-            validationState={fieldErrors.organizationId ? 'error' : 'none'}
-            validationMessage={fieldErrors.organizationId}
-            // Transitional: the organization is a selector today. Membership is what actually
-            // authorizes, and this field disappears once tenant discovery is designed.
-            hint="Provided by your Orqentra administrator"
+            validationState={fieldErrors.companyName ? 'error' : 'none'}
+            validationMessage={fieldErrors.companyName}
+            // The organization is still a selector - membership is what actually authorizes - but
+            // it is now the name the operator already knows rather than a UUID they had to be
+            // given. There is deliberately no autocomplete or lookup behind this field: suggesting
+            // company names to an unauthenticated visitor would publish the customer list.
+            hint="The company name you registered with"
           >
             <Input
-              value={organizationId}
-              onChange={(_, d) => setOrganizationId(d.value)}
-              placeholder="00000000-0000-0000-0000-000000000000"
-              autoComplete="off"
+              value={companyName}
+              onChange={(_, d) => setCompanyName(d.value)}
+              placeholder="Contoso Global"
+              autoComplete="organization"
+              maxLength={COMPANY_NAME_MAX_LENGTH}
               disabled={submitting}
             />
           </Field>
