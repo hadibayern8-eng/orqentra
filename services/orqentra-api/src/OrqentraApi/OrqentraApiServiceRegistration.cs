@@ -9,6 +9,7 @@ using OrqentraApi.Common;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Reads;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
@@ -256,6 +257,17 @@ public static class OrqentraApiServiceRegistration
         // ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
         services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
         services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
+
+        // ── Generic connector read providers (Phase C+1-B — resolver infrastructure only) ──
+        // SCOPED, like the adapter resolver above and UNLIKE the configuration provider resolver
+        // below: a history/discovery-read provider performs a per-request, tenant-scoped database
+        // read, so a singleton here would capture a scoped provider's scoped dependencies exactly as
+        // a singleton adapter resolver would. No concrete IConnectorHistoryProvider or
+        // IConnectorDiscoveryReadProvider exists yet — both resolvers below are correct and safe with
+        // zero registrations (Resolve throws, TryResolve/Supports return false); the Odoo
+        // implementations land in C+1-C1/C+1-C2, not here.
+        services.AddScoped<IConnectorHistoryProviderResolver, ConnectorHistoryProviderResolver>();
+        services.AddScoped<IConnectorDiscoveryReadProviderResolver, ConnectorDiscoveryReadProviderResolver>();
 
         // ── Connector configuration definitions (Phase D1 — describe/validate only) ──
         // SINGLETON, unlike the adapters above: a configuration definition is immutable global metadata

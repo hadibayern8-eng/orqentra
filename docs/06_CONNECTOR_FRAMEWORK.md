@@ -1082,10 +1082,24 @@ candidate states render genuinely read-only with **no secret mutation affordance
 disabled one: a disabled Replace still advertises that the screen changes the secret, which is the
 wrong model when the generic document does not own the credential.
 
-### What remains for D5-C
+### D5-C — real Odoo adoption and activation (COMPLETE)
 
-The real Odoo connector is still `LEGACY_MANAGED`: revision 0, latch NULL, generic configuration
-empty, snapshot intact. D5-C is the controlled adoption and activation of that connector.
+D5-C was the controlled adoption and activation of the real Odoo connector, completed as a
+runtime/database operation with no separate source commit. The real connector moved from
+`LEGACY_MANAGED` to `GENERIC_ACTIVE`:
+
+```
+GENERIC_ACTIVE
+configuration_revision          = 1
+verified_configuration_revision = 1
+pending_secret_mutation_id      = NULL
+configuration_schema_version    = 1
+```
+
+`credential_ref` remained unchanged throughout the cutover — no Odoo secret rewrite occurred.
+The retained `_odoo_config` snapshot (see "The retained legacy snapshot" above) stayed in place
+temporarily as a one-release rollback aid, then was removed by D6's guarded operator
+legacy-snapshot cleanup utility. No V038 was created for either step.
 
 ### Carried debt
 
@@ -1094,8 +1108,240 @@ empty, snapshot intact. D5-C is the controlled adoption and activation of that c
   but has no production caller and is tree-shaken out of the bundle. All three are reads: no external
   execution, no credential selection, no state mutation. They must become connector-id addressed
   before complete multi-instance observability and history can be claimed.
+  **Their connector-ID-addressed replacement is now an ACCEPTED design — see
+  "Phase C+1" below. They remain LIVE until implementation, frontend cutover and a separately
+  approved retirement all complete.
 - Connector list shows a stale `version` value and a truncated sync-run count.
 - `GlobalSearch.test.tsx` hangs a Vitest worker and is excluded from suite runs.
 - 13 pre-existing TypeScript errors across 5 files.
 - SSRF / private-host / DNS-rebinding validation on connector URLs.
 - Secret-field `MaxLength` is not enforced.
+---
+
+## Phase C+1 — Generic Connector Read/History Architecture (SUBPHASE C+1-B COMPLETE)
+
+**Architecture: ACCEPTED (frozen).** This section documents the FROZEN design so implementation
+can proceed in small, reviewable subphases (see `docs/ORQENTRA_CONTINUITY_HANDOFF.md` for the
+subphase breakdown). Nothing here supersedes anything ABOVE this section — Phases A through D6
+remain exactly as documented.
+
+### Implementation status
+
+**C+1-B — backend contracts + resolver infrastructure — is COMPLETE.** What C+1-B actually
+delivered, verified directly against the working tree:
+
+- `IConnectorHistoryProvider`, `IConnectorDiscoveryReadProvider` and their resolvers
+  (`ConnectorHistoryProviderResolver`, `ConnectorDiscoveryReadProviderResolver`) exist under
+  `Connectors/Framework/Reads/`, registered **SCOPED** in `OrqentraApiServiceRegistration.cs`.
+- `ConnectorSyncRun`, `ConnectorHistoryQuery`, `ConnectorHistoryPage` and
+  `ConnectorDiscoverySnapshot` exist as domain contracts, independent of any HTTP envelope.
+  `ConnectorDiscoverySnapshot.Status` is a plain `string` constrained by a dedicated
+  `ConnectorDiscoverySnapshotStatus` constants class (currently one member, `Success =
+  "success"`) — corrected during review from an earlier draft that wrongly reused
+  `ConnectorOperationStatus` (an execution-outcome enum, and one that would not even have
+  serialized as `"success"` without inventing `JsonStringEnumConverter` infrastructure that
+  exists nowhere else in this project).
+- `ConnectorDiscoveredEntity` carries its two additive fields (`Warnings`, `AccessError`).
+- `OdooDiscoveryDetailResponse` exists under the Odoo namespace, referenced from nowhere generic.
+- `ConnectorHistoryCursorCodec` (versioned, opaque, URL-safe Base64) exists and is fully tested.
+- Both resolvers work correctly with **zero** registered providers — proven directly, not assumed.
+- **No route exists yet.** No controller, no HTTP path, no externally reachable behavior changed.
+- **No Odoo read provider exists yet.** `OdooHistoryProvider`/`OdooDiscoveryReadProvider` are
+  C+1-C1/C+1-C2 work; nothing in C+1-B touches `IOdooSyncHistoryRepository`,
+  `IOdooDiscoveryRepository`, `OdooConnectorService` or `OdooDiscoveryService`.
+- **No migration. No V038.** Real development remains at Flyway V037.
+- 79 focused C+1-B tests passed (across 6 test files). Full `orqentra-api` regression suite: 1666
+  passed / 0 failed / 173 skipped (the skips are the real-PostgreSQL/RLS harness, correctly gated
+  by absent environment variables — not required for a subphase that adds no database query and no
+  tenant-facing HTTP path). `ProductionCompositionTests`: 6 passed / 0 failed, proving the real DI
+  graph (`ValidateScopes = true`, `ValidateOnBuild = true`) stays valid with the new registrations.
+
+C+1-C1 (history), C+1-C2 (discovery), C+1-D (frontend cutover) and C+1-E (compatibility guard) are
+**NOT STARTED**.
+
+Do not read any route name below as already reachable — the contracts exist; nothing is wired to
+HTTP yet.
+
+### Scope
+
+C+1 replaces the source-wide, sole-instance-resolved reads (`GET /v1/connectors/odoo/sync-history`,
+`GET /v1/connectors/odoo/discovery`) with connector-ID-addressed generic reads. It does not touch
+execution (`POST /v1/connectors/{id}/discovery` and the other three generic execution routes are
+unaffected), does not implement a second connector, does not touch scheduler identity, the
+data-driven mapping engine, `retry_policy`/`rate_limit_policy`/`event_type_definitions` consumption,
+or any `odoo_*` table rename.
+
+### Instance and tenant authority (unchanged rule, restated for this surface)
+
+```
+validated JWT -> trusted org claim -> connector loaded by (connectorId, organization)
+  -> only then inspect persisted source_system -> dispatch/read source-specific state
+```
+Never: accept `organization_id` from client input; resolve `connectorId` globally before checking
+tenant; choose an instance from `source_system`; pick "the first connector of a source type". A
+cross-tenant connector id stays indistinguishable from a nonexistent one — both 404 `NOT_FOUND`.
+`source_system` matching stays exact, ordinal, case-sensitive — no normalization, no fallback.
+
+### Provider lifetime (corrected during design review)
+
+`IConnectorHistoryProvider`-style and `IConnectorDiscoveryReadProvider`-style abstractions are
+approved as OPTIONAL, `source_system`-keyed, exactly like `IConnectorAdapter`. Their
+implementations perform per-request, tenant-scoped database reads, so — like `IConnectorAdapter`
+and unlike `IConnectorConfigurationProvider` — **both the providers and their resolvers must be
+SCOPED, never singleton.** A singleton resolver capturing a scoped provider is the exact captive-
+dependency defect `ProductionCompositionTests.EveryRegisteredService_ResolvesFromARequestScope`
+already exists to catch (see "D3C-C also fixed a PRODUCTION DI DEFECT" above for the historical
+precedent). Duplicate `source_system` registrations fail deterministically at construction, matching
+`ConnectorAdapterResolver`. No new `ConnectorCapabilities` flag is added — absence of a registered
+provider remains the sole support signal, consistent with the existing `IConnectorConfigurationProvider`
+optionality reasoning (only that reasoning carries over; its singleton LIFETIME does not).
+
+### Generic history route
+
+```
+GET /v1/connectors/{connectorId}/sync-history      ConnectorRead
+```
+Response item `ConnectorSyncRun` carries exactly the existing `OdooSyncRun` fields, unrenamed field
+by field, because every one is already adapter-independent: `sync_run_id`, `connector_id`,
+`organization_id`, `mode`, `trigger`, `started_at`, `finished_at`, `status`, `records_fetched`,
+`events_dispatched`, `duplicates_skipped`, `failed_records`, `error_message`. No per-model
+breakdown is added to this generic contract.
+
+**Pagination — cursor-based, mandatory:**
+- Ordering: `started_at DESC, sync_run_id DESC` (deterministic tiebreak, no schema change needed).
+- Cursor: opaque, versioned encoding of both ordering values; clients must not depend on its
+  internal representation.
+- `limit`: default 20, maximum 100. Fetch `limit + 1` to compute `has_more`.
+- `has_more = true` -> return exactly `limit` records; `pagination.cursor` is derived from the final
+  RETURNED row. `has_more = false` -> `pagination.cursor = null`.
+- `pagination.total = null` — `ApiPagination.Total` is nullable and
+  `contracts/standard-api-response.json`'s `pagination` object has no `required` list, so omitting
+  it is using the existing contract as specified, not redesigning it. No `COUNT` query is added
+  merely to populate it.
+- Malformed cursor -> 422 `VALIDATION_ERROR`. Invalid limit -> 422 `VALIDATION_ERROR`. Both use the
+  existing validation convention; no new `BAD_REQUEST` pagination convention is introduced.
+- **No pagination-index migration in the initial implementation.** The existing
+  `idx_odoo_sync_runs_org_connector` index is used as-is; an index extension is a separately
+  reviewed optimization if measurement ever shows it is needed.
+
+### Generic discovery read
+
+```
+GET /v1/connectors/{connectorId}/discovery      ConnectorRead
+```
+A READ of the most recently PERSISTED discovery snapshot. It does not run discovery —
+`POST /v1/connectors/{connectorId}/discovery` remains the execution operation, unchanged.
+
+Response: `connector_id`, `organization_id`, `status`, `error`, `discovered_at`, `entities[]` using
+the EXISTING `ConnectorDiscoveredEntity` shape (`Name`, `Group`, `FieldCount`, `Available`,
+`Accessible`, `RecommendedForSync`), extended with two small additive fields proven necessary by
+auditing the actual `OdooDiscoveryPanel` frontend component: `Warnings` and `AccessError`. No Odoo
+vocabulary (ORM model names, module names, domain taxonomy) is added to this generic type — the
+frontend regroups the flat `entities` list by `Group` and derives any rollup/recommended-list
+presentation client-side rather than the server duplicating it.
+
+**Verified persisted status vocabulary — do not assume more than source supports.** Direct
+inspection of `OdooDiscoveryService` shows exactly one call site writes a persisted snapshot
+(`SaveSnapshotAsync`, reached only after `Status = "success"` is constructed); the failure path
+(`FailSnapshot`, `Status = "failed"`) is returned directly to the caller of the live execution
+operation and is **never persisted**. Consequently a snapshot obtained through this READ route can
+currently only ever show `status = "success"`. This is recorded as a fact about today's
+implementation, not a permanent constraint on the generic contract's shape.
+
+**No discovery snapshot has ever been created for a connector -> 404 `NOT_FOUND`.** This preserves
+the CURRENT approved behavior of `GET /v1/connectors/odoo/discovery` exactly (it already 404s when
+`snapshot is null`). There is no synthetic `"never_run"` status value — a response body exists only
+when a persisted snapshot exists.
+
+### Odoo-specific discovery detail (approved replacement for an earlier polymorphic proposal)
+
+```
+GET /v1/connectors/{connectorId}/odoo/discovery-detail      ConnectorRead
+```
+The `odoo` path segment selects the SOURCE-SPECIFIC CONTRACT; it never selects the connector
+instance — `{connectorId}` alone does that, and `organization_id` never appears in the path or as a
+parameter. Security order is unchanged: JWT -> org claim -> connector loaded by `(connectorId, org)`
+-> verify persisted `source_system == "odoo"` exactly -> read Odoo-specific detail.
+
+Response: `odoo_version`, `api_mode`, `timezone`, `date_format` — exactly the four fields
+`OdooDiscoveryPanel.tsx` actually renders from today's snapshot, verified field-by-field against the
+component. Every other field the legacy `OdooDiscoverySnapshot`/`OdooSyncPlan` DTOs carry
+(`modules`, `modules_detected`, `sync_type`, `priority`, `required_fields_available`,
+`available_fields`, `missing_fields`, `sync_enabled_recommended`, and `OdooSyncPlan`'s duplicate
+copies of `organization_id`/`connector_id`/`odoo_version`/`api_mode`/`timezone`/`date_format`) is
+dead weight the panel never reads and is deliberately NOT carried forward.
+
+A same-tenant connector whose `source_system` is not exactly `"odoo"`: **no exact existing
+precedent covers this scenario** — every current route either resolves Odoo instances by filtering
+`source_system == "odoo"` before load (the legacy sole-instance routes) or dispatches generically
+with no source name in the path at all (the execution routes). The closest and most consistent
+existing convention is 404 `NOT_FOUND` — matching how both "no discovery snapshot" and "cross-tenant
+connector" already mean "this specific resource does not exist in this shape for this connector".
+This is a recommendation for implementation-time review, not an assertion of settled precedent.
+
+**No generic "detail provider" abstraction is created for this.** A future second adapter that
+proves it needs its own source-specific discovery detail gets its own strongly typed route under
+its own adapter namespace (e.g. `GET /v1/connectors/{connectorId}/{its-source}/discovery-detail`)
+after its own review — never a shared polymorphic contract, discriminator, `object`, `dynamic`, or
+`JsonElement` escape hatch. Odoo's presentation stays exactly where D6 already put it: behind the
+frontend adapter-component registry.
+
+### Error semantics (frozen)
+
+| Case | Result |
+|---|---|
+| Nonexistent connector | 404 `NOT_FOUND` |
+| Cross-tenant connector | 404 `NOT_FOUND`, indistinguishable from nonexistent |
+| No registered adapter for the persisted `source_system` at all | existing `UNSUPPORTED_CONNECTOR_SOURCE` semantics, where applicable |
+| Adapter exists, history read unsupported | 422 `CONNECTOR_OPERATION_NOT_SUPPORTED` |
+| Adapter exists, discovery read unsupported | 422 `CONNECTOR_OPERATION_NOT_SUPPORTED` |
+| History exists, zero records (this page or overall) | 200, empty list, `has_more: false`, `cursor: null` |
+| No discovery snapshot ever created | 404 `NOT_FOUND` |
+| Malformed pagination cursor | 422 `VALIDATION_ERROR` |
+| Invalid pagination limit | 422 `VALIDATION_ERROR` |
+
+No new error family is introduced. `contracts/error-codes.md` is already known to have drifted from
+the runtime error vocabulary (it does not list `AMBIGUOUS_CONNECTOR_INSTANCE`,
+`UNSUPPORTED_CONNECTOR_SOURCE`, `CONNECTOR_OPERATION_NOT_SUPPORTED`, or
+`ODOO_LEGACY_CONFIGURATION_RETIRED`, all already in production use before C+1) — this is recorded
+as pre-existing debt, not broadened or fixed here.
+
+### Database / RLS
+
+**No migration. No V038. No table rename. No new table. No index change. No RLS/grant/policy
+change.** All five `odoo_*` tables already carry `organization_id` and `connector_id`; existing
+services already query by `connectorId`. The pre-existing `FORCE ROW LEVEL SECURITY` / `NULLIF`
+inconsistency between `odoo_sync_runs`/`odoo_synced_records` (hardened) and
+`odoo_discovery_snapshots`/`odoo_sync_run_models`/`odoo_model_sync_state` (not hardened the same
+way) remains DEFERRED debt — not folded into C+1. Implementation must still add real-PostgreSQL
+restricted-runtime-role tenant-isolation tests for every new DB-backed read path, and must not
+assume the discovery-read path's RLS proof is interchangeable with the already-proven
+`odoo_sync_runs` tests, since the underlying policy enforcement genuinely differs.
+
+### Execution eligibility
+
+`IOdooExecutionConfigurationResolver` is untouched and out of scope — neither read path calls it or
+contacts Odoo. It remains a later blocker for a clean second adapter only, exactly as recorded
+above under "D5-C — real Odoo adoption and activation" and in
+`docs/ORQENTRA_CONTINUITY_HANDOFF.md`.
+
+### Frontend cutover (design only)
+
+`OdooActionRow` already receives the exact connector instance via the D6 adapter registry
+(`AdapterActionRowProps.c`), so no source-system-wide instance resolution is needed in the new data
+calls. Planned replacement: `getSyncHistoryOdoo()`/`getOdooDiscovery()` are replaced by
+connector-ID-addressed calls to the three routes above. `OdooDiscoveryPanel` and
+`SyncHistoryDrawer` stay Odoo-specific presentational components — the generic framework is not
+made to look like Odoo merely to reuse them, and Odoo's presentation is not forced to look
+generic merely to satisfy the framework.
+
+### Retirement ordering (unchanged)
+
+```
+generic backend routes exist (this section)
+  -> frontend cutover to the connector-ID routes
+  -> prove (structurally) that the legacy source-wide GET routes have no live frontend caller
+  -> separately approved retirement/tombstone of GET /v1/connectors/odoo/{sync-history,discovery,sync-plan}
+```
+The source-wide GET reads named in "Carried debt" above remain LIVE until every step above
+completes. Retirement is not part of C+1's initial implementation.

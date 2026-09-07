@@ -87,6 +87,19 @@ public sealed record ConnectorDiscoveredEntity
     public string? Group { get; init; }
 
     public int FieldCount { get; init; }
+
+    /// <summary>
+    /// Non-fatal diagnostics specific to this entity (e.g. "required fields missing"). Additive —
+    /// C+1. Defaults to an empty collection, never null, matching the same invariant
+    /// <see cref="ConnectorOperationOutcome.Warnings"/> already uses.
+    /// </summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+
+    /// <summary>
+    /// Why this entity could not be accessed, when <see cref="Accessible"/> is false. Additive —
+    /// C+1. Null when there was no access failure to report.
+    /// </summary>
+    public string? AccessError { get; init; }
 }
 
 public sealed record ConnectorDiscoveryOutcome : ConnectorOperationOutcome
