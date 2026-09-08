@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Reflection;
 using FluentAssertions;
+using OrqentraApi.Auth;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
@@ -304,6 +305,201 @@ public sealed class ConnectorContractSafetyTests
         source.Should().NotContain("SourceSystem ==");
         source.Should().NotContain("OdooSourceSystem");
     }
+
+    // ── Phase C+1-E: the source-wide legacy READ boundary ─────────────────────
+    //
+    // C+1-D moved every production frontend read onto connector-ID routes, leaving the three
+    // source-wide GETs live with ZERO callers. C+1-E FREEZES THAT REALITY. It retires nothing:
+    // the guards below prove the boundary cannot move without a deliberate test edit, which is
+    // what makes the eventual — separately approved — retirement diff reviewable.
+    //
+    // NOTE WHAT IS *NOT* ASSERTED HERE. The three GETs still resolve a sole instance, and that is
+    // correct today: they have not been retired. Asserting they do no database work would be
+    // asserting a retirement that has not been approved.
+
+    /// <summary>The three source-wide reads C+1 owns. Not retired — caller-free and frozen.</summary>
+    private static readonly string[] C1LegacyReadActions =
+        ["SyncHistory", "GetDiscovery", "GetSyncPlan"];
+
+    /// <summary>
+    /// THE SOURCE-WIDE ODOO ROUTE INVENTORY, PINNED EXACTLY.
+    ///
+    /// One assertion carries several properties that would otherwise need separate, drift-prone
+    /// tests:
+    ///
+    ///   - the C+1 legacy-READ set is exactly sync-history, discovery and sync-plan;
+    ///   - the four operational POSTs survive with their exact policies, so a broad edit of this
+    ///     controller during a read cleanup cannot retire an execution route by accident;
+    ///   - the already-retired D5-B configuration tombstones stay classified as their own thing;
+    ///   - a NEW source-wide route — a fourth legacy read especially — fails this test until
+    ///     somebody records the decision here.
+    ///
+    /// Policies are read as the union of action and controller attributes, so this reflects what
+    /// ASP.NET actually enforces rather than what a single attribute happens to say.
+    /// </summary>
+    [Fact]
+    public void SourceWideOdooRoutes_AreExactlyTheKnownCompatibilitySurface()
+    {
+        var actual = SourceWideOdooActions()
+            .Select(a => $"{Verb(a)} {Template(a)} [{PolicyOf(a)}] -> {a.Name}")
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToList();
+
+        actual.Should().BeEquivalentTo(new[]
+        {
+            // Reads owned by C+1. STILL LIVE — C+1-E guards them, it does not retire them.
+            $"GET sync-history [{ConnectorAuthorization.ReadPolicyName}] -> SyncHistory",
+            $"GET discovery [{ConnectorAuthorization.ReadPolicyName}] -> GetDiscovery",
+            $"GET sync-plan [{ConnectorAuthorization.ReadPolicyName}] -> GetSyncPlan",
+
+            // Reads NOT claimed by C+1: the connector record, and the D5-B configuration tombstone.
+            $"GET  [{ConnectorAuthorization.ReadPolicyName}] -> Get",
+            $"GET config [{ConnectorAuthorization.ReadPolicyName}] -> GetConfig",
+
+            // D5-B configuration tombstone (already retired, 410).
+            $"POST configure [{ConnectorAuthorization.ManagePolicyName}] -> Configure",
+
+            // Operational POSTs — explicitly OUT of C+1 and preserved unchanged.
+            $"POST test-connection [{ConnectorAuthorization.OperatePolicyName}] -> TestConnection",
+            $"POST sync-now [{ConnectorAuthorization.OperatePolicyName}] -> SyncNow",
+            $"POST discovery/run [{ConnectorAuthorization.OperatePolicyName}] -> RunDiscovery",
+            $"POST backfill [{ConnectorAuthorization.ManagePolicyName}] -> Backfill",
+        });
+    }
+
+    /// <summary>
+    /// The four operational source-wide POSTs are still registered, with their exact policies.
+    ///
+    /// Deliberately separate from the inventory above and deliberately narrow: this is the single
+    /// assertion a reviewer looks at to answer "did the read cleanup touch execution?". It states
+    /// the four routes positively rather than relying on an exact-set match to have covered them.
+    /// </summary>
+    [Fact]
+    public void SourceWideOdooOperationalPosts_RemainRegisteredAndUnchangedByTheReadGuard()
+    {
+        var posts = SourceWideOdooActions()
+            .Where(a => Verb(a) == "POST" && a.Name != nameof(OdooConnectorController.Configure))
+            .ToDictionary(Template, PolicyOf, StringComparer.Ordinal);
+
+        posts.Should().BeEquivalentTo(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["test-connection"] = ConnectorAuthorization.OperatePolicyName,
+            ["sync-now"]        = ConnectorAuthorization.OperatePolicyName,
+            ["discovery/run"]   = ConnectorAuthorization.OperatePolicyName,
+            ["backfill"]        = ConnectorAuthorization.ManagePolicyName,
+        });
+    }
+
+    /// <summary>
+    /// SOLE-INSTANCE RESOLUTION IS CONFINED TO THE LEGACY CONTROLLER.
+    ///
+    /// "The organization's Odoo connector" is only unambiguous while a tenant owns one. The legacy
+    /// routes carry no connector id and so must resolve it; everything else takes the id from the
+    /// route. This proves no OTHER controller has acquired the habit.
+    /// </summary>
+    [Fact]
+    public void OnlyTheLegacyOdooController_ResolvesASoleInstance()
+    {
+        var controllerDir = Path.Combine(RepoRoot(), "src/OrqentraApi/Controllers");
+
+        var offenders = Directory
+            .EnumerateFiles(controllerDir, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !string.Equals(
+                Path.GetFileName(path), "OdooConnectorController.cs", StringComparison.Ordinal))
+            .Where(path => SoleInstanceMarkers.Any(
+                marker => StripComments(File.ReadAllText(path)).Contains(marker, StringComparison.Ordinal)))
+            .Select(Path.GetFileName)
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "only the legacy source-wide controller may resolve a tenant's sole Odoo connector; " +
+            "found sole-instance resolution in: {0}", string.Join(", ", offenders));
+    }
+
+    /// <summary>
+    /// THE GENERIC CONNECTOR-ID READS MUST NEVER FALL BACK TO SOURCE-WIDE RESOLUTION.
+    ///
+    /// This is the regression that would quietly undo C+1: a generic read that, given no connector
+    /// or an unknown one, "helpfully" resolves the organization's sole Odoo connector instead of
+    /// answering 404. It would reintroduce the exact multi-instance defect C+1-D fixed, and it
+    /// would do so on the routes that replaced the legacy ones.
+    ///
+    /// The positive `connectorId:guid` assertion is also this test's ANTI-VACUITY anchor: if the
+    /// file were ever not found, misnamed or emptied, the negative checks would pass silently while
+    /// proving nothing, and that assertion fails instead.
+    /// </summary>
+    [Theory]
+    [InlineData("ConnectorReadController.cs")]
+    [InlineData("OdooDiscoveryDetailController.cs")]
+    public void GenericConnectorIdReads_NeverResolveASoleInstance(string controllerFile)
+    {
+        var source = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers", controllerFile)));
+
+        foreach (var marker in SoleInstanceMarkers)
+        {
+            source.Should().NotContain(marker,
+                "{0} is addressed by connector id and must never fall back to sole-instance " +
+                "resolution", controllerFile);
+        }
+
+        source.Should().Contain("connectorId:guid",
+            "{0}'s routes must keep requiring an explicit connector id", controllerFile);
+    }
+
+    /// <summary>
+    /// The C+1 legacy-read set is exactly three actions, and each is still present and live.
+    ///
+    /// If a later phase retires one, THIS test is where the change must be recorded — which is the
+    /// point: retirement should be a visible edit here, not a silent disappearance.
+    /// </summary>
+    [Fact]
+    public void TheC1LegacyReadSet_IsExactlyThreeStillLiveActions()
+    {
+        var reads = SourceWideOdooActions()
+            .Where(a => Verb(a) == "GET")
+            .Select(a => a.Name)
+            .ToList();
+
+        reads.Should().Contain(C1LegacyReadActions,
+            "the three source-wide reads C+1 owns must still exist — C+1-E guards them, it does " +
+            "not retire them");
+
+        C1LegacyReadActions.Should().NotContain(nameof(OdooConnectorController.Get));
+        C1LegacyReadActions.Should().NotContain(nameof(OdooConnectorController.GetConfig));
+    }
+
+    /// <summary>Method names by which a caller reaches "the organization's sole Odoo connector".</summary>
+    private static readonly string[] SoleInstanceMarkers =
+    [
+        "TryResolveSoleConnectorIdAsync",
+        "RequireSoleConnectorIdAsync",
+        "ResolveSoleInstanceAsync",
+        "RequireSoleInstanceAsync",
+    ];
+
+    private static IEnumerable<MethodInfo> SourceWideOdooActions()
+        => typeof(OdooConnectorController)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(m => !m.IsSpecialName)
+            .Where(m => m.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>(true).Any());
+
+    private static string Verb(MethodInfo action)
+        => action.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>(true)
+            .SelectMany(a => a.HttpMethods).Distinct().Single();
+
+    private static string Template(MethodInfo action)
+        => action.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>(true)
+            .Select(a => a.Template).FirstOrDefault() ?? string.Empty;
+
+    /// <summary>The effective policy: the action's own override, else the controller default.</summary>
+    private static string PolicyOf(MethodInfo action)
+        => action.GetCustomAttributes<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>(true)
+               .Select(a => a.Policy).FirstOrDefault(p => p is not null)
+           ?? action.DeclaringType!
+               .GetCustomAttributes<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>(true)
+               .Select(a => a.Policy).FirstOrDefault(p => p is not null)
+           ?? "(none)";
 
     /// <summary>Removes // and /* */ comments so prose about a pattern is not read as the pattern.</summary>
     private static string StripComments(string source)

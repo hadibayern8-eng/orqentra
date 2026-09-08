@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   fetchConnectors,
   getOdooDiscoveryDetail,
@@ -211,6 +214,101 @@ describe('connectorsApi', () => {
     // getOdooSyncPlan is deliberately STILL HERE: production-dead, zero callers, but carried to
     // C+1-E so its route, its legacy DTOs and the three backend suites that pin it retire together.
     expect(Object.keys(api)).toContain('getOdooSyncPlan');
+  });
+
+  // ── C+1-E: the source-wide legacy READ boundary, frozen ────────────────────
+
+  /**
+   * WHY THIS SCANS THE SOURCE TREE RATHER THAN MODULE EXPORTS.
+   *
+   * The guard above introspects the three service modules at runtime, which cannot see a COMPONENT
+   * that imports a legacy helper or hand-rolls a source-wide fetch — and a component is exactly
+   * where such a regression would appear, because that is where all three legacy reads lived until
+   * C+1-D. This walks every production file instead.
+   *
+   * C+1-E RETIRES NOTHING. The three backend routes remain live; this only freezes the caller
+   * reality the cutover established, so the eventual — separately approved — retirement diff is
+   * explicit rather than a silent disappearance.
+   */
+  describe('source-wide legacy reads have zero production callers', () => {
+    /** Production frontend sources: everything under src/ except the test tree. */
+    function productionSources(): Array<{ file: string; code: string }> {
+      const here = path.dirname(fileURLToPath(import.meta.url)); // src/__tests__/services
+      const root = path.resolve(here, '../..');                 // -> src/
+      const out: Array<{ file: string; code: string }> = [];
+
+      const walk = (dir: string) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name === '__tests__') continue;          // tests assert ABSENCE; not callers
+            walk(full);
+          } else if (/\.(ts|tsx)$/.test(entry.name)) {
+            out.push({ file: path.relative(root, full), code: stripComments(fs.readFileSync(full, 'utf8')) });
+          }
+        }
+      };
+      walk(root);
+      return out;
+    }
+
+    /** Comments explaining a retired route are documentation, not a call site. */
+    function stripComments(code: string): string {
+      return code
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:])\/\/.*$/gm, '$1');
+    }
+
+    // Anti-vacuity: if the walk ever found nothing, every assertion below would pass while
+    // proving nothing at all.
+    it('finds the production source tree', () => {
+      const sources = productionSources();
+      expect(sources.length).toBeGreaterThan(20);
+      expect(sources.map(s => s.file)).toContain(path.join('services', 'connectorsApi.ts'));
+      expect(sources.every(s => !s.file.includes('__tests__'))).toBe(true);
+    });
+
+    it.each([
+      ['/v1/connectors/odoo/sync-history'],
+      ['/v1/connectors/odoo/discovery'],
+    ])('no production file issues a request to %s', (route) => {
+      const offenders = productionSources()
+        .filter(s => s.code.includes(route))
+        .map(s => s.file);
+
+      expect(offenders).toEqual([]);
+    });
+
+    it('the sync-plan route string exists ONLY inside its retained compatibility helper', () => {
+      // Deliberately different from the two above: this route is NOT caller-free by absence — the
+      // dead helper still contains it. The property is that nothing ELSE does.
+      const offenders = productionSources()
+        .filter(s => s.code.includes('/v1/connectors/odoo/sync-plan'))
+        .map(s => s.file);
+
+      expect(offenders).toEqual([path.join('services', 'connectorsApi.ts')]);
+    });
+
+    it('getOdooSyncPlan is defined but called by nothing in production', () => {
+      const mentions = productionSources()
+        .filter(s => s.code.includes('getOdooSyncPlan'))
+        .map(s => s.file);
+
+      // Its own definition, and nowhere else. An import or a call site anywhere would add a file.
+      expect(mentions).toEqual([path.join('services', 'connectorsApi.ts')]);
+
+      // And within that file it must be a definition, never a self-call.
+      const own = productionSources().find(s => s.file === path.join('services', 'connectorsApi.ts'))!;
+      expect(own.code.match(/getOdooSyncPlan/g)).toHaveLength(1);
+    });
+
+    it('no production file imports the deleted source-wide read helpers', () => {
+      const offenders = productionSources()
+        .filter(s => /getSyncHistoryOdoo|getOdooDiscovery\b/.test(s.code))
+        .map(s => s.file);
+
+      expect(offenders).toEqual([]);
+    });
   });
 
   it('never places credentials in a connector URL', async () => {

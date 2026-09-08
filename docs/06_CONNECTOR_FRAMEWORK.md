@@ -1118,7 +1118,7 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
 - Secret-field `MaxLength` is not enforced.
 ---
 
-## Phase C+1 — Generic Connector Read/History Architecture (C+1-B/C+1-C1/C+1-C2/C+1-D COMPLETE; C+1-E NEXT)
+## Phase C+1 — Generic Connector Read/History Architecture (COMPLETE — C+1-B/C+1-C1/C+1-C2/C+1-D/C+1-E all COMPLETE)
 
 **Architecture: ACCEPTED (frozen).** This section documents the FROZEN design so implementation
 can proceed in small, reviewable subphases (see `docs/ORQENTRA_CONTINUITY_HANDOFF.md` for the
@@ -1436,8 +1436,81 @@ the legacy backend routes remain **live and unchanged**.
 **C+1-D required NO backend change and NO migration.** V037 remains head; V038 does not exist. The
 legacy routes `GET /v1/connectors/odoo/discovery`, `GET /v1/connectors/odoo/sync-plan` and
 `GET /v1/connectors/odoo/sync-history` all remain **live and unchanged** — C+1-D removes callers
-only. **C+1-E (structural legacy-route retirement guard) is NEXT**; retirement itself remains a
-separately approved decision.
+only.
+
+---
+
+**C+1-E — structural legacy-read guard — is COMPLETE. With it, PHASE C+1 IS COMPLETE under its
+frozen scope.**
+
+C+1 completion means: generic connector-ID history and discovery architecture exist; the typed
+Odoo discovery-detail route exists; the frontend reads exclusively by exact connector id; the
+three source-wide GETs have zero production callers; a permanent structural guard prevents that
+reverting; and the four source-wide operational POSTs are explicitly classified out of scope and
+preserved. **ACTUAL RETIREMENT OF THE THREE LEGACY GET ROUTES IS NOT A C+1 COMPLETION
+REQUIREMENT** under the frozen wording — it is a separate, separately approved compatibility
+decision that HAS NOT OCCURRED. **Item 10 remains IN PROGRESS:** Phase C+ holds further
+workstreams beyond C+1.
+
+**C+1-E RETIRES NOTHING.** All three source-wide GETs remain live and behaviourally unchanged, as
+do the four operational POSTs, the frontend compatibility helper `getOdooSyncPlan` and the legacy
+Odoo DTOs. The subphase is **tests and documentation only — zero production code changed**, on
+either side. What it delivers is a permanent freeze of the caller reality C+1-D established, so the
+eventual retirement is a visible, reviewable diff rather than a silent disappearance.
+
+- **Production caller counts, asserted rather than assumed: 0 / 0 / 0.**
+  `GET /v1/connectors/odoo/sync-history` — 0. `GET /v1/connectors/odoo/discovery` — 0.
+  `GET /v1/connectors/odoo/sync-plan` — 0 *callers*; its route string survives only inside the
+  deliberately-retained `getOdooSyncPlan`, which nothing imports or calls.
+- **Frontend guard** (`connectorsApi.test.ts`) now walks the **production source tree** (`src/`
+  minus `__tests__`, comments stripped) rather than only introspecting module exports. That matters:
+  runtime introspection of the three service modules cannot see a **component** importing a legacy
+  helper — and a component is precisely where all three legacy reads lived until C+1-D. Proven
+  non-vacuous by injecting exactly that regression (`OdooActionRow` importing `getOdooSyncPlan`),
+  which the guard caught and module introspection would have missed. A `finds the production source
+  tree` assertion fails if the walk ever returns nothing, so the guard cannot pass vacuously.
+- **Backend guards** (`ConnectorContractSafetyTests`, extending the existing structural-guard home
+  rather than adding a parallel harness):
+  - `SourceWideOdooRoutes_AreExactlyTheKnownCompatibilitySurface` pins the entire
+    `/v1/connectors/odoo/*` inventory — verb, template and **effective** policy (action override
+    unioned with the controller default). A fourth source-wide read cannot appear without editing
+    this list.
+  - `SourceWideOdooOperationalPosts_RemainRegisteredAndUnchangedByTheReadGuard` states the four
+    execution POSTs positively, so "did the read cleanup touch execution?" has a single answer.
+  - `GenericConnectorIdReads_NeverResolveASoleInstance` guards the regression that would quietly
+    undo C+1 — a generic read "helpfully" falling back to the organization's sole Odoo connector
+    instead of answering 404, reintroducing the exact multi-instance defect C+1-D fixed.
+  - `OnlyTheLegacyOdooController_ResolvesASoleInstance` confines sole-instance resolution to the one
+    controller whose routes legitimately carry no connector id.
+  - `TheC1LegacyReadSet_IsExactlyThreeStillLiveActions` records that C+1 owns exactly those three
+    reads, and that `GET /v1/connectors/odoo` and the config tombstone are **not** C+1's work.
+  - **What is deliberately NOT asserted:** that the three GETs perform no database work. They still
+    resolve a sole instance, and that is correct — they have not been retired. Asserting otherwise
+    would assert an unapproved retirement.
+- **Non-vacuity: 4/4 detected, all reverted.** A present marker made the source detectors fail; a
+  fourth source-wide GET failed the inventory pin; weakening `backfill` from Manage to Operate
+  failed the POST guard; a component-level helper import failed the frontend guard.
+- **No new RLS proof required.** C+1-E adds no tenant database path and changes no query — the
+  requirement in `docs/09_TESTING_RULES.md` attaches to tenant-scoped data paths, and there is no
+  new or changed one here. The existing real-RLS suite stays green inside the full API run.
+
+**FUTURE RETIREMENT — RECOMMENDATION ONLY, NOT IMPLEMENTED, REQUIRES SEPARATE APPROVAL.**
+Recorded so the analysis is not lost, and binding on nothing:
+
+| Route | Recommendation | Why it differs |
+|---|---|---|
+| `GET /v1/connectors/odoo/sync-history` | **410 tombstone** | had live frontend callers until `ba06d83`, so stale cached bundles are plausible |
+| `GET /v1/connectors/odoo/discovery` | **410 tombstone** | same |
+| `GET /v1/connectors/odoo/sync-plan` | **physical deletion** | caller-traced dead *before* C+1 began, so no stale bundle can call it |
+
+The local precedent is D5-B's configuration retirement: the route stays registered, authorization
+runs **first** (so retirement never becomes a disclosure of which routes exist), the tombstone
+performs **no** connector lookup, and it emits structured telemetry rather than an audit row. No
+retirement error code has been created, and `contracts/error-codes.md` is untouched — a new code is
+part of that separate step, not this one.
+
+**C+1-E required NO backend change, NO frontend change and NO migration.** V037 remains head; V038
+does not exist. `docs/05_API_SPEC.md` is unchanged because the API itself is unchanged.
 
 ### Scope
 
