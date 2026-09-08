@@ -258,14 +258,15 @@ public static class OrqentraApiServiceRegistration
         services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
         services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
 
-        // ── Generic connector read providers (Phase C+1-B — resolver infrastructure only) ──
+        // ── Generic connector read providers (Phase C+1) ──
         // SCOPED, like the adapter resolver above and UNLIKE the configuration provider resolver
         // below: a history/discovery-read provider performs a per-request, tenant-scoped database
         // read, so a singleton here would capture a scoped provider's scoped dependencies exactly as
-        // a singleton adapter resolver would. No concrete IConnectorHistoryProvider or
-        // IConnectorDiscoveryReadProvider exists yet — both resolvers below are correct and safe with
-        // zero registrations (Resolve throws, TryResolve/Supports return false); the Odoo
-        // implementations land in C+1-C1/C+1-C2, not here.
+        // a singleton adapter resolver would. C+1-C1 adds the first concrete provider (Odoo history);
+        // IConnectorDiscoveryReadProvider still has zero registrations — discovery read is C+1-C2 —
+        // and its resolver remains correct and safe with none (Resolve throws, TryResolve/Supports
+        // return false).
+        services.AddScoped<IConnectorHistoryProvider, OdooConnectorHistoryProvider>();
         services.AddScoped<IConnectorHistoryProviderResolver, ConnectorHistoryProviderResolver>();
         services.AddScoped<IConnectorDiscoveryReadProviderResolver, ConnectorDiscoveryReadProviderResolver>();
 

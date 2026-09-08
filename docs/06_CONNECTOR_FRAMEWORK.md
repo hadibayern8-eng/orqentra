@@ -1118,7 +1118,7 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
 - Secret-field `MaxLength` is not enforced.
 ---
 
-## Phase C+1 — Generic Connector Read/History Architecture (SUBPHASE C+1-B COMPLETE)
+## Phase C+1 — Generic Connector Read/History Architecture (C+1-B COMPLETE; C+1-C1 COMPLETE)
 
 **Architecture: ACCEPTED (frozen).** This section documents the FROZEN design so implementation
 can proceed in small, reviewable subphases (see `docs/ORQENTRA_CONTINUITY_HANDOFF.md` for the
@@ -1144,23 +1144,74 @@ delivered, verified directly against the working tree:
 - `ConnectorDiscoveredEntity` carries its two additive fields (`Warnings`, `AccessError`).
 - `OdooDiscoveryDetailResponse` exists under the Odoo namespace, referenced from nowhere generic.
 - `ConnectorHistoryCursorCodec` (versioned, opaque, URL-safe Base64) exists and is fully tested.
-- Both resolvers work correctly with **zero** registered providers — proven directly, not assumed.
-- **No route exists yet.** No controller, no HTTP path, no externally reachable behavior changed.
-- **No Odoo read provider exists yet.** `OdooHistoryProvider`/`OdooDiscoveryReadProvider` are
-  C+1-C1/C+1-C2 work; nothing in C+1-B touches `IOdooSyncHistoryRepository`,
-  `IOdooDiscoveryRepository`, `OdooConnectorService` or `OdooDiscoveryService`.
 - **No migration. No V038.** Real development remains at Flyway V037.
-- 79 focused C+1-B tests passed (across 6 test files). Full `orqentra-api` regression suite: 1666
-  passed / 0 failed / 173 skipped (the skips are the real-PostgreSQL/RLS harness, correctly gated
-  by absent environment variables — not required for a subphase that adds no database query and no
-  tenant-facing HTTP path). `ProductionCompositionTests`: 6 passed / 0 failed, proving the real DI
-  graph (`ValidateScopes = true`, `ValidateOnBuild = true`) stays valid with the new registrations.
+- 79 focused C+1-B tests passed (across 6 test files). `ProductionCompositionTests`: 6 passed / 0
+  failed, proving the real DI graph (`ValidateScopes = true`, `ValidateOnBuild = true`) stays valid
+  with the new registrations.
 
-C+1-C1 (history), C+1-C2 (discovery), C+1-D (frontend cutover) and C+1-E (compatibility guard) are
-**NOT STARTED**.
+**C+1-C1 — backend generic connector-ID sync-history — is COMPLETE**, including its mandatory
+real-PostgreSQL/RLS proof, which ran GREEN (see below). What C+1-C1 actually delivered, verified
+directly against the working tree:
 
-Do not read any route name below as already reachable — the contracts exist; nothing is wired to
-HTTP yet.
+- `GET /v1/connectors/{connectorId}/sync-history` exists on a new, narrowly-scoped
+  `ConnectorReadController` (`v1/connectors`, `ConnectorRead` policy) — separate from
+  `ConnectorExecutionController` (mutating) and `ConnectorsController` (control plane), matching
+  the same one-responsibility-per-controller precedent both already set.
+- The controller contains **zero source-specific branching**: it resolves tenant ownership via
+  `IConnectorService.GetByIdAsync`, checks source support via `IConnectorAdapterResolver.Supports`
+  (409 `UNSUPPORTED_CONNECTOR_SOURCE` if absent — the adapter registry, never the history-provider
+  registry, is the source-support authority), then resolves a history provider via
+  `IConnectorHistoryProviderResolver.TryResolve` (422 `CONNECTOR_OPERATION_NOT_SUPPORTED` if the
+  adapter exists but has no history-read surface).
+- `OdooConnectorHistoryProvider : IConnectorHistoryProvider` exists under `Connectors/Odoo/`,
+  registered **SCOPED**, delegating to a new `IOdooSyncHistoryRepository.GetHistoryPageAsync`
+  method. It is a pure read: no Vault, no Odoo API/XML-RPC call, no sync, no discovery, no state
+  mutation — proven structurally (its only constructor dependency is the history repository) and
+  behaviorally (focused tests assert zero external contact).
+- `PostgresOdooSyncHistoryRepository.GetHistoryPageAsync` adds the keyset SQL
+  (`ORDER BY started_at DESC, sync_run_id DESC`, `WHERE (started_at, sync_run_id) < (@cursor...)`
+  when a cursor is given) — parameterized throughout, no string-concatenated cursor values. The
+  existing `GetRecentRunsAsync` (the legacy route's bare-`LIMIT`, no-cursor query) is untouched.
+- Limit is bound as a plain string and parsed/validated in the controller (default 20, range
+  [1, 100]), so a non-numeric value reaches 422 `VALIDATION_ERROR` instead of an ASP.NET automatic
+  400. A malformed or unsupported-version cursor maps to the same 422 `VALIDATION_ERROR`, via
+  `ConnectorHistoryCursorCodec.Decode`, without leaking codec internals.
+- `pagination.total` is always `null` — no `COUNT` query was added.
+- **The existing legacy route, `GET /v1/connectors/odoo/sync-history`, is completely unchanged** —
+  same controller, same sole-instance resolution, same 20-row cap, same response shape — confirmed
+  by its untouched regression suite passing unmodified.
+- Two new error codes this route surfaces, `UNSUPPORTED_CONNECTOR_SOURCE` and
+  `CONNECTOR_OPERATION_NOT_SUPPORTED`, were added to `contracts/error-codes.md` (both already
+  existed as runtime behavior via `ConnectorExecutionController`/`GlobalExceptionFilter`; only the
+  contract documentation was missing them). `docs/05_API_SPEC.md`'s endpoint inventory lists the
+  new route.
+- 38 new focused C+1-C1 tests (provider pagination arithmetic against a fake repository; full
+  HTTP-level controller tests via the real DI graph and the in-memory Odoo history fake; one new
+  role-matrix route; one new authorization-guard pinned action; four real-PostgreSQL/RLS tests) —
+  **all 38 passed, zero skipped.** Full `orqentra-api` regression suite with the RLS environment
+  present: 1842 passed / 0 failed / 38 skipped (the 38 remaining skips are the pre-existing,
+  unrelated real-Vault-server harness, gated by its own separate environment variable — not RLS).
+- **REAL-RLS PROOF — GREEN.** The disposable `orqentra_rls_test` database (already at Flyway
+  V037; no rebuild was needed) had the approved `infra/docker/postgres/operator
+  /orqentra_api_grants.sql` matrix (re-)applied unmodified, self-verifying `orqentra_api` as
+  non-superuser/non-BYPASSRLS/non-CREATEDB/non-CREATEROLE with exactly the approved table
+  privileges (including `SELECT` on `odoo_sync_runs`, which `GetHistoryPageAsync` needs). A
+  **direct login** as `orqentra_api` (not `SET ROLE`, not `orqentra_dev`) proved
+  `session_user = current_user = orqentra_api`, `rolsuper = f`, `rolbypassrls = f`. All four new
+  tests in `RealRlsHarnessTests.cs` — exercising the actual `PostgresOdooSyncHistoryRepository
+  .GetHistoryPageAsync` method, never hand-rolled SQL — passed: same-org/two-connector instance
+  isolation, cross-tenant isolation, keyset ordering with a real duplicate-`started_at` tiebreak
+  and a decoy row on a different connector proving the cursor transition crosses no instance or
+  tenant boundary, and `odoo_sync_runs`-specific fail-closed-with-no-context. The full pre-existing
+  real-RLS baseline (123 tests across `RealRlsHarnessTests`, `RealRlsHarnessCoverageTests`,
+  `RlsLoginPostureTests`, `ConnectorConfigurationCasRlsTests` and every other `Tenancy` suite) also
+  passed unchanged, proving the disposable database and grant reapplication introduced no
+  regression to the existing proofs. No RLS policy, grant, or schema was changed — the operator
+  script was applied exactly as committed.
+
+C+1-C2 (discovery), C+1-D (frontend cutover) and C+1-E (compatibility guard) remain **NOT
+STARTED**. Do not read the discovery route or the Odoo discovery-detail route below as already
+reachable — only the history route above is wired to HTTP.
 
 ### Scope
 

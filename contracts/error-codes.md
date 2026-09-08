@@ -40,6 +40,8 @@ Standard machine-readable error codes used across all Orqentra API responses and
 | `CONNECTOR_UNKNOWN_EVENT_TYPE` | 422 | Event type not declared in connector's event type contract |
 | `CONNECTOR_CREDENTIAL_INVALID` | 422 | Vault credential reference failed to resolve or authenticate |
 | `CONNECTOR_TEST_FAILED` | 422 | test_connection check returned unreachable or auth failure |
+| `UNSUPPORTED_CONNECTOR_SOURCE` | 409 | Connector's persisted source_system has no registered adapter |
+| `CONNECTOR_OPERATION_NOT_SUPPORTED` | 422 | Adapter exists but does not support the requested operation |
 | `INGEST_SCHEMA_INVALID` | 400 | Inbound event fails schema validation |
 | `INGEST_DUPLICATE` | 200 | Event accepted but already processed (idempotent — returns 200, not error) |
 

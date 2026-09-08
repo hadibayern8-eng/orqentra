@@ -6,17 +6,15 @@ using OrqentraApi.Connectors.Framework.Reads;
 namespace OrqentraApi.Tests.Connectors;
 
 /// <summary>
-/// Phase C+1-B — proves the resolver LIFETIME directly, rather than only via the absence of a
-/// crash.
-///
-/// At this phase there is no concrete <see cref="OrqentraApi.Connectors.Framework.Reads.IConnectorHistoryProvider"/>
-/// or <see cref="OrqentraApi.Connectors.Framework.Reads.IConnectorDiscoveryReadProvider"/>
-/// registered at all, so <c>ProductionCompositionTests.EveryRegisteredService_ResolvesFromARequestScope</c>
-/// cannot yet exercise the captive-dependency failure a wrongly-singleton resolver would eventually
-/// cause — there is nothing scoped in the (currently empty) provider set for it to capture. This
-/// test asserts the registered <see cref="ServiceLifetime"/> directly, so the corrected lifetime
-/// from the C+1 architecture-freeze review is pinned even before a concrete provider exists to make
-/// the mistake observable at runtime.
+/// Phase C+1-B introduced this suite to prove the resolver LIFETIME directly, rather than only via
+/// the absence of a crash — at that phase there was no concrete
+/// <see cref="OrqentraApi.Connectors.Framework.Reads.IConnectorHistoryProvider"/> or
+/// <see cref="OrqentraApi.Connectors.Framework.Reads.IConnectorDiscoveryReadProvider"/> registered
+/// at all, so <c>ProductionCompositionTests.EveryRegisteredService_ResolvesFromARequestScope</c>
+/// could not yet exercise the captive-dependency failure a wrongly-singleton resolver would
+/// eventually cause. Phase C+1-C1 now adds the first concrete provider (Odoo history, scoped) —
+/// this suite continues to pin both the resolver lifetime and the concrete provider's lifetime as
+/// each new registration lands.
 /// </summary>
 public sealed class ConnectorReadProviderRegistrationLifetimeTests
 {
@@ -53,11 +51,11 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
     }
 
     [Fact]
-    public void NoConcreteHistoryOrDiscoveryReadProvider_IsRegisteredYet()
+    public void OdooHistoryProvider_IsRegistered_DiscoveryReadProviderIsNot()
     {
-        // C+1-B is resolver infrastructure only. Registering a fake/placeholder Odoo provider here
-        // merely to make the registry non-empty would misrepresent what has actually shipped —
-        // the Odoo implementations belong to C+1-C1/C+1-C2, not this subphase.
+        // C+1-C1 adds the first concrete provider (Odoo history), scoped. Discovery read remains
+        // C+1-C2 — registering a fake/placeholder discovery provider here merely to make that
+        // registry non-empty would misrepresent what has actually shipped.
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -74,7 +72,12 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
 
         services.AddOrqentraApiServices(configuration);
 
-        services.Should().NotContain(d => d.ServiceType == typeof(IConnectorHistoryProvider));
+        var historyProviderDescriptor = services.Single(d => d.ServiceType == typeof(IConnectorHistoryProvider));
+        historyProviderDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped,
+            "the Odoo history provider delegates to a scoped repository, so it must never be singleton");
+        historyProviderDescriptor.ImplementationType.Should().Be(
+            typeof(OrqentraApi.Connectors.Odoo.OdooConnectorHistoryProvider));
+
         services.Should().NotContain(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider));
     }
 }

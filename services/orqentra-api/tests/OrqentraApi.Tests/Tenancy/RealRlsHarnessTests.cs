@@ -1,5 +1,8 @@
 using FluentAssertions;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
+using NpgsqlTypes;
+using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Tenancy;
 
@@ -330,6 +333,193 @@ public sealed class RealRlsHarnessTests
         }
     }
 
+    // ── Phase C+1-C1: generic connector-ID history read, real Postgres proof ─────────────────
+    //
+    // Role posture (case A of the C+1-C1 RLS requirements) is already proven above by
+    // ApiRole_IsNonSuperuser_AndNoBypassRls — not duplicated here. These tests exercise the ACTUAL
+    // PostgresOdooSyncHistoryRepository.GetHistoryPageAsync method (never hand-rolled SQL standing
+    // in for it), the real keyset query the generic sync-history route depends on.
+
+    /// <summary>
+    /// Same organization, two connector instances — proves the generic route's core reason for
+    /// existing: source_system is not an instance. Each connector's history stays isolated even
+    /// though both belong to the same tenant and the same Odoo source.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetHistoryPageAsync_SameOrganization_TwoConnectors_HistoryStaysInstanceIsolated()
+    {
+        const string org = "a1a1a1a1-0000-4000-8000-000000000001";
+        var connector1 = new Guid("10101010-0000-4000-8000-000000000001");
+        var connector2 = new Guid("20202020-0000-4000-8000-000000000002");
+        var run1 = new Guid("30303030-0000-4000-8000-000000000003");
+        var run2 = new Guid("40404040-0000-4000-8000-000000000004");
+
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs   = RlsHarnessEnvironment.ApiConnectionString!;
+
+        await CleanupSyncRunFixture(adminCs, run1);
+        await CleanupSyncRunFixture(adminCs, run2);
+
+        try
+        {
+            var startedAt = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
+            await SeedSyncRunAsync(adminCs, run1, connector1, org, startedAt);
+            await SeedSyncRunAsync(adminCs, run2, connector2, org, startedAt);
+
+            var repo = CreateHistoryRepository(apiCs);
+
+            (await repo.GetHistoryPageAsync(org, connector1, fetchLimit: 10, null, null))
+                .Select(r => r.SyncRunId).Should().Equal(run1);
+            (await repo.GetHistoryPageAsync(org, connector2, fetchLimit: 10, null, null))
+                .Select(r => r.SyncRunId).Should().Equal(run2);
+        }
+        finally
+        {
+            await CleanupSyncRunFixture(adminCs, run1);
+            await CleanupSyncRunFixture(adminCs, run2);
+        }
+    }
+
+    /// <summary>
+    /// Cross-tenant proof through the ACTUAL repository method (not raw SQL): Org A context reading
+    /// its own connector sees its row; Org A context naming Org B's connector id sees nothing (RLS
+    /// and the method's own organization_id predicate agree); Org B context reading its own
+    /// connector sees its row.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetHistoryPageAsync_CrossTenant_OrgAContextNeverSeesOrgBConnectorHistory()
+    {
+        const string orgA = "a1a1a1a1-0000-4000-8000-000000000001";
+        const string orgB = "b2b2b2b2-0000-4000-8000-000000000002";
+        var connectorA = new Guid("50505050-0000-4000-8000-000000000005");
+        var connectorB = new Guid("60606060-0000-4000-8000-000000000006");
+        var runA = new Guid("70707070-0000-4000-8000-000000000007");
+        var runB = new Guid("80808080-0000-4000-8000-000000000008");
+
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs   = RlsHarnessEnvironment.ApiConnectionString!;
+
+        await CleanupSyncRunFixture(adminCs, runA);
+        await CleanupSyncRunFixture(adminCs, runB);
+
+        try
+        {
+            var startedAt = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
+            await SeedSyncRunAsync(adminCs, runA, connectorA, orgA, startedAt);
+            await SeedSyncRunAsync(adminCs, runB, connectorB, orgB, startedAt);
+
+            var repo = CreateHistoryRepository(apiCs);
+
+            (await repo.GetHistoryPageAsync(orgA, connectorA, 10, null, null))
+                .Select(r => r.SyncRunId).Should().Equal(runA);
+
+            (await repo.GetHistoryPageAsync(orgA, connectorB, 10, null, null))
+                .Should().BeEmpty("Org A context naming Org B's connector id must see nothing");
+
+            (await repo.GetHistoryPageAsync(orgB, connectorB, 10, null, null))
+                .Select(r => r.SyncRunId).Should().Equal(runB);
+        }
+        finally
+        {
+            await CleanupSyncRunFixture(adminCs, runA);
+            await CleanupSyncRunFixture(adminCs, runB);
+        }
+    }
+
+    /// <summary>
+    /// Proves the real keyset SQL's ordering and tiebreak under the actual restricted role: two rows
+    /// share an IDENTICAL <c>started_at</c>, so only PostgreSQL's own <c>sync_run_id DESC</c>
+    /// tiebreak (via the row-value comparison in the WHERE clause) can order them deterministically.
+    /// The chosen ids differ only in their final byte so the expected order follows directly from
+    /// PostgreSQL's own uuid byte-order comparison, not from .NET <see cref="Guid"/> semantics — this
+    /// is the reason this case is proven against the real database rather than the in-memory fake
+    /// (see <c>InMemoryOdooSyncHistoryRepository.GetHistoryPageAsync</c>'s own doc comment on why the
+    /// two orderings are not guaranteed to agree). A decoy row on a DIFFERENT connector, interleaved
+    /// in time between the two pages, proves the cursor transition never crosses an instance boundary
+    /// (case H of the C+1-C1 RLS requirements).
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetHistoryPageAsync_KeysetPagination_TiebreaksOnSyncRunId_PageTransitionNeverCrossesInstanceBoundary()
+    {
+        const string org = "a1a1a1a1-0000-4000-8000-000000000001";
+        var connectorId      = new Guid("90909090-0000-4000-8000-000000000009");
+        var decoyConnectorId = new Guid("b0b0b0b0-0000-4000-8000-000000000001");
+
+        var t0    = DateTimeOffset.Parse("2026-01-01T00:03:00Z");
+        var tTie  = DateTimeOffset.Parse("2026-01-01T00:02:00Z");
+        var tDecoy = DateTimeOffset.Parse("2026-01-01T00:01:30Z");
+        var t2    = DateTimeOffset.Parse("2026-01-01T00:01:00Z");
+
+        var runNewest  = new Guid("a0000000-0000-4000-8000-000000000001");
+        var runTieHigh = new Guid("a0000000-0000-4000-8000-0000000000ff"); // higher final byte
+        var runTieLow  = new Guid("a0000000-0000-4000-8000-000000000002"); // lower final byte
+        var runOldest  = new Guid("a0000000-0000-4000-8000-000000000003");
+        var runDecoy   = new Guid("b0000000-0000-4000-8000-000000000009");
+
+        var allIds = new[] { runNewest, runTieHigh, runTieLow, runOldest, runDecoy };
+
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs   = RlsHarnessEnvironment.ApiConnectionString!;
+
+        foreach (var id in allIds) await CleanupSyncRunFixture(adminCs, id);
+
+        try
+        {
+            await SeedSyncRunAsync(adminCs, runNewest,  connectorId, org, t0);
+            await SeedSyncRunAsync(adminCs, runTieHigh, connectorId, org, tTie);
+            await SeedSyncRunAsync(adminCs, runTieLow,  connectorId, org, tTie);
+            await SeedSyncRunAsync(adminCs, runOldest,  connectorId, org, t2);
+            // Decoy: a DIFFERENT connector, timestamped between the tie and the oldest row — would
+            // land inside either page if the connector_id filter were ever lost.
+            await SeedSyncRunAsync(adminCs, runDecoy, decoyConnectorId, org, tDecoy);
+
+            var repo = CreateHistoryRepository(apiCs);
+
+            // Page 1: fetchLimit 3 (requested limit 2 + 1) -> newest, then the tie broken
+            // DESCENDING by sync_run_id — 0x..ff sorts after 0x..02 in PostgreSQL's uuid ordering.
+            var page1 = await repo.GetHistoryPageAsync(org, connectorId, fetchLimit: 3, null, null);
+            page1.Select(r => r.SyncRunId).Should().Equal(runNewest, runTieHigh, runTieLow);
+
+            // A real caller with requested limit=2 derives its cursor from the last RETURNED row,
+            // i.e. index (limit - 1) = 1 -> runTieHigh, not the 3rd fetched row.
+            var cursorRow = page1[1];
+            cursorRow.SyncRunId.Should().Be(runTieHigh);
+
+            var page2 = await repo.GetHistoryPageAsync(
+                org, connectorId, fetchLimit: 3, cursorRow.StartedAt, cursorRow.SyncRunId);
+
+            page2.Select(r => r.SyncRunId).Should().Equal(runTieLow, runOldest);
+            page2.Should().NotContain(r => r.SyncRunId == runNewest || r.SyncRunId == runTieHigh);
+
+            // The decoy (a different connector) is never returned by either page.
+            page1.Should().NotContain(r => r.SyncRunId == runDecoy);
+            page2.Should().NotContain(r => r.SyncRunId == runDecoy);
+        }
+        finally
+        {
+            foreach (var id in allIds) await CleanupSyncRunFixture(adminCs, id);
+        }
+    }
+
+    /// <summary>
+    /// odoo_sync_runs specifically (not just the generic <c>users</c> table already proven by
+    /// <see cref="NoOrgContext_ForcedTenantTable_FailsClosed"/>) fails closed with no tenant context
+    /// set — confirming the exact table this route reads from carries the stronger, hardened RLS
+    /// posture the architecture record assumes (unlike the three still-deferred Odoo tables).
+    /// </summary>
+    [RequiresRlsTestDatabaseFact]
+    public async Task NoOrgContext_OdooSyncRunsForcedTenantTable_FailsClosed()
+    {
+        await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString);
+        await conn.OpenAsync();
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT count(*) FROM odoo_sync_runs";
+
+        var count = (long)(await cmd.ExecuteScalarAsync() ?? 0L);
+        count.Should().Be(0, "RLS must fail closed on odoo_sync_runs when no tenant context is set");
+    }
+
     // ── Audit log least-privilege ─────────────────────────────────────────────
 
     /// <summary>
@@ -420,5 +610,45 @@ public sealed class RealRlsHarnessTests
         del.CommandText = "DELETE FROM odoo_sync_runs WHERE sync_run_id = @run_id";
         del.Parameters.AddWithValue("run_id", runId);
         await del.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>
+    /// The real repository under test, pointed at the restricted-role RLS test connection — never a
+    /// hand-rolled stand-in query. This is the exact production type
+    /// (<c>OrqentraApiServiceRegistration</c> registers it the same way), constructed here with a
+    /// minimal in-memory <see cref="IConfiguration"/> carrying only the one connection string it reads.
+    /// </summary>
+    private static PostgresOdooSyncHistoryRepository CreateHistoryRepository(string connectionString)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+            })
+            .Build();
+        return new PostgresOdooSyncHistoryRepository(configuration);
+    }
+
+    /// <summary>Seeds one odoo_sync_runs row with an explicit started_at, via the admin connection —
+    /// the fixed-columns seed helper above always relies on the column default and cannot express
+    /// the deterministic timestamps the C+1-C1 pagination proofs need.</summary>
+    private static async Task SeedSyncRunAsync(
+        string adminCs, Guid runId, Guid connectorId, string organizationId, DateTimeOffset startedAt,
+        string status = "success")
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+        await using var ins = conn.CreateCommand();
+        ins.CommandText = @"
+            INSERT INTO odoo_sync_runs
+                (sync_run_id, connector_id, organization_id, mode, status, started_at)
+            VALUES
+                (@run_id, @conn_id, @org, 'real', @status, @started_at)";
+        ins.Parameters.AddWithValue("run_id",  runId);
+        ins.Parameters.AddWithValue("conn_id", connectorId);
+        ins.Parameters.AddWithValue("org",     Guid.Parse(organizationId));
+        ins.Parameters.AddWithValue("status",  status);
+        ins.Parameters.AddWithValue("started_at", NpgsqlDbType.TimestampTz, startedAt);
+        await ins.ExecuteNonQueryAsync();
     }
 }

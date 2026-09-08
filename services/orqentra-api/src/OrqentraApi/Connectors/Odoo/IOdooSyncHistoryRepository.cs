@@ -59,6 +59,20 @@ public interface IOdooSyncHistoryRepository
         CancellationToken ct = default);
 
     /// <summary>
+    /// Returns up to <paramref name="fetchLimit"/> sync runs for this org's connector, ordered
+    /// (started_at DESC, sync_run_id DESC) — the keyset ordering the generic connector-ID history
+    /// route (GET /v1/connectors/{connectorId}/sync-history) uses. When a cursor position is
+    /// supplied, only rows strictly after it in that ordering are returned. Callers fetch
+    /// fetchLimit = requestedLimit + 1 so has_more can be computed from the data itself, without a
+    /// COUNT query. Unlike <see cref="GetRecentRunsAsync"/> above (a bare LIMIT, no cursor), this
+    /// backs cursor pagination and is unrelated to that method's fixed cap.
+    /// </summary>
+    Task<IReadOnlyList<OdooSyncRun>> GetHistoryPageAsync(
+        string organizationId, Guid connectorId, int fetchLimit,
+        DateTimeOffset? cursorStartedAt, Guid? cursorSyncRunId,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Returns the timestamp of the last successful sync for a specific model and connector.
     /// Used for incremental sync — only fetch records with write_date >= this value.
     /// Returns null when no successful sync exists (triggers a full snapshot).

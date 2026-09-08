@@ -45,6 +45,7 @@ public sealed class ConnectorRoleMatrixTests
         { "GET",  $"/v1/connectors/{Absent}/capabilities" },
         { "GET",  $"/v1/connectors/{Absent}/health" },
         { "GET",  $"/v1/connectors/{Absent}/logs" },
+        { "GET",  $"/v1/connectors/{Absent}/sync-history" },
         { "GET",  "/v1/connectors/odoo/config" },
         { "GET",  "/v1/connectors/odoo" },
         { "GET",  "/v1/connectors/odoo/sync-history" },

@@ -137,6 +137,44 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         return Task.FromResult<IReadOnlyList<OdooSyncRun>>(result);
     }
 
+    /// <summary>
+    /// In-memory mirror of PostgresOdooSyncHistoryRepository's keyset page: same
+    /// (started_at DESC, sync_run_id DESC) ordering, same "strictly after the cursor" semantics.
+    /// Tie-break ordering here is plain <see cref="Guid"/> comparison, which is NOT guaranteed to
+    /// agree with PostgreSQL's byte-order UUID comparison for two arbitrary GUIDs sharing a
+    /// started_at — fixtures that exercise this fake must use distinct started_at values per row so
+    /// that discrepancy can never affect a result. The real tie-break is proven separately against
+    /// real PostgreSQL (see RealRlsHarnessTests).
+    /// </summary>
+    public Task<IReadOnlyList<OdooSyncRun>> GetHistoryPageAsync(
+        string organizationId, Guid connectorId, int fetchLimit,
+        DateTimeOffset? cursorStartedAt, Guid? cursorSyncRunId,
+        CancellationToken ct = default)
+    {
+        IEnumerable<OdooSyncRun> query = _runs.Values
+            .Where(r => r.OrganizationId == organizationId && r.ConnectorId == connectorId);
+
+        if (cursorStartedAt.HasValue && cursorSyncRunId.HasValue)
+        {
+            query = query.Where(r =>
+                r.StartedAt < cursorStartedAt.Value ||
+                (r.StartedAt == cursorStartedAt.Value
+                    && r.SyncRunId.CompareTo(cursorSyncRunId.Value) < 0));
+        }
+
+        var result = query
+            .OrderByDescending(r => r.StartedAt)
+            .ThenByDescending(r => r.SyncRunId)
+            .Take(fetchLimit)
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<OdooSyncRun>>(result);
+    }
+
+    /// <summary>Directly inserts a fully-formed run, for tests that need explicit control over
+    /// SyncRunId/StartedAt/Status (StartRunAsync assigns these itself and cannot express that).</summary>
+    public void SeedRun(OdooSyncRun run) => _runs[run.SyncRunId] = run;
+
     // ── Multi-model sync support ──────────────────────────────────────────────
 
     private readonly Dictionary<(string, Guid, string), DateTimeOffset> _modelSyncTimes = new();

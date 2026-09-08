@@ -248,10 +248,13 @@ public sealed class ConnectorContractSafetyTests
     {
         // The list has grown deliberately, one phase at a time, and is asserted exactly so growth
         // is always a decision rather than a drift:
-        //   Phase A — no controller consumed the resolver at all.
-        //   Phase B — ConnectorsController, for the read-only capabilities route.
-        //   Phase C2 — ConnectorExecutionController, for the generic execution routes.
-        // A third name appearing here means generic routing spread somewhere unreviewed.
+        //   Phase A    — no controller consumed the resolver at all.
+        //   Phase B    — ConnectorsController, for the read-only capabilities route.
+        //   Phase C2   — ConnectorExecutionController, for the generic execution routes.
+        //   Phase C+1-C1 — ConnectorReadController: the adapter registry (never the history-provider
+        //     registry) is the authority for whether a source_system is supported at all, so the
+        //     generic sync-history route consumes this resolver too — see its class-level doc comment.
+        // A fourth name appearing here means generic routing spread somewhere unreviewed.
         var controllers = typeof(OdooConnectorController).Assembly
             .GetTypes()
             .Where(t => typeof(Microsoft.AspNetCore.Mvc.ControllerBase).IsAssignableFrom(t) && !t.IsAbstract);
@@ -264,7 +267,7 @@ public sealed class ConnectorContractSafetyTests
             .ToList();
 
         consumers.Should().BeEquivalentTo(
-            [nameof(ConnectorsController), nameof(ConnectorExecutionController)]);
+            [nameof(ConnectorsController), nameof(ConnectorExecutionController), nameof(ConnectorReadController)]);
     }
 
     [Fact]

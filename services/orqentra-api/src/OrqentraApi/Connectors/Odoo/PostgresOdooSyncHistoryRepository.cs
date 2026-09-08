@@ -207,28 +207,95 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            var finishedAtCol = reader.GetOrdinal("finished_at");
-            var errorCol      = reader.GetOrdinal("error_message");
-
-            runs.Add(new OdooSyncRun(
-                SyncRunId:         reader.GetGuid(reader.GetOrdinal("sync_run_id")),
-                ConnectorId:       reader.GetGuid(reader.GetOrdinal("connector_id")),
-                OrganizationId:    reader.GetGuid(reader.GetOrdinal("organization_id")).ToString(),
-                Mode:              reader.GetString(reader.GetOrdinal("mode")),
-                Trigger:           reader.GetString(reader.GetOrdinal("trigger")),
-                StartedAt:         reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("started_at")),
-                FinishedAt:        reader.IsDBNull(finishedAtCol) ? null
-                                       : reader.GetFieldValue<DateTimeOffset>(finishedAtCol),
-                Status:            reader.GetString(reader.GetOrdinal("status")),
-                RecordsFetched:    reader.GetInt32(reader.GetOrdinal("records_fetched")),
-                EventsDispatched:  reader.GetInt32(reader.GetOrdinal("events_dispatched")),
-                DuplicatesSkipped: reader.GetInt32(reader.GetOrdinal("duplicates_skipped")),
-                FailedRecords:     reader.GetInt32(reader.GetOrdinal("failed_records")),
-                ErrorMessage:      reader.IsDBNull(errorCol) ? null : reader.GetString(errorCol)
-            ));
+            runs.Add(MapRun(reader));
         }
 
         return runs;
+    }
+
+    /// <summary>
+    /// Cursor keyset page backing the generic connector-ID history route. See the interface doc for
+    /// the has_more/fetchLimit contract. The row-value comparison below is the standard PostgreSQL
+    /// idiom for a two-column keyset predicate: it is exactly
+    /// <c>started_at &lt; cursor.started_at OR (started_at = cursor.started_at AND sync_run_id &lt;
+    /// cursor.sync_run_id)</c>, expressed as one indexable comparison instead of that OR.
+    /// </summary>
+    public async Task<IReadOnlyList<OdooSyncRun>> GetHistoryPageAsync(
+        string organizationId, Guid connectorId, int fetchLimit,
+        DateTimeOffset? cursorStartedAt, Guid? cursorSyncRunId,
+        CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return [];
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+
+        var hasCursor = cursorStartedAt.HasValue && cursorSyncRunId.HasValue;
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = hasCursor
+            ? @"
+                SELECT sync_run_id, connector_id, organization_id, mode, trigger,
+                       started_at, finished_at, status,
+                       records_fetched, events_dispatched, duplicates_skipped,
+                       failed_records, error_message
+                FROM odoo_sync_runs
+                WHERE organization_id = @org_id AND connector_id = @connector_id
+                  AND (started_at, sync_run_id) < (@cursor_started_at, @cursor_sync_run_id)
+                ORDER BY started_at DESC, sync_run_id DESC
+                LIMIT @limit"
+            : @"
+                SELECT sync_run_id, connector_id, organization_id, mode, trigger,
+                       started_at, finished_at, status,
+                       records_fetched, events_dispatched, duplicates_skipped,
+                       failed_records, error_message
+                FROM odoo_sync_runs
+                WHERE organization_id = @org_id AND connector_id = @connector_id
+                ORDER BY started_at DESC, sync_run_id DESC
+                LIMIT @limit";
+
+        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@limit",        fetchLimit);
+        if (hasCursor)
+        {
+            cmd.Parameters.AddWithValue("@cursor_started_at",  NpgsqlDbType.TimestampTz, cursorStartedAt!.Value);
+            cmd.Parameters.AddWithValue("@cursor_sync_run_id", NpgsqlDbType.Uuid, cursorSyncRunId!.Value);
+        }
+
+        var runs = new List<OdooSyncRun>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            runs.Add(MapRun(reader));
+        }
+
+        return runs;
+    }
+
+    private static OdooSyncRun MapRun(NpgsqlDataReader reader)
+    {
+        var finishedAtCol = reader.GetOrdinal("finished_at");
+        var errorCol      = reader.GetOrdinal("error_message");
+
+        return new OdooSyncRun(
+            SyncRunId:         reader.GetGuid(reader.GetOrdinal("sync_run_id")),
+            ConnectorId:       reader.GetGuid(reader.GetOrdinal("connector_id")),
+            OrganizationId:    reader.GetGuid(reader.GetOrdinal("organization_id")).ToString(),
+            Mode:              reader.GetString(reader.GetOrdinal("mode")),
+            Trigger:           reader.GetString(reader.GetOrdinal("trigger")),
+            StartedAt:         reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("started_at")),
+            FinishedAt:        reader.IsDBNull(finishedAtCol) ? null
+                                   : reader.GetFieldValue<DateTimeOffset>(finishedAtCol),
+            Status:            reader.GetString(reader.GetOrdinal("status")),
+            RecordsFetched:    reader.GetInt32(reader.GetOrdinal("records_fetched")),
+            EventsDispatched:  reader.GetInt32(reader.GetOrdinal("events_dispatched")),
+            DuplicatesSkipped: reader.GetInt32(reader.GetOrdinal("duplicates_skipped")),
+            FailedRecords:     reader.GetInt32(reader.GetOrdinal("failed_records")),
+            ErrorMessage:      reader.IsDBNull(errorCol) ? null : reader.GetString(errorCol)
+        );
     }
 
     public async Task<DateTimeOffset?> GetLastSuccessfulModelSyncAtAsync(
