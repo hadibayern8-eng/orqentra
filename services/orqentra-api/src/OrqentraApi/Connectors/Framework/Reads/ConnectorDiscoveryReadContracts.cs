@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using OrqentraApi.Connectors.Framework;
 
 namespace OrqentraApi.Connectors.Framework.Reads;
@@ -49,7 +50,20 @@ public static class ConnectorDiscoverySnapshotStatus
 /// </summary>
 public sealed record ConnectorDiscoverySnapshot
 {
+    /// <summary>
+    /// Wire names added in C+1-C2, the first feature to actually put this type on the wire
+    /// (<c>GET /v1/connectors/{connectorId}/discovery</c> — C+1-B's own doc comment notes "nothing
+    /// wires it to any HTTP path" yet). Required because ASP.NET Core's default
+    /// <c>System.Text.Json</c> policy for <c>AddControllers()</c> is camelCase — this API registers
+    /// no <c>AddJsonOptions</c> override — so without an explicit name <c>ConnectorId</c> would
+    /// serialize as <c>connectorId</c> rather than the frozen architecture's documented
+    /// <c>connector_id</c>. Matches the sibling C+1-C1 type <c>ConnectorSyncRun</c>, which already
+    /// does this for the same reason.
+    /// </summary>
+    [JsonPropertyName("connector_id")]
     public required Guid ConnectorId { get; init; }
+
+    [JsonPropertyName("organization_id")]
     public required string OrganizationId { get; init; }
 
     /// <summary>
@@ -58,11 +72,14 @@ public sealed record ConnectorDiscoverySnapshot
     /// A plain <c>string</c>, not <see cref="ConnectorOperationStatus"/> — see
     /// <see cref="ConnectorDiscoverySnapshotStatus"/> for why the two must not be conflated.
     /// </summary>
+    [JsonPropertyName("status")]
     public required string Status { get; init; }
 
     /// <summary>Failure detail, when applicable. Never contains credential material.</summary>
+    [JsonPropertyName("error")]
     public string? Error { get; init; }
 
+    [JsonPropertyName("discovered_at")]
     public required DateTimeOffset DiscoveredAt { get; init; }
 
     /// <summary>
@@ -71,5 +88,6 @@ public sealed record ConnectorDiscoverySnapshot
     /// names, module names, a fixed domain taxonomy) is added here — that stays on the Odoo-specific
     /// detail contract (see <c>OrqentraApi.Connectors.Odoo.OdooDiscoveryDetailResponse</c>).
     /// </summary>
+    [JsonPropertyName("entities")]
     public IReadOnlyList<ConnectorDiscoveredEntity> Entities { get; init; } = [];
 }

@@ -43,9 +43,19 @@ namespace OrqentraApi.Controllers;
 /// A cross-tenant connector id is indistinguishable from a nonexistent one — both 404 NOT_FOUND —
 /// and NOTHING below that check runs: no adapter lookup, no history-provider lookup, no read.
 ///
-/// C+1-C1 ONLY: no discovery read exists here yet (C+1-C2), and this does not replace
-/// <c>GET /v1/connectors/odoo/sync-history</c>, which remains live, unchanged, and sole-instance
+/// C+1-C2 adds a second read: <c>GET /v1/connectors/{connectorId}/discovery</c>, a READ of the
+/// latest PERSISTED discovery snapshot — it never runs discovery. That stays
+/// <c>POST /v1/connectors/{connectorId}/discovery</c> on <see cref="ConnectorExecutionController"/>,
+/// unchanged; the two coexist on the same path because HTTP method and controller both differ.
+/// Neither read here replaces <c>GET /v1/connectors/odoo/sync-history</c> or
+/// <c>GET /v1/connectors/odoo/discovery</c>, which remain live, unchanged, and sole-instance
 /// addressed until the frontend cutover (C+1-D) and a separately approved retirement.
+///
+/// The Odoo-specific discovery-DETAIL route (<c>GET /v1/connectors/{connectorId}/odoo/discovery-detail</c>)
+/// deliberately does NOT live here — see <see cref="OdooDiscoveryDetailController"/>. That route is
+/// Odoo-only by design (its own path names "odoo"), so keeping it on a separate, Odoo-aware
+/// controller keeps this controller's shared resolution logic permanently source-agnostic rather
+/// than adding a compile-time Odoo dependency to a generic class.
 /// </summary>
 [ApiController]
 [Route("v1/connectors")]
@@ -53,7 +63,8 @@ namespace OrqentraApi.Controllers;
 public sealed class ConnectorReadController(
     IConnectorService connectors,
     IConnectorAdapterResolver adapters,
-    IConnectorHistoryProviderResolver historyProviders) : ControllerBase
+    IConnectorHistoryProviderResolver historyProviders,
+    IConnectorDiscoveryReadProviderResolver discoveryProviders) : ControllerBase
 {
     /// <summary>
     /// Cursor-paginated synchronization history for exactly this connector instance.
@@ -133,6 +144,62 @@ public sealed class ConnectorReadController(
             HasMore: page.HasMore);
 
         return Ok(ResponseHelper.Paginated(page.Items, HttpContext, pagination));
+    }
+
+    /// <summary>
+    /// A READ of the most recently PERSISTED discovery snapshot for exactly this connector
+    /// instance. Does not run discovery — <c>POST /v1/connectors/{connectorId}/discovery</c> on
+    /// <see cref="ConnectorExecutionController"/> remains the execution operation, unchanged.
+    ///
+    /// No snapshot has ever been persisted for this connector → 404 <c>NOT_FOUND</c>. There is no
+    /// synthetic "never run" status — a response body exists only when a snapshot actually exists,
+    /// per <see cref="IConnectorDiscoveryReadProvider"/>'s contract.
+    /// </summary>
+    [HttpGet("{connectorId:guid}/discovery")]
+    public async Task<IActionResult> Discovery(Guid connectorId)
+    {
+        var organizationId = HttpContext.RequireOrganizationId();
+
+        // 1. (connectorId, organizationId) together. Never a global lookup + ownership check.
+        var connector = await connectors.GetByIdAsync(
+            connectorId, organizationId, HttpContext.RequestAborted);
+
+        if (connector is null)
+        {
+            // Cross-tenant and non-existent are the same answer, matching every other connector route.
+            return NotFound(ResponseHelper.Error(HttpContext,
+                new ApiError("NOT_FOUND", $"Connector {connectorId} not found")));
+        }
+
+        // 2. Source support comes from the ADAPTER registry, never the discovery-read-provider
+        //    registry — same reasoning as SyncHistory above.
+        if (!adapters.Supports(connector.SourceSystem))
+        {
+            return Conflict(ResponseHelper.Error(HttpContext,
+                new ApiError("UNSUPPORTED_CONNECTOR_SOURCE",
+                    $"No connector adapter is registered for source_system " +
+                    $"'{connector.SourceSystem}'.")));
+        }
+
+        // 3. The adapter exists; does it expose a discovery-read surface? Absence is a legitimate
+        //    capability gap on an otherwise valid, supported connector — not a missing connector.
+        if (!discoveryProviders.TryResolve(connector.SourceSystem, out var provider) || provider is null)
+        {
+            return UnprocessableEntity(ResponseHelper.Error(HttpContext,
+                new ApiError("CONNECTOR_OPERATION_NOT_SUPPORTED",
+                    $"Connector '{connector.SourceSystem}' does not support discovery reads.")));
+        }
+
+        var context = ConnectorExecutionContext.ForOrganization(organizationId, connectorId: connectorId);
+        var snapshot = await provider.GetLatestSnapshotAsync(context, HttpContext.RequestAborted);
+
+        if (snapshot is null)
+        {
+            return NotFound(ResponseHelper.Error(HttpContext,
+                new ApiError("NOT_FOUND", "No discovery snapshot found for this connector.")));
+        }
+
+        return Ok(ResponseHelper.Ok(snapshot, HttpContext));
     }
 
     /// <summary>

@@ -1,5 +1,8 @@
 using FluentAssertions;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
+using NpgsqlTypes;
+using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Tenancy;
 
@@ -347,6 +350,130 @@ public sealed class RealRlsHarnessCoverageTests
         }
     }
 
+    // ── Phase C+1-C2: generic connector-ID discovery read, real Postgres proof ──────────────
+    //
+    // These exercise the ACTUAL PostgresOdooDiscoveryRepository.GetLatestSnapshotAsync method
+    // (never hand-rolled SQL standing in for it) — the same real query
+    // OdooDiscoveryReadProvider depends on. No-context fail-closed behaviour for this table is
+    // already proven by EmptyStringContext_NonNullifOdooPolicies_FailClosedWith22P02 below; not
+    // duplicated here.
+
+    /// <summary>
+    /// Exercises the repository through the same OrgA/OrgB/ConnectorA/ConnectorB/SnapshotA/SnapshotB
+    /// fixtures SeedFixtures() already seeds for <see cref="OdooDiscovery_OrgAContext_CannotReadOrWriteCrossOrg"/>,
+    /// proving cross-tenant isolation through the exact repository path C+1-C2 depends on rather
+    /// than raw SQL.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetLatestSnapshotAsync_CrossTenant_OrgAContextNeverSeesOrgBConnectorSnapshot()
+    {
+        await SeedFixtures();
+        try
+        {
+            var repo = CreateDiscoveryRepository(RlsHarnessEnvironment.ApiConnectionString!);
+
+            var own = await repo.GetLatestSnapshotAsync(OrgA, Guid.Parse(ConnectorA));
+            own.Should().NotBeNull();
+            own!.SnapshotId.Should().Be(Guid.Parse(SnapshotA));
+
+            var cross = await repo.GetLatestSnapshotAsync(OrgA, Guid.Parse(ConnectorB));
+            cross.Should().BeNull("Org A context naming Org B's connector id must see nothing");
+
+            var otherOwn = await repo.GetLatestSnapshotAsync(OrgB, Guid.Parse(ConnectorB));
+            otherOwn.Should().NotBeNull();
+            otherOwn!.SnapshotId.Should().Be(Guid.Parse(SnapshotB));
+        }
+        finally
+        {
+            await CleanupFixtures();
+        }
+    }
+
+    /// <summary>
+    /// Same organization, two connector instances — proves the generic route's core reason for
+    /// existing: source_system is not an instance. Each connector's discovery snapshot stays
+    /// isolated even though both belong to the same tenant and the same Odoo source.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetLatestSnapshotAsync_SameOrganization_TwoConnectors_EachSeesOnlyItsOwnSnapshot()
+    {
+        const string org = "6a6a6a6a-0000-4000-8000-00000000006a";
+        var connector1 = new Guid("70707070-0000-4000-8000-000000000070");
+        var connector2 = new Guid("80808080-0000-4000-8000-000000000080");
+        var snapshot1 = new Guid("90909090-0000-4000-8000-000000000090");
+        var snapshot2 = new Guid("a0a0a0a0-0000-4000-8000-0000000000a0");
+
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs = RlsHarnessEnvironment.ApiConnectionString!;
+
+        await CleanupSnapshotFixture(adminCs, snapshot1);
+        await CleanupSnapshotFixture(adminCs, snapshot2);
+        await CleanupDiscoveryOrgFixture(adminCs, org);
+
+        try
+        {
+            await SeedDiscoveryOrgAndConnectors(adminCs, org, "RLS C+1-C2 Multi-Instance Org", [connector1, connector2]);
+            await SeedSnapshotFixture(adminCs, snapshot1, org, connector1);
+            await SeedSnapshotFixture(adminCs, snapshot2, org, connector2);
+
+            var repo = CreateDiscoveryRepository(apiCs);
+
+            var read1 = await repo.GetLatestSnapshotAsync(org, connector1);
+            var read2 = await repo.GetLatestSnapshotAsync(org, connector2);
+
+            read1.Should().NotBeNull();
+            read1!.SnapshotId.Should().Be(snapshot1);
+            read2.Should().NotBeNull();
+            read2!.SnapshotId.Should().Be(snapshot2);
+        }
+        finally
+        {
+            await CleanupSnapshotFixture(adminCs, snapshot1);
+            await CleanupSnapshotFixture(adminCs, snapshot2);
+            await CleanupDiscoveryOrgFixture(adminCs, org);
+        }
+    }
+
+    /// <summary>
+    /// Multiple snapshots exist for one connector — proves GetLatestSnapshotAsync's
+    /// <c>ORDER BY discovered_at DESC LIMIT 1</c> actually returns the newest, not an arbitrary row.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task GetLatestSnapshotAsync_MultipleSnapshotsForOneConnector_ReturnsTheLatestByDiscoveredAt()
+    {
+        const string org = "6b6b6b6b-0000-4000-8000-00000000006b";
+        var connector = new Guid("71717171-0000-4000-8000-000000000071");
+        var older = new Guid("91919191-0000-4000-8000-000000000091");
+        var newer = new Guid("a1a1a1a1-0000-4000-8000-0000000000a1");
+
+        var adminCs = RlsHarnessEnvironment.AdminConnectionString!;
+        var apiCs = RlsHarnessEnvironment.ApiConnectionString!;
+
+        await CleanupSnapshotFixture(adminCs, older);
+        await CleanupSnapshotFixture(adminCs, newer);
+        await CleanupDiscoveryOrgFixture(adminCs, org);
+
+        try
+        {
+            await SeedDiscoveryOrgAndConnectors(adminCs, org, "RLS C+1-C2 Ordering Org", [connector]);
+            await SeedSnapshotFixture(adminCs, older, org, connector, DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+            await SeedSnapshotFixture(adminCs, newer, org, connector, DateTimeOffset.Parse("2026-01-02T00:00:00Z"));
+
+            var repo = CreateDiscoveryRepository(apiCs);
+            var latest = await repo.GetLatestSnapshotAsync(org, connector);
+
+            latest.Should().NotBeNull();
+            latest!.SnapshotId.Should().Be(newer,
+                "the repository must return the newest snapshot, not an arbitrary one");
+        }
+        finally
+        {
+            await CleanupSnapshotFixture(adminCs, older);
+            await CleanupSnapshotFixture(adminCs, newer);
+            await CleanupDiscoveryOrgFixture(adminCs, org);
+        }
+    }
+
     /// <summary>
     /// Pins the CURRENT empty-string behaviour of the three Odoo policies that use
     /// <c>current_setting(...)::uuid</c> without <c>NULLIF</c>.
@@ -485,6 +612,106 @@ public sealed class RealRlsHarnessCoverageTests
                     "the refusal must be an insufficient_privilege error, proving the grant " +
                     "matrix withholds the privilege rather than relying on RLS alone");
         }
+    }
+
+    // ── C+1-C2 helpers: the real repository, and dedicated local fixtures ────
+
+    /// <summary>
+    /// The real repository under test, pointed at the restricted-role RLS test connection — never a
+    /// hand-rolled stand-in query. This is the exact production type
+    /// (<c>OrqentraApiServiceRegistration</c> registers it the same way), constructed here with a
+    /// minimal in-memory <see cref="IConfiguration"/> carrying only the one connection string it reads.
+    /// </summary>
+    private static PostgresOdooDiscoveryRepository CreateDiscoveryRepository(string connectionString)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+            })
+            .Build();
+        return new PostgresOdooDiscoveryRepository(configuration);
+    }
+
+    private static async Task SeedDiscoveryOrgAndConnectors(
+        string adminCs, string org, string orgName, IReadOnlyList<Guid> connectorIds)
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+
+        var slug = "rls-c1c2-" + Guid.Parse(org).ToString("N")[..8];
+        await using (var orgCmd = conn.CreateCommand())
+        {
+            orgCmd.CommandText = @"
+                INSERT INTO organizations (id, name, slug, region, plan_id)
+                SELECT @id, @name, @slug, 'us-east', id FROM tenant_plans WHERE plan_code = 'starter'";
+            orgCmd.Parameters.AddWithValue("id", Guid.Parse(org));
+            orgCmd.Parameters.AddWithValue("name", orgName);
+            orgCmd.Parameters.AddWithValue("slug", slug);
+            await orgCmd.ExecuteNonQueryAsync();
+        }
+
+        foreach (var connectorId in connectorIds)
+        {
+            await using var connCmd = conn.CreateCommand();
+            connCmd.CommandText = @"
+                INSERT INTO connectors
+                    (id, organization_id, connector_type, source_system, credential_ref, transport_mode)
+                VALUES (@id, @org, 'erp', 'odoo', '', 'polling')";
+            connCmd.Parameters.AddWithValue("id", connectorId);
+            connCmd.Parameters.AddWithValue("org", Guid.Parse(org));
+            await connCmd.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task SeedSnapshotFixture(
+        string adminCs, Guid snapshotId, string org, Guid connectorId, DateTimeOffset? discoveredAt = null)
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        if (discoveredAt.HasValue)
+        {
+            cmd.CommandText = @"
+                INSERT INTO odoo_discovery_snapshots
+                    (snapshot_id, organization_id, connector_id, status, discovered_at)
+                VALUES (@id, @org, @conn, 'success', @discovered_at)";
+            cmd.Parameters.AddWithValue("discovered_at", NpgsqlDbType.TimestampTz, discoveredAt.Value);
+        }
+        else
+        {
+            cmd.CommandText = @"
+                INSERT INTO odoo_discovery_snapshots
+                    (snapshot_id, organization_id, connector_id, status)
+                VALUES (@id, @org, @conn, 'success')";
+        }
+        cmd.Parameters.AddWithValue("id", snapshotId);
+        cmd.Parameters.AddWithValue("org", Guid.Parse(org));
+        cmd.Parameters.AddWithValue("conn", connectorId);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task CleanupSnapshotFixture(string adminCs, Guid snapshotId)
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM odoo_discovery_snapshots WHERE snapshot_id = @id";
+        cmd.Parameters.AddWithValue("id", snapshotId);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task CleanupDiscoveryOrgFixture(string adminCs, string org)
+    {
+        await using var conn = new NpgsqlConnection(adminCs);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            DELETE FROM odoo_discovery_snapshots WHERE organization_id = @org;
+            DELETE FROM connectors WHERE organization_id = @org;
+            DELETE FROM organizations WHERE id = @org";
+        cmd.Parameters.AddWithValue("org", Guid.Parse(org));
+        await cmd.ExecuteNonQueryAsync();
     }
 
     // ── Fixtures (admin connection only) ─────────────────────────────────────

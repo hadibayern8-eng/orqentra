@@ -12,15 +12,20 @@ namespace OrqentraApi.Tests.Connectors;
 
 /// <summary>
 /// Phase C+1-C1 — full HTTP-level proof for <c>GET /v1/connectors/{connectorId}/sync-history</c>.
+/// Phase C+1-C2 extends this file with <c>GET /v1/connectors/{connectorId}/discovery</c> —
+/// same controller, same DI graph, same "fake only the data source" approach.
 ///
 /// Runs through the REAL DI graph (real <see cref="ConnectorReadController"/>,
-/// <see cref="OdooConnectorHistoryProvider"/>, <see cref="ConnectorHistoryProviderResolver"/> via
+/// <see cref="OdooConnectorHistoryProvider"/>, <see cref="ConnectorHistoryProviderResolver"/>,
+/// <see cref="OdooDiscoveryReadProvider"/>, <c>ConnectorDiscoveryReadProviderResolver</c> via
 /// <c>OrqentraApiServiceRegistration</c> — nothing here is a hand-built controller instance),
-/// against the test host's in-memory Odoo history repository
-/// (<see cref="ApiWebApplicationFactory.SyncHistoryRepository"/>), so the pagination/error/envelope
-/// behavior under test is the actual production wiring, not a stand-in for it. Real-SQL keyset
-/// ordering and real-RLS tenant isolation are proven separately against real PostgreSQL (see
-/// RealRlsHarnessTests) — this suite proves the HTTP surface above that repository.
+/// against the test host's in-memory Odoo repositories
+/// (<see cref="ApiWebApplicationFactory.SyncHistoryRepository"/>,
+/// <see cref="ApiWebApplicationFactory.DiscoveryRepository"/>), so the pagination/error/envelope
+/// behavior under test is the actual production wiring, not a stand-in for it. Real-SQL ordering
+/// and real-RLS tenant isolation are proven separately against real PostgreSQL (see
+/// RealRlsHarnessTests / RealRlsHarnessCoverageTests) — this suite proves the HTTP surface above
+/// those repositories.
 /// </summary>
 public sealed class ConnectorReadControllerTests
 {
@@ -28,8 +33,9 @@ public sealed class ConnectorReadControllerTests
     private const string OrgB = "00000000-0000-0000-0000-000000000002";
     private static readonly DateTimeOffset Epoch = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
 
-    /// <summary>A second adapter TYPE that declares no history-read surface at all — proves the
-    /// 422 CONNECTOR_OPERATION_NOT_SUPPORTED path without touching Odoo.</summary>
+    /// <summary>A second adapter TYPE that declares no history-read OR discovery-read surface at
+    /// all — proves the 422 CONNECTOR_OPERATION_NOT_SUPPORTED path for either route without
+    /// touching Odoo.</summary>
     private sealed class StubNoHistoryAdapter : ConnectorAdapterBase
     {
         public const string Source = "stub-no-history";
@@ -396,6 +402,275 @@ public sealed class ConnectorReadControllerTests
     // proof is UnregisteredSourceSystem_Returns409UnsupportedConnectorSource and
     // AdapterWithNoHistoryProvider_Returns422ConnectorOperationNotSupported above, which show the
     // route dispatches purely by resolver lookup for a source with NO Odoo-specific handling at all.)
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Phase C+1-C2 — GET /v1/connectors/{connectorId}/discovery
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    // ── 404: nonexistent / cross-tenant ────────────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_NonexistentConnector_Returns404NotFound()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+
+        var response = await client.GetAsync($"/v1/connectors/{Guid.NewGuid()}/discovery");
+
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await ErrorCodeOf(response)).Should().Be("NOT_FOUND");
+    }
+
+    [Fact]
+    public async Task Discovery_CrossTenantConnector_Returns404_IndistinguishableFromNonexistent()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var ownedByOrgB = SeedConnector(factory, OrgB, OdooConnectorAdapter.OdooSourceSystem);
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var crossTenant = await client.GetAsync($"/v1/connectors/{ownedByOrgB.ConnectorId}/discovery");
+        var nonexistent = await client.GetAsync($"/v1/connectors/{Guid.NewGuid()}/discovery");
+
+        crossTenant.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        nonexistent.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await ErrorCodeOf(crossTenant)).Should().Be("NOT_FOUND");
+        (await ErrorCodeOf(nonexistent)).Should().Be("NOT_FOUND");
+    }
+
+    // ── 409 / 422: source support ──────────────────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_UnregisteredSourceSystem_Returns409UnsupportedConnectorSource()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, "no-such-source");
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await ErrorCodeOf(response)).Should().Be("UNSUPPORTED_CONNECTOR_SOURCE");
+    }
+
+    [Fact]
+    public async Task Discovery_AdapterWithNoDiscoveryProvider_Returns422ConnectorOperationNotSupported()
+    {
+        using var baseFactory = new ApiWebApplicationFactory();
+        using var factory = baseFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services =>
+                services.AddScoped<IConnectorAdapter, StubNoHistoryAdapter>()));
+
+        var connector = SeedConnectorInFactory(factory, OrgA, StubNoHistoryAdapter.Source);
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await ErrorCodeOf(response)).Should().Be("CONNECTOR_OPERATION_NOT_SUPPORTED");
+    }
+
+    // ── 404: no snapshot ever persisted (never a synthetic never_run 200) ─────
+
+    [Fact]
+    public async Task Discovery_NoSnapshotPersisted_Returns404NotFound()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await ErrorCodeOf(response)).Should().Be("NOT_FOUND");
+    }
+
+    // ── Persisted-data invariant violation: 500, and NOTHING leaks ────────────
+
+    [Fact]
+    public async Task Discovery_UnknownPersistedStatus_Returns500InternalError_WithoutLeakingTheValue()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+
+        var snapshotId = Guid.NewGuid();
+        factory.DiscoveryRepository.SeedSnapshot(OdooSnapshot(
+            connector.ConnectorId, OrgA, snapshotId, "sale.order",
+            status: "corrupted-status-value"));
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+        var body = await response.Content.ReadAsStringAsync();
+
+        // A persisted row whose status the writing service cannot produce is a SERVER-SIDE
+        // data-integrity fault: the caller is correctly scoped and can do nothing about it. Not 409
+        // (nothing about the request conflicts), not 422 (discovery reads ARE supported here), not
+        // 200 with a coerced status.
+        response.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+        (await ErrorCodeOf(response)).Should().Be("INTERNAL_ERROR");
+
+        // The invalid value, the snapshot id and the internal diagnostic must stay server-side.
+        body.Should().NotContain("corrupted-status-value");
+        body.Should().NotContain(snapshotId.ToString());
+        body.Should().NotContain("OdooDiscoveryService");
+        body.Should().NotContain("persisted-read status");
+        body.Should().Contain("An unexpected error occurred",
+            "the default filter arm's FIXED generic message is what the caller gets");
+    }
+
+    [Fact]
+    public async Task Discovery_UnknownPersistedStatus_IsNeverCoercedToASuccessfulResponse()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+
+        factory.DiscoveryRepository.SeedSnapshot(OdooSnapshot(
+            connector.ConnectorId, OrgA, Guid.NewGuid(), "sale.order", status: "partial"));
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+
+        response.IsSuccessStatusCode.Should().BeFalse(
+            "returning entities under a status that was never proven would misrepresent the data");
+    }
+
+    // ── Multi-instance isolation, same org ────────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_SameOrganization_TwoConnectors_EachSeesOnlyItsOwnSnapshot()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector1 = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+        var connector2 = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+
+        var snapshot1 = Guid.NewGuid();
+        var snapshot2 = Guid.NewGuid();
+        factory.DiscoveryRepository.SeedSnapshot(
+            OdooSnapshot(connector1.ConnectorId, OrgA, snapshot1, "sale.order"));
+        factory.DiscoveryRepository.SeedSnapshot(
+            OdooSnapshot(connector2.ConnectorId, OrgA, snapshot2, "res.partner"));
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+
+        var doc1 = await GetDiscovery(client, connector1.ConnectorId);
+        var doc2 = await GetDiscovery(client, connector2.ConnectorId);
+
+        doc1.RootElement.GetProperty("data").GetProperty("entities")[0]
+            .GetProperty("name").GetString().Should().Be("sale.order");
+        doc2.RootElement.GetProperty("data").GetProperty("entities")[0]
+            .GetProperty("name").GetString().Should().Be("res.partner");
+    }
+
+    // ── Generic response must not leak Odoo detail ────────────────────────────
+
+    [Fact]
+    public async Task Discovery_ResponseDoesNotLeakOdooSpecificDetail()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+        factory.DiscoveryRepository.SeedSnapshot(
+            OdooSnapshot(connector.ConnectorId, OrgA, Guid.NewGuid(), "sale.order"));
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+        var body = await response.Content.ReadAsStringAsync();
+
+        foreach (var forbidden in new[]
+        {
+            "odoo_version", "api_mode", "timezone", "date_format",
+            "modules", "sync_plan", "domains", "available_fields", "missing_fields",
+        })
+        {
+            body.Should().NotContain(forbidden,
+                $"the generic discovery response must never leak the Odoo-specific field '{forbidden}'");
+        }
+    }
+
+    // ── Envelope + generic entity shape ────────────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_ResponseEnvelope_HasTheStandardShapeAndGenericEntityFields()
+    {
+        using var factory = new ApiWebApplicationFactory();
+        var connector = SeedConnector(factory, OrgA, OdooConnectorAdapter.OdooSourceSystem);
+        factory.DiscoveryRepository.SeedSnapshot(
+            OdooSnapshot(connector.ConnectorId, OrgA, Guid.NewGuid(), "sale.order"));
+
+        var client = factory.CreateClientForOrg(OrgA, "admin");
+        var response = await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/discovery");
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+
+        root.TryGetProperty("data", out var data).Should().BeTrue();
+        root.TryGetProperty("meta", out _).Should().BeTrue();
+        root.TryGetProperty("errors", out var errors).Should().BeTrue();
+        errors.GetArrayLength().Should().Be(0);
+
+        data.GetProperty("connector_id").GetGuid().Should().Be(connector.ConnectorId);
+        data.GetProperty("organization_id").GetString().Should().Be(OrgA);
+        data.GetProperty("status").GetString().Should().Be("success");
+        data.TryGetProperty("error", out _).Should().BeTrue();
+        data.TryGetProperty("discovered_at", out _).Should().BeTrue();
+
+        var entity = data.GetProperty("entities")[0];
+        entity.TryGetProperty("name", out _).Should().BeTrue();
+        entity.TryGetProperty("group", out _).Should().BeTrue();
+        entity.TryGetProperty("field_count", out _).Should().BeTrue();
+        entity.TryGetProperty("available", out _).Should().BeTrue();
+        entity.TryGetProperty("accessible", out _).Should().BeTrue();
+        entity.TryGetProperty("recommended_for_sync", out _).Should().BeTrue();
+        entity.TryGetProperty("warnings", out _).Should().BeTrue();
+        entity.TryGetProperty("access_error", out _).Should().BeTrue();
+    }
+
+    // ── helpers (discovery) ────────────────────────────────────────────────────
+
+    private static async Task<JsonDocument> GetDiscovery(HttpClient client, Guid connectorId)
+    {
+        var response = await client.GetAsync($"/v1/connectors/{connectorId}/discovery");
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    private static OdooDiscoverySnapshot OdooSnapshot(
+        Guid connectorId, string org, Guid snapshotId, string modelName,
+        string status = "success") => new()
+    {
+        SnapshotId = snapshotId,
+        OrganizationId = org,
+        ConnectorId = connectorId.ToString(),
+        OdooVersion = "17.0",
+        ApiMode = "xmlrpc",
+        Timezone = "UTC",
+        DateFormat = "%Y-%m-%d",
+        Status = status,
+        DiscoveredAt = Epoch,
+        SyncPlan = new OdooSyncPlanResponse
+        {
+            OrganizationId = org,
+            ConnectorId = connectorId.ToString(),
+            Domains =
+            [
+                new OdooDiscoveryDomain
+                {
+                    Domain = "sales",
+                    Status = "available",
+                    Models =
+                    [
+                        new OdooDiscoveryModelResult
+                        {
+                            Model = modelName,
+                            Available = true,
+                            Accessible = true,
+                            SyncEnabledRecommended = true,
+                            AvailableFields = ["id", "name"],
+                        },
+                    ],
+                },
+            ],
+        },
+    };
 
     // ── helpers ────────────────────────────────────────────────────────────────
 

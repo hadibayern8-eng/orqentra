@@ -90,6 +90,9 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
     // Exposed so connector metrics tests can seed sync run history.
     public InMemoryOdooSyncHistoryRepository SyncHistoryRepository { get; } = new();
 
+    // Exposed so C+1-C2 discovery-read tests can seed persisted discovery snapshots.
+    public InMemoryOdooDiscoveryRepository DiscoveryRepository { get; } = new();
+
     // Exposed so backfill tests can inspect calls and configure results.
     public InMemoryOdooBackfillService BackfillService { get; } = new();
 
@@ -215,8 +218,14 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IOdooBackfillService>();
             services.AddSingleton<IOdooBackfillService>(BackfillService);
 
-            // Swap out OdooDiscoveryService with the in-memory test double.
+            // Swap out OdooDiscoveryService with the in-memory test double. IOdooDiscoveryRepository
+            // now ALSO needs a fake (C+1-C2): OdooDiscoveryReadProvider and
+            // OdooDiscoveryDetailController depend on it directly, not on IOdooDiscoveryService, so
+            // leaving it unregistered would fail DI resolution for ConnectorReadController and
+            // OdooDiscoveryDetailController on every request, not just discovery-specific ones —
+            // both list a resolver/repository requiring it as a constructor parameter.
             services.RemoveAll<IOdooDiscoveryRepository>();
+            services.AddSingleton<IOdooDiscoveryRepository>(DiscoveryRepository);
             services.RemoveAll<IOdooDiscoveryService>();
             services.AddScoped<IOdooDiscoveryService, InMemoryOdooDiscoveryService>();
 

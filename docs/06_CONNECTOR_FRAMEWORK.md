@@ -1118,7 +1118,7 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
 - Secret-field `MaxLength` is not enforced.
 ---
 
-## Phase C+1 — Generic Connector Read/History Architecture (C+1-B COMPLETE; C+1-C1 COMPLETE)
+## Phase C+1 — Generic Connector Read/History Architecture (C+1-B COMPLETE; C+1-C1 COMPLETE; C+1-C2 COMPLETE; C+1-D NEXT)
 
 **Architecture: ACCEPTED (frozen).** This section documents the FROZEN design so implementation
 can proceed in small, reviewable subphases (see `docs/ORQENTRA_CONTINUITY_HANDOFF.md` for the
@@ -1209,9 +1209,140 @@ directly against the working tree:
   regression to the existing proofs. No RLS policy, grant, or schema was changed — the operator
   script was applied exactly as committed.
 
-C+1-C2 (discovery), C+1-D (frontend cutover) and C+1-E (compatibility guard) remain **NOT
-STARTED**. Do not read the discovery route or the Odoo discovery-detail route below as already
-reachable — only the history route above is wired to HTTP.
+**C+1-C2 — backend generic connector-ID persisted discovery read — is COMPLETE**, including its
+mandatory real-PostgreSQL/RLS proof and a follow-up contract-boundary review, both GREEN. What
+C+1-C2 delivered, verified directly against the source:
+
+- `GET /v1/connectors/{connectorId}/discovery` exists as a second action on the existing
+  `ConnectorReadController` (`v1/connectors`, `ConnectorRead` policy) — a READ of the latest
+  PERSISTED discovery snapshot; it never runs discovery. `POST /v1/connectors/{connectorId}/discovery`
+  on `ConnectorExecutionController` remains the unchanged execution operation; the two coexist on
+  the identical path because HTTP method and controller both differ. The controller gained one new
+  constructor dependency, `IConnectorDiscoveryReadProviderResolver`, and contains the same
+  zero-source-branching resolution order as `SyncHistory`: tenant-scoped connector lookup, then the
+  ADAPTER registry (never the discovery-provider registry) as source-support authority (409
+  `UNSUPPORTED_CONNECTOR_SOURCE`), then the discovery-provider registry for read-support (422
+  `CONNECTOR_OPERATION_NOT_SUPPORTED`), then the read itself (404 `NOT_FOUND` when no snapshot was
+  ever persisted — no synthetic `never_run` status).
+- `GET /v1/connectors/{connectorId}/odoo/discovery-detail` exists on a NEW, separate, deliberately
+  Odoo-aware `OdooDiscoveryDetailController` — not on `ConnectorReadController`, so that controller
+  stays permanently source-agnostic with no compile-time Odoo dependency. This route does not
+  consult the adapter or discovery-provider registries at all: it checks
+  `source_system == "odoo"` (ordinal, exact) directly after the tenant-scoped connector lookup, and
+  a same-tenant connector whose source is anything else is 404 `NOT_FOUND` — byte-identical to the
+  "connector not found" message, so a wrong-source connector's existence is never disclosed.
+- `OdooDiscoveryReadProvider : IConnectorDiscoveryReadProvider` exists under `Connectors/Odoo/`,
+  registered **SCOPED**, delegating directly to the existing `IOdooDiscoveryRepository`
+  (not `IOdooDiscoveryService` — tenant ownership is already proven by the calling controller, so
+  going through the service would redundantly re-check it). A pure read: no Vault, no Odoo
+  API/XML-RPC call, no discovery execution, no state mutation — proven structurally (its only
+  constructor dependency is the discovery repository) and behaviorally.
+- **The Odoo → generic discovery-entity mapping exists exactly ONCE**, in the pure static helper
+  `OdooDiscoveryProjection.ToGenericEntities(OdooSyncPlanResponse)` under `Connectors/Odoo/`. Both
+  discovery paths call it: `OdooConnectorAdapter.DiscoverCoreAsync` (live execution) and
+  `OdooDiscoveryReadProvider` (persisted read). This is the correct boundary because **both paths
+  project the identical source type** — an `OdooSyncPlanResponse` always produced by
+  `OdooDiscoveryService` — so two copies would be two things that merely happened to agree. The
+  helper is pure by construction: static, sealed, no constructors, no fields, no database, no Vault,
+  no HTTP, no clock, and no source-system branching (a second connector gets its own projection next
+  to its own adapter, never a branch inside this one). A structural test scans every file under
+  `Connectors/Odoo/` and fails if any file other than the helper constructs a
+  `ConnectorDiscoveredEntity`.
+  - Mapping, pinned field-for-field: `Name` ← `model.Model`; `Group` ← `domain.Domain`;
+    `Available`/`Accessible` ← the same-named persisted fields; `RecommendedForSync` ←
+    `model.SyncEnabledRecommended`; `FieldCount` ← `model.AvailableFields.Count`; `Warnings` ←
+    `model.Warnings`; `AccessError` ← `model.AccessError`.
+  - `FieldCount` has ONE proven meaning — the count of fields discovery confirmed present. It is
+    deliberately **not** available + missing; `MissingFields` names fields the model does not have.
+    Pinned by a test using a model with 1 available + 1 missing field and asserting `FieldCount == 1`.
+  - `Warnings`/`AccessError` are now populated on **both** paths, because `OdooDiscoveryService`
+    computes both per model on the single code path the two paths share — so the domain carries one
+    meaning for them rather than one path silently dropping data it holds. **This does not change
+    what `POST /discovery` returns:** that route serializes `ConnectorDiscoveredEntityResponse`,
+    whose field set (`name`, `available`, `accessible`, `recommended_for_sync`, `group`,
+    `field_count`) deliberately excludes both and is unchanged. Domain completeness on one side, a
+    frozen wire contract on the other — pinned from both sides by
+    `ConnectorDiscoveryWireContractTests`.
+- **A persisted status outside the accepted vocabulary is a SERVER-SIDE data-integrity fault, and is
+  reported as one.** `OdooDiscoveryReadProvider` throws
+  `ConnectorPersistedReadInvariantException`, which `GlobalExceptionFilter` deliberately does NOT
+  map — so it reaches the default arm as **HTTP 500 `INTERNAL_ERROR` with that arm's fixed generic
+  message**, while the full diagnostic (the offending status value and the snapshot id) stays
+  server-side in the filter's `LogError`. It is never silently coerced to `"success"`. This
+  deliberately corrects the guard's first implementation, which threw `InvalidOperationException`:
+  that maps to **409 `CONFLICT`** and returns `exception.Message` verbatim, so it both mis-stated the
+  fault class (nothing about the request conflicts with anything — the caller is correctly
+  authenticated, correctly scoped, and can do nothing about the row) and **echoed the invalid
+  persisted value and snapshot id straight back to the caller**. The exception type derives directly
+  from `Exception` for exactly this reason; a filter arm must never be added for it, and it must
+  never derive from `InvalidOperationException`. Pinned by unit tests (correct type, and NOT
+  assignable to any mapped family) and an API test asserting 500 + `INTERNAL_ERROR` + the absence of
+  the status value, the snapshot id and the internal diagnostic text from the response body. The
+  same-class precedent is `VaultSecretStoreException`, whose own comment states the rule this now
+  follows: detail that must be logged but never returned.
+- **`ConnectorDiscoverySnapshot` and `ConnectorDiscoveredEntity` gained explicit
+  `[JsonPropertyName]` snake_case attributes** — a fix, not a redesign: this is the first feature to
+  actually put either type on the wire, and this API registers no `AddJsonOptions` naming-policy
+  override, so ASP.NET Core's default (camelCase) would otherwise have serialized e.g.
+  `recommended_for_sync` as `recommendedForSync`, contradicting this section's own documented
+  response shape. Matches the sibling C+1-C1 type `ConnectorSyncRun`, which already carries the
+  same attributes for the same reason.
+- **The existing legacy routes, `GET /v1/connectors/odoo/discovery` and
+  `GET /v1/connectors/odoo/sync-plan`, are completely unchanged** — `OdooConnectorController.cs`,
+  `OdooDiscoveryService.cs`, `IOdooDiscoveryRepository.cs` and `PostgresOdooDiscoveryRepository.cs`
+  all show an empty `git diff`; their existing tests all pass unmodified.
+- **The pre-existing `POST /v1/connectors/{connectorId}/discovery` wire contract is unchanged.**
+  Proven two ways. Structurally: `ConnectorExecutionController.cs` and `ConnectorExecutionDtos.cs`
+  both show an **empty `git diff`** against the C+1-C1 base commit, and the execution route never
+  serializes the generic types the `[JsonPropertyName]` fix touched — it projects into
+  `ConnectorDiscoveryResponse`/`ConnectorDiscoveredEntityResponse`, which have always carried their
+  own explicit snake_case attributes. Behaviorally: `ConnectorDiscoveryWireContractTests` pins the
+  POST response's exact top-level field set and exact per-entity field set — transcribed literally
+  from the base commit — asserts the entity carries neither `warnings` nor `access_error`, asserts
+  snake_case rather than camelCase, and asserts the derived aggregate counters
+  (`entities_discovered`, `entities_recommended_for_sync`) are unaffected by the shared projection
+  now populating the two extra domain fields.
+- 68 focused C+1-C2 tests (persisted-snapshot projection against a fake repository; the shared
+  projection helper including its purity and single-source-of-truth structural guards; both
+  discovery wire contracts pinned against each other; full HTTP-level tests for both new routes via
+  the real DI graph and a new in-memory Odoo discovery repository fake; the persisted-invariant
+  500/no-leak API tests; two new role-matrix routes; two new authorization-guard pinned actions;
+  three real-PostgreSQL/RLS tests) — **all 68 passed, zero skipped.** Full `orqentra-api` regression
+  suite with the RLS environment present: **1898 passed / 0 failed / 38 skipped** (the 38 remaining
+  skips are the pre-existing, unrelated real-Vault-server harness — 18
+  `ConnectorConfigurationVaultAcceptanceTests`, 8 `ConnectorSecretMigrationTests`, 6
+  `VaultHarnessTests`, 5 `VaultFencingHarnessTests`, 1 infrastructure — **not RLS, and not
+  discovery**).
+- **REAL-RLS PROOF — GREEN.** The disposable `orqentra_rls_test` database (unchanged from C+1-C1)
+  had the approved `infra/docker/postgres/operator/orqentra_api_grants.sql` matrix already in
+  place — no reapplication needed. A **direct login** as `orqentra_api` proved
+  `session_user = current_user = orqentra_api`, `rolsuper = f`, `rolbypassrls = f`. All three new
+  tests — exercising the actual `PostgresOdooDiscoveryRepository.GetLatestSnapshotAsync` method,
+  never hand-rolled SQL — passed: same-org/two-connector instance isolation, cross-tenant
+  isolation (reusing `RealRlsHarnessCoverageTests`' existing `SeedFixtures`/`CleanupFixtures`
+  fixtures), and multiple-snapshots-per-connector ordering. The pre-existing
+  `odoo_discovery_snapshots`-specific tests (`OdooDiscovery_OrgAContext_CannotReadOrWriteCrossOrg`,
+  `EmptyStringContext_NonNullifOdooPolicies_FailClosedWith22P02`) also passed unchanged — confirmed
+  live: `relrowsecurity = t`, `relforcerowsecurity = f` (RLS enabled, not FORCE — the documented,
+  deliberately-deferred hardening debt below, unchanged by this subphase). The full pre-existing
+  real-RLS baseline (126 tests, all `Tenancy` suites) also passed unchanged. No RLS policy, grant,
+  or schema was changed. **Re-run green after the contract-boundary corrections above** (126 passed /
+  0 failed / 0 skipped): those corrections did not touch repository or query semantics —
+  `PostgresOdooDiscoveryRepository.cs`, `IOdooDiscoveryRepository.cs` and `OdooDiscoveryService.cs`
+  all remain at an empty `git diff` — but the harness was re-run rather than merely relied upon,
+  since the read provider that calls the repository did change.
+
+**C+1-C2 required NO migration.** The Flyway head remains **V037**; **V038 does not exist** and must
+not be reserved. C+1-C2 read `odoo_discovery_snapshots` through the existing repository and the
+existing RLS policy without adding an index, altering a policy, or changing a grant.
+
+**C+1-D (frontend cutover) is NEXT; C+1-E (compatibility guard) remains NOT STARTED.** Do not read
+either read route below as already cut over in the frontend — `OdooActionRow.tsx`,
+`OdooDiscoveryPanel.tsx` and `connectorsApi.ts` are entirely untouched and still call only the
+legacy source-wide routes, which remain **live and unchanged**
+(`GET /v1/connectors/odoo/discovery`, `GET /v1/connectors/odoo/sync-plan`,
+`GET /v1/connectors/odoo/sync-history`). Retiring any of them is a separately approved decision, not
+a consequence of C+1-C2.
 
 ### Scope
 

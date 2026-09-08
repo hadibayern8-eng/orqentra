@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace OrqentraApi.Connectors.Framework;
 
 /// <summary>
@@ -78,14 +80,32 @@ public sealed record ConnectorTestOutcome : ConnectorOperationOutcome
 /// </summary>
 public sealed record ConnectorDiscoveredEntity
 {
+    /// <summary>
+    /// Wire names added in C+1-C2, the first feature to actually put this type on the wire
+    /// (<c>GET /v1/connectors/{connectorId}/discovery</c>). Required because ASP.NET Core's
+    /// default <c>System.Text.Json</c> policy for <c>AddControllers()</c> is camelCase — this API
+    /// registers no <c>AddJsonOptions</c> override — so without an explicit name every property
+    /// here would serialize as e.g. <c>recommendedForSync</c> rather than the documented
+    /// <c>recommended_for_sync</c>. Matches the sibling C+1-B/C+1-C1 type <c>ConnectorSyncRun</c>,
+    /// which already does this for the same reason.
+    /// </summary>
+    [JsonPropertyName("name")]
     public required string Name { get; init; }
+
+    [JsonPropertyName("available")]
     public bool Available { get; init; }
+
+    [JsonPropertyName("accessible")]
     public bool Accessible { get; init; }
+
+    [JsonPropertyName("recommended_for_sync")]
     public bool RecommendedForSync { get; init; }
 
     /// <summary>Optional grouping the source reports (e.g. a functional domain). Null when ungrouped.</summary>
+    [JsonPropertyName("group")]
     public string? Group { get; init; }
 
+    [JsonPropertyName("field_count")]
     public int FieldCount { get; init; }
 
     /// <summary>
@@ -93,12 +113,14 @@ public sealed record ConnectorDiscoveredEntity
     /// C+1. Defaults to an empty collection, never null, matching the same invariant
     /// <see cref="ConnectorOperationOutcome.Warnings"/> already uses.
     /// </summary>
+    [JsonPropertyName("warnings")]
     public IReadOnlyList<string> Warnings { get; init; } = [];
 
     /// <summary>
     /// Why this entity could not be accessed, when <see cref="Accessible"/> is false. Additive —
     /// C+1. Null when there was no access failure to report.
     /// </summary>
+    [JsonPropertyName("access_error")]
     public string? AccessError { get; init; }
 }
 

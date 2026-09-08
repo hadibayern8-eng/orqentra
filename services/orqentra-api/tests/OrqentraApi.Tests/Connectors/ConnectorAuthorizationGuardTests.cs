@@ -260,6 +260,8 @@ public sealed class ConnectorAuthorizationGuardTests
     [InlineData("ConnectorsController", "GetHealth", "ConnectorRead")]
     [InlineData("ConnectorsController", "GetLogs", "ConnectorRead")]
     [InlineData("ConnectorReadController", "SyncHistory", "ConnectorRead")]
+    [InlineData("ConnectorReadController", "Discovery", "ConnectorRead")]
+    [InlineData("OdooDiscoveryDetailController", "OdooDiscoveryDetail", "ConnectorRead")]
     [InlineData("OdooConnectorController", "GetConfig", "ConnectorRead")]
     [InlineData("OdooConnectorController", "Get", "ConnectorRead")]
     [InlineData("OdooConnectorController", "SyncHistory", "ConnectorRead")]
@@ -340,8 +342,10 @@ public sealed class ConnectorAuthorizationGuardTests
         var total = ConnectorControllers().Sum(c => ActionsOf(c).Count());
 
         // 27 through D3D, plus the three D4 generic configuration routes, plus C+1-C1's
-        // ConnectorReadController.SyncHistory (ConnectorRead, inherited from the class attribute).
-        total.Should().Be(33,
+        // ConnectorReadController.SyncHistory, plus C+1-C2's ConnectorReadController.Discovery and
+        // OdooDiscoveryDetailController.OdooDiscoveryDetail (all ConnectorRead, inherited from
+        // their class-level attribute).
+        total.Should().Be(35,
             "adding or removing a connector action must force a deliberate policy decision here");
     }
 

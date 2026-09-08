@@ -12,9 +12,9 @@ namespace OrqentraApi.Tests.Connectors;
 /// <see cref="OrqentraApi.Connectors.Framework.Reads.IConnectorDiscoveryReadProvider"/> registered
 /// at all, so <c>ProductionCompositionTests.EveryRegisteredService_ResolvesFromARequestScope</c>
 /// could not yet exercise the captive-dependency failure a wrongly-singleton resolver would
-/// eventually cause. Phase C+1-C1 now adds the first concrete provider (Odoo history, scoped) —
-/// this suite continues to pin both the resolver lifetime and the concrete provider's lifetime as
-/// each new registration lands.
+/// eventually cause. Phase C+1-C1 added the first concrete provider (Odoo history, scoped); Phase
+/// C+1-C2 adds the second (Odoo discovery read, scoped) — this suite continues to pin both the
+/// resolver lifetime and each concrete provider's lifetime as every new registration lands.
 /// </summary>
 public sealed class ConnectorReadProviderRegistrationLifetimeTests
 {
@@ -51,11 +51,10 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
     }
 
     [Fact]
-    public void OdooHistoryProvider_IsRegistered_DiscoveryReadProviderIsNot()
+    public void OdooHistoryAndDiscoveryReadProviders_AreBothRegistered_Scoped()
     {
-        // C+1-C1 adds the first concrete provider (Odoo history), scoped. Discovery read remains
-        // C+1-C2 — registering a fake/placeholder discovery provider here merely to make that
-        // registry non-empty would misrepresent what has actually shipped.
+        // C+1-C1 added the first concrete provider (Odoo history), scoped. C+1-C2 adds the second
+        // (Odoo discovery read), also scoped.
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -78,7 +77,11 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
         historyProviderDescriptor.ImplementationType.Should().Be(
             typeof(OrqentraApi.Connectors.Odoo.OdooConnectorHistoryProvider));
 
-        services.Should().NotContain(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider));
+        var discoveryProviderDescriptor = services.Single(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider));
+        discoveryProviderDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped,
+            "the Odoo discovery-read provider delegates to a scoped repository, so it must never be singleton");
+        discoveryProviderDescriptor.ImplementationType.Should().Be(
+            typeof(OrqentraApi.Connectors.Odoo.OdooDiscoveryReadProvider));
     }
 }
 

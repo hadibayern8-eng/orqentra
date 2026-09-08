@@ -93,18 +93,13 @@ public sealed class OdooConnectorAdapter(
         var snapshot = await discoveryService.RunDiscoveryAsync(context.OrganizationId, RequireConnectorId(context), ct);
 
         // Odoo groups models by functional domain. Flattened to generic entities, keeping the
-        // domain as the generic Group so the grouping is not lost.
-        var entities = snapshot.SyncPlan.Domains
-            .SelectMany(domain => domain.Models.Select(model => new ConnectorDiscoveredEntity
-            {
-                Name = model.Model,
-                Available = model.Available,
-                Accessible = model.Accessible,
-                RecommendedForSync = model.SyncEnabledRecommended,
-                Group = domain.Domain,
-                FieldCount = model.AvailableFields.Count,
-            }))
-            .ToList();
+        // domain as the generic Group so the grouping is not lost. The mapping itself lives in
+        // OdooDiscoveryProjection because the persisted-read path (OdooDiscoveryReadProvider)
+        // projects the identical OdooSyncPlanResponse and must not maintain a second copy of it.
+        // This route's own wire DTO is unchanged: ConnectorDiscoveredEntityResponse still exposes
+        // exactly its six fields, so the projection's Warnings/AccessError never reach this
+        // response.
+        var entities = OdooDiscoveryProjection.ToGenericEntities(snapshot.SyncPlan);
 
         return new ConnectorDiscoveryOutcome
         {
