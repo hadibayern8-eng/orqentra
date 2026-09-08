@@ -14,15 +14,17 @@ import { OdooDiscoveryPanel } from '@/components/OdooDiscoveryPanel';
 import { useConnectorStyles } from '@/components/connectorStyles';
 import { useConnectorPermissions } from '@/hooks/useConnectorPermissions';
 import { useOrganization } from '@/context/OrganizationContext';
+import { getOdooDiscoveryDetail } from '@/services/connectorsApi';
 import {
-  getSyncHistoryOdoo, getOdooDiscovery,
-} from '@/services/connectorsApi';
+  getConnectorSyncHistory, getConnectorDiscovery,
+} from '@/services/connectorReadApi';
 import {
   testConnectorConnection, runConnectorDiscovery, syncConnectorNow, backfillConnector,
 } from '@/services/connectorExecutionApi';
+import type { OdooConnectorState } from '@/types/connector';
 import type {
-  OdooConnectorState, OdooSyncRun, OdooDiscoverySnapshot,
-} from '@/types/connector';
+  ConnectorSyncRun, ConnectorDiscoverySnapshot, ConnectorDiscoveredEntity, OdooDiscoveryDetail,
+} from '@/types/connectorRead';
 import type {
   ConnectorBackfillMode, ConnectorBackfillResult,
 } from '@/types/connectorExecution';
@@ -43,6 +45,15 @@ import type { AdapterActionRowProps } from '@/connectors/adapterRegistry';
  * EXACT INSTANCE. Every operation below is addressed by `c.connector_id`. Nothing here re-resolves
  * a connector from `source_system`, so two Odoo connectors in one tenant drive two independent
  * rows with independent state.
+ *
+ * That was only true of EXECUTION until C+1-D. The two READS — sync history and discovery — used
+ * source-wide routes that resolved the connector by source system, and their effect was keyed on
+ * the organization rather than the connector, so both rows of a two-Odoo tenant fetched and showed
+ * the same tenant-wide data. They are now `GET /v1/connectors/{connectorId}/sync-history`,
+ * `GET /v1/connectors/{connectorId}/discovery` and the Odoo-specific
+ * `GET /v1/connectors/{connectorId}/odoo/discovery-detail`, the read effect is keyed on
+ * `c.connector_id`, and a stale-response guard stops a response for one instance landing in
+ * another's state.
  */
 function toSyncStatusBadge(status: string) {
   switch (status) {
@@ -79,7 +90,7 @@ function durationSeconds(start: string, end: string | null | undefined): string 
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function syncRunSummary(run: OdooSyncRun): string {
+function syncRunSummary(run: ConnectorSyncRun): string {
   if (run.status === 'failed') {
     return run.error_message
       ? `Failed: ${run.error_message}`
@@ -117,20 +128,22 @@ function DetailField({
 // ── Sync history drawer (full history list + inline run detail) ───────────────
 
 function SyncHistoryDrawer({
-  runs, open, onClose,
+  runs, hasMore, open, onClose,
 }: {
-  runs: OdooSyncRun[];
+  runs: ConnectorSyncRun[];
+  /** More runs exist beyond this page. The generic read returns no total, so this is all we know. */
+  hasMore: boolean;
   open: boolean;
   onClose: () => void;
 }) {
   const styles = useConnectorStyles();
-  const [selectedRun, setSelectedRun] = useState<OdooSyncRun | null>(null);
+  const [selectedRun, setSelectedRun] = useState<ConnectorSyncRun | null>(null);
 
   useEffect(() => {
     if (!open) setSelectedRun(null);
   }, [open]);
 
-  function handleRowClick(run: OdooSyncRun) {
+  function handleRowClick(run: ConnectorSyncRun) {
     setSelectedRun(prev => prev?.sync_run_id === run.sync_run_id ? null : run);
   }
 
@@ -149,7 +162,13 @@ function SyncHistoryDrawer({
       open={open}
       onClose={onClose}
       title="Sync History"
-      subtitle={`Last ${runs.length} run${runs.length !== 1 ? 's' : ''}`}
+      // `pagination.total` is null on this route, so the page size is NOT a total and must not be
+      // presented as one. When more runs exist, say so instead of implying this is all of them.
+      subtitle={
+        hasMore
+          ? `Newest ${runs.length} runs · more available`
+          : `Last ${runs.length} run${runs.length !== 1 ? 's' : ''}`
+      }
     >
       <div data-testid="sync-history-panel">
         <div className={styles.historyHeaderRow}>
@@ -228,14 +247,19 @@ function SyncHistoryDrawer({
 // ── History summary cue (single row in connector card) ────────────────────────
 
 function HistorySummaryCue({
-  runs, onOpen,
+  runs, hasMore, onOpen,
 }: {
-  runs: OdooSyncRun[];
+  runs: ConnectorSyncRun[];
+  hasMore: boolean;
   onOpen: () => void;
 }) {
   const styles = useConnectorStyles();
   if (runs.length === 0) return null;
   const latest = runs[0];
+  // "20 sync runs" would assert a total the API never gives us. "20+" is what we actually know.
+  const countLabel = hasMore
+    ? `${runs.length}+ sync runs`
+    : `${runs.length} sync run${runs.length !== 1 ? 's' : ''}`;
   return (
     <div
       className={styles.historyCue}
@@ -247,7 +271,7 @@ function HistorySummaryCue({
       aria-label="Open sync history"
     >
       <HistoryRegular style={{ fontSize: 13 }} />
-      <span>{runs.length} sync run{runs.length !== 1 ? 's' : ''}</span>
+      <span>{countLabel}</span>
       <span className={styles.historyCueSep}>·</span>
       <span>Last:</span>
       {toSyncStatusBadge(latest.status)}
@@ -267,9 +291,11 @@ export function OdooActionRow({
   const [odooState, setOdooState]         = useState<OdooConnectorState>('idle');
   const [feedback, setFeedback]           = useState<string | null>(null);
   const [feedbackOk, setFeedbackOk]       = useState(true);
-  const [syncHistory, setSyncHistory]     = useState<OdooSyncRun[]>([]);
+  const [syncHistory, setSyncHistory]     = useState<ConnectorSyncRun[]>([]);
+  const [historyHasMore, setHistoryHasMore]       = useState(false);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
-  const [discoverySnapshot, setDiscoverySnapshot] = useState<OdooDiscoverySnapshot | null>(null);
+  const [discoverySnapshot, setDiscoverySnapshot] = useState<ConnectorDiscoverySnapshot | null>(null);
+  const [discoveryDetail, setDiscoveryDetail]     = useState<OdooDiscoveryDetail | null>(null);
   const [discoveryLoading, setDiscoveryLoading]   = useState(false);
   const [discoveryError, setDiscoveryError]       = useState<string | null>(null);
   const [discoveryDrawerOpen, setDiscoveryDrawerOpen] = useState(false);
@@ -282,20 +308,54 @@ export function OdooActionRow({
     setTimeout(() => setFeedback(null), 5000);
   }, []);
 
+  // ── Reads: ALWAYS for THIS connector instance ───────────────────────────────
+  //
+  // Both loaders take `c.connector_id` from the props the adapter registry supplied. Nothing here
+  // resolves a connector from `source_system`, and there is no source-wide fallback: the routes
+  // these replaced could not name WHICH Odoo connector they meant, so with two instances in a
+  // tenant both adapter rows rendered the same data.
+  //
+  // Each loader takes an `isStale` predicate rather than owning its own flag, so the effect below
+  // and the post-mutation callers share one cancellation rule. A response for connector A must
+  // never land in connector B's state.
+
+  const loadHistory = useCallback(async (isStale: () => boolean) => {
+    try {
+      // No `limit`: the server's own default (20) is the page size, and pinning it client-side
+      // would duplicate a decision the backend owns. First page only — C+1-D adds no next-page
+      // interaction, so nothing retains the cursor.
+      const page = await getConnectorSyncHistory(c.connector_id);
+      if (isStale()) return;
+      setSyncHistory(page.runs);
+      setHistoryHasMore(page.hasMore);
+      if (page.runs.length > 0) onLatestSync(page.runs[0].started_at);
+    } catch {
+      /* history is non-critical: it must never break the connector card */
+    }
+  }, [c.connector_id, onLatestSync]);
+
+  // Generic snapshot and Odoo detail in PARALLEL, settled independently: they read the same
+  // persisted row and 404 together when none exists, so serialising would only double the latency
+  // to learn the same fact — and allSettled means a detail failure still renders the entity
+  // breakdown rather than blanking a discovery result that arrived.
+  const loadDiscovery = useCallback(async (isStale: () => boolean) => {
+    const [snap, det] = await Promise.allSettled([
+      getConnectorDiscovery(c.connector_id),
+      getOdooDiscoveryDetail(c.connector_id),
+    ]);
+    if (isStale()) return;
+    setDiscoverySnapshot(snap.status === 'fulfilled' ? snap.value : null);
+    setDiscoveryDetail(det.status === 'fulfilled' ? det.value : null);
+  }, [c.connector_id]);
+
   useEffect(() => {
     if (!organization) return;
-    getSyncHistoryOdoo()
-      .then(runs => {
-        setSyncHistory(runs);
-        if (runs.length > 0) onLatestSync(runs[0].started_at);
-      })
-      .catch(() => { /* history is non-critical */ });
-
-    getOdooDiscovery()
-      .then(snap => setDiscoverySnapshot(snap))
-      .catch(() => { /* discovery snapshot is non-critical */ });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [organization]);
+    let cancelled = false;
+    const isStale = () => cancelled;
+    void loadHistory(isStale);
+    void loadDiscovery(isStale);
+    return () => { cancelled = true; };
+  }, [organization, c.connector_id, loadHistory, loadDiscovery]);
 
   async function handleRunDiscovery() {
     if (!organization) return;
@@ -303,14 +363,14 @@ export function OdooActionRow({
     setDiscoveryError(null);
     setDiscoveryDrawerOpen(true);
     try {
-      // Execute against THIS connector instance, then read back the persisted snapshot: the
-      // generic response carries the entity summary, while the richer snapshot (modules, sync
-      // plan, timezone) still comes from the sole-instance read, which has no generic equivalent.
+      // Execute against THIS connector instance, then read back the persisted state through the
+      // SAME loader the mount effect uses — so the refresh can never drift onto a different route
+      // or a different connector than the initial load.
       const run = await runConnectorDiscovery(c.connector_id);
       if (run.status === 'failed') {
         throw new Error(run.message ?? 'Discovery failed');
       }
-      setDiscoverySnapshot(await getOdooDiscovery());
+      await loadDiscovery(() => false);
     } catch (err) {
       setDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
@@ -360,12 +420,9 @@ export function OdooActionRow({
         setSyncWarnings(res.warnings);
       }
       onRefresh();
-      getSyncHistoryOdoo()
-        .then(runs => {
-          setSyncHistory(runs);
-          if (runs.length > 0) onLatestSync(runs[0].started_at);
-        })
-        .catch(() => { /* non-critical */ });
+      // Page 1 again, replacing the list wholesale — a newer run belongs at the top and there are
+      // no accumulated pages to reconcile.
+      void loadHistory(() => false);
     } catch (err) {
       setOdooState('sync-error');
       showFeedback(err instanceof Error ? err.message : 'Sync failed', false);
@@ -376,13 +433,8 @@ export function OdooActionRow({
   const refreshAfterBackfill = useCallback(() => {
     onRefresh();
     if (!organization) return;
-    getSyncHistoryOdoo()
-      .then(runs => {
-        setSyncHistory(runs);
-        if (runs.length > 0) onLatestSync(runs[0].started_at);
-      })
-      .catch(() => { /* history refresh is non-critical */ });
-  }, [onRefresh, organization, onLatestSync]);
+    void loadHistory(() => false);
+  }, [onRefresh, organization, loadHistory]);
 
   const isTesting     = odooState === 'testing';
   const isSyncing     = odooState === 'syncing';
@@ -552,12 +604,14 @@ export function OdooActionRow({
 
       <HistorySummaryCue
         runs={syncHistory}
+        hasMore={historyHasMore}
         onOpen={() => setHistoryDrawerOpen(true)}
       />
 
       {syncHistory.length > 0 && (
         <SyncHistoryDrawer
           runs={syncHistory}
+          hasMore={historyHasMore}
           open={historyDrawerOpen}
           onClose={() => setHistoryDrawerOpen(false)}
         />
@@ -567,7 +621,7 @@ export function OdooActionRow({
         open={backfillDrawerOpen}
         onClose={() => setBackfillDrawerOpen(false)}
         connectorId={c.connector_id}
-        discoverySnapshot={discoverySnapshot}
+        discoveryEntities={discoverySnapshot?.entities ?? null}
         onRefresh={refreshAfterBackfill}
       />
 
@@ -577,12 +631,13 @@ export function OdooActionRow({
         title="Odoo Discovery"
         subtitle={
           discoverySnapshot
-            ? `${discoverySnapshot.sync_plan?.recommended_next_syncs?.length ?? 0} model(s) recommended`
+            ? `${discoverySnapshot.entities.filter(e => e.recommended_for_sync).length} model(s) recommended`
             : 'Detecting available models…'
         }
       >
         <OdooDiscoveryPanel
           snapshot={discoverySnapshot}
+          detail={discoveryDetail}
           loading={discoveryLoading}
           error={discoveryError}
           onRunDiscovery={handleRunDiscovery}
@@ -595,13 +650,20 @@ export function OdooActionRow({
 // ── Odoo backfill drawer ──────────────────────────────────────────────────────
 
 function OdooBackfillDrawer({
-  open, onClose, connectorId, discoverySnapshot, onRefresh,
+  open, onClose, connectorId, discoveryEntities, onRefresh,
 }: {
   open: boolean;
   onClose: () => void;
   /** The instance to rebuild. Passed explicitly — a backfill must never be aimed by source system. */
   connectorId: string;
-  discoverySnapshot: OdooDiscoverySnapshot | null;
+  /**
+   * Entities from THIS connector's persisted discovery snapshot, or null when none exists.
+   *
+   * Takes the flat entity list rather than a whole snapshot: the model picker only ever needed the
+   * accessible+recommended names, and passing the narrower value means this drawer has no opinion
+   * about snapshot shape.
+   */
+  discoveryEntities: readonly ConnectorDiscoveredEntity[] | null;
   onRefresh?: () => void;
 }) {
   const styles = useConnectorStyles();
@@ -617,17 +679,11 @@ function OdooBackfillDrawer({
   const [result, setResult]     = useState<ConnectorBackfillResult | null>(null);
   const [error, setError]       = useState<string | null>(null);
 
-  // Extract the full list of accessible + recommended models from the snapshot.
-  const availableModels: string[] = (() => {
-    if (!discoverySnapshot) return [];
-    const out: string[] = [];
-    for (const domain of discoverySnapshot.sync_plan.domains) {
-      for (const m of domain.models) {
-        if (m.accessible && m.sync_enabled_recommended) out.push(m.model);
-      }
-    }
-    return out;
-  })();
+  // Accessible + recommended entity names, derived from the generic entity list. Same predicate the
+  // nested domain/model walk used (`accessible && sync_enabled_recommended`), one flat filter now.
+  const availableModels: string[] = discoveryEntities
+    ? discoveryEntities.filter(e => e.accessible && e.recommended_for_sync).map(e => e.name)
+    : [];
 
   // When a snapshot loads, default to all models selected (null = server decides).
   const checkedModels = selectedModels ?? availableModels;

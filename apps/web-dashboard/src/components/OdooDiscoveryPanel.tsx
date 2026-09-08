@@ -3,7 +3,9 @@ import {
   CheckmarkCircleRegular, DismissCircleRegular, WarningRegular,
   DatabaseSearchRegular, ArrowSyncRegular,
 } from '@fluentui/react-icons';
-import type { OdooDiscoverySnapshot, OdooDiscoveryDomain, OdooDiscoveryModelResult } from '@/types/connector';
+import type {
+  ConnectorDiscoverySnapshot, ConnectorDiscoveredEntity, OdooDiscoveryDetail,
+} from '@/types/connectorRead';
 
 const useStyles = makeStyles({
   root: {
@@ -149,7 +151,66 @@ function domainLabel(domain: string): string {
   return labels[domain] ?? domain.replace(/_/g, ' ');
 }
 
-function domainStatusBadge(status: OdooDiscoveryDomain['status']) {
+export type DiscoveryGroupStatus = 'available' | 'partial' | 'unavailable';
+
+/** One presentation group — for Odoo, one functional domain. */
+export interface DiscoveryGroup {
+  group: string;
+  status: DiscoveryGroupStatus;
+  entities: ConnectorDiscoveredEntity[];
+}
+
+/**
+ * Groups generic discovered entities for presentation. PURE — no hooks, no state, no fetching.
+ *
+ * The generic read contract carries a flat `entities[]` with a `group` per entity, deliberately
+ * dropping the legacy backend's nested `domains[]` tree and its per-domain `status`. This rebuilds
+ * exactly what the panel renders and nothing more; it does NOT reconstruct OdooSyncPlan or any other
+ * backend-shaped object.
+ *
+ * ORDER IS INSERTION ORDER of first appearance, which reproduces the legacy domain order for free:
+ * the backend emits domains sorted by key and each domain's models consecutively, so grouping in
+ * arrival order yields the same sequence the nested tree did.
+ *
+ * STATUS REPRODUCES THE LEGACY RULE EXACTLY (OdooDiscoveryService's own derivation):
+ *   0 accessible                → 'unavailable'
+ *   all members accessible      → 'available'
+ *   otherwise                   → 'partial'
+ * Fidelity holds because the generic projection flattens EVERY catalog model, unavailable ones
+ * included, so a group's member set is identical to the legacy domain's `models[]`.
+ *
+ * Entities with a null `group` are collected under '' — the source reported no grouping. Odoo always
+ * reports one, so this is defensive rather than a rendered case.
+ */
+export function groupDiscoveredEntities(
+  entities: readonly ConnectorDiscoveredEntity[],
+): DiscoveryGroup[] {
+  const order: string[] = [];
+  const members = new Map<string, ConnectorDiscoveredEntity[]>();
+
+  for (const entity of entities) {
+    const key = entity.group ?? '';
+    const existing = members.get(key);
+    if (existing) {
+      existing.push(entity);
+    } else {
+      members.set(key, [entity]);
+      order.push(key);
+    }
+  }
+
+  return order.map(key => {
+    const groupEntities = members.get(key)!;
+    const accessible = groupEntities.filter(e => e.accessible).length;
+    const status: DiscoveryGroupStatus =
+      accessible === 0 ? 'unavailable' :
+      accessible === groupEntities.length ? 'available' :
+      'partial';
+    return { group: key, status, entities: groupEntities };
+  });
+}
+
+function domainStatusBadge(status: DiscoveryGroupStatus) {
   switch (status) {
     case 'available':   return <Badge color="success"     appearance="tint" size="small">Available</Badge>;
     case 'partial':     return <Badge color="warning"     appearance="tint" size="small">Partial</Badge>;
@@ -158,7 +219,7 @@ function domainStatusBadge(status: OdooDiscoveryDomain['status']) {
   }
 }
 
-function modelStatusIcon(m: OdooDiscoveryModelResult) {
+function modelStatusIcon(m: ConnectorDiscoveredEntity) {
   if (!m.available)  return <DismissCircleRegular style={{ color: tokens.colorNeutralForeground3 }} />;
   if (!m.accessible) return <DismissCircleRegular style={{ color: tokens.colorPaletteRedForeground1 }} />;
   if (m.warnings.length > 0) return <WarningRegular style={{ color: tokens.colorPaletteMarigoldForeground1 }} />;
@@ -167,38 +228,38 @@ function modelStatusIcon(m: OdooDiscoveryModelResult) {
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
-function ModelRow({ model }: { model: OdooDiscoveryModelResult }) {
+function ModelRow({ entity }: { entity: ConnectorDiscoveredEntity }) {
   const styles = useStyles();
   const rowClass =
-    !model.available ? styles.modelRow :
-    !model.accessible ? `${styles.modelRow} ${styles.modelRowDenied}` :
-    model.warnings.length > 0 ? `${styles.modelRow} ${styles.modelRowWarning}` :
+    !entity.available ? styles.modelRow :
+    !entity.accessible ? `${styles.modelRow} ${styles.modelRowDenied}` :
+    entity.warnings.length > 0 ? `${styles.modelRow} ${styles.modelRowWarning}` :
     styles.modelRow;
 
-  const tooltip = model.access_error
-    ? model.access_error
-    : model.warnings.length > 0
-    ? model.warnings.join('; ')
+  const tooltip = entity.access_error
+    ? entity.access_error
+    : entity.warnings.length > 0
+    ? entity.warnings.join('; ')
     : undefined;
 
   return (
     <div className={rowClass} title={tooltip}>
-      <span className={styles.modelName}>{model.model}</span>
-      {modelStatusIcon(model)}
+      <span className={styles.modelName}>{entity.name}</span>
+      {modelStatusIcon(entity)}
     </div>
   );
 }
 
-function DomainBlock({ domain }: { domain: OdooDiscoveryDomain }) {
+function DomainBlock({ group }: { group: DiscoveryGroup }) {
   const styles = useStyles();
   return (
-    <div className={styles.domainBlock} data-testid={`domain-${domain.domain}`}>
+    <div className={styles.domainBlock} data-testid={`domain-${group.group}`}>
       <div className={styles.domainHeader}>
-        <span className={styles.domainTitle}>{domainLabel(domain.domain)}</span>
-        {domainStatusBadge(domain.status)}
+        <span className={styles.domainTitle}>{domainLabel(group.group)}</span>
+        {domainStatusBadge(group.status)}
       </div>
-      {domain.models.map(m => (
-        <ModelRow key={m.model} model={m} />
+      {group.entities.map(e => (
+        <ModelRow key={e.name} entity={e} />
       ))}
     </div>
   );
@@ -207,14 +268,23 @@ function DomainBlock({ domain }: { domain: OdooDiscoveryDomain }) {
 // ── Main panel ────────────────────────────────────────────────────────────────
 
 export interface OdooDiscoveryPanelProps {
-  snapshot: OdooDiscoverySnapshot | null;
+  /** The generic persisted snapshot — GET /v1/connectors/{connectorId}/discovery. */
+  snapshot: ConnectorDiscoverySnapshot | null;
+  /**
+   * Odoo-only metadata — GET /v1/connectors/{connectorId}/odoo/discovery-detail.
+   *
+   * Independently nullable from `snapshot` ON PURPOSE: the two are fetched in parallel, and if only
+   * the detail read fails the panel still renders the full entity breakdown with the four metadata
+   * fields falling back to '—'. A detail failure must not blank a discovery result that arrived.
+   */
+  detail: OdooDiscoveryDetail | null;
   loading: boolean;
   error: string | null;
   onRunDiscovery: () => void;
 }
 
 export function OdooDiscoveryPanel({
-  snapshot, loading, error, onRunDiscovery,
+  snapshot, detail, loading, error, onRunDiscovery,
 }: OdooDiscoveryPanelProps) {
   const styles = useStyles();
 
@@ -241,6 +311,13 @@ export function OdooDiscoveryPanel({
     snapshot.status === 'failed'  ? styles.statusFailed  :
     styles.statusPartial;
 
+  // Derived from entities[], not from a reconstructed sync plan. Both lists the panel needs come
+  // from the same flat array the generic contract returns.
+  const groups = snapshot ? groupDiscoveredEntities(snapshot.entities) : [];
+  const recommended = snapshot
+    ? snapshot.entities.filter(e => e.recommended_for_sync).map(e => e.name)
+    : [];
+
   return (
     <div className={styles.root} data-testid="discovery-panel">
       {/* Status banner */}
@@ -262,34 +339,40 @@ export function OdooDiscoveryPanel({
       {/* Connector metadata */}
       {snapshot && (
         <div className={styles.metaGrid} data-testid="discovery-meta">
+          {/* Odoo-only metadata, from the discovery-detail route. `detail?.x ?? '—'` covers both a
+              null field and a detail read that failed while the snapshot itself arrived. */}
           <div className={styles.metaField}>
             <span className={styles.metaLabel}>Odoo Version</span>
-            <span className={styles.metaValue}>{snapshot.odoo_version ?? '—'}</span>
+            <span className={styles.metaValue}>{detail?.odoo_version ?? '—'}</span>
           </div>
           <div className={styles.metaField}>
             <span className={styles.metaLabel}>API Mode</span>
-            <span className={styles.metaValue}>{snapshot.api_mode ?? '—'}</span>
+            <span className={styles.metaValue}>{detail?.api_mode ?? '—'}</span>
           </div>
           <div className={styles.metaField}>
             <span className={styles.metaLabel}>Timezone</span>
-            <span className={styles.metaValue}>{snapshot.timezone ?? '—'}</span>
+            <span className={styles.metaValue}>{detail?.timezone ?? '—'}</span>
           </div>
           <div className={styles.metaField}>
             <span className={styles.metaLabel}>Date Format</span>
-            <span className={styles.metaValue}>{snapshot.date_format ?? '—'}</span>
+            <span className={styles.metaValue}>{detail?.date_format ?? '—'}</span>
           </div>
         </div>
       )}
 
-      {/* Recommended sync plan */}
-      {snapshot?.sync_plan?.recommended_next_syncs?.length > 0 && (
+      {/* Recommended models — derived from entities[].recommended_for_sync.
+          ORDER NOTE: this is the generic entity order (groups by key, models within a group in
+          catalog order), not the legacy backend's curated model ranking. Accepted for C+1-D:
+          replicating that Odoo-specific ranking table in React would duplicate backend domain
+          knowledge for badge-chip cosmetics. */}
+      {recommended.length > 0 && (
         <div className={styles.recommendedSection} data-testid="recommended-syncs">
           <div className={styles.recommendedTitle}>
             <DatabaseSearchRegular style={{ marginRight: '4px' }} />
             Recommended sync models
           </div>
           <div className={styles.recommendedList}>
-            {snapshot.sync_plan.recommended_next_syncs.map(m => (
+            {recommended.map(m => (
               <Badge key={m} color="brand" appearance="tint" size="small">
                 {m}
               </Badge>
@@ -298,12 +381,12 @@ export function OdooDiscoveryPanel({
         </div>
       )}
 
-      {/* Domain-by-domain breakdown */}
-      {snapshot?.sync_plan?.domains?.length > 0 && (
+      {/* Group-by-group breakdown — derived from entities[].group */}
+      {groups.length > 0 && (
         <div>
           <div className={styles.sectionHeading}>Model Availability</div>
-          {snapshot.sync_plan.domains.map(d => (
-            <DomainBlock key={d.domain} domain={d} />
+          {groups.map(g => (
+            <DomainBlock key={g.group} group={g} />
           ))}
         </div>
       )}

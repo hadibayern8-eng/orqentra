@@ -1118,7 +1118,7 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
 - Secret-field `MaxLength` is not enforced.
 ---
 
-## Phase C+1 — Generic Connector Read/History Architecture (C+1-B COMPLETE; C+1-C1 COMPLETE; C+1-C2 COMPLETE; C+1-D NEXT)
+## Phase C+1 — Generic Connector Read/History Architecture (C+1-B/C+1-C1/C+1-C2/C+1-D COMPLETE; C+1-E NEXT)
 
 **Architecture: ACCEPTED (frozen).** This section documents the FROZEN design so implementation
 can proceed in small, reviewable subphases (see `docs/ORQENTRA_CONTINUITY_HANDOFF.md` for the
@@ -1336,13 +1336,108 @@ C+1-C2 delivered, verified directly against the source:
 not be reserved. C+1-C2 read `odoo_discovery_snapshots` through the existing repository and the
 existing RLS policy without adding an index, altering a policy, or changing a grant.
 
-**C+1-D (frontend cutover) is NEXT; C+1-E (compatibility guard) remains NOT STARTED.** Do not read
-either read route below as already cut over in the frontend — `OdooActionRow.tsx`,
-`OdooDiscoveryPanel.tsx` and `connectorsApi.ts` are entirely untouched and still call only the
-legacy source-wide routes, which remain **live and unchanged**
-(`GET /v1/connectors/odoo/discovery`, `GET /v1/connectors/odoo/sync-plan`,
-`GET /v1/connectors/odoo/sync-history`). Retiring any of them is a separately approved decision, not
-a consequence of C+1-C2.
+**C+1-D — frontend cutover — is COMPLETE.** The frontend reads through the connector-ID routes;
+the legacy backend routes remain **live and unchanged**.
+
+- **Zero production frontend callers** remain for `GET /v1/connectors/odoo/sync-history` and
+  `GET /v1/connectors/odoo/discovery`. `getSyncHistoryOdoo` and `getOdooDiscovery` were deleted from
+  `services/connectorsApi.ts`, and a structural guard in `connectorsApi.test.ts` asserts both the
+  helpers' absence and that no production service module contains either route string. The guard
+  inspects compiled function bodies from the service layer only, so documentation, test descriptions
+  and backend C# cannot make it pass or fail.
+- **Every read is addressed by the exact instance** the D6 adapter registry supplied
+  (`AdapterActionRowProps.c.connector_id`). Nothing resolves a connector from `source_system`, and
+  there is no source-wide fallback. New client `services/connectorReadApi.ts` holds the two generic
+  reads; the Odoo-only `getOdooDiscoveryDetail` stays in the Odoo-scoped `connectorsApi.ts`, so the
+  generic module contains no `/odoo/` route.
+- **This fixed a real multi-instance defect, not just a route name.** Before the cutover both reads
+  used source-wide routes AND the effect was keyed on `[organization]` rather than the connector, so
+  two Odoo connectors in one tenant issued the same tenant-wide request and rendered identical data
+  under two different connector names. The effect is now keyed on `c.connector_id` and carries the
+  repository-standard `cancelled` stale-response guard, so a response for one instance can never
+  land in another's state.
+- **Discovery is two parallel reads, settled independently.** `loadDiscovery` issues
+  `getConnectorDiscovery(id)` and `getOdooDiscoveryDetail(id)` under `Promise.allSettled`: they read
+  the same persisted row and 404 together, so serialising would only double the latency to learn the
+  same fact — and a detail failure must not blank an entity breakdown that arrived. The same
+  `loadDiscovery` is reused for the post-`POST /discovery` refresh, so the refresh can never drift
+  onto a different route or connector than the initial load.
+- **The panel derives presentation from `entities[]`; no fake backend DTO is reconstructed.** A pure
+  exported helper `groupDiscoveredEntities` rebuilds the group blocks, reproducing the legacy
+  per-domain status rule exactly (0 accessible → `unavailable`; all accessible → `available`;
+  otherwise `partial`) and preserving first-appearance order, which reproduces the legacy domain
+  order because the backend already emits domains sorted by key with each domain's models
+  consecutive. Recommended badges are `entities.filter(recommended_for_sync)`; the backfill model
+  picker is `entities.filter(accessible && recommended_for_sync)`. `OdooSyncPlan` is neither built
+  nor consumed.
+- **ACCEPTED COSMETIC DELTA: recommended-badge ordering.** The legacy `recommended_next_syncs` was
+  ordered by a hardcoded Odoo model ranking in `OdooDiscoveryService` (`res.partner`=1,
+  `product.product`=2, …). The derived list is in generic entity order (groups by key, models in
+  catalog order) instead. This affects badge-chip order only; replicating that Odoo-specific ranking
+  table in React would duplicate backend domain knowledge for cosmetics, so it is deliberately not
+  carried forward.
+- **History: first page only, with honest truncation.** No `limit` is sent, so the server's own
+  default (20) is the page size. `has_more` is read and surfaced; the parsed `cursor` is exposed by
+  the client but no component stores it, because **C+1-D adds no next-page interaction** — no Load
+  More, no infinite scroll, no pagination toolbar, all asserted absent by test. The route's
+  `pagination.total` is null, so the page size is NOT a run count and is no longer presented as one:
+  the cue reads `20+ sync runs` and the drawer subtitle `Newest 20 runs · more available` when
+  `has_more` is true, and both keep their previous exact-count wording when it is false. Mutation
+  refresh re-fetches page 1 and replaces the list wholesale.
+- **Empty and error behaviour is unchanged.** Zero runs keeps the cue hidden; a history failure is
+  still swallowed so it cannot break the connector card; an absent snapshot keeps the existing "No
+  discovery snapshot found" empty state and its Run Discovery action, with no synthetic `never_run`
+  status and no automatic execution. No raw backend error string is rendered.
+- `getOdooSyncPlan` is **deliberately retained** — production-dead with zero callers since before
+  this subphase, but carried to C+1-E so its route, its legacy DTOs and the three backend suites
+  that pin the route by literal path retire together.
+
+**C+1-D VERIFICATION GATE — GREEN.**
+
+- **Frontend tests.** One deterministic aggregate invocation, repository-normal resolution:
+  `pnpm exec vitest run --exclude 'src/__tests__/components/GlobalSearch.test.tsx'
+  --exclude '**/node_modules/**' --no-file-parallelism` (vitest 2.1.9). Result: **37 files passed /
+  37; 603 tests passed / 0 failed / 0 skipped; exit 0**, 281 s. **ACCURATE WORDING, BINDING:** "All
+  603 executable frontend tests outside the known pre-existing `GlobalSearch.test.tsx` hang passed
+  in one aggregate run." **Do NOT summarise this as "complete frontend suite"** — that file's **21
+  tests remain unexecuted**.
+- **GlobalSearch hang — BASELINE REPRODUCED, and it is NOT C+1-D's.** C+1-D leaves
+  `GlobalSearch.test.tsx`, `GlobalSearchBox`, `useGlobalSearch`, `SeverityBadge`, `eventKpis` and
+  `eventsApi` all at **zero diff**. It does touch the graph at exactly one point — `eventsApi` →
+  `apiClient`, where `messageForStatus` changed from `function` to `export function` (one word, so
+  the read client reuses the shared 403 copy instead of duplicating it). Rather than rest on that
+  argument, the hang was **reproduced at base commit `068b8b7` in an isolated worktree** containing
+  no C+1-D code at all: the file collected its 21 tests, executed **0** (`tests 0ms`), and died with
+  the same tinypool "Worker exited unexpectedly" error, never reaching a summary. This upgrades the
+  previous "static independence only, no baseline reproduction performed" claim in
+  `docs/ORQENTRA_CONTINUITY_HANDOFF.md` to an actual baseline reproduction. The debt remains
+  independent and unfixed.
+- **TypeScript: ZERO new errors, four removed.** Compared with the same compiler invocation in an
+  isolated worktree at `068b8b7`: **base 13 → current 9**, normalised by file + diagnostic code +
+  message. The four that disappeared are all `OdooDiscoveryPanel.tsx` (`TS18047` ×2, `TS18048` ×2)
+  — the `snapshot.sync_plan` null/undefined unsafety C+1-D removed by moving to the generic
+  contract. `OdooActionRow.tsx`'s `TS2322 Element | null` is **pre-existing**, present at base at
+  line 193 and merely shifted to 212 by added lines; `DetailDrawer.children` is
+  `JSX.Element | JSX.Element[]` and rejects `null`, and `EventsPage.tsx:251` is the same error class
+  against the same component. None of it is C+1-D's, and none was fixed here.
+- **Production build.** `npm run build` is `tsc && vite build`, so it cannot pass at base either
+  while that 13-error baseline stands — that is **not** a C+1-D regression. The bundler stage run
+  standalone, `vite build`, is **exit 0** (2223 modules, 27.4 s); the >500 kB chunk notice is a
+  pre-existing advisory.
+- **LIVE BROWSER NETWORK PROOF: NOT AVAILABLE — no approved harness exists** (no Playwright, no
+  Cypress, no smoke/E2E script; D6, the precedent frontend phase, proved itself with vitest plus
+  static detectors and explicitly touched no running service). No harness was built for C+1-D and
+  none was fabricated. The evidence actually held is classified exactly: **CLIENT-BOUNDARY** (fetch
+  URL assertions carrying exact connector ids), **COMPONENT** (two same-source Odoo instances stay
+  independent through render and refresh), and **STRUCTURAL** (zero production callers of the
+  source-wide reads). Mocked-fetch, component and structural tests are **not** a live browser proof
+  and are never described as one.
+
+**C+1-D required NO backend change and NO migration.** V037 remains head; V038 does not exist. The
+legacy routes `GET /v1/connectors/odoo/discovery`, `GET /v1/connectors/odoo/sync-plan` and
+`GET /v1/connectors/odoo/sync-history` all remain **live and unchanged** — C+1-D removes callers
+only. **C+1-E (structural legacy-route retirement guard) is NEXT**; retirement itself remains a
+separately approved decision.
 
 ### Scope
 

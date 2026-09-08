@@ -48,10 +48,14 @@ vi.mock('@/services/connectorExecutionApi', () => ({
 
 vi.mock('@/services/connectorsApi', () => ({
   fetchConnectors:        vi.fn(),
-  getSyncHistoryOdoo:     vi.fn().mockResolvedValue([]),
-  getOdooDiscovery:       vi.fn().mockResolvedValue(null),
+  getOdooDiscoveryDetail: vi.fn().mockResolvedValue(null),
   getOdooSyncPlan:        vi.fn().mockResolvedValue(null),
-  backfillOdoo:           vi.fn(),
+}));
+
+// C+1-D: the two source-wide reads moved to the connector-id-addressed generic read client.
+vi.mock('@/services/connectorReadApi', () => ({
+  getConnectorSyncHistory: vi.fn().mockResolvedValue({ runs: [], hasMore: false, cursor: null }),
+  getConnectorDiscovery:   vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('@/context/AuthContext', async (importOriginal) => ({

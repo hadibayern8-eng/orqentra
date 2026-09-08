@@ -8,6 +8,17 @@ import { ConnectorsPage } from '@/pages/ConnectorsPage';
 import { useConnectors } from '@/hooks/useConnectors';
 import * as connectorsApi from '@/services/connectorsApi';
 import * as executionApi from '@/services/connectorExecutionApi';
+import * as readApi from '@/services/connectorReadApi';
+import type { ConnectorSyncRun } from '@/types/connectorRead';
+
+/**
+ * Builds a history page envelope. C+1-D's history read returns a PAGE, not a bare array: the
+ * generic route's `pagination.total` is null, so `has_more` is the only truth available about
+ * whether more runs exist.
+ */
+const historyPage = (runs: ConnectorSyncRun[], hasMore = false) => ({
+  runs, hasMore, cursor: hasMore ? 'next-cursor' : null,
+});
 
 vi.mock('@/hooks/useConnectors', () => ({
   useConnectors: vi.fn(),
@@ -64,10 +75,15 @@ vi.mock('@/services/connectorExecutionApi', () => ({
 vi.mock('@/services/connectorsApi', () => ({
   fetchConnectors:        vi.fn(),
   configureOdooConnector: vi.fn(),
-  getSyncHistoryOdoo:     vi.fn(),
   getOdooConfig:          vi.fn().mockResolvedValue(null),
-  getOdooDiscovery:       vi.fn().mockResolvedValue(null),
+  getOdooDiscoveryDetail: vi.fn().mockResolvedValue(null),
   getOdooSyncPlan:        vi.fn().mockResolvedValue(null),
+}));
+
+// C+1-D: the two source-wide reads moved to the connector-id-addressed generic read client.
+vi.mock('@/services/connectorReadApi', () => ({
+  getConnectorSyncHistory: vi.fn(),
+  getConnectorDiscovery:   vi.fn().mockResolvedValue(null),
 }));
 
 const minimalTheme = createLightTheme({
@@ -195,7 +211,15 @@ beforeEach(() => {
   vi.mocked(useConnectors).mockReset();
   vi.mocked(executionApi.testConnectorConnection).mockReset();
   vi.mocked(executionApi.syncConnectorNow).mockReset();
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockReset();
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([]));
+  // Reset the C+1-D read spies too: the cutover suites below install per-test implementations
+  // (mockImplementation / mockRejectedValue) that would otherwise leak into later cases.
+  vi.mocked(readApi.getConnectorDiscovery).mockReset();
+  vi.mocked(readApi.getConnectorDiscovery).mockResolvedValue(null);
+  vi.mocked(connectorsApi.getOdooDiscoveryDetail).mockReset();
+  vi.mocked(connectorsApi.getOdooDiscoveryDetail).mockResolvedValue(null);
+  vi.mocked(executionApi.runConnectorDiscovery).mockReset();
   vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
   mockReload.mockReset();
 });
@@ -503,7 +527,7 @@ it('does not render sync history panel when history is empty', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([]));
   vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
 
   renderPage();
@@ -516,7 +540,7 @@ it('renders sync history panel when history has runs', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([mockRun]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([mockRun]));
 
   renderPage();
   await waitFor(() => expect(screen.getByTestId('history-cue')).toBeInTheDocument());
@@ -531,9 +555,9 @@ it('shows skipped count in history row when duplicates_skipped > 0', async () =>
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([
     { ...mockRun, sync_run_id: 'bbb-002', duplicates_skipped: 3, events_dispatched: 0 },
-  ]);
+  ]));
 
   renderPage();
   await waitFor(() => expect(screen.getByTestId('history-cue')).toBeInTheDocument());
@@ -543,18 +567,18 @@ it('shows skipped count in history row when duplicates_skipped > 0', async () =>
   });
 });
 
-it('getSyncHistoryOdoo is called on component mount', async () => {
+it('history is fetched on component mount', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
 
   renderPage();
   await waitFor(() => {
-    expect(vi.mocked(connectorsApi.getSyncHistoryOdoo)).toHaveBeenCalled();
+    expect(vi.mocked(readApi.getConnectorSyncHistory)).toHaveBeenCalled();
   });
 });
 
-it('getSyncHistoryOdoo is called again after sync completes', async () => {
+it('history is fetched again after sync completes', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
@@ -566,7 +590,7 @@ it('getSyncHistoryOdoo is called again after sync completes', async () => {
   await userEvent.click(screen.getByTestId('odoo-sync-btn'));
 
   await waitFor(() => {
-    expect(vi.mocked(connectorsApi.getSyncHistoryOdoo).mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(vi.mocked(readApi.getConnectorSyncHistory).mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -576,7 +600,7 @@ it('renders history cue when history has runs', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([mockRun]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([mockRun]));
 
   renderPage();
   await waitFor(() => {
@@ -588,7 +612,7 @@ it('does not render history cue when history is empty', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([]));
   vi.mocked(executionApi.backfillConnector).mockResolvedValue(backfillResult());
 
   renderPage();
@@ -601,7 +625,7 @@ it('history cue shows run count', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([mockRun, { ...mockRun, sync_run_id: 'bbb-002' }]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([mockRun, { ...mockRun, sync_run_id: 'bbb-002' }]));
 
   renderPage();
   await waitFor(() => {
@@ -615,7 +639,7 @@ it('renders compact history table with column headers', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([mockRun]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([mockRun]));
 
   renderPage();
   await waitFor(() => expect(screen.getByTestId('history-cue')).toBeInTheDocument());
@@ -631,7 +655,7 @@ it('history row shows record counts from run data', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
   });
-  vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue([mockRun]);
+  vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage([mockRun]));
 
   renderPage();
   await waitFor(() => expect(screen.getByTestId('history-cue')).toBeInTheDocument());
@@ -646,7 +670,7 @@ it('history row shows record counts from run data', async () => {
 
 describe('Sync run detail drawer', () => {
   async function openDrawerAndGetRow(history = [mockRun]) {
-    vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue(history);
+    vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage(history));
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [mockConnector], loading: false, error: null, reload: mockReload,
     });
@@ -734,7 +758,7 @@ describe('Sync run detail drawer', () => {
 
 describe('Trigger column in sync history', () => {
   async function openDrawer(history = [mockRun]) {
-    vi.mocked(connectorsApi.getSyncHistoryOdoo).mockResolvedValue(history);
+    vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage(history));
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [mockConnector], loading: false, error: null, reload: mockReload,
     });
@@ -1135,5 +1159,226 @@ describe('adapter registry composition', () => {
     const { container } = renderWithConnector({ source_system: 'sap' });
     await screen.findByTestId('generic-connector-actions');
     expect(container.querySelectorAll('[data-testid^="odoo-"]')).toHaveLength(0);
+  });
+});
+
+// ── C+1-D: connector-ID read cutover ────────────────────────────────────────
+
+describe('C+1-D reads are addressed by connector instance', () => {
+  const ODOO_A = 'aaaaaaaa-0000-4000-8000-00000000000a';
+  const ODOO_B = 'bbbbbbbb-0000-4000-8000-00000000000b';
+
+  const snapshotFor = (connectorId: string, modelName: string) => ({
+    connector_id: connectorId,
+    organization_id: TEST_ORG_ID,
+    status: 'success',
+    error: null,
+    discovered_at: '2026-09-01T10:00:00Z',
+    entities: [{
+      name: modelName, group: 'sales', field_count: 2,
+      available: true, accessible: true, recommended_for_sync: true,
+      warnings: [] as string[], access_error: null,
+    }],
+  });
+
+  function renderTwoOdooConnectors() {
+    const a = { ...mockConnector, connector_id: ODOO_A };
+    const b = { ...mockConnector, connector_id: ODOO_B };
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [a, b], loading: false, error: null, reload: mockReload,
+    });
+    return renderPage();
+  }
+
+  const idsPassedTo = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls.map(c => c[0] as string);
+
+  /**
+   * THE REGRESSION THIS SUBPHASE EXISTS TO FIX.
+   *
+   * Before C+1-D both reads used source-wide routes and the effect was keyed on the organization,
+   * so two Odoo connectors in one tenant issued the same tenant-wide request and rendered the same
+   * data under two different connector names. Each row must now address its own instance.
+   */
+  it('two Odoo connectors each read their OWN history, discovery and Odoo detail', async () => {
+    renderTwoOdooConnectors();
+
+    for (const spy of [
+      vi.mocked(readApi.getConnectorSyncHistory),
+      vi.mocked(readApi.getConnectorDiscovery),
+      vi.mocked(connectorsApi.getOdooDiscoveryDetail),
+    ]) {
+      await waitFor(() => {
+        const ids = idsPassedTo(spy);
+        expect(ids).toContain(ODOO_A);
+        expect(ids).toContain(ODOO_B);
+        // Nothing may be requested without an instance, and no id may be invented.
+        expect(ids.every(id => id === ODOO_A || id === ODOO_B)).toBe(true);
+      });
+    }
+  });
+
+  it('renders each connector OWN discovery entities, never the other', async () => {
+    vi.mocked(readApi.getConnectorDiscovery).mockImplementation(async (id: string) =>
+      id === ODOO_A ? snapshotFor(ODOO_A, 'sale.order') : snapshotFor(ODOO_B, 'res.partner'));
+
+    renderTwoOdooConnectors();
+
+    const viewButtons = await screen.findAllByTestId('odoo-view-discovery-btn');
+    expect(viewButtons).toHaveLength(2);
+
+    await userEvent.click(viewButtons[0]);
+    // 'sale.order' renders twice for a recommended entity (badge + model row), so count rather
+    // than assume uniqueness. The property under test is that B's model is absent entirely.
+    await waitFor(() => expect(screen.getAllByText('sale.order').length).toBeGreaterThan(0));
+    expect(screen.queryAllByText('res.partner')).toHaveLength(0);
+  });
+
+  it('a refresh triggered on connector B stays B-only', async () => {
+    vi.mocked(executionApi.runConnectorDiscovery).mockResolvedValue(
+      execEnvelope('discovery') as never);
+    renderTwoOdooConnectors();
+
+    const discoverButtons = await screen.findAllByTestId('odoo-run-discovery-btn');
+
+    // Wait for BOTH mount reads to land before clearing. findAllByTestId resolves once the buttons
+    // render, which can precede React flushing the mount effects — clearing then would wipe nothing
+    // and the mount's own A-and-B calls would be misread as refresh traffic.
+    await waitFor(() => {
+      expect(idsPassedTo(vi.mocked(readApi.getConnectorDiscovery))).toContain(ODOO_A);
+      expect(idsPassedTo(vi.mocked(readApi.getConnectorDiscovery))).toContain(ODOO_B);
+      expect(idsPassedTo(vi.mocked(connectorsApi.getOdooDiscoveryDetail))).toContain(ODOO_A);
+      expect(idsPassedTo(vi.mocked(connectorsApi.getOdooDiscoveryDetail))).toContain(ODOO_B);
+    });
+    vi.mocked(readApi.getConnectorDiscovery).mockClear();
+    vi.mocked(connectorsApi.getOdooDiscoveryDetail).mockClear();
+
+    // Second row is connector B.
+    await userEvent.click(discoverButtons[1]);
+
+    await waitFor(() => {
+      expect(vi.mocked(executionApi.runConnectorDiscovery)).toHaveBeenCalledWith(ODOO_B);
+      // The property is B-ONLY, not a specific call count: React may re-run an effect without that
+      // being a defect, whereas one request carrying A would be exactly the bug this guards.
+      for (const spy of [
+        vi.mocked(readApi.getConnectorDiscovery),
+        vi.mocked(connectorsApi.getOdooDiscoveryDetail),
+      ]) {
+        const ids = idsPassedTo(spy);
+        expect(ids.length).toBeGreaterThan(0);
+        expect(ids).not.toContain(ODOO_A);
+        expect(ids.every(id => id === ODOO_B)).toBe(true);
+      }
+    });
+  });
+
+  it('a sync on connector B refreshes only B history', async () => {
+    vi.mocked(executionApi.syncConnectorNow).mockResolvedValue(syncResult());
+    renderTwoOdooConnectors();
+
+    const syncButtons = await screen.findAllByTestId('odoo-sync-btn');
+
+    // Same reason as above: let the mount reads land before clearing.
+    await waitFor(() => {
+      expect(idsPassedTo(vi.mocked(readApi.getConnectorSyncHistory))).toContain(ODOO_A);
+      expect(idsPassedTo(vi.mocked(readApi.getConnectorSyncHistory))).toContain(ODOO_B);
+    });
+    vi.mocked(readApi.getConnectorSyncHistory).mockClear();
+
+    await userEvent.click(syncButtons[1]);
+
+    await waitFor(() => {
+      expect(vi.mocked(executionApi.syncConnectorNow)).toHaveBeenCalledWith(ODOO_B);
+      const ids = idsPassedTo(vi.mocked(readApi.getConnectorSyncHistory));
+      expect(ids.length).toBeGreaterThan(0);
+      expect(ids).not.toContain(ODOO_A);
+      expect(ids.every(id => id === ODOO_B)).toBe(true);
+    });
+  });
+});
+
+describe('C+1-D history truncation is honest', () => {
+  function renderWithHistory(runs: ConnectorSyncRun[], hasMore: boolean) {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    vi.mocked(readApi.getConnectorSyncHistory).mockResolvedValue(historyPage(runs, hasMore));
+    return renderPage();
+  }
+
+  it('has_more=false keeps the existing exact-count wording', async () => {
+    renderWithHistory([mockRun], false);
+    expect(await screen.findByText('1 sync run')).toBeInTheDocument();
+  });
+
+  it('has_more=true says + instead of asserting a total it does not have', async () => {
+    // pagination.total is null on this route, so the page size is NOT the run count.
+    renderWithHistory([mockRun, { ...mockRun, sync_run_id: 'bbb-002' }], true);
+    expect(await screen.findByText('2+ sync runs')).toBeInTheDocument();
+    expect(screen.queryByText('2 sync runs')).not.toBeInTheDocument();
+  });
+
+  it('the drawer subtitle admits more runs exist when has_more=true', async () => {
+    renderWithHistory([mockRun], true);
+    await userEvent.click(await screen.findByTestId('history-cue'));
+    expect(await screen.findByText(/more available/i)).toBeInTheDocument();
+  });
+
+  it('the drawer subtitle keeps Last N runs when has_more=false', async () => {
+    renderWithHistory([mockRun], false);
+    await userEvent.click(await screen.findByTestId('history-cue'));
+    expect(await screen.findByText('Last 1 run')).toBeInTheDocument();
+    expect(screen.queryByText(/more available/i)).not.toBeInTheDocument();
+  });
+
+  it('adds NO next-page control — C+1-D introduces no pagination interaction', async () => {
+    renderWithHistory([mockRun], true);
+    await userEvent.click(await screen.findByTestId('history-cue'));
+    await screen.findByTestId('sync-history-panel');
+
+    expect(screen.queryByText(/load more/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /next|older|more runs/i })).not.toBeInTheDocument();
+  });
+
+  it('zero runs keeps the cue hidden', async () => {
+    renderWithHistory([], false);
+    await waitFor(() => expect(screen.getByTestId('odoo-actions')).toBeInTheDocument());
+    expect(screen.queryByTestId('history-cue')).not.toBeInTheDocument();
+  });
+
+  it('a history failure does not break the connector card', async () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    vi.mocked(readApi.getConnectorSyncHistory).mockRejectedValue(new Error('Request failed: 500'));
+
+    renderPage();
+
+    expect(await screen.findByTestId('odoo-actions')).toBeInTheDocument();
+    expect(screen.queryByTestId('history-cue')).not.toBeInTheDocument();
+  });
+
+  it('a discovery-detail failure still renders the generic discovery result', async () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    vi.mocked(readApi.getConnectorDiscovery).mockResolvedValue({
+      connector_id: CONNECTOR_A, organization_id: TEST_ORG_ID,
+      status: 'success', error: null, discovered_at: '2026-09-01T10:00:00Z',
+      entities: [{
+        name: 'sale.order', group: 'sales', field_count: 2,
+        available: true, accessible: true, recommended_for_sync: true,
+        warnings: [], access_error: null,
+      }],
+    });
+    vi.mocked(connectorsApi.getOdooDiscoveryDetail)
+      .mockRejectedValue(new Error('Request failed: 500'));
+
+    renderPage();
+
+    await userEvent.click(await screen.findByTestId('odoo-view-discovery-btn'));
+    // The entity breakdown arrived; only the Odoo metadata is missing.
+    await waitFor(() => expect(screen.getAllByText('sale.order').length).toBeGreaterThan(0));
+    expect(screen.getByTestId('discovery-meta').textContent).toContain('—');
   });
 });

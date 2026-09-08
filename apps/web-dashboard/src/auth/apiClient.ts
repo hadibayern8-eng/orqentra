@@ -117,7 +117,7 @@ export async function apiFetch(path: string, options: RequestOptions = {}): Prom
  * refused them describes the authorization model to someone who just failed it, and it would go
  * stale the moment the model changed.
  */
-function messageForStatus(status: number): string {
+export function messageForStatus(status: number): string {
   if (status === 403) return "You don't have permission to perform this action.";
   return `Request failed: ${status}`;
 }

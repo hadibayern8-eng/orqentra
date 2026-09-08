@@ -60,6 +60,7 @@ Status badges use colored background at 12% opacity with colored text.
 - **Tables:** Sticky column headers, sortable columns, row hover, checkbox for bulk actions.
 - **Side panels:** Slide in from right, 480–640px wide. Close on Escape.
 - **Empty states:** Illustrated (simple line art) + heading + one-sentence explanation + primary action.
+- **Truncated lists:** Never present a page size as a total. Where a cursor-paginated API reports that more records exist but returns no total (e.g. connector sync history), the count must show that it is a lower bound and the container must say more are available — never wording that implies the page is the whole set.
 - **Skeleton loaders:** Match the shape of the content they replace.
 
 ---

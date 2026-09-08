@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   fetchConnectors,
-  getSyncHistoryOdoo,
-  getOdooDiscovery,
+  getOdooDiscoveryDetail,
   getOdooSyncPlan,
 } from '@/services/connectorsApi';
 import { setAccessToken, clearAccessToken } from '@/auth/accessTokenStore';
@@ -15,6 +14,9 @@ import { resetRefreshCoordinatorForTests } from '@/auth/apiClient';
  * the client-supplied tenant authority, and its absence is now the property worth protecting —
  * these tests fail if it comes back.
  */
+const CONNECTOR_A = 'aaaaaaaa-0000-4000-8000-00000000000a';
+const CONNECTOR_B = 'bbbbbbbb-0000-4000-8000-00000000000b';
+
 describe('connectorsApi', () => {
   beforeEach(() => {
     resetRefreshCoordinatorForTests();
@@ -46,15 +48,15 @@ describe('connectorsApi', () => {
     const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
 
     await fetchConnectors();
-    await getSyncHistoryOdoo();
-    await getOdooDiscovery();
+    await getOdooDiscoveryDetail(CONNECTOR_A);
     await getOdooSyncPlan();
 
-    // 4, not 8: all FOUR execution helpers moved to connectorExecutionApi in the D5-B2
-    // correction, because they addressed operations by source system and so could not name which
-    // connector instance to run. Their tenant-authority invariant is asserted in that suite.
+    // 3, not 8: the four execution helpers moved to connectorExecutionApi in the D5-B2 correction,
+    // and the two source-wide READ helpers (getSyncHistoryOdoo, getOdooDiscovery) were removed in
+    // C+1-D for the same class of reason — they could not name WHICH Odoo connector they meant.
+    // Their replacements are asserted in connectorReadApi.test.ts.
     const urls = spy.mock.calls.map((c) => c[0] as string);
-    expect(urls).toHaveLength(4);
+    expect(urls).toHaveLength(3);
     for (const url of urls) {
       expect(url).not.toContain('organization_id');
     }
@@ -98,11 +100,51 @@ describe('connectorsApi', () => {
   });
 
   it.each([
-    ['getOdooDiscovery', getOdooDiscovery],
-    ['getOdooSyncPlan', getOdooSyncPlan],
+    ['getOdooDiscoveryDetail', () => getOdooDiscoveryDetail(CONNECTOR_A)],
+    ['getOdooSyncPlan', () => getOdooSyncPlan()],
   ])('%s returns null on 404 rather than throwing', async (_name, fn) => {
     stubFetch({ ok: false, status: 404 });
-    await expect((fn as () => Promise<unknown>)()).resolves.toBeNull();
+    await expect(fn()).resolves.toBeNull();
+  });
+
+  // ── Odoo discovery detail (C+1-D) ──────────────────────────────────────────
+
+  describe('getOdooDiscoveryDetail', () => {
+    const detail = {
+      odoo_version: '17.0', api_mode: 'xmlrpc',
+      timezone: 'UTC', date_format: '%Y-%m-%d',
+    };
+
+    it('is addressed by connector instance, with `odoo` selecting only the contract', async () => {
+      const spy = stubFetch({ json: () => Promise.resolve({ data: detail }) });
+      await getOdooDiscoveryDetail(CONNECTOR_A);
+
+      const [url] = lastCall(spy);
+      expect(url).toContain(`/v1/connectors/${CONNECTOR_A}/odoo/discovery-detail`);
+      expect(url.endsWith('/odoo/discovery-detail')).toBe(true);
+    });
+
+    it('never borrows another connector’s id', async () => {
+      const spy = stubFetch({ json: () => Promise.resolve({ data: detail }) });
+      await getOdooDiscoveryDetail(CONNECTOR_A);
+      await getOdooDiscoveryDetail(CONNECTOR_B);
+
+      const urls = spy.mock.calls.map(c => c[0] as string);
+      expect(urls[0]).toContain(CONNECTOR_A);
+      expect(urls[0]).not.toContain(CONNECTOR_B);
+      expect(urls[1]).toContain(CONNECTOR_B);
+      expect(urls[1]).not.toContain(CONNECTOR_A);
+    });
+
+    it('returns exactly the four approved fields', async () => {
+      stubFetch({ json: () => Promise.resolve({ data: detail }) });
+      await expect(getOdooDiscoveryDetail(CONNECTOR_A)).resolves.toEqual(detail);
+    });
+
+    it('throws on a non-404 failure', async () => {
+      stubFetch({ ok: false, status: 500 });
+      await expect(getOdooDiscoveryDetail(CONNECTOR_A)).rejects.toThrow('500');
+    });
   });
 
   it('exposes NO helper that calls a retired legacy configuration route', async () => {
@@ -135,11 +177,47 @@ describe('connectorsApi', () => {
     expect(source).not.toContain('/v1/connectors/odoo/backfill');
   });
 
+  // ── C+1-D: ZERO PRODUCTION CALLERS OF THE SOURCE-WIDE READS ────────────────
+
+  it('exposes NO source-wide READ helper, and no production module requests those routes', async () => {
+    // The cutover's completion condition, asserted rather than assumed. Both helpers read routes
+    // that resolve the connector by SOURCE SYSTEM, so with two Odoo connectors in one tenant they
+    // returned the same data for both adapter rows. Their ABSENCE is the property.
+    //
+    // The BACKEND routes remain live and unchanged — C+1-D removes callers only. Retiring them is
+    // C+1-E's separately approved decision.
+    const api = await import('@/services/connectorsApi');
+
+    expect(Object.keys(api)).not.toContain('getSyncHistoryOdoo');
+    expect(Object.keys(api)).not.toContain('getOdooDiscovery');
+
+    // Scoped to PRODUCTION frontend modules: this inspects compiled function bodies from the
+    // service layer, so documentation, test descriptions and backend C# cannot make it fail.
+    const [readApi, executionApi] = await Promise.all([
+      import('@/services/connectorReadApi'),
+      import('@/services/connectorExecutionApi'),
+    ]);
+
+    const productionSource = [api, readApi, executionApi]
+      .flatMap(mod => Object.values(mod))
+      .filter(v => typeof v === 'function')
+      .map(fn => (fn as () => void).toString())
+      .join(' ');
+
+    expect(productionSource).not.toContain('/v1/connectors/odoo/sync-history');
+    expect(productionSource).not.toContain("/v1/connectors/odoo/discovery'");
+    expect(productionSource).not.toContain('/v1/connectors/odoo/discovery`');
+
+    // getOdooSyncPlan is deliberately STILL HERE: production-dead, zero callers, but carried to
+    // C+1-E so its route, its legacy DTOs and the three backend suites that pin it retire together.
+    expect(Object.keys(api)).toContain('getOdooSyncPlan');
+  });
+
   it('never places credentials in a connector URL', async () => {
     const spy = stubFetch({ json: () => Promise.resolve({ data: [] }) });
 
     await fetchConnectors();
-    await getSyncHistoryOdoo();
+    await getOdooDiscoveryDetail(CONNECTOR_A);
 
     for (const [url] of spy.mock.calls as Array<[string, unknown]>) {
       expect(url).not.toContain('credential_ref');
