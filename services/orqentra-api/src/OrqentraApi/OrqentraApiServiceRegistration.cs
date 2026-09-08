@@ -9,6 +9,7 @@ using OrqentraApi.Common;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Reads;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
@@ -184,6 +185,31 @@ public static class OrqentraApiServiceRegistration
         // captive-dependency defect D3C-C shipped and the composition gate now catches.
         services.AddScoped<IOdooExecutionConfigurationResolver, OdooExecutionConfigurationResolver>();
         services.AddScoped<IOdooLegacyAdoptionService, OdooLegacyAdoptionService>();
+
+        // GENERIC EXECUTION-ELIGIBILITY FOUNDATION — registered, but NOT YET CONSUMED.
+        //
+        // The Odoo execution services above still resolve through IOdooExecutionConfigurationResolver,
+        // so this slice changes no runtime behaviour and no HTTP response. These registrations exist
+        // so composition, lifetimes and ValidateScopes are proven now rather than at the moment a
+        // consumer is switched.
+        //
+        // SCOPED, both: the eligibility service depends on the scoped configuration repository, and
+        // the builder is registered Scoped alongside it so a contributor who later gives a builder a
+        // scoped dependency does not have to notice a lifetime rule first. A singleton here would be
+        // the captive-dependency defect D3C-C shipped.
+        //
+        // A CLOSED GENERIC PAIR PER SOURCE, NOT A REGISTRY. The eligibility service COMPOSES the
+        // builder rather than accepting it as a call argument, which is what makes the gate
+        // unbypassable at the consumer boundary: a source execution service injects only
+        // IConnectorExecutionEligibilityService<TConfiguration> and therefore never holds a builder
+        // it could call Build() on directly. A second connector adds its own two lines here; nothing
+        // resolves builders by source system at runtime, so no registry is needed.
+        services.AddScoped<
+            IConnectorRuntimeConfigurationBuilder<OdooRuntimeConfiguration>,
+            OdooRuntimeConfigurationBuilder>();
+        services.AddScoped<
+            IConnectorExecutionEligibilityService<OdooRuntimeConfiguration>,
+            ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>>();
 
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable

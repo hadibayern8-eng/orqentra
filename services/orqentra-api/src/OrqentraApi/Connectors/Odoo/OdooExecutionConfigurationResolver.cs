@@ -265,22 +265,21 @@ public sealed class OdooExecutionConfigurationResolver(
             return Blocked(OdooExecutionResolutionStatus.Invalid, row,
                 "This connector has no usable credential reference.");
 
-        var doc = row.Configuration;
-        var url = StringOf(doc, OdooConfigurationProvider.Keys.Url);
-        var database = StringOf(doc, OdooConfigurationProvider.Keys.Database);
-        var username = StringOf(doc, OdooConfigurationProvider.Keys.Username);
-
-        // Required by the D1 schema, so a document missing them never passed validation — but the
+        // PROJECTION ONLY from here. The mapping lives in OdooRuntimeConfigurationProjection so the
+        // generic-execution runtime builder shares this exact copy instead of a second one that
+        // merely agrees today. Every eligibility decision above stayed here, unchanged.
+        //
+        // Required by the D1 schema, so a document missing a field never passed validation — but the
         // legacy readers used a raw indexer here and threw KeyNotFoundException deep inside an
         // execution path. A typed refusal is the difference between a diagnosable connector and a
         // 500.
-        if (url is null || database is null || username is null)
+        var configuration = OdooRuntimeConfigurationProjection.FromGeneric(
+            row.Configuration, row.GenericRuntimeHint, credential,
+            row.ConfigurationRevision, row.ConfigurationSchemaVersion);
+
+        if (configuration is null)
             return Blocked(OdooExecutionResolutionStatus.Invalid, row,
                 "The stored configuration is missing a required connection field.");
-
-        // The generic hint is usable ONLY when it describes THIS revision. A test against a
-        // superseded revision may have run against a different URL entirely.
-        var hint = UsableGenericHint(row);
 
         return new OdooExecutionResolution
         {
@@ -289,21 +288,7 @@ public sealed class OdooExecutionConfigurationResolver(
                 : OdooExecutionResolutionStatus.GenericActive,
             Ownership = row,
             CanVerify = true,
-            Configuration = new OdooRuntimeConfiguration
-            {
-                Scope = OdooConfigurationScope.Generic,
-                Url = url,
-                Database = database,
-                Username = username,
-                ApiMode = StringOf(doc, OdooConfigurationProvider.Keys.ApiMode) ?? OdooApiMode.Auto,
-                Timezone = StringOf(doc, OdooConfigurationProvider.Keys.Timezone),
-                DateFormat = StringOf(doc, OdooConfigurationProvider.Keys.DateFormat),
-                DetectedApiMode = Value(hint, OdooRuntimeHintKeys.DetectedApiMode),
-                DetectedOdooVersion = Value(hint, OdooRuntimeHintKeys.DetectedOdooVersion),
-                CredentialReference = credential,
-                ConfigurationRevision = row.ConfigurationRevision,
-                ConfigurationSchemaVersion = row.ConfigurationSchemaVersion,
-            },
+            Configuration = configuration,
         };
     }
 
@@ -319,19 +304,14 @@ public sealed class OdooExecutionConfigurationResolver(
             return Blocked(OdooExecutionResolutionStatus.Invalid, row,
                 "This connector has no usable credential reference.");
 
-        if (!snapshot.TryGetValue(LegacyKeys.Url, out var url) ||
-            !snapshot.TryGetValue(LegacyKeys.Database, out var database) ||
-            !snapshot.TryGetValue(LegacyKeys.Username, out var username))
+        // PROJECTION ONLY — shared with the generic-execution runtime builder. The backward hint
+        // read and every legacy key name live in that one helper.
+        var configuration = OdooRuntimeConfigurationProjection.FromLegacy(
+            snapshot, row.LegacyRuntimeHint, credential);
+
+        if (configuration is null)
             return Blocked(OdooExecutionResolutionStatus.Invalid, row,
                 "The legacy configuration is missing a required connection field.");
-
-        // Backward read: the relocated hint first, then the detection fields still sitting inside
-        // the frozen snapshot on rows written before D5, then nothing (re-detect). The first
-        // successful detection after D5 moves the hint out with no migration and no operator action.
-        var detectedMode = Value(row.LegacyRuntimeHint, OdooRuntimeHintKeys.DetectedApiMode)
-                           ?? Value(snapshot, LegacyKeys.DetectedApiMode);
-        var detectedVersion = Value(row.LegacyRuntimeHint, OdooRuntimeHintKeys.DetectedOdooVersion)
-                              ?? Value(snapshot, LegacyKeys.DetectedOdooVersion);
 
         return new OdooExecutionResolution
         {
@@ -340,40 +320,8 @@ public sealed class OdooExecutionConfigurationResolver(
             // Legacy configuration has no epoch, so there is nothing to verify. For a frozen
             // candidate this is also what stops an ordinary Operate test from activating.
             CanVerify = false,
-            Configuration = new OdooRuntimeConfiguration
-            {
-                Scope = OdooConfigurationScope.Legacy,
-                Url = url,
-                Database = database,
-                Username = username,
-                ApiMode = Value(snapshot, LegacyKeys.ApiMode) ?? OdooApiMode.Auto,
-                Timezone = Value(snapshot, LegacyKeys.Timezone),
-                DateFormat = Value(snapshot, LegacyKeys.DateFormat),
-                DetectedApiMode = detectedMode,
-                DetectedOdooVersion = detectedVersion,
-                CredentialReference = credential,
-                ConfigurationRevision = 0,
-            },
+            Configuration = configuration,
         };
-    }
-
-    /// <summary>
-    /// The generic hint, but only if it describes the revision currently stored.
-    ///
-    /// A hint stamped with a superseded revision is not merely old — it may have been observed
-    /// against a different endpoint. Ignoring it costs one detection round trip; trusting it can
-    /// send traffic somewhere the operator never configured.
-    /// </summary>
-    private static IReadOnlyDictionary<string, string>? UsableGenericHint(ConnectorOwnershipRow row)
-    {
-        var hint = row.GenericRuntimeHint;
-        if (hint is null) return null;
-
-        return hint.TryGetValue(OdooRuntimeHintKeys.ConfigurationRevision, out var stamped)
-               && long.TryParse(stamped, out var revision)
-               && revision == row.ConfigurationRevision
-            ? hint
-            : null;
     }
 
     private CredentialReference? TryCredential(ConnectorOwnershipRow row)
@@ -390,12 +338,6 @@ public sealed class OdooExecutionConfigurationResolver(
             return null;
         }
     }
-
-    private static string? StringOf(ConnectorConfigurationDocument document, string key)
-        => document.TryGetValue(key, out var value) ? value?.StringValue : null;
-
-    private static string? Value(IReadOnlyDictionary<string, string>? map, string key)
-        => map is not null && map.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v) ? v : null;
 
     private static OdooExecutionResolution NotFound() =>
         new() { Status = OdooExecutionResolutionStatus.NotFound };

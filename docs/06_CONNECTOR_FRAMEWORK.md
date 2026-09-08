@@ -1695,3 +1695,186 @@ generic backend routes exist (this section)
 ```
 The source-wide GET reads named in "Carried debt" above remain LIVE until every step above
 completes. Retirement is not part of C+1's initial implementation.
+
+---
+
+## Generic Execution-Eligibility Abstraction — FOUNDATION SLICE (COMPLETE)
+
+Descriptive workstream name only. **The repository names no successor phase to C+1, and none is
+invented here** — this is not C+2, C+1-F or D7.
+
+**Foundation slice: COMPLETE.** The overall workstream —
+**Generic Execution-Eligibility Abstraction — remains IN PROGRESS**: the generic test-connection
+verification CAS is **NOT IMPLEMENTED**, is a recorded blocker (see below), and is the **next required
+slice**; a **second connector remains BLOCKED** until it lands.
+
+What this foundation establishes, durably:
+
+- A **central closed-generic eligibility service** exists —
+  `IConnectorExecutionEligibilityService<TConfiguration>` — and the **platform invariant is enforced
+  centrally**, once, for every source system.
+- The source builder is **constructor-composed behind the gate**, never passed into a call, so a
+  consumer holds nothing it could use to skip the invariant.
+- **Builders cannot define eligibility.** They receive already-approved facts and hold no repository,
+  no secret store and no connector id.
+- **One ownership-row version per resolution**, so no decision is ever derived across two reads.
+- The Odoo projection is **pure and shared** by the live resolver and the new builder.
+- **No live consumer was switched, and there is zero HTTP or runtime behaviour change.**
+- **No migration**: V037 remains head; V038 does not exist.
+
+**This slice changes NO runtime behaviour and NO HTTP response.** The Odoo execution services still
+resolve through `IOdooExecutionConfigurationResolver`; nothing in production calls the new framework.
+It is registered so composition and lifetimes are proven now, and exercised only by tests.
+
+### Why a central service rather than a shared helper
+
+The first design had each source provider call a shared eligibility helper. That is a **convention**,
+and a convention cannot be enforced by a compiler: a provider that simply forgot to call it would
+compile, pass its own tests, and execute a connector mid-secret-mutation or on an unverified
+revision. The corrected architecture moves the decision into the framework:
+
+- `IConnectorExecutionEligibilityService<TConfiguration>` (Scoped) performs **one**
+  `GetOwnershipRowAsync` read and
+  enforces the platform invariant for every source system: the pending-mutation fence, the one-way
+  verification latch, `verified_configuration_revision == configuration_revision`, schema-version
+  equality with the registered configuration provider, generic unconfigured handling, and
+  `credential_ref` structural resolvability.
+- Only when all of that passes does it invoke
+  `IConnectorRuntimeConfigurationBuilder<TConfiguration>` — a **pure, source-specific projection**
+  that holds no repository, no secret store and no connector id. **There is nothing for a builder to
+  bypass the invariant with**, and it cannot perform a second ownership read even if it wanted to.
+- The builder receives `ApprovedExecutionFacts`, an immutable projection of **that one row version**.
+  Deriving ownership across two reads can describe a state the database was never in; this makes that
+  impossible by construction rather than by discipline.
+
+**No registry was built.** A by-source-system runtime-configuration registry would only be needed by a
+generic consumer wanting heterogeneous runtime configuration, and none exists — the generic layer
+never reads runtime configuration. Each source registers a **closed generic pair** and its own service
+injects the eligibility service for its configuration type
+(`IConnectorExecutionEligibilityService<OdooRuntimeConfiguration>`), receiving that exact type back:
+**no marker interface, no downcast, and no `object`, `dynamic`, `Dictionary<string, object>` or
+`JsonElement` anywhere on the path.**
+
+### The gate is encapsulated, not merely correct
+
+An intermediate shape passed the builder **into each `Resolve` call**. The invariant was still
+enforced, but the gate was **not unbypassable at the consumer boundary**: a source execution service
+had to *hold* a builder in order to call the service, and anything holding a builder can call
+`builder.Build(...)` directly and skip the fence, the latch, revision equality, schema matching and
+credential validation entirely. Correctness that depends on a caller choosing the longer route is a
+convention again — the exact failure this abstraction exists to remove.
+
+The service is therefore **closed over its configuration type and owns its builder through
+construction**:
+
+```
+source execution service
+  └─ IConnectorExecutionEligibilityService<TConfiguration>        ← the ONLY thing it injects
+       └─ ConnectorExecutionEligibilityService<TConfiguration>
+            ├─ IConnectorConfigurationRepository
+            ├─ IConnectorConfigurationProviderResolver
+            ├─ IConfiguration                       (credential-reference resolution)
+            └─ IConnectorRuntimeConfigurationBuilder<TConfiguration>   ← composed, never passed in
+```
+
+A consumer has nothing to call but the gate. Adding a second connector is two DI lines — its builder
+and its eligibility service — and no registry.
+
+**Visibility, honestly.** `IConnectorRuntimeConfigurationBuilder<TConfiguration>` and
+`ApprovedExecutionFacts` remain public: `OrqentraApi` is a **single assembly**, so `internal` would
+grant no protection against the only realistic risk (a same-assembly source service), while
+foreclosing an out-of-assembly connector from ever implementing a builder — a real cost to the
+framework's extensibility for no gain. What *is* narrowed is construction: `ApprovedExecutionFacts`
+has a private constructor and an `internal` factory, so **no builder can mint "approved" facts** for a
+connector the gate would have blocked, and `OdooRuntimeConfigurationProjection` is `internal static`.
+Accidental bypass is instead made **explicit and review-visible** by permanent structural tests:
+no `Resolve` method may take a builder, the concrete service must obtain one by construction, only the
+framework/its builders/the composition root may name the builder contract or `ApprovedExecutionFacts`,
+and no live Odoo execution service may reference any of them.
+
+### Two intents, never a boolean
+
+`ResolveOperationalAsync` and `ResolveDesiredForVerificationAsync`. A caller selects a legitimate
+**operation**; it can never assert that the invariant does not apply. `DesiredForVerification` relaxes
+**only** the latch and revision-equality clauses — the fence, schema matching and credential validity
+still apply, because mid-mutation the credential is legitimately ambiguous and there is nothing
+meaningful to test.
+
+### Odoo legacy, without teaching it to anyone else
+
+The two snapshot-dependent ownership states stay Odoo's. The generic layer knows only that a
+**source-managed fallback** exists and that the generic fences permit it; it never reads a key, never
+names a migration state, and never uses the contents in a decision. `SourceManagedFallbackFacts`
+reuses the ownership row's existing typed shape rather than inventing a parallel DTO. A connector
+whose source registers no fallback — every future connector — always sees `null` there.
+
+Odoo's projection was **extracted** into the pure `OdooRuntimeConfigurationProjection`, shared by the
+live resolver and the new builder, so there is one copy rather than two that agree today. The
+extraction is mapping only: every eligibility decision stayed exactly where it was, proven by the
+existing Odoo eligibility, lifecycle, adoption and runtime-hint suites passing unchanged.
+
+### Internal block reasons — no wire change
+
+`ConnectorExecutionBlockedReason` is internal and maps 1:1 onto meanings that already exist; no
+category is invented and **nothing reaches HTTP**. `ConnectorOperationOutcome`, `docs/05_API_SPEC.md`
+and `contracts/error-codes.md` are all unchanged.
+
+| Internal | ← existing status | → existing `OdooBlockedReason` |
+|---|---|---|
+| `Unconfigured` | `Unconfigured` | `unconfigured` |
+| `NotVerified` | `BlockedUnverified` | `not_verified` |
+| `RecoveryRequired` | `BlockedRecovery` | `recovery_required` |
+| `SchemaUnsupported` | `SchemaUnsupported` | `schema_unsupported` |
+| `CredentialInvalid` | `Invalid` | `credential_invalid` |
+
+### Evidence
+
+- **Seven-state equivalence, both intents** — the new service reaches the same meaning as the live
+  resolver for all seven ownership states, compared against the same rows: runnable/blocked, blocked
+  reason, configuration scope, projected fields, credential reference and `CanVerify`.
+- **Non-bypass** — a hostile builder that returns a valid configuration for any input is **never
+  invoked** for a connector blocked by pending mutation, revision mismatch, missing latch, schema
+  mismatch, unconfigured state or an unusable credential reference; nor in the verification intent
+  when a mutation is pending.
+- **Structural — builder purity** — no runtime builder may depend on a repository, `ISecretStore` or
+  the live resolver, or mention `GetOwnershipRowAsync`; the shared projection is static, sealed and
+  stateless.
+- **Structural — gate encapsulation** — no `Resolve` method may declare a builder parameter or be
+  generic in the configuration type, and the concrete service must obtain its builder by
+  construction. Verified non-vacuous: reintroducing a builder parameter on one `Resolve` method makes
+  this test fail.
+- **Structural — reachability** — only `ApprovedExecutionFacts.cs`,
+  `ConnectorExecutionEligibilityService.cs`, `IConnectorRuntimeConfigurationBuilder.cs`,
+  `OdooRuntimeConfigurationBuilder.cs` and `OrqentraApiServiceRegistration.cs` may name the builder
+  contract or the approved facts; and `OdooConnectorService`, `OdooDiscoveryService`,
+  `OdooBackfillService` and `OdooSchedulerService` may name neither those nor the gate — proving no
+  consumer was switched in this slice. Both verified non-vacuous by injecting a reference and
+  observing the precise expected failure.
+- **Suites** — 28 foundation + 12 structural tests pass; 72 focused foundation/structural/composition/
+  Odoo-regression tests pass; full `orqentra-api` suite **1799 passed / 0 failed / 180 skipped /
+  1979 total**. Measured against the same suite at `cdd62b6` **in the same session and environment**
+  (1939 total, identical 180 skips): the delta is exactly **+40**, the two new classes and nothing
+  else. The 180 skips are the infra-gated real-PostgreSQL/Vault harnesses, which are not running in
+  this session; they skip identically in both runs, so the comparison is controlled.
+
+### RECORDED BLOCKER — Generic Test-Connection Revision Verification: NOT IMPLEMENTED
+
+`TryMarkConfigurationVerifiedAsync` is the only writer of `verified_configuration_revision`, and its
+**only production caller is legacy activation** (`OdooLegacyAdoptionService.ActivateAsync`, reached
+solely by `POST /v1/connectors/{id}/configuration/activate-legacy`, which requires a legacy adoption
+candidate). **Ordinary `POST /v1/connectors/{id}/test-connection` does not verify anything.**
+
+Consequence: `GenericInitialUnverified` and `GenericUnverifiedUpdate` have **no production path to
+become verified**. A brand-new connector can only ever reach `GenericInitialUnverified` and would
+therefore be **permanently blocked** for discovery, sync and backfill.
+
+**SECOND CONNECTOR: STILL BLOCKED** until a generic verification path exists. A successful generic
+test-connection must eventually certify the **exact revision tested** through the existing CAS — a
+stale result must be discarded, never applied to a newer revision. That is its own audit/design/
+implementation slice and is deliberately **not** attempted here; this foundation writes no
+verification, asserted by test. The caller inventory is pinned by a test that will fail — and must be
+updated deliberately — when the verification path lands, so the blocker closes on purpose rather than
+by being forgotten.
+
+**No migration.** V037 remains head; V038 does not exist. No RLS, grant or repository-query change —
+the existing `GetOwnershipRowAsync` read is reused byte-for-byte, so no new real-RLS proof is required.
