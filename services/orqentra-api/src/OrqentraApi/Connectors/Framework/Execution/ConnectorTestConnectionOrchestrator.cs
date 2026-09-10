@@ -54,15 +54,89 @@ public interface IConnectorTestConnectionOrchestrator<TConfiguration>
 public sealed class ConnectorTestConnectionOrchestrator<TConfiguration>(
     IConnectorExecutionEligibilityService<TConfiguration> eligibility,
     IConnectorConnectionTester<TConfiguration> tester,
-    IConnectorConfigurationRepository configuration)
+    IConnectorConfigurationRepository configuration,
+    IConnectorTestConnectionAudit audit)
     : IConnectorTestConnectionOrchestrator<TConfiguration>
     where TConfiguration : class
 {
+    /// <summary>
+    /// AUDIT IS STRUCTURAL HERE, NOT A CALLER'S RESPONSIBILITY.
+    ///
+    /// An earlier design wrote the audit pair in the source adapter. That made mandatory auditing a
+    /// CONVENTION — connector #2 wires the orchestrator, forgets the audit pair, and ships an
+    /// unaudited credential-spending operation with nothing in the build failing. The writer is
+    /// constructor-owned and this is the only entry point, so there is no path into the flow that
+    /// can skip the policy.
+    /// </summary>
     public async Task<ConnectorTestConnectionOutcome> TestAsync(
         ConnectorExecutionContext context,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
+
+        // ── REQUESTED: FAIL-CLOSED, BEFORE EVERY SIDE EFFECT ──────────────────
+        // Before eligibility, before Vault, before the network, before health, before any hint, and
+        // before the compare-and-set. Aborting here costs nothing because nothing has happened yet,
+        // which is exactly what makes failing closed affordable. It honours the REQUEST token for
+        // the same reason: a caller who has gone away before anything happened is owed nothing.
+        //
+        // It records the action the user ASKED FOR — a connection test. Recording "a verification
+        // was attempted" would be false for every connector that can never verify: recovery-blocked,
+        // unconfigured, and both source-managed fallback states.
+        await audit.WriteRequestedAsync(context, ct);
+
+        ConnectorTestConnectionOutcome? outcome = null;
+        try
+        {
+            outcome = await ExecuteAsync(context, ct);
+            return outcome;
+        }
+        finally
+        {
+            // ── COMPLETED: BEST-EFFORT, ON EVERY TERMINAL PATH ────────────────
+            // A finally rather than a catch per branch, so all ten terminal paths are covered by
+            // construction: the seven outcome statuses plus an unreachable Vault, an unexpected
+            // tester fault and a repository fault. A null outcome is the honest "we never got an
+            // answer" and is recorded as not_attempted.
+            //
+            // CancellationToken.None IS DELIBERATE, AND IT STRENGTHENS THE RULE THE PRECEDENT
+            // INTENDED. The source-of-truth requires completion to be ATTEMPTED for every terminal
+            // outcome; passing the request token would silently defeat that in exactly the case
+            // that matters most — a client that disconnects DURING the external call, after a
+            // credential was spent and possibly after an epoch was certified. That is precisely
+            // when the trail must not be empty. It cannot hang: Npgsql bounds both the connection
+            // open and the command by its own default timeouts, so no new configuration knob is
+            // invented and no background work is started — the attempt is still synchronous and
+            // still completes before this method returns.
+            //
+            // The writer never throws (see its contract), so this finally cannot replace the
+            // original result or the original exception.
+            await audit.WriteCompletedBestEffortAsync(
+                context, AuditFactsFrom(outcome), CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// Projects the outcome onto BOUNDED audit facts. Everything unbounded — the message, the
+    /// warnings, the source version — is dropped HERE, at the boundary, so the writer is never
+    /// handed remote-derived text to sanitise.
+    /// </summary>
+    private static ConnectorTestConnectionAuditFacts AuditFactsFrom(
+        ConnectorTestConnectionOutcome? outcome)
+        => outcome is null
+            ? ConnectorTestConnectionAuditFacts.Unknown
+            : new ConnectorTestConnectionAuditFacts(
+                outcome.Status,
+                outcome.BlockedReason,
+                // Reported together or not at all: both come from the same candidate, and a null
+                // schema version is what "no candidate existed" looks like.
+                outcome.TestedSchemaVersion is null ? null : outcome.TestedRevision,
+                outcome.TestedSchemaVersion);
+
+    private async Task<ConnectorTestConnectionOutcome> ExecuteAsync(
+        ConnectorExecutionContext context,
+        CancellationToken ct)
+    {
 
         // ── 1. THE ONE READ, through the generic invariant ────────────────────
         // Desired, not operational: an unverified configuration is exactly what a test exists to
@@ -139,22 +213,22 @@ public sealed class ConnectorTestConnectionOrchestrator<TConfiguration>(
             ConnectorVerificationWriteStatus.Success =>
                 ConnectorTestConnectionOutcome.FromSourceResult(
                     ConnectorTestConnectionStatus.Verified, test,
-                    candidate.ConfigurationRevision,
+                    candidate.ConfigurationRevision, candidate.ConfigurationSchemaVersion,
                     verifiedRevision: candidate.ConfigurationRevision),
 
             ConnectorVerificationWriteStatus.VerificationStale =>
                 ConnectorTestConnectionOutcome.FromSourceResult(
                     ConnectorTestConnectionStatus.VerificationStale, test,
-                    candidate.ConfigurationRevision),
+                    candidate.ConfigurationRevision, candidate.ConfigurationSchemaVersion),
 
             ConnectorVerificationWriteStatus.SecretMutationInProgress =>
                 ConnectorTestConnectionOutcome.FromSourceResult(
                     ConnectorTestConnectionStatus.VerificationBlockedByMutation, test,
-                    candidate.ConfigurationRevision),
+                    candidate.ConfigurationRevision, candidate.ConfigurationSchemaVersion),
 
             _ => ConnectorTestConnectionOutcome.FromSourceResult(
                     ConnectorTestConnectionStatus.VerificationConnectorMissing, test,
-                    candidate.ConfigurationRevision),
+                    candidate.ConfigurationRevision, candidate.ConfigurationSchemaVersion),
         };
     }
 }

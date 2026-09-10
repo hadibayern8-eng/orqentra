@@ -61,7 +61,8 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
             new OdooConnectorAdapter(
                 new RecordingOdooConnectorService(),
                 new RecordingOdooDiscoveryService(),
-                new RecordingOdooBackfillService()),
+                new RecordingOdooBackfillService(),
+                TestConnectionWiring.Unused()),
             new StubWinCcAdapter(),
         ]);
 

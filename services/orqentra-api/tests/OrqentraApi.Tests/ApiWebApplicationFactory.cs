@@ -12,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
 using OrqentraApi.Health.Platform;
@@ -249,6 +250,24 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             // it will never be called because InMemoryOdooConnectorService handles everything.
             services.RemoveAll<IOdooApiClientFactory>();
             services.AddSingleton<IOdooApiClientFactory, NoOpOdooApiClientFactory>();
+
+            // ── GENERIC TEST-CONNECTION: in-memory equivalents for the LIVE path ──────
+            //
+            // Ordinary test-connection now runs through the generic orchestrator, which resolves
+            // eligibility from the configuration repository and writes a mandatory audit pair. Both
+            // reach PostgreSQL in production, and this host has none — so without doubles every
+            // test-connection route test would 500 on infrastructure rather than on behaviour.
+            //
+            // The ORCHESTRATOR ITSELF IS NOT REPLACED, and that is the point: these tests exercise
+            // the real eligibility gate, the real candidate capture and the real compare-and-set
+            // over in-memory storage. Only the two edges that need a database are swapped.
+            // ONLY the test-connection orchestrator is swapped — the configuration surface is left
+            // exactly as production registers it, because other endpoint tests customise it
+            // themselves and a global replacement here would fight them.
+            services.RemoveAll<IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>>();
+            services.AddScoped<IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>>(sp =>
+                TestConnectionWiring.ForHost(
+                    (InMemoryConnectorRepository)sp.GetRequiredService<IConnectorRepository>()));
 
             // Replace the secret store with an in-memory test double. There is no encryptor
             // to replace: Phase D removed the AES path from the API entirely.

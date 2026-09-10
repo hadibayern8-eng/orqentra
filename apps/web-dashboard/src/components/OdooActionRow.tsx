@@ -290,7 +290,12 @@ export function OdooActionRow({
   const styles = useConnectorStyles();
   const [odooState, setOdooState]         = useState<OdooConnectorState>('idle');
   const [feedback, setFeedback]           = useState<string | null>(null);
-  const [feedbackOk, setFeedbackOk]       = useState(true);
+  /**
+   * Three tones, not two. A test that connected but certified nothing is neither a success nor a
+   * failure, and collapsing it into either would misinform: 'success' hides the caveat, 'error'
+   * invents an outage.
+   */
+  const [feedbackTone, setFeedbackTone]   = useState<'success' | 'warning' | 'error'>('success');
   const [syncHistory, setSyncHistory]     = useState<ConnectorSyncRun[]>([]);
   const [historyHasMore, setHistoryHasMore]       = useState(false);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
@@ -302,11 +307,15 @@ export function OdooActionRow({
   const [backfillDrawerOpen, setBackfillDrawerOpen]   = useState(false);
   const [syncWarnings, setSyncWarnings]               = useState<string[]>([]);
 
-  const showFeedback = useCallback((msg: string, ok: boolean) => {
-    setFeedback(msg);
-    setFeedbackOk(ok);
-    setTimeout(() => setFeedback(null), 5000);
-  }, []);
+  const showFeedback = useCallback(
+    (msg: string, tone: 'success' | 'warning' | 'error') => {
+      setFeedback(msg);
+      setFeedbackTone(tone);
+      setTimeout(() => setFeedback(null), 5000);
+    }, []);
+
+  /** Warnings the backend attached to the last Test Connection. Never re-derived from `message`. */
+  const [testWarnings, setTestWarnings] = useState<string[]>([]);
 
   // ── Reads: ALWAYS for THIS connector instance ───────────────────────────────
   //
@@ -382,20 +391,40 @@ export function OdooActionRow({
     if (!organization) return;
     setOdooState('testing');
     setFeedback(null);
+    setTestWarnings([]);
     try {
       const res = await testConnectorConnection(c.connector_id);
+
       // Branch on the STATUS field, never on the human-readable message.
+      //
+      // AND NEVER INFER VERIFICATION FROM `succeeded`. That status is also returned for a
+      // legacy-owned connector and for the local-development mock, neither of which certifies
+      // anything. The authoritative verification state lives on the configuration endpoint, which
+      // onRefresh() re-reads below — so the copy here stays about CONNECTIVITY, which is the only
+      // thing this response actually proves.
+      setTestWarnings(res.warnings ?? []);
+
       if (res.status === 'succeeded') {
         setOdooState('connection-healthy');
         const detail = res.message ? ` · ${res.message}` : '';
-        showFeedback(`Connection healthy${detail}`, true);
+        showFeedback(`Connection healthy${detail}`, 'success');
+        onRefresh();
+      } else if (res.status === 'partially_succeeded') {
+        // The connection is genuinely healthy; only the certification was discarded. The backend
+        // supplies the reason as a warning, rendered verbatim below.
+        setOdooState('connection-warning');
+        const detail = res.message ? ` · ${res.message}` : '';
+        showFeedback(`Connection healthy${detail}`, 'warning');
+        // The row moved underneath the test, so what is displayed is stale either way.
+        onRefresh();
       } else {
         setOdooState('connection-error');
-        showFeedback(`Connection failed: ${res.message ?? res.status}`, false);
+        showFeedback(`Connection failed: ${res.message ?? res.status}`, 'error');
       }
     } catch (err) {
       setOdooState('connection-error');
-      showFeedback(err instanceof Error ? err.message : 'Test failed', false);
+      setTestWarnings([]);
+      showFeedback(err instanceof Error ? err.message : 'Test failed', 'error');
     }
   }
 
@@ -414,7 +443,7 @@ export function OdooActionRow({
       showFeedback(
         `Sync ${res.status === 'succeeded' ? 'complete' : res.status.replace(/_/g, ' ')} — `
         + `${fetched}${res.events_published} published${skipped}${failed}`,
-        res.status !== 'failed',
+        res.status === 'failed' ? 'error' : res.status === 'succeeded' ? 'success' : 'warning',
       );
       if (res.warnings.length > 0) {
         setSyncWarnings(res.warnings);
@@ -425,7 +454,7 @@ export function OdooActionRow({
       void loadHistory(() => false);
     } catch (err) {
       setOdooState('sync-error');
-      showFeedback(err instanceof Error ? err.message : 'Sync failed', false);
+      showFeedback(err instanceof Error ? err.message : 'Sync failed', 'error');
     }
   }
 
@@ -584,12 +613,22 @@ export function OdooActionRow({
 
       {feedback && (
         <MessageBar
-          intent={feedbackOk ? 'success' : 'error'}
+          intent={feedbackTone}
           className={styles.actionFeedback}
           data-testid="odoo-feedback"
         >
           <MessageBarBody style={{ fontSize: '12px' }}>{feedback}</MessageBarBody>
         </MessageBar>
+      )}
+
+      {testWarnings.length > 0 && (
+        <div style={{ marginTop: '6px' }} data-testid="odoo-test-warnings">
+          {testWarnings.map((w, i) => (
+            <MessageBar key={i} intent="warning" style={{ marginBottom: '4px' }}>
+              <MessageBarBody style={{ fontSize: '11px' }}>{w}</MessageBarBody>
+            </MessageBar>
+          ))}
+        </div>
       )}
 
       {syncWarnings.length > 0 && (

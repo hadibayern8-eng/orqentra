@@ -328,6 +328,50 @@ Every audit log entry must include:
 - `ip_address`
 - `created_at` (immutable — no update or delete on audit_log table)
 
+### Current compliance debt — `ip_address`
+
+**The rule above stands as written.** Four `orqentra-api` audit writers do not yet satisfy it:
+`ConnectorConfigurationAuditWriter`, `ConnectorSecretRecoveryAuditWriter`, `OdooBackfillService` and
+`OrganizationAudit` omit `ip_address` from their INSERT column list entirely, so the field is not
+part of those records at all. `orqentra-iam` already complies. The generic Test Connection audit
+writer complies from birth. This is recorded as debt, not resolved by weakening the requirement.
+
+Note the distinction the column preserves: naming `ip_address` and binding NULL — an in-process
+caller with no socket peer — is a truthful record. Omitting the column is not a record.
+
+### Client address provenance — current limitation
+
+`ip_address` is taken from `HttpContext.Connection.RemoteIpAddress`, the immediate socket peer.
+`X-Forwarded-For`, `Forwarded` and `X-Real-IP` are deliberately **not** read: no trusted
+ForwardedHeaders configuration exists in `orqentra-api`, and honouring them would let any caller
+assert its own address into a permanent trail. **Behind an unconfigured gateway this therefore
+records the gateway, not an asserted end client.** Audit IP is descriptive — being wrong is a
+reporting defect — and is never an authorization input. A security identity would have to come from
+a socket-only accessor, as IAM's rate limiter already does.
+
+---
+
+## Connector verification authority
+
+`POST /v1/connectors/{connectorId}/test-connection` is **ConnectorOperate**: `admin`, `executive`,
+`manager`. On a successful REAL connection test it certifies the exact configuration epoch tested.
+
+A ConnectorOperate user MAY:
+- invoke Test Connection and exercise the organization's stored connector identity;
+- cause `verified_configuration_revision` to be set to the **exact** epoch that was tested.
+
+A ConnectorOperate user MAY NOT:
+- author or edit connector configuration (**ConnectorManage**);
+- adopt or activate legacy configuration (**ConnectorManage**, plus `If-Match` and a pre-action audit);
+- mutate credentials;
+- choose which epoch is certified — the compare-and-set binds the exact tested revision and schema;
+- certify a stale or newer configuration.
+
+This is deliberate. Authoring configuration is a Manage act; observing that an already-authored
+configuration genuinely connects is an Operate act, and verification records that observation. The
+lifecycle already depends on it: after a secret recovery the documented next step is a fresh
+test-connection, which is only meaningful if Operate can verify.
+
 AI audit entries additionally include:
 - Input event IDs
 - Retrieved KB entries

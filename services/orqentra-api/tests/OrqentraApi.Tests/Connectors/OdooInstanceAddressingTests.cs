@@ -225,7 +225,8 @@ public sealed class OdooInstanceAddressingTests
             new OdooConnectorAdapter(
                 new RecordingOdooConnectorService(),
                 new RecordingOdooDiscoveryService(),
-                new RecordingOdooBackfillService()),
+                new RecordingOdooBackfillService(),
+                TestConnectionWiring.Unused()),
         ]);
 
         var repo = BuildFixture();
@@ -245,7 +246,12 @@ public sealed class OdooInstanceAddressingTests
         var odoo = new RecordingOdooConnectorService();
         var discovery = new RecordingOdooDiscoveryService();
         var backfill = new RecordingOdooBackfillService();
-        var adapter = new OdooConnectorAdapter(odoo, discovery, backfill);
+
+        // Test-connection now runs through the GENERIC orchestrator, so the addressed instance has
+        // to be proven where it actually travels: into the connection tester. A recording Odoo
+        // service can no longer observe it, and asserting on one would prove nothing.
+        var rig = TestConnectionWiring.Build(OrgA, C2);
+        var adapter = new OdooConnectorAdapter(odoo, discovery, backfill, rig.Orchestrator);
 
         var context = ConnectorExecutionContext.ForOrganization(OrgA, connectorId: C2);
 
@@ -257,7 +263,7 @@ public sealed class OdooInstanceAddressingTests
 
         // Every single delegated call must carry C2 — not null, and never re-derived from
         // organization + source_system.
-        odoo.TestConnectionCalls.Should().ContainSingle().Which.ConnectorId.Should().Be(C2);
+        rig.Tester.Connectors.Should().ContainSingle().Which.Should().Be(C2);
         odoo.SyncCalls.Should().ContainSingle().Which.ConnectorId.Should().Be(C2);
         odoo.GetConnectorCalls.Should().ContainSingle().Which.ConnectorId.Should().Be(C2);
         discovery.RunDiscoveryCalls.Should().ContainSingle().Which.ConnectorId.Should().Be(C2);
@@ -269,7 +275,8 @@ public sealed class OdooInstanceAddressingTests
     {
         var odoo = new RecordingOdooConnectorService();
         var adapter = new OdooConnectorAdapter(
-            odoo, new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService());
+            odoo, new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService(),
+            TestConnectionWiring.Unused());
 
         await adapter.SyncAsync(
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: C1), new ConnectorSyncRequest());

@@ -119,3 +119,22 @@ Databases never talk to each other directly. Only services communicate with data
 - No `dynamic` type.
 - Use `Dapper` for ClickHouse/PostgreSQL queries — no raw string SQL without parameter binding.
 - `MassTransit` with Kafka transport for all Kafka consumer/producer patterns.
+
+---
+
+## Connector Runtime Verification Rules
+
+| Rule | Detail |
+|------|--------|
+| One writer for ordinary verification | `verified_configuration_revision` may be written for an ordinary runtime test ONLY by the generic Test Connection orchestration layer. Source adapters, source services and connection testers must not call the verification compare-and-set. The separately Manage-gated legacy activation path is the one other permitted caller. |
+| Certify only what was tested | The epoch and schema version passed to the compare-and-set must be captured BEFORE the external call, from the same resolution that produced the tested configuration. Never read the connector after a successful test and certify what is current. |
+| A rejected verification is discarded | Stale, secret-mutation-in-progress and not-found all mean nothing was certified. No retry, no re-read, no second compare-and-set on any path. |
+| Audit is owned by the framework | The mandatory request/outcome audit pair for an audited generic operation is a constructor dependency of the orchestrating layer, never something each connector author wires. |
+
+### Audit ordering and cancellation
+
+- A `*_requested` audit is written BEFORE any side effect and **fails closed**. It may honour the request cancellation token, because nothing has happened yet.
+- A `*_completed` audit is **best effort** and must never replace the caller's result or exception.
+- **Once a fail-closed requested audit has succeeded and side effects may have occurred, the best-effort completion attempt must NOT be suppressed because the originating HTTP request token was cancelled.** A client that disconnects mid-operation is precisely the case where the trail must not be empty. Use a token independent of the request and rely on the driver's bounded connection/command timeouts; do not start background work.
+
+**Existing debt:** the connector-configuration, secret-recovery and backfill audit writers predate this cancellation rule and pass the request token to their completion writes. They are not yet compliant, and that is recorded rather than hidden.

@@ -295,19 +295,20 @@ public sealed class ConnectorExecutionFoundationStructureTests
     }
 
     /// <summary>
-    /// THE GAP THAT IS STILL OPEN, PINNED SEPARATELY FROM THE ONE THAT CLOSED.
+    /// THE GAP IS NOW CLOSED, AND THE INVENTORY SAYS SO.
     ///
-    /// This slice built the orchestration and the CAS call site, so "only legacy activation writes
-    /// verification" is no longer true at the SOURCE level. It is still true at the RUNTIME level:
-    /// nothing reachable from an HTTP request resolves the orchestrator. <c>OdooConnectorAdapter</c>
-    /// still routes test-connection through <c>IOdooConnectorService</c>, so in production behaviour
-    /// legacy activation remains the only path that can move the latch.
+    /// The previous form of this test asserted the orchestrator had NO live consumer, because the
+    /// verification CAS existed but nothing reachable from an HTTP request could invoke it. The live
+    /// cutover deliberately changed that: <c>OdooConnectorAdapter</c> now routes ordinary
+    /// test-connection through the generic orchestrator, so an authenticated request CAN move the
+    /// verification latch.
     ///
-    /// Conflating the two would let the live cutover happen by accident. This test fails the moment
-    /// a live consumer is wired, which is exactly when that cutover must be reviewed on its own terms.
+    /// Inverted rather than deleted. It still pins the consumer set, so a second source acquiring
+    /// its own path — or discovery/sync/backfill being switched without review — fails here and
+    /// names the file.
     /// </summary>
     [Fact]
-    public void NoLiveConsumer_ReachesTheOrchestrator_UntilTheCutoverSlice()
+    public void TheOrchestrator_HasExactlyTheReviewedLiveConsumers()
     {
         var srcRoot = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
@@ -325,11 +326,34 @@ public sealed class ConnectorExecutionFoundationStructureTests
             [
                 // its own definition and implementation
                 "ConnectorTestConnectionOrchestrator.cs",
-                // composition root: registered so lifetimes are proven before the cutover
+                // composition root
                 "OrqentraApiServiceRegistration.cs",
+                // THE LIVE CONSUMER — ordinary Odoo test-connection, cut over deliberately
+                "OdooConnectorAdapter.cs",
             ],
-            "the orchestrator must have NO live consumer in this slice — wiring one changes what an " +
-            "HTTP test-connection does to the verification latch, and is its own reviewed step");
+            "ordinary test-connection is the ONLY live consumer of the generic orchestrator; " +
+            "discovery, sync and backfill remain on the existing operational resolver");
+    }
+
+    /// <summary>
+    /// ORDINARY TEST-CONNECTION HAS EXACTLY ONE IMPLEMENTATION.
+    ///
+    /// The adapter must go through the generic orchestrator, and it must not also retain a private
+    /// route to the source service for the same operation — two ordinary implementations would drift,
+    /// and only one of them would verify anything.
+    /// </summary>
+    [Fact]
+    public void TheOdooAdapter_RunsOrdinaryTestConnectionThroughTheGenericOrchestratorOnly()
+    {
+        var adapter = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Connectors/Odoo/OdooConnectorAdapter.cs")));
+
+        adapter.Should().Contain("IConnectorTestConnectionOrchestrator",
+            "ordinary test-connection is live on the generic orchestrator");
+
+        adapter.Should().NotContain("odooService.TestConnectionAsync",
+            "the adapter must not keep a second ordinary test-connection path alongside the " +
+            "orchestrator — one of them would verify and the other would not");
     }
 
     /// <summary>
@@ -587,5 +611,224 @@ public sealed class ConnectorExecutionFoundationStructureTests
 
         dir.Should().NotBeNull("the orqentra-api project root must be locatable");
         return dir!.FullName;
+    }
+
+    // ── AUDIT IS OWNED BY THE GENERIC ORCHESTRATOR ────────────────────────────
+
+    /// <summary>
+    /// THE SECOND CONVENTION THIS PROGRAMME REFUSED TO ACCEPT.
+    ///
+    /// Eligibility moved into the framework because "every provider should call the helper" is not
+    /// safety. Verification moved for the same reason. Audit was briefly designed to live in the
+    /// source adapter, which would have meant "every connector author must also remember to wire the
+    /// mandatory audit pair" — the same convention wearing a different hat. It is constructor-owned
+    /// by the orchestrator instead, so connector #2 gets it whether or not its author knows it
+    /// exists.
+    /// </summary>
+    [Fact]
+    public void TheOrchestrator_RequiresTheAuditWriter_AndNoCallerMaySupplyOne()
+    {
+        typeof(ConnectorTestConnectionOrchestrator<>)
+            .GetConstructors()
+            .SelectMany(c => c.GetParameters())
+            .Should().Contain(p => p.ParameterType == typeof(IConnectorTestConnectionAudit),
+                "mandatory auditing must be a constructor dependency, not a caller's discipline");
+
+        var testMethods = typeof(IConnectorTestConnectionOrchestrator<>)
+            .GetMethods()
+            .Where(m => m.Name.StartsWith("Test", StringComparison.Ordinal))
+            .ToList();
+
+        // Anti-vacuity: a rename would leave an empty set that satisfies the assertion below.
+        testMethods.Should().ContainSingle().Which.Name.Should().Be("TestAsync");
+
+        testMethods[0].GetParameters()
+            .Should().NotContain(p => p.ParameterType == typeof(IConnectorTestConnectionAudit),
+                "a caller able to supply the audit writer is a caller able to supply a silent one");
+    }
+
+    /// <summary>
+    /// A SOURCE ADAPTER MAPS; IT DOES NOT RECORD. The adapter owns the wire projection and one Odoo
+    /// compatibility case, and holds nothing that could write a row or certify an epoch.
+    /// </summary>
+    [Fact]
+    public void TheOdooAdapter_ReachesNeitherTheAuditTrailNorTheVerificationCas()
+    {
+        var adapter = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Connectors/Odoo/OdooConnectorAdapter.cs")));
+
+        foreach (var forbidden in new[]
+                 {
+                     "IConnectorTestConnectionAudit",
+                     "audit_log",
+                     "INSERT INTO",
+                     "TryMarkConfigurationVerifiedAsync",
+                     "ConnectorVerificationCandidate",
+                     "IConnectorConfigurationRepository",
+                     "HttpContext",
+                 })
+        {
+            adapter.Should().NotContain(forbidden,
+                "the source adapter maps outcomes and must not {0}", forbidden);
+        }
+    }
+
+    [Fact]
+    public void NoConnectionTester_ReferencesTheAuditTrail()
+    {
+        var root = RepoRoot();
+        var offenders = new List<string>();
+
+        foreach (var tester in ConnectionTesters())
+        {
+            var file = Directory
+                .EnumerateFiles(Path.Combine(root, "src/OrqentraApi"), $"{tester.Name}.cs",
+                    SearchOption.AllDirectories)
+                .FirstOrDefault();
+
+            file.Should().NotBeNull("{0} must have a source file to inspect", tester.Name);
+
+            var source = StripComments(File.ReadAllText(file!));
+            foreach (var forbidden in new[] { "IConnectorTestConnectionAudit", "audit_log" })
+            {
+                if (source.Contains(forbidden, StringComparison.Ordinal))
+                    offenders.Add($"{tester.Name} references {forbidden}");
+            }
+        }
+
+        offenders.Should().BeEmpty(string.Join(", ", offenders));
+    }
+
+    /// <summary>
+    /// ORDERING, ASSERTED OVER THE SOURCE. The requested audit must precede every side effect, and
+    /// the completion must sit in a finally so no terminal path can escape it. A behavioural test
+    /// can only prove the paths it happens to exercise; this proves the shape.
+    /// </summary>
+    [Fact]
+    public void TheRequestedAudit_PrecedesEverySideEffect_AndCompletionSitsInAFinally()
+    {
+        var code = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(),
+            "src/OrqentraApi/Connectors/Framework/Execution/ConnectorTestConnectionOrchestrator.cs")));
+
+        var requested = code.IndexOf("WriteRequestedAsync", StringComparison.Ordinal);
+        requested.Should().BeGreaterThan(0, "the requested audit must exist");
+
+        foreach (var sideEffect in new[]
+                 {
+                     "ResolveDesiredForVerificationAsync",
+                     "tester.TestAsync",
+                     "TryMarkConfigurationVerifiedAsync",
+                 })
+        {
+            var at = code.IndexOf(sideEffect, StringComparison.Ordinal);
+            at.Should().BeGreaterThan(requested,
+                "{0} must not run before the fail-closed audit record exists", sideEffect);
+        }
+
+        // Exactly one completion call site, and it is inside a finally.
+        Regex.Matches(code, @"WriteCompletedBestEffortAsync\(").Should().HaveCount(1);
+        Regex.Match(code, @"finally\s*\{[^}]*WriteCompletedBestEffortAsync").Success
+            .Should().BeTrue("completion must be unconditional across every terminal path");
+
+        // The independent completion token — see the cancellation test for why.
+        code.Should().Contain("CancellationToken.None",
+            "a disconnected client must not suppress the record of what already happened");
+    }
+
+    /// <summary>
+    /// The completion writer must swallow its own failures. If it threw, the finally that calls it
+    /// would REPLACE the original result or exception — the one thing best-effort must never do.
+    /// </summary>
+    [Fact]
+    public void TheAuditWriter_SwallowsItsOwnCompletionFailures_AndWritesIpAddress()
+    {
+        var writer = File.ReadAllText(Path.Combine(
+            RepoRoot(),
+            "src/OrqentraApi/Connectors/Framework/Execution/ConnectorTestConnectionAuditWriter.cs"));
+
+        var completed = writer[writer.IndexOf("WriteCompletedBestEffortAsync", StringComparison.Ordinal)..];
+        completed.Should().Contain("catch",
+            "a throwing completion would replace the caller's real outcome");
+
+        var code = StripComments(writer);
+        code.Should().Contain("ip_address",
+            "docs/08_SECURITY_RULES.md requires every audit entry to carry one");
+        code.Should().NotContain("RETURNING",
+            "orqentra_api holds INSERT and nothing else on audit_log; RETURNING needs SELECT");
+    }
+
+    /// <summary>
+    /// PROVENANCE IS INERT. Request id and socket address are reporting facts. If either ever
+    /// reached an eligibility decision, a verification candidate, a runtime projection or a source
+    /// test, a caller-influenced value would be deciding something.
+    /// </summary>
+    [Theory]
+    [InlineData("Framework/Execution/ConnectorExecutionEligibilityService.cs")]
+    [InlineData("Framework/Execution/ConnectorVerificationCandidate.cs")]
+    [InlineData("Framework/Execution/ApprovedExecutionFacts.cs")]
+    [InlineData("Odoo/OdooRuntimeConfigurationBuilder.cs")]
+    [InlineData("Odoo/OdooConnectionTester.cs")]
+    public void NeitherRequestIdNorIpAddress_ReachesAnyDecision(string relativePath)
+    {
+        var file = Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors", relativePath);
+        File.Exists(file).Should().BeTrue("{0} must exist to be inspected", relativePath);
+
+        var code = StripComments(File.ReadAllText(file));
+
+        code.Should().NotContain("RequestId",
+            "{0} must not read a caller-influenced correlation id", relativePath);
+        code.Should().NotContain("IpAddress",
+            "{0} must not read a network address", relativePath);
+        code.Should().NotContain("Provenance",
+            "{0} must not read descriptive request metadata at all", relativePath);
+    }
+
+    /// <summary>
+    /// The Odoo local-development mock is a COMPATIBILITY translation and must stay Odoo's. A
+    /// generic file learning the word would hand every future connector an affordance that lets a
+    /// non-network success look like evidence.
+    /// </summary>
+    [Fact]
+    public void NoGenericFrameworkFile_KnowsAboutMockMode()
+    {
+        var executionDir = Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Connectors/Framework");
+
+        var offenders = Directory
+            .EnumerateFiles(executionDir, "*.cs", SearchOption.AllDirectories)
+            .Where(f => StripComments(File.ReadAllText(f))
+                .Contains("MockMode", StringComparison.OrdinalIgnoreCase)
+                || StripComments(File.ReadAllText(f))
+                    .Contains("LOCAL DEV MOCK", StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "mock-success compatibility belongs to the source that needs it: {0}",
+            string.Join(", ", offenders));
+    }
+
+    /// <summary>
+    /// The cutover moved ORDINARY test-connection only. Discovery, sync and backfill must still run
+    /// on the existing operational resolver until their own reviewed slice.
+    /// </summary>
+    [Theory]
+    [InlineData("OdooDiscoveryService.cs")]
+    [InlineData("OdooBackfillService.cs")]
+    [InlineData("OdooSchedulerService.cs")]
+    public void OtherOdooOperations_AreNotOnTheGenericOrchestrator(string fileName)
+    {
+        var file = Directory
+            .EnumerateFiles(Path.Combine(RepoRoot(), "src/OrqentraApi"), fileName,
+                SearchOption.AllDirectories)
+            .FirstOrDefault();
+
+        file.Should().NotBeNull("{0} must exist to be inspected", fileName);
+
+        var code = StripComments(File.ReadAllText(file!));
+        code.Should().NotContain("IConnectorTestConnectionOrchestrator");
+        code.Should().NotContain("IConnectorExecutionEligibilityService");
+        code.Should().NotContain("TryMarkConfigurationVerifiedAsync");
     }
 }

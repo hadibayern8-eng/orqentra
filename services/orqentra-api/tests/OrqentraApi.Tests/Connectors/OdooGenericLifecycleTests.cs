@@ -41,7 +41,7 @@ public sealed class OdooGenericLifecycleTests
         var (resolver, config) = D5TestWiring.BuildResolver(repo, cfg);
 
         var adapters = new ConnectorAdapterResolver(
-            [new OdooConnectorAdapter(null!, null!, null!)]);
+            [new OdooConnectorAdapter(null!, null!, null!, null!)]);
 
         return new Rig(
             new ConnectorService(repo, adapters, cfg, NullLogger<ConnectorService>.Instance),

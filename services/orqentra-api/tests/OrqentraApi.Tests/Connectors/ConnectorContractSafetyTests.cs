@@ -4,6 +4,7 @@ using FluentAssertions;
 using OrqentraApi.Auth;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Controllers;
 
@@ -76,7 +77,15 @@ public sealed class ConnectorContractSafetyTests
             .ToList();
 
         properties.Should().Contain("OrganizationId");
-        properties.Should().BeEquivalentTo("OrganizationId", "ConnectorId", "ActorUserId");
+
+        // Provenance was added by the live test-connection cutover: request id and socket peer
+        // address, for the audit trail. It is DESCRIPTIVE ONLY — a separate structural guard proves
+        // neither identifier reaches eligibility, the verification candidate, a runtime builder or a
+        // connection tester, so it can never become an authorization or eligibility input.
+        //
+        // Still no credential of any kind, which is what this test exists to hold.
+        properties.Should().BeEquivalentTo(
+            "OrganizationId", "ConnectorId", "ActorUserId", "Provenance");
     }
 
     // ── 6/9. Every operation is structurally tenant-scoped ────────────────────────────────────
@@ -111,16 +120,27 @@ public sealed class ConnectorContractSafetyTests
 
         var dependencies = constructors[0].GetParameters().Select(p => p.ParameterType).ToList();
 
-        // Exactly the three existing Odoo services, nothing else. The adapter therefore cannot
-        // publish to Kafka, write ClickHouse, or reach the source system on its own — the raw-event
-        // path stays wherever it already was (OdooConnectorService/OdooBackfillService posting to
-        // the orqentra-ingest API).
+        // Exactly the three existing Odoo services plus the GENERIC test-connection orchestrator,
+        // nothing else. The adapter therefore cannot publish to Kafka, write ClickHouse, or reach
+        // the source system on its own — the raw-event path stays wherever it already was
+        // (OdooConnectorService/OdooBackfillService posting to the orqentra-ingest API).
+        //
+        // The orchestrator was added by the live test-connection cutover. Note what is ABSENT and
+        // must stay absent: no IConnectorConfigurationRepository, so the adapter cannot reach the
+        // verification compare-and-set; and no audit writer, because the mandatory audit pair is
+        // owned by the orchestrator rather than by each source that remembers to call it.
         dependencies.Should().BeEquivalentTo(new[]
         {
             typeof(IOdooConnectorService),
             typeof(IOdooDiscoveryService),
             typeof(IOdooBackfillService),
+            typeof(IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>),
         });
+
+        dependencies.Should().NotContain(typeof(IConnectorConfigurationRepository),
+            "a source adapter must not be able to reach the verification CAS");
+        dependencies.Should().NotContain(typeof(IConnectorTestConnectionAudit),
+            "audit is owned by the generic orchestrator, not by each source adapter");
     }
 
     [Fact]

@@ -231,6 +231,12 @@ public static class OrqentraApiServiceRegistration
             IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>,
             ConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>>();
 
+        // The mandatory Test Connection audit pair. Source-neutral and NOT generic in the
+        // configuration type: nothing in its payload depends on it, so one writer serves every
+        // connector. It is constructor-owned by the orchestrator, so a source adapter can neither
+        // supply its own nor forget to write one.
+        services.AddScoped<IConnectorTestConnectionAudit, ConnectorTestConnectionAuditWriter>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.

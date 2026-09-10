@@ -39,7 +39,8 @@ public sealed class ConnectorIdentityValidationTests(ApiWebApplicationFactory fa
             new OdooConnectorAdapter(
                 new RecordingOdooConnectorService(),
                 new RecordingOdooDiscoveryService(),
-                new RecordingOdooBackfillService()),
+                new RecordingOdooBackfillService(),
+                TestConnectionWiring.Unused()),
         ]);
 
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
@@ -226,8 +227,8 @@ public sealed class ConnectorIdentityValidationTests(ApiWebApplicationFactory fa
     public void DuplicateIdentities_StillFailDeterministically()
     {
         var act = () => new ConnectorAdapterResolver([
-            new OdooConnectorAdapter(new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService()),
-            new OdooConnectorAdapter(new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService()),
+            new OdooConnectorAdapter(new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService(), TestConnectionWiring.Unused()),
+            new OdooConnectorAdapter(new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), new RecordingOdooBackfillService(), TestConnectionWiring.Unused()),
         ]);
 
         act.Should().Throw<ConnectorAdapterRegistrationException>();

@@ -402,6 +402,78 @@ it('shows success feedback after successful test connection', async () => {
   });
 });
 
+/**
+ * VERIFICATION STATE IS NOT INFERRED FROM `succeeded`.
+ *
+ * The same status is returned for a legacy-owned connector and for the local-development mock,
+ * neither of which certifies anything. So the UI refetches and lets the configuration endpoint say
+ * what is verified, rather than claiming it from a connectivity result.
+ */
+it('refetches connector state after a successful test connection', async () => {
+  vi.mocked(useConnectors).mockReturnValue({
+    connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+  });
+  vi.mocked(executionApi.testConnectorConnection).mockResolvedValue(testResult({}));
+
+  renderPage();
+  await userEvent.click(screen.getByTestId('odoo-test-btn'));
+
+  await waitFor(() => expect(mockReload).toHaveBeenCalled());
+});
+
+it('renders test-connection warnings, including the local-development mock notice', async () => {
+  vi.mocked(useConnectors).mockReturnValue({
+    connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+  });
+  vi.mocked(executionApi.testConnectorConnection).mockResolvedValue(testResult({
+    message: '[LOCAL DEV MOCK] No API key configured.',
+    warnings: ['Connector is running in mock mode - this result does not prove connectivity.'],
+  }));
+
+  renderPage();
+  await userEvent.click(screen.getByTestId('odoo-test-btn'));
+
+  await waitFor(() => {
+    expect(screen.getByTestId('odoo-test-warnings')).toBeInTheDocument();
+    expect(screen.getByText(/mock mode/)).toBeInTheDocument();
+  });
+});
+
+/**
+ * THE STATUS THIS SLICE MADE REACHABLE.
+ *
+ * Before the frontend correction this rendered as "Connection failed" in an error state — a red
+ * banner on a connector whose connection is fine. The source answered; only the certification was
+ * discarded, and the operator needs to see exactly that.
+ */
+it('renders partially_succeeded as a caveat, never as a connection failure', async () => {
+  vi.mocked(useConnectors).mockReturnValue({
+    connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+  });
+  vi.mocked(executionApi.testConnectorConnection).mockResolvedValue(testResult({
+    status: 'partially_succeeded',
+    message: 'Connected using XML-RPC',
+    warnings: ['The connection test succeeded, but the configuration changed while the test was '
+      + 'running, so this result does not certify the current configuration. Test again.'],
+  }));
+
+  renderPage();
+  await userEvent.click(screen.getByTestId('odoo-test-btn'));
+
+  await waitFor(() => {
+    expect(screen.getByTestId('odoo-feedback')).toBeInTheDocument();
+  });
+
+  // Truthful: the connection is healthy, and the caveat is shown rather than a fabricated failure.
+  expect(screen.getByText(/Connection healthy/)).toBeInTheDocument();
+  expect(screen.queryByText(/Connection failed/)).not.toBeInTheDocument();
+  expect(screen.getByTestId('odoo-test-warnings')).toBeInTheDocument();
+  expect(screen.getByText(/does not certify the current configuration/)).toBeInTheDocument();
+
+  // The row moved underneath the test, so what is displayed is stale either way.
+  await waitFor(() => expect(mockReload).toHaveBeenCalled());
+});
+
 it('shows error feedback when test connection fails', async () => {
   vi.mocked(useConnectors).mockReturnValue({
     connectors: [mockConnector], loading: false, error: null, reload: mockReload,
@@ -415,6 +487,9 @@ it('shows error feedback when test connection fails', async () => {
     expect(screen.getByTestId('odoo-feedback')).toBeInTheDocument();
     expect(screen.getByText(/Cannot reach Odoo/)).toBeInTheDocument();
   });
+
+  // A failed test changes no configuration state, so it must not trigger a refetch storm.
+  expect(mockReload).not.toHaveBeenCalled();
 });
 
 it('calls reload after successful sync', async () => {

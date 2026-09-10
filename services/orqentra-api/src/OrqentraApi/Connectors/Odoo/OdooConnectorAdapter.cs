@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -27,7 +28,9 @@ namespace OrqentraApi.Connectors.Odoo;
 public sealed class OdooConnectorAdapter(
     IOdooConnectorService odooService,
     IOdooDiscoveryService discoveryService,
-    IOdooBackfillService backfillService) : ConnectorAdapterBase
+    IOdooBackfillService backfillService,
+    IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration> testConnection)
+    : ConnectorAdapterBase
 {
     /// <summary>
     /// The canonical persisted identity. Must stay exactly "odoo": OdooConnectorService,
@@ -62,29 +65,130 @@ public sealed class OdooConnectorAdapter(
             | ConnectorCapabilities.Polling,
     };
 
+    /// <summary>
+    /// LIVE ON THE GENERIC ORCHESTRATOR. Ordinary test-connection now resolves eligibility, captures
+    /// the exact tested epoch before the network call, runs the shared Odoo tester, and certifies
+    /// that epoch through the one compare-and-set — with the mandatory audit pair owned by the
+    /// orchestrator, not by this adapter.
+    ///
+    /// THIS ADAPTER OWNS THREE THINGS AND NOTHING ELSE: invoking the orchestrator, mapping the
+    /// generic outcome onto the wire, and translating ONE Odoo compatibility case. It holds no audit
+    /// writer, no repository, no candidate and no HttpContext, so it cannot certify anything or
+    /// record anything on its own terms.
+    /// </summary>
     protected override async Task<ConnectorTestOutcome> TestConnectionCoreAsync(
         ConnectorExecutionContext context, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var result = await odooService.TestConnectionAsync(context.OrganizationId, RequireConnectorId(context), ct);
+        RequireConnectorId(context);
 
-        // mock_mode has no generic equivalent, but silently dropping it would let a caller read a
-        // successful test as proof of real connectivity. It surfaces as a warning instead.
-        var warnings = result.MockMode
-            ? new[] { "Connector is running in mock mode — no real credential is configured, so this result does not prove connectivity to a live source instance." }
-            : [];
+        var outcome = await testConnection.TestAsync(context, ct);
+        var completedAt = DateTimeOffset.UtcNow;
+
+        // ── ODOO COMPATIBILITY: THE UNCONFIGURED LOCAL-DEV MOCK ───────────────
+        // The generic layer is correct and stays correct: an unconfigured connector is BLOCKED, no
+        // tester runs, no candidate is minted and no CAS is attempted. But this route has always
+        // answered a locally unconfigured Odoo connector with a mock success, and retiring that
+        // silently would be a wire behaviour change smuggled in under a verification slice.
+        //
+        // It lives HERE, in Odoo's own mapper, precisely so a future connector does not inherit it:
+        // there is no mock concept anywhere in the generic contracts, and a second connector would
+        // have to write this branch deliberately to acquire one.
+        if (outcome.Status == ConnectorTestConnectionStatus.EligibilityBlocked
+            && outcome.BlockedReason == ConnectorExecutionBlockedReason.Unconfigured)
+        {
+            return new ConnectorTestOutcome
+            {
+                Operation = ConnectorOperation.TestConnection,
+                Status = ConnectorOperationStatus.Succeeded,
+                StartedAt = startedAt,
+                CompletedAt = completedAt,
+                Message = OdooUnconfiguredMockMessage,
+                Warnings = [MockModeWarning],
+            };
+        }
 
         return new ConnectorTestOutcome
         {
             Operation = ConnectorOperation.TestConnection,
-            Status = result.Success ? ConnectorOperationStatus.Succeeded : ConnectorOperationStatus.Failed,
+            Status = MapStatus(outcome.Status),
             StartedAt = startedAt,
-            CompletedAt = result.CheckedAt,
-            Message = result.Message,
-            SourceVersion = result.OdooVersion,
-            Warnings = warnings,
+            CompletedAt = completedAt,
+            Message = outcome.Message,
+            SourceVersion = outcome.SourceVersion,
+            Warnings = VerificationWarnings(outcome),
         };
     }
+
+    /// <summary>The message the legacy sole-instance route has always returned for this state.</summary>
+    internal const string OdooUnconfiguredMockMessage =
+        "[LOCAL DEV MOCK] No API key configured. " +
+        "Configure the connector with real credentials to test real connectivity.";
+
+    internal const string MockModeWarning =
+        "Connector is running in mock mode — no real credential is configured, so this result does " +
+        "not prove connectivity to a live source instance.";
+
+    /// <summary>
+    /// SUCCEEDED MEANS THE SOURCE ANSWERED — IT NEVER MEANS "VERIFIED".
+    ///
+    /// Verified and SucceededWithoutVerification both map to <c>succeeded</c> on purpose: from the
+    /// caller's point of view the connection test succeeded, and whether an epoch was certified is a
+    /// separate fact the configuration endpoint owns. Exposing a second verification flag here would
+    /// create a competing source of truth for it.
+    ///
+    /// The three verification-rejected states map to <c>partially_succeeded</c> — an EXISTING value
+    /// on this shared enum, already produced by sync and discovery. <c>succeeded</c> would imply the
+    /// current configuration is certified, which is the one thing this response must never claim;
+    /// <c>failed</c> would be untrue, would contradict the health the source test just wrote, and
+    /// would tell an operator to fix a connector that is working.
+    /// </summary>
+    private static ConnectorOperationStatus MapStatus(ConnectorTestConnectionStatus status) => status switch
+    {
+        ConnectorTestConnectionStatus.Verified => ConnectorOperationStatus.Succeeded,
+        ConnectorTestConnectionStatus.SucceededWithoutVerification => ConnectorOperationStatus.Succeeded,
+
+        ConnectorTestConnectionStatus.VerificationStale => ConnectorOperationStatus.PartiallySucceeded,
+        ConnectorTestConnectionStatus.VerificationBlockedByMutation => ConnectorOperationStatus.PartiallySucceeded,
+        ConnectorTestConnectionStatus.VerificationConnectorMissing => ConnectorOperationStatus.PartiallySucceeded,
+
+        // SourceTestFailed, and every EligibilityBlocked reason except the Odoo mock case handled
+        // above. Blocked-by-state has always surfaced here as a failed test carrying the resolver's
+        // own safe reason, and that is preserved.
+        _ => ConnectorOperationStatus.Failed,
+    };
+
+    /// <summary>
+    /// The operator-facing explanation for a discarded verification. Safe by construction: it names
+    /// no revision, no mutation id, no Vault path or version, no credential reference and no
+    /// coordination token — only what happened and what to do next.
+    /// </summary>
+    private static IReadOnlyList<string> VerificationWarnings(ConnectorTestConnectionOutcome outcome)
+        => outcome.Status switch
+        {
+            ConnectorTestConnectionStatus.VerificationStale =>
+            [
+                .. outcome.Warnings,
+                "The connection test succeeded, but the configuration changed while the test was " +
+                "running, so this result does not certify the current configuration. Test again.",
+            ],
+
+            ConnectorTestConnectionStatus.VerificationBlockedByMutation =>
+            [
+                .. outcome.Warnings,
+                "The connection test succeeded, but a credential change is in progress, so this " +
+                "result does not certify the configuration. Test again once it completes.",
+            ],
+
+            ConnectorTestConnectionStatus.VerificationConnectorMissing =>
+            [
+                .. outcome.Warnings,
+                "The connection test succeeded, but the connector was not available when the result " +
+                "was recorded, so nothing was certified.",
+            ],
+
+            _ => outcome.Warnings,
+        };
 
     protected override async Task<ConnectorDiscoveryOutcome> DiscoverCoreAsync(
         ConnectorExecutionContext context, CancellationToken ct)

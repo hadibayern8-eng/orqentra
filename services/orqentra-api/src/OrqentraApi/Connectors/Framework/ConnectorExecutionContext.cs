@@ -45,13 +45,31 @@ public sealed record ConnectorExecutionContext
     public string? ActorUserId { get; init; }
 
     /// <summary>
+    /// DESCRIPTIVE request metadata for the audit trail — request id and socket peer address.
+    ///
+    /// It travels here rather than through a widened adapter contract because this context is
+    /// already the ONE value that crosses controller to adapter to orchestrator, and it already
+    /// carries <see cref="ActorUserId"/> for exactly the same reason. Adding a parameter to every
+    /// generic operation signature to serve one action would make TestConnection the odd operation
+    /// out and force every adapter and test double to change.
+    ///
+    /// DEFAULTS TO <see cref="ConnectorRequestProvenance.System"/>, so a non-HTTP caller records a
+    /// truthful absence rather than being obliged to invent one. Populated ONLY at the HTTP
+    /// boundary; nothing below a controller may read HttpContext.
+    ///
+    /// NEVER AN AUTHORIZATION INPUT. See <see cref="ConnectorRequestProvenance"/>.
+    /// </summary>
+    public ConnectorRequestProvenance Provenance { get; init; } = ConnectorRequestProvenance.System;
+
+    /// <summary>
     /// Builds a context for a tenant. Throws rather than defaulting, so a caller that lost its
     /// organization context fails loudly at the boundary instead of executing unscoped.
     /// </summary>
     public static ConnectorExecutionContext ForOrganization(
         string organizationId,
         Guid? connectorId = null,
-        string? actorUserId = null)
+        string? actorUserId = null,
+        ConnectorRequestProvenance provenance = default)
     {
         if (string.IsNullOrWhiteSpace(organizationId))
         {
@@ -66,6 +84,7 @@ public sealed record ConnectorExecutionContext
         {
             ConnectorId = connectorId,
             ActorUserId = actorUserId,
+            Provenance = provenance,
         };
     }
 }

@@ -89,6 +89,24 @@ All `/v1/auth/*` endpoints (login, refresh, logout, MFA, SSO initiation) are ser
 
 ---
 
+## Connector Execution Outcomes
+
+`POST /v1/connectors/{connectorId}/test-connection` returns **HTTP 200** with the standard envelope
+and a `status` from the shared execution vocabulary. **`status` describes CONNECTIVITY. It never
+asserts that a configuration is verified** — the configuration endpoint is the authority for that.
+
+| `status` | Meaning |
+|---|---|
+| `succeeded` | The source answered and authenticated. Also returned when a connector runs on a source-managed fallback that can never be certified, and for a source's local-development mock — so a client must not infer verification from it. |
+| `partially_succeeded` | The source answered, but the tested configuration could not be certified: it changed while the test ran, a credential change is in progress, or the connector was gone when the result was recorded. `warnings[]` carries the safe reason. **Newly reachable on this route.** |
+| `failed` | The source did not answer, or connector state prevented the test. |
+
+`warnings[]` is operator-facing text supplied by the server; clients must render it rather than
+re-deriving meaning from `message`. Vault being unreachable remains **503 `SECRET_STORE_UNAVAILABLE`**
+as before. No error code is defined for a discarded verification — it is not a request error.
+
+---
+
 ## Role Permission Matrix
 
 | Endpoint Group | Admin | Executive | Manager | Analyst | Employee |

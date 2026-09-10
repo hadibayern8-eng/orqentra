@@ -117,6 +117,12 @@ export type OdooConnectorState =
   | 'configuring'
   | 'testing'
   | 'connection-healthy'
+  /**
+   * The source answered, but the backend could not certify the configuration that was tested —
+   * it changed mid-test, a credential change is in flight, or the connector went away. A caveat,
+   * NOT an error: rendering this red would tell an operator to fix a connector that is working.
+   */
+  | 'connection-warning'
   | 'connection-error'
   | 'syncing'
   | 'sync-complete'

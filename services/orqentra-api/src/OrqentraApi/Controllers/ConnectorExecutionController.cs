@@ -210,5 +210,36 @@ public sealed class ConnectorExecutionController(
         => ConnectorExecutionContext.ForOrganization(
             HttpContext.RequireOrganizationId(),
             connectorId: connectorId,
-            actorUserId: HttpContext.User.FindFirst("sub")?.Value);
+            actorUserId: HttpContext.User.FindFirst("sub")?.Value,
+            provenance: BuildProvenance());
+
+    /// <summary>
+    /// WHERE HttpContext ENDS. Descriptive audit metadata is turned into a plain value here and
+    /// nothing below this controller sees a request object.
+    ///
+    /// REQUEST ID is the middleware's, which is also what the response envelope and the
+    /// <c>X-Request-ID</c> response header return — so an audit row correlates with what the client
+    /// actually saw. <c>HttpContext.TraceIdentifier</c> is deliberately NOT used: it is a different
+    /// value the caller never receives.
+    ///
+    /// IP ADDRESS is the immediate socket peer. <c>X-Forwarded-For</c>, <c>Forwarded</c> and
+    /// <c>X-Real-IP</c> are deliberately NOT read: no trusted ForwardedHeaders configuration exists
+    /// in this service, so honouring them would let any caller assert its own address into the
+    /// permanent audit trail. LIMITATION, recorded rather than hidden: behind an unconfigured
+    /// gateway this records the gateway, not an asserted end client.
+    ///
+    /// A dual-stack socket reports IPv4 peers as IPv4-mapped IPv6 (::ffff:10.0.0.1); mapping those
+    /// back keeps one address in one form. Null stays null — audit_log.ip_address is nullable and a
+    /// sentinel would be unqueryable as an address.
+    /// </summary>
+    private ConnectorRequestProvenance BuildProvenance()
+    {
+        var remote = HttpContext.Connection.RemoteIpAddress;
+        if (remote is not null && remote.IsIPv4MappedToIPv6)
+            remote = remote.MapToIPv4();
+
+        return new ConnectorRequestProvenance(
+            HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string,
+            remote?.ToString());
+    }
 }

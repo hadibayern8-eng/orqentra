@@ -79,6 +79,13 @@ public sealed record ConnectorTestConnectionOutcome
     /// </summary>
     public long TestedRevision { get; private init; }
 
+    /// <summary>
+    /// The schema version the tested epoch was written for. Non-null EXACTLY when a verification
+    /// candidate existed, which is what makes it the reliable discriminator for "was anything
+    /// certifiable here" — a source-managed fallback and a blocked connector both report null.
+    /// </summary>
+    public int? TestedSchemaVersion { get; private init; }
+
     /// <summary>The epoch now recorded as verified. Set on <see cref="ConnectorTestConnectionStatus.Verified"/> only.</summary>
     public long? VerifiedRevision { get; private init; }
 
@@ -102,6 +109,7 @@ public sealed record ConnectorTestConnectionOutcome
         ConnectorTestConnectionStatus status,
         ConnectorConnectionTestResult test,
         long testedRevision,
+        int? testedSchemaVersion = null,
         long? verifiedRevision = null) => new()
     {
         Status = status,
@@ -109,6 +117,7 @@ public sealed record ConnectorTestConnectionOutcome
         SourceVersion = test.SourceVersion,
         Warnings = test.Warnings,
         TestedRevision = testedRevision,
+        TestedSchemaVersion = testedSchemaVersion,
         VerifiedRevision = verifiedRevision,
     };
 }

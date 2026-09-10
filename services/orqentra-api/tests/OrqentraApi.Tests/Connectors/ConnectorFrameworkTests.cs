@@ -1,5 +1,6 @@
 using FluentAssertions;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
 
@@ -175,7 +176,11 @@ public sealed class ConnectorFrameworkTests
         var odoo = new RecordingOdooConnectorService();
         var discovery = new RecordingOdooDiscoveryService();
         var backfill = new RecordingOdooBackfillService();
-        var adapter = new OdooConnectorAdapter(odoo, discovery, backfill);
+        // Test-connection is live on the generic orchestrator, so the tenant is proven where it
+        // now travels — into the connection tester — rather than against a service the adapter no
+        // longer calls for this operation.
+        var rig = TestConnectionWiring.Build(OrgA, AdapterConnectorId);
+        var adapter = new OdooConnectorAdapter(odoo, discovery, backfill, rig.Orchestrator);
         var context = ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId);
 
         await adapter.TestConnectionAsync(context);
@@ -184,7 +189,7 @@ public sealed class ConnectorFrameworkTests
         await adapter.BackfillAsync(context, new ConnectorBackfillRequest());
         await adapter.GetHealthAsync(context);
 
-        odoo.TestConnectionOrgs.Should().Equal(OrgA);
+        rig.Tester.Organizations.Should().Equal(OrgA);
         odoo.SyncCalls.Should().ContainSingle().Which.OrgId.Should().Be(OrgA);
         odoo.GetConnectorOrgs.Should().Equal(OrgA);
         discovery.RunDiscoveryOrgs.Should().Equal(OrgA);
@@ -196,7 +201,8 @@ public sealed class ConnectorFrameworkTests
     {
         var backfill = new RecordingOdooBackfillService();
         var adapter = new OdooConnectorAdapter(
-            new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), backfill);
+            new RecordingOdooConnectorService(), new RecordingOdooDiscoveryService(), backfill,
+            TestConnectionWiring.Unused());
 
         var context = ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId, actorUserId: "user-123");
         await adapter.BackfillAsync(context, new ConnectorBackfillRequest());
@@ -207,16 +213,10 @@ public sealed class ConnectorFrameworkTests
     // ── 7–11. Delegation and faithful projection ──────────────────────────────────────────────
 
     [Fact]
-    public async Task TestConnection_DelegatesAndProjects_IncludingMockModeAsAWarning()
+    public async Task TestConnection_ProjectsASuccessfulSourceTest()
     {
-        var odoo = new RecordingOdooConnectorService
-        {
-            TestResult = new OdooTestResult(
-                Success: true, Message: "Connection successful",
-                CheckedAt: DateTimeOffset.UtcNow, MockMode: true,
-                DetectedApiMode: "xmlrpc", OdooVersion: "17.0"),
-        };
-        var adapter = BuildAdapter(odoo);
+        var rig = TestConnectionWiring.Build(OrgA, AdapterConnectorId);
+        var adapter = BuildAdapter(testConnection: rig.Orchestrator);
 
         var outcome = await adapter.TestConnectionAsync(
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
@@ -225,23 +225,43 @@ public sealed class ConnectorFrameworkTests
         outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
         outcome.SourceVersion.Should().Be("17.0");
         outcome.Message.Should().Be("Connection successful");
+        outcome.Warnings.Should().BeEmpty();
+    }
 
-        // mock_mode has no generic field, but dropping it silently would let a caller read this as
-        // proof of real connectivity.
+    /// <summary>
+    /// MOCK MODE IS NOW AN ADAPTER-LEVEL COMPATIBILITY TRANSLATION, NOT A SOURCE RESULT.
+    ///
+    /// The generic layer blocks an unconfigured connector, invokes no tester and certifies nothing.
+    /// Odoo's long-standing local-development mock success is reconstructed HERE, in Odoo's own
+    /// mapper, so the wire behaviour is unchanged and a future connector inherits nothing.
+    /// </summary>
+    [Fact]
+    public async Task TestConnection_UnconfiguredConnector_StillAnswersWithTheOdooMockSuccess()
+    {
+        // revision 0 with no legacy snapshot is UnconfiguredGeneric.
+        var rig = TestConnectionWiring.Build(OrgA, AdapterConnectorId, revision: 0L, verified: null);
+        var adapter = BuildAdapter(testConnection: rig.Orchestrator);
+
+        var outcome = await adapter.TestConnectionAsync(
+            ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
+
+        outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
+        outcome.Message.Should().Contain("LOCAL DEV MOCK");
         outcome.Warnings.Should().ContainSingle().Which.Should().Contain("mock mode");
+        rig.Tester.Invocations.Should().Be(0, "an unconfigured connector never contacts the source");
     }
 
     [Fact]
     public async Task TestConnection_FailureIsProjectedAsFailure()
     {
-        var odoo = new RecordingOdooConnectorService
-        {
-            TestResult = new OdooTestResult(
-                Success: false, Message: "Authentication failed",
-                CheckedAt: DateTimeOffset.UtcNow, MockMode: false),
-        };
+        var rig = TestConnectionWiring.Build(
+            OrgA, AdapterConnectorId,
+            tester: new TestConnectionWiring.FakeTester
+            {
+                Succeeds = false, Message = "Authentication failed",
+            });
 
-        var outcome = await BuildAdapter(odoo).TestConnectionAsync(
+        var outcome = await BuildAdapter(testConnection: rig.Orchestrator).TestConnectionAsync(
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId));
 
         outcome.Status.Should().Be(ConnectorOperationStatus.Failed);
@@ -421,11 +441,13 @@ public sealed class ConnectorFrameworkTests
     private static OdooConnectorAdapter BuildAdapter(
         RecordingOdooConnectorService? odooService = null,
         RecordingOdooDiscoveryService? discoveryService = null,
-        RecordingOdooBackfillService? backfillService = null)
+        RecordingOdooBackfillService? backfillService = null,
+        IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>? testConnection = null)
         => new(
             odooService ?? new RecordingOdooConnectorService(),
             discoveryService ?? new RecordingOdooDiscoveryService(),
-            backfillService ?? new RecordingOdooBackfillService());
+            backfillService ?? new RecordingOdooBackfillService(),
+            testConnection ?? TestConnectionWiring.Unused());
 
     private sealed class CapabilityStarvedAdapter : ConnectorAdapterBase
     {

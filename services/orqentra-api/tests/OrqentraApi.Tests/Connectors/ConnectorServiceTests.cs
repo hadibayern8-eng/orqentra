@@ -38,7 +38,8 @@ public sealed class ConnectorServiceTests
             new OdooConnectorAdapter(
                 new RecordingOdooConnectorService(),
                 new RecordingOdooDiscoveryService(),
-                new RecordingOdooBackfillService()),
+                new RecordingOdooBackfillService(),
+                TestConnectionWiring.Unused()),
         ]);
 
     // ── Register ──────────────────────────────────────────────────────────────

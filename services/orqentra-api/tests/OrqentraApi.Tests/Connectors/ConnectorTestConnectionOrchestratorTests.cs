@@ -64,6 +64,12 @@ public sealed class ConnectorTestConnectionOrchestratorTests
         public bool Succeeds { get; init; } = true;
         public string SourceSystem { get; init; } = OdooConnectorAdapter.OdooSourceSystem;
 
+        /// <summary>Models a source client that honours the request token.</summary>
+        public bool ThrowsOnCancel { get; init; }
+
+        /// <summary>Models an unexpected source-side fault.</summary>
+        public Exception? Throws { get; init; }
+
         public async Task<ConnectorConnectionTestResult> TestAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
             CancellationToken ct = default)
@@ -72,6 +78,9 @@ public sealed class ConnectorTestConnectionOrchestratorTests
             Received = configuration;
             Entered.TrySetResult();
             if (Gated) await _release.Task;
+
+            if (Throws is not null) throw Throws;
+            if (ThrowsOnCancel) ct.ThrowIfCancellationRequested();
 
             return Succeeds
                 ? ConnectorConnectionTestResult.Success("connected", "17.0")
@@ -169,11 +178,13 @@ public sealed class ConnectorTestConnectionOrchestratorTests
         IConnectorExecutionEligibilityService<OdooRuntimeConfiguration> Eligibility,
         CountingConfigurationRepository Cas,
         LegacyBackedConfigurationRepository Columns,
-        GatedTester Tester);
+        GatedTester Tester,
+        TestConnectionWiring.RecordingAudit Audit);
 
     private static Rig Build(
         long revision, long? verified = null, Guid? pending = null, bool legacySnapshot = false,
-        int? schemaVersion = null, string? credentialRef = null, GatedTester? tester = null)
+        int? schemaVersion = null, string? credentialRef = null, GatedTester? tester = null,
+        TestConnectionWiring.RecordingAudit? audit = null)
     {
         var repo = new InMemoryConnectorRepository();
         var cfg = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -211,9 +222,10 @@ public sealed class ConnectorTestConnectionOrchestratorTests
             cas, D5TestWiring.Providers, cfg, new OdooRuntimeConfigurationBuilder());
 
         var t = tester ?? new GatedTester();
+        var a = audit ?? new TestConnectionWiring.RecordingAudit();
         return new Rig(
-            new ConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>(eligibility, t, cas),
-            eligibility, cas, columns, t);
+            new ConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>(eligibility, t, cas, a),
+            eligibility, cas, columns, t, a);
     }
 
     private static ConnectorConfigurationDocument GenericDocument()
@@ -536,5 +548,166 @@ public sealed class ConnectorTestConnectionOrchestratorTests
         rig.Tester.Received!.ConfigurationRevision.Should().Be(7L);
         rig.Cas.VerificationArgs.Single().Revision.Should().Be(7L,
             "the epoch certified must be the epoch tested, not whatever the row says afterwards");
+    }
+
+    // ── 7. THE MANDATORY AUDIT PAIR ───────────────────────────────────────────
+
+    /// <summary>
+    /// FAIL-CLOSED, AND BEFORE EVERYTHING. If the requested audit cannot be written, the operation
+    /// must not happen at all: no eligibility resolution, no Vault, no network, no verification.
+    /// That is affordable precisely because nothing has happened yet.
+    /// </summary>
+    [Fact]
+    public async Task AFailedRequestedAudit_AbortsBeforeAnySideEffect()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit { FailRequested = true };
+        var rig = Build(revision: 5L, verified: null, audit: audit);
+
+        var act = async () => await rig.Orchestrator.TestAsync(Context());
+
+        await act.Should().ThrowAsync<AuditLogWriteException>();
+
+        rig.Tester.Invocations.Should().Be(0, "no source may be contacted without a durable record");
+        rig.Cas.VerificationCalls.Should().Be(0, "and nothing may be certified");
+        audit.CompletedCalls.Should().Be(0, "there is no outcome to complete");
+
+        (await rig.Columns.GetOwnershipRowAsync(OrgA, ConnectorId))!
+            .VerifiedConfigurationRevision.Should().BeNull();
+    }
+
+    /// <summary>
+    /// The completion audit is attempted for EVERY terminal outcome once the request record exists —
+    /// including the unglamorous ones. Without that, a routine failure is indistinguishable in the
+    /// trail from an operation that crashed mid-flight, and only the second needs an operator.
+    /// </summary>
+    [Theory]
+    // revision, verified, legacySnapshot, expected status, expected audit verification wording
+    [InlineData(5L, null, false, ConnectorTestConnectionStatus.Verified)]
+    [InlineData(0L, null, false, ConnectorTestConnectionStatus.EligibilityBlocked)]
+    [InlineData(0L, null, true, ConnectorTestConnectionStatus.SucceededWithoutVerification)]
+    public async Task EveryTerminalOutcome_WritesBothAuditEvents(
+        long revision, long? verified, bool legacySnapshot, ConnectorTestConnectionStatus expected)
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision, verified, legacySnapshot: legacySnapshot, audit: audit);
+
+        var outcome = await rig.Orchestrator.TestAsync(Context());
+
+        outcome.Status.Should().Be(expected);
+        audit.RequestedCalls.Should().Be(1);
+        audit.CompletedCalls.Should().Be(1);
+        audit.CompletedFacts.Single().Status.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task AFailedSourceTest_StillWritesTheCompletionAudit()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision: 5L, verified: null, audit: audit,
+            tester: new GatedTester { Succeeds = false });
+
+        var outcome = await rig.Orchestrator.TestAsync(Context());
+
+        outcome.Status.Should().Be(ConnectorTestConnectionStatus.SourceTestFailed);
+        audit.CompletedCalls.Should().Be(1);
+        audit.CompletedFacts.Single().TestedConfigurationRevision.Should().BeNull(
+            "nothing was certifiable, so no epoch is claimed");
+    }
+
+    /// <summary>
+    /// The audit carries ONLY the epoch that was genuinely a candidate. A source-managed fallback
+    /// has no epoch, so the trail must not imply one.
+    /// </summary>
+    [Fact]
+    public async Task TheCompletionAudit_CarriesTheTestedEpochOnlyWhenOneExisted()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision: 7L, verified: null, audit: audit);
+
+        await rig.Orchestrator.TestAsync(Context());
+
+        var facts = audit.CompletedFacts.Single();
+        facts.TestedConfigurationRevision.Should().Be(7L);
+        facts.TestedSchemaVersion.Should().Be(Schema);
+
+        var legacy = new TestConnectionWiring.RecordingAudit();
+        var legacyRig = Build(revision: 0L, legacySnapshot: true, audit: legacy);
+        await legacyRig.Orchestrator.TestAsync(Context());
+
+        legacy.CompletedFacts.Single().TestedConfigurationRevision.Should().BeNull();
+        legacy.CompletedFacts.Single().TestedSchemaVersion.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TheRequestedAudit_ReceivesTheRequestProvenance()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision: 5L, verified: null, audit: audit);
+
+        var context = ConnectorExecutionContext.ForOrganization(
+            OrgA, ConnectorId, actorUserId: "user-1",
+            provenance: new ConnectorRequestProvenance("req-42", "203.0.113.7"));
+
+        await rig.Orchestrator.TestAsync(context);
+
+        var provenance = audit.RequestedProvenance.Single();
+        provenance.RequestId.Should().Be("req-42");
+        provenance.IpAddress.Should().Be("203.0.113.7");
+    }
+
+    // ── 8. CANCELLATION MUST NOT SUPPRESS THE TRAIL ───────────────────────────
+
+    /// <summary>
+    /// THE CASE THAT MATTERS MOST, AND THE ONE A NAIVE IMPLEMENTATION GETS WRONG.
+    ///
+    /// A client disconnects DURING the external call — after a credential was spent and possibly
+    /// after an epoch was certified. Passing the request token to the completion audit would
+    /// silently suppress the record in exactly that situation. The completion attempt therefore uses
+    /// a token independent of the request, while the ORIGINAL cancellation still controls what the
+    /// caller sees.
+    /// </summary>
+    [Fact]
+    public async Task RequestCancellationDuringTheTest_StillGetsACompletionAuditAttempt()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision: 5L, verified: null, audit: audit,
+            tester: new GatedTester { Gated = true, ThrowsOnCancel = true });
+
+        using var cts = new CancellationTokenSource();
+        var run = rig.Orchestrator.TestAsync(Context(), cts.Token);
+
+        await rig.Tester.Entered.Task;
+        cts.Cancel();              // the client goes away mid-test
+        rig.Tester.Release();
+
+        // The ORIGINAL cancellation is what the caller sees. Audit did not replace it.
+        await FluentActions.Awaiting(() => run).Should().ThrowAsync<OperationCanceledException>();
+
+        audit.RequestedCalls.Should().Be(1);
+        audit.CompletedCalls.Should().Be(1, "a disconnected client must not erase the trail");
+
+        audit.CompletedTokens.Single().IsCancellationRequested.Should().BeFalse(
+            "the completion attempt must be independent of the request token, or it would be " +
+            "suppressed in precisely the case where the record matters most");
+
+        audit.CompletedFacts.Single().Status.Should().BeNull(
+            "no outcome was produced, and the trail says so rather than guessing");
+    }
+
+    [Fact]
+    public async Task AnUnexpectedTesterFault_StillWritesCompletionAndRethrowsUnchanged()
+    {
+        var audit = new TestConnectionWiring.RecordingAudit();
+        var rig = Build(revision: 5L, verified: null, audit: audit,
+            tester: new GatedTester { Throws = new InvalidTimeZoneException("source exploded") });
+
+        var act = async () => await rig.Orchestrator.TestAsync(Context());
+
+        // The ORIGINAL exception type and message survive; audit changed nothing.
+        (await act.Should().ThrowAsync<InvalidTimeZoneException>())
+            .WithMessage("source exploded");
+
+        audit.CompletedCalls.Should().Be(1);
+        rig.Cas.VerificationCalls.Should().Be(0);
     }
 }

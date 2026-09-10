@@ -2080,3 +2080,172 @@ has real-PostgreSQL race and RLS proof under the restricted runtime role
 (`ConnectorConfigurationCasRlsTests`, `ConnectorSecretMutationCasRlsTests`). **REAL-RLS NOT REQUIRED**
 for this slice: it adds orchestration over an unchanged primitive and no live HTTP path reaches it.
 V037 remains head; V038 does not exist.
+
+
+---
+
+## Generic Test-Connection Verification CAS — SLICE B, LIVE CUTOVER (COMPLETE)
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**THE VERIFICATION BLOCKER IS CLOSED.** Ordinary `POST /v1/connectors/{connectorId}/test-connection`
+now runs through the generic orchestrator, and a successful real test certifies the exact epoch it
+tested. `GenericInitialUnverified` and `GenericUnverifiedUpdate` finally have a production path to
+become verified, and an activated connector whose configuration is edited or whose secret is rotated
+is no longer a permanent dead end.
+
+**Generic Execution-Eligibility Abstraction remains IN PROGRESS**: discovery, sync and backfill still
+run on `IOdooExecutionConfigurationResolver`. That is finishing Odoo as the reference consumer, not a
+framework gap - a new connector never touches that resolver.
+
+### The live call graph
+
+```
+POST /v1/connectors/{id}/test-connection            [Authorize ConnectorOperate]
+  ConnectorExecutionController                       <- HttpContext ENDS HERE
+    tenant-safe (connectorId, organization) lookup   -> 404, nothing audited
+    adapter from persisted source_system             -> 409, nothing audited
+    context = org (JWT) + connectorId (route) + sub claim
+            + Provenance( middleware request id , socket peer address )
+    ConnectorAdapterBase capability gate             -> 422, nothing audited
+      OdooConnectorAdapter                            <- source-specific code begins
+        IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>
+          * connector_test_connection_requested       FAIL-CLOSED, pre-Vault
+          try
+            ResolveDesiredForVerificationAsync        ONE ownership row
+            ordinal tester == persisted source_system
+            capture ConnectorVerificationCandidate    BEFORE the network
+            OdooConnectionTester                      Vault -> auth -> hint -> health
+            TryMarkConfigurationVerifiedAsync         EXACTLY ONE, no re-read, no retry
+          finally
+            * connector_test_connection_completed     BEST-EFFORT, every terminal path
+        map outcome -> ConnectorTestOutcome           incl. Odoo unconfigured mock
+  ConnectorTestConnectionResponse -> HTTP 200
+```
+
+### Audit is owned by the orchestrator, not by each connector
+
+The audit pair was briefly designed to live in the source adapter. That would have made mandatory
+auditing a CONVENTION - "every connector author must also remember to wire it" - which is the exact
+failure this programme rejected for eligibility and again for verification.
+`IConnectorTestConnectionAudit` is a constructor dependency of
+`ConnectorTestConnectionOrchestrator<TConfiguration>`, and `TestAsync` is its only entry point, so
+connector #2 receives the policy whether or not its author knows it exists.
+
+`connector_test_connection_requested` records the action the user ASKED FOR. An event named for
+verification would have been false for every state that can never verify - recovery-blocked,
+unconfigured, and both source-managed fallback states. Verification is terminal metadata on
+`connector_test_connection_completed`, with `source_test` and `verification` discriminators.
+
+**Cancellation, strengthened deliberately.** The requested audit honours the request token because
+nothing has happened yet. The completion attempt uses a token INDEPENDENT of the request: passing the
+request token would suppress the record in exactly the case that matters most - a client that
+disconnects during the external call, after a credential was spent and possibly after an epoch was
+certified. It cannot hang; the driver bounds the connection and command, and no background work is
+started. See `docs/03_BACKEND_RULES.md`.
+
+**The audit payload has no free text to sanitise.** The orchestrator projects its outcome onto
+`ConnectorTestConnectionAuditFacts` - closed enumerations and numbers only - so the message, the
+warnings and the source version are dropped at that boundary rather than filtered later.
+
+### Provenance transport
+
+`ConnectorExecutionContext` gained `Provenance` (request id, socket peer address). It travels there
+because that context is already the ONE value crossing controller to adapter to orchestrator, and it
+already carries `ActorUserId` for the same reason; widening every generic operation signature to
+serve one action would have made TestConnection the odd operation out. Populated ONLY in the
+controller - `IHttpContextAccessor` appears nowhere in this service and HttpContext stops at the
+controller boundary.
+
+**Provenance is inert.** A structural test proves neither `RequestId` nor `IpAddress` appears in the
+eligibility service, the verification candidate, the approved facts, any runtime builder or any
+connection tester. It is never an authorization, eligibility or CAS input.
+
+### Wire mapping
+
+| Outcome | `status` | Notes |
+|---|---|---|
+| Verified | `succeeded` | The latch moved. The wire carries NO verification flag - the configuration endpoint owns that fact. |
+| SucceededWithoutVerification | `succeeded` | A source-managed fallback has no epoch to certify. |
+| EligibilityBlocked / Unconfigured | `succeeded` | **Odoo compatibility only** - the local-development mock message and warning, unchanged. |
+| EligibilityBlocked, all other reasons | `failed` | Blocked by state, with the resolver's existing safe reason. |
+| SourceTestFailed | `failed` | Health already `failed`; an older verified revision is NOT erased. |
+| VerificationStale | `partially_succeeded` | + "the configuration changed while the test was running..." |
+| VerificationBlockedByMutation | `partially_succeeded` | + "a credential change is in progress..." |
+| VerificationConnectorMissing | `partially_succeeded` | + "the connector was not available when the result was recorded..." |
+
+`succeeded` means THE SOURCE ANSWERED and never means "verified" - it is returned for a certified
+epoch, a legacy-owned connector and the mock alike. Vault unreachable remains 503
+`SECRET_STORE_UNAVAILABLE`. No new error code.
+
+**The Odoo unconfigured mock is preserved and stays Odoo's.** The generic layer blocks it, invokes no
+tester, mints no candidate and calls no CAS; the mock response is reconstructed in Odoo's own mapper.
+There is no mock concept anywhere in the generic contracts, and a structural test forbids one.
+
+### Health and runtime hints, unchanged
+
+Health is written by the source tester and is INDEPENDENT of the verification outcome: a successful
+test against a since-changed revision still means the source answered, so health stays `healthy`.
+Eligibility reads no health. The runtime hint remains CAS-bound to the tested epoch, so a stale test
+cannot install its dialect against a newer revision - the hint and the verification fail together, on
+the same predicate, for the same reason.
+
+### Legacy, untouched
+
+`LegacyManaged` and `LegacyAdoptionCandidate` still run a real test, still report their existing
+result, and reach no compare-and-set: `CanVerify` is false, so no candidate exists. No activation, no
+adoption, no latch, no Manage bypass. `OdooLegacyAdoptionService` is unchanged.
+
+### Frontend, shipped atomically
+
+The previous UI branched `succeeded` versus everything-else, so `partially_succeeded` would have
+rendered "Connection failed" in an error state - a red banner on a connector whose connection is
+fine. It now distinguishes three outcomes, adds a `connection-warning` state, renders
+`res.warnings` for test-connection (which previously discarded them, including the mock notice), and
+refetches connector state after `succeeded` and `partially_succeeded` so the authoritative
+configuration endpoint reports verification rather than the UI inferring it from a status.
+
+### Old path
+
+`IOdooConnectorService.TestConnectionAsync` is RETAINED, not removed: the still-live legacy
+sole-instance route `POST /v1/connectors/odoo/test-connection` calls it, and retiring that route is
+frozen out of scope. `RunTestAsync` is retained for legacy activation. Both paths converge on the one
+shared `OdooConnectionTester`, and a structural test proves the adapter keeps no second ordinary path.
+**Known asymmetry, recorded:** the legacy sole-instance route does not verify. Its retirement remains
+a separately approved step.
+
+### Evidence
+
+- 27 orchestrator tests including the full race matrix, audit ordering, the fail-closed abort and the
+  cancellation-independence proof; 38 structural guards; 7 wire-mapping tests; 89 frontend tests in
+  the connectors page suite.
+- **REAL-POSTGRESQL GATE — GREEN.** Run against the disposable `orqentra_rls_test` database as the
+  actual restricted `orqentra_api` role, proved from the database's own answer rather than a
+  connection-string name: `session_user = current_user = orqentra_api`, `rolsuper = f`,
+  `rolbypassrls = f`, and `SELECT` on `audit_log` refused with SQLSTATE `42501` while both INSERTs
+  succeed.
+  - `TestConnectionVerificationLiveRlsTests` — **10 passed**. The LIVE authenticated route end to
+    end: JWT and the Operate policy, tenant resolution, `PostgresConnectorRepository` for both the
+    connector lookup and the ownership row, the generic eligibility service, the generic
+    orchestrator, the real compare-and-set and the real audit writer. Only
+    `IConnectorConnectionTester` is faked — the external Odoo/Vault seam — and a positive
+    composition test asserts the host resolves the PRODUCTION orchestrator, the PRODUCTION
+    `PostgresConnectorRepository` and the PRODUCTION audit writer, rather than trusting the absence
+    of an override.
+    Proved: `GenericInitialUnverified` at epoch 7 and `GenericUnverifiedUpdate` at epoch 6 each
+    certify their EXACT tested epoch in real PostgreSQL; a sibling connector in the same
+    organization is untouched; a cross-tenant connector id is 404 with tester invocations 0, no
+    verification and NO audit row for either tenant; both audit events land with
+    `resource_type = connector` and safe bounded content; and the STALE RACE on the live path —
+    the epoch advanced to 8 while the source test was held open, the request returned
+    `partially_succeeded`, and epoch 8 was left uncertified while the trail recorded
+    `verification = blocked_stale` against the tested epoch 7.
+  - `ConnectorTestConnectionAuditRlsTests` — **6 passed**, driving the production writer directly to
+    prove the non-null `ip_address` binding that a TestServer request cannot produce.
+  - Whole `Tenancy` real-RLS suite: **142 passed / 0 failed / 0 skipped.**
+- Full `orqentra-api` suite with the RLS environment present: **2022 passed / 0 failed / 38 skipped**
+  (the 38 are the pre-existing real-Vault-server harness, gated by its own separate environment
+  variable — not RLS).
+- No grant, policy or schema was changed to make any of this pass.
+
+**No migration. No SQL change. No RLS or grant change.** V037 remains head; V038 does not exist.

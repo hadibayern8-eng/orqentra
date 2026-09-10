@@ -50,7 +50,8 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
             new OdooConnectorAdapter(
                 new RecordingOdooConnectorService(),
                 new RecordingOdooDiscoveryService(),
-                new RecordingOdooBackfillService()),
+                new RecordingOdooBackfillService(),
+                TestConnectionWiring.Unused()),
         ]);
 
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
