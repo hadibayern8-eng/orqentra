@@ -2249,3 +2249,207 @@ a separately approved step.
 - No grant, policy or schema was changed to make any of this pass.
 
 **No migration. No SQL change. No RLS or grant change.** V037 remains head; V038 does not exist.
+
+
+---
+
+## Generic Operational Execution FOUNDATION — COMPLETE
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**NON-LIVE BY DESIGN. ZERO OPERATIONAL CONSUMERS.** Discovery, sync, backfill and the scheduler all
+still gate themselves through `IOdooExecutionConfigurationResolver.ResolveOperationalAsync`. This
+slice adds the reusable admission boundary they will move onto, proves its composition and its
+guarantees, and changes **no HTTP response, no route, no query and no frontend**.
+
+### Why not simply inject the eligibility gate into each source service
+
+That was the shape `docs/06` previously described, and it is **objectively weaker than what the
+repository can enforce**. It replaces one caller convention with another: a service that HOLDS
+`IConnectorExecutionEligibilityService<T>` can decline to call it, or call it and execute on the
+blocked branch anyway, and nothing in the build fails. This is the third time the same convention
+has been refused — after eligibility itself and after the mandatory test-connection audit pair — and
+the correction is the same each time: move the decision into the framework and leave the source
+nothing to bypass it with.
+
+### The shape
+
+```
+caller
+  -> IConnectorOperationOrchestrator<TConfiguration, TRequest, TResult>
+       1. eligibility.ResolveOperationalAsync         ONE ownership row read, inside the gate
+       2. blocked / not found -> return               the executor is never reached
+       3. ordinal executor SourceSystem == persisted  before any source code runs
+       4. executor.ExecuteAsync(context,              the ALREADY-APPROVED configuration
+                                approvedConfiguration,
+                                request, ct)
+  -> ConnectorOperationalRun<TResult>
+```
+
+There is no step 5. **Nothing is re-read after the gate** — no second ownership read, no
+configuration re-fetch, no post-execution compare-and-set.
+
+### One open generic, not one orchestrator per operation
+
+`ConnectorOperationOrchestrator<TConfiguration, TRequest, TResult>` is registered **once**:
+
+```csharp
+services.AddScoped(typeof(IConnectorOperationOrchestrator<,,>),
+                   typeof(ConnectorOperationOrchestrator<,,>));
+```
+
+A source adds **one executor registration per operation** and nothing else. No registry, no marker
+interface, no downcast, and no `object`, `dynamic`, `Dictionary<string, object>` or `JsonElement`
+anywhere on the path.
+
+**`TResult` is the SOURCE's own result type, deliberately.** A generic outcome type would look
+tidier but `OdooSyncResult` carries `models[]`, `skipped_models[]`, `skipped_fields[]`, `sync_mode`
+and `blocked_reason`, none of which the generic sync outcome can represent — and the still-live
+legacy sole-instance routes return those DTOs verbatim. A generic result would therefore force those
+routes either to change their responses or to stay on a second eligibility engine. Keeping `TResult`
+source-shaped is what will let the adapter, the legacy routes and the scheduler share **one** gate
+while every wire response stays byte-identical. Both `TRequest` and `TResult` are opaque: the
+framework never inspects either, and a structural test proves it.
+
+### The executor contract
+
+```csharp
+public interface IConnectorOperationExecutor<TConfiguration, TRequest, TResult>
+    where TConfiguration : class
+{
+    string SourceSystem { get; }
+    Task<TResult> ExecuteAsync(
+        ConnectorExecutionContext context,
+        TConfiguration configuration,   // ALREADY APPROVED
+        TRequest request,
+        CancellationToken ct = default);
+}
+```
+
+**`ConnectorRecord` does not cross this boundary, and a structural test forbids it.** It carries
+broader persistence state than source execution needs — including `ues_mapping`, which holds the
+frozen legacy snapshot — and admitting it would create a second path from persistence state into
+source execution and weaken what "already-approved typed runtime configuration" means. It may not be
+smuggled through a request or a run envelope either. A source that needs tenant-scoped persistence
+takes a NARROW capability port, the way `IOdooRuntimeHintStore` already does; the sync cutover will
+need such a port for its health write, and that mechanism is deliberately not pre-designed here.
+
+### Constructor composition is not enough on its own
+
+An executor being unable to self-approve stops it approving itself. It does **not** stop a source
+service injecting an executor and calling it directly with a configuration the service built. So the
+foundation adds a permanent **direct-consumer inventory**: in production,
+`IConnectorOperationExecutor<,,>` may be named only by its own contract file and by the orchestrator.
+`OdooDiscoveryService`, `OdooConnectorService`, `OdooBackfillService`, `OdooSchedulerService`,
+`OdooConnectorAdapter` and `ConnectorExecutionController` are each named and forbidden individually,
+so a violation reports the offender rather than a set difference.
+
+### The run result carries an outcome, never the decision inputs
+
+`ConnectorOperationalRun<TResult>` exposes eligibility, the blocked reason, a safe diagnostic and the
+source's result. It does **not** expose `ConnectorOwnershipState`, the ownership row, or the approved
+facts — a consumer that could see the decision inputs could re-litigate a decision already made.
+
+**It carries no `ConfigurationRevision`, on purpose.** No current invariant needs one: operational
+execution is start-time admission and writes no durable claim an epoch would fence. The two places an
+executed epoch would genuinely be useful — `odoo_discovery_snapshots` and `odoo_sync_runs` — have no
+column to record it in, and adding one needs a migration this workstream does not create. Carrying it
+"in case" would also force a misleading value onto every blocked run, where no epoch was executed at
+all and `0` would read as a real epoch.
+
+### OD-2 — the legacy-fallback disagreement is UNREACHABLE BY CONSTRUCTION
+
+The operational audit raised a possible disagreement: if `IsLegacyExecutionPermitted` were true while
+`LegacySnapshot` were null, the live resolver would answer `unconfigured` and the generic gate
+`credential_invalid` — two different wire values for one row.
+
+**It cannot happen, and this is a property of the expression rather than a data convention:**
+
+```csharp
+public bool HasLegacySnapshot => LegacySnapshot is not null;
+
+public bool IsLegacyExecutionPermitted
+    => PendingSecretMutationId is null
+       && VerifiedConfigurationRevision is null
+       && HasLegacySnapshot;          // <- the implication is a CONJUNCT
+```
+
+`LegacySnapshot` is `required init`, so it cannot be removed after construction either. The
+`&& row.LegacySnapshot is not null` in the eligibility service's fallback branch is therefore
+provably redundant, and is retained as a defensive belt.
+
+Proven permanently, at both levels the audit asked for:
+
+- **Ownership level** — the whole column cross product (revision x verified x marker x snapshot) is
+  swept; every row that permits fallback has a snapshot, no snapshot-less row ever permits fallback,
+  and **exactly two** ownership states permit it (`LegacyManaged`, `LegacyAdoptionCandidate`) — so no
+  eighth state was introduced and none was needed.
+- **Eligibility level** — the same cross product is resolved through BOTH engines and compared; there
+  is no combination where they disagree about runnability or about the stable public reason.
+
+**No production behaviour was changed.** Removing the conjunct in a non-vacuity probe made all four
+invariant tests fail *and* made the two engines disagree — which is what confirms the tests are the
+reason the disagreement is unreachable, not decoration.
+
+### Full live-versus-generic matrix
+
+The seven-state theory already covered ownership. This slice adds the conditions that sit **outside**
+the ownership derivation and can still refuse execution, each compared against the live authority on
+meaning rather than on enum names: schema version the provider does not serve, credential reference
+present but unusable, missing configuration provider, pending marker outranking an otherwise perfect
+row, pending marker outranking a legacy-managed row, and cross-tenant. A total-mapping test proves
+every internal blocked reason has a stable public counterpart, so a new member cannot silently reach
+a wire with no reason.
+
+### What is deliberately NOT in this slice
+
+| Not done | Where it belongs |
+|---|---|
+| `OdooDiscoveryExecutor`, `OdooSyncExecutor`, `OdooBackfillExecutor` | the three cutover slices |
+| Switching discovery / sync / backfill | the three cutover slices |
+| Any scheduler change | inherits the gate through `SyncNowAsync` at the sync cutover |
+| `reset_sync_state` eligibility gating | **APPROVED, NOT IMPLEMENTED** — the backfill cutover |
+| Removing `ResolveOperationalAsync` | the backfill cutover, once its caller count reaches zero |
+| A source health persistence port | the sync cutover, which is the first operation that needs one |
+| `configuration_revision` on snapshots / sync runs | deferred; needs V038 or later |
+
+### Recorded, not acted on
+
+- **`reset_sync_state`** reaches no eligibility gate today: the gate lives in `RebuildEventsAsync`,
+  not `RunBackfillAsync`. Gating it is APPROVED and will change an ineligible connector's answer from
+  **200 to 409 CONFLICT**. That is a deliberate strengthening — the mode clears operational
+  deduplication state under a Manage-gated action — and it is **not implemented here**. `docs/05`
+  stays unedited until the backfill cutover.
+- **Discovery snapshots and sync runs record no `configuration_revision`.** Adding either is an
+  observability strengthening needing V038 or later, and is not a blocker for the gate cutover. No
+  post-operation compare-and-set is added to compensate.
+- **Scheduler, unchanged.** `PollingEnabled` is false by default in both appsettings; source-wide
+  scheduler enumeration remains fenced by `NotSupportedException` in `PostgresConnectorRepository`
+  pending a dedicated scheduler identity; the scheduler performs a Vault `HasSecretAsync` pre-check
+  before calling `SyncNowAsync`, which is known debt for future scheduler work and was not moved.
+- **Connector `enabled` is not checked by ordinary execution eligibility.** Confirmed from the code:
+  no execution path consults it and `CONNECTOR_DISABLED` is unused in `orqentra-api`. Adding the
+  check would change platform execution semantics and needs a separate product/security decision, so
+  it is recorded rather than buried.
+
+### Evidence
+
+- 28 orchestrator behaviour tests, 24 structural guards, 5 composition tests, 3 new ownership
+  invariant tests and 13 new equivalence tests — **122 focused tests, all passing**.
+- Full `orqentra-api` suite: **1935 passed / 0 failed / 196 skipped**. The 196 are the pre-existing
+  real-PostgreSQL and real-Vault harnesses, gated by their own environment variables; none of the new
+  tests is environment-gated.
+- **Non-vacuity proven by injection and revert**, each reverted file confirmed byte-identical by
+  SHA-256: a source service holding an executor fails the named-consumer and inventory guards; a
+  premature orchestrator consumer fails the no-live-consumer and old-resolver guards; disabling the
+  blocked branch fails 10 orchestrator tests; `OrdinalIgnoreCase` fails the exact-identity theory;
+  removing the OD-2 conjunct fails all four invariant tests and the engine-agreement sweep.
+- **The open generic gets real composition coverage.** `ProductionCompositionTests` skips generic type
+  definitions and `ValidateOnBuild` cannot check an unclosed generic, so a dedicated suite supplies a
+  TEST-LOCAL executor to close the form and proves scoped resolution, per-scope identity, and refusal
+  from the root provider. It also asserts production registers **no** executor — which is what "zero
+  live consumers" means in registration terms.
+
+**No migration. No SQL change. No RLS or grant change. No public contract change.** V037 remains head;
+V038 does not exist. Real-PostgreSQL proof is **not required** for this slice — no live consumer was
+switched and no query changed — and each live cutover slice carries its own mandatory real-PG gate.

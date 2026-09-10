@@ -274,4 +274,112 @@ public sealed class ConnectorOwnershipStateTests
         ConnectorAdoptionState.From(Row(0, pending: Guid.NewGuid(), legacySnapshot: true))
             .Should().Be(ConnectorAdoptionState.LegacyManaged);
     }
+
+    // ── OD-2: FALLBACK PERMITTED IMPLIES A SNAPSHOT EXISTS ────────────────────
+
+    /// <summary>
+    /// THE INVARIANT THE TWO ELIGIBILITY ENGINES BOTH DEPEND ON.
+    ///
+    /// The operational-consumer audit asked whether
+    /// <c>IsLegacyExecutionPermitted == true</c> can coexist with <c>LegacySnapshot == null</c>. If
+    /// it could, the live resolver and the generic gate would disagree about that row: the live one
+    /// enters ResolveLegacy, finds no snapshot and answers "unconfigured", while the generic one
+    /// enters the fallback branch, hands the builder no fallback, and answers "credential invalid".
+    /// Two different wire values for one row is exactly the kind of drift a live consumer switch
+    /// must not be built on top of.
+    ///
+    /// IT CANNOT. <see cref="ConnectorOwnershipRow.IsLegacyExecutionPermitted"/> has
+    /// <see cref="ConnectorOwnershipRow.HasLegacySnapshot"/> as a CONJUNCT, and that property IS
+    /// <c>LegacySnapshot is not null</c>. The implication is therefore true by the shape of the
+    /// expression, not by a data convention someone has to maintain — and <c>LegacySnapshot</c> is
+    /// <c>required init</c>, so it cannot be removed after construction either.
+    ///
+    /// This sweep covers the entire input space: every combination of the four durable values that
+    /// matters, with and without a snapshot. No sampled subset — the whole cross product.
+    /// </summary>
+    [Fact]
+    public void FallbackPermitted_ImpliesALegacySnapshotExists_AcrossEveryColumnCombination()
+    {
+        long[] revisions = [0, 1, 5, 6];
+        long?[] verifieds = [null, 1, 5];
+        Guid?[] markers = [null, Guid.NewGuid()];
+        bool[] snapshots = [false, true];
+
+        var permittedCount = 0;
+
+        foreach (var revision in revisions)
+        foreach (var verified in verifieds)
+        foreach (var marker in markers)
+        foreach (var snapshot in snapshots)
+        {
+            var row = Row(revision, verified, marker, snapshot);
+
+            if (!row.IsLegacyExecutionPermitted) continue;
+
+            permittedCount++;
+            row.LegacySnapshot.Should().NotBeNull(
+                "fallback permitted with no snapshot would mean there is nothing to fall back TO, " +
+                "and would make the live resolver and the generic gate answer differently for one " +
+                "row (revision={0} verified={1} marker={2})", revision, verified, marker);
+            row.HasLegacySnapshot.Should().BeTrue();
+        }
+
+        // Anti-vacuity: a sweep in which the property is never true would satisfy every assertion
+        // above while proving nothing about the implication.
+        permittedCount.Should().BeGreaterThan(0,
+            "the sweep must actually reach rows where legacy execution IS permitted");
+    }
+
+    /// <summary>
+    /// The converse half, so the invariant is pinned from both directions: a row with NO snapshot
+    /// never permits fallback, whatever the other three values say.
+    /// </summary>
+    [Fact]
+    public void NoSnapshot_NeverPermitsFallback_AcrossEveryColumnCombination()
+    {
+        long[] revisions = [0, 1, 5, 6];
+        long?[] verifieds = [null, 1, 5];
+        Guid?[] markers = [null, Guid.NewGuid()];
+
+        foreach (var revision in revisions)
+        foreach (var verified in verifieds)
+        foreach (var marker in markers)
+        {
+            Row(revision, verified, marker, legacySnapshot: false)
+                .IsLegacyExecutionPermitted.Should().BeFalse(
+                    "revision={0} verified={1} marker={2}", revision, verified, marker);
+        }
+    }
+
+    /// <summary>
+    /// And the two ownership states that DO permit fallback are exactly the two the seven-state
+    /// model names — so the implication above is not merely true, it is true for the right rows.
+    /// No eighth state, and no state permitted to fall back that the model does not describe.
+    /// </summary>
+    [Fact]
+    public void ExactlyTwoOwnershipStates_PermitFallback()
+    {
+        long[] revisions = [0, 1, 5, 6];
+        long?[] verifieds = [null, 1, 5];
+        Guid?[] markers = [null, Guid.NewGuid()];
+        bool[] snapshots = [false, true];
+
+        var permitting = new HashSet<ConnectorOwnershipState>();
+
+        foreach (var revision in revisions)
+        foreach (var verified in verifieds)
+        foreach (var marker in markers)
+        foreach (var snapshot in snapshots)
+        {
+            var row = Row(revision, verified, marker, snapshot);
+            if (row.IsLegacyExecutionPermitted) permitting.Add(row.Ownership);
+        }
+
+        permitting.Should().BeEquivalentTo(new[]
+        {
+            ConnectorOwnershipState.LegacyManaged,
+            ConnectorOwnershipState.LegacyAdoptionCandidate,
+        }, "adopting does not stop a connector working, which is the point of the candidate " +
+           "window — but nothing else may ever run on frozen legacy configuration");
+    }
 }

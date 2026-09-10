@@ -237,6 +237,30 @@ public static class OrqentraApiServiceRegistration
         // supply its own nor forget to write one.
         services.AddScoped<IConnectorTestConnectionAudit, ConnectorTestConnectionAuditWriter>();
 
+        // GENERIC OPERATIONAL EXECUTION FOUNDATION. REGISTERED, WITH ZERO LIVE CONSUMERS.
+        //
+        // The reusable admission boundary for discovery, sync and backfill. It is NOT consumed by
+        // anything in production: OdooDiscoveryService, OdooConnectorService and OdooBackfillService
+        // still gate themselves through IOdooExecutionConfigurationResolver.ResolveOperationalAsync,
+        // and OdooSchedulerService still reaches sync through that same shared method. No operation
+        // executor is registered here, so no closed generic of this type can even be constructed
+        // yet. Wire behaviour is unchanged.
+        //
+        // ONE OPEN GENERIC, NOT ONE ORCHESTRATOR PER OPERATION AND NOT A REGISTRY. A source adds one
+        // executor registration per operation and nothing else; the orchestrator is closed over that
+        // executor's three type parameters by the container. Because .NET's container resolves an
+        // open generic only when a closed form is requested, an unconsumed registration is inert:
+        // ValidateOnBuild has no closed form to check and the composition sweep skips generic type
+        // definitions, which is why the closed-generic resolution is proven by a dedicated test that
+        // supplies a test-local executor rather than by registering a production one prematurely.
+        //
+        // SCOPED, to match IConnectorExecutionEligibilityService<> and the scoped configuration
+        // repository beneath it. A singleton here would be the captive-dependency defect D3C-C
+        // shipped and the composition gate now catches.
+        services.AddScoped(
+            typeof(IConnectorOperationOrchestrator<,,>),
+            typeof(ConnectorOperationOrchestrator<,,>));
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.

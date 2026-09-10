@@ -54,9 +54,18 @@ public sealed class LegacyBackedConfigurationRepository(InMemoryConnectorReposit
         if (document is not null) c.Document = document;
     }
 
+    /// <summary>
+    /// How many times the ONE ownership read has been performed against this instance.
+    ///
+    /// Exists so "exactly one ownership row version backs a resolution" and "nothing re-reads after
+    /// the gate" are PROVEN rather than asserted from reading the code.
+    /// </summary>
+    public int OwnershipReads { get; private set; }
+
     public async Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
+        OwnershipReads++;
         var record = await connectors.FindAsync(connectorId, organizationId, ct);
         if (record is null) return null;
 

@@ -340,6 +340,227 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
         hostile.Invocations.Should().Be(0);
     }
 
+    // ---- 3b. THE FULL LIVE-VS-GENERIC MATRIX --------------------------------
+
+    /// <summary>
+    /// EVERY REACHABLE OPERATIONAL CONDITION, COMPARED AGAINST THE LIVE AUTHORITY - INCLUDING THE
+    /// FOUR THAT THE SEVEN-STATE THEORY ABOVE DOES NOT REACH.
+    ///
+    /// The seven-state theory covers ownership. It does NOT cover the conditions that sit outside
+    /// the ownership derivation and can still refuse execution: a schema version the registered
+    /// provider does not serve, a credential reference that is present but unusable, a missing
+    /// provider, and a connector belonging to another tenant. Those were each proven against the
+    /// generic gate alone, which says nothing about whether the LIVE engine answers the same way -
+    /// and agreement on them is exactly what a live consumer switch will depend on.
+    ///
+    /// Compared on MEANING, because the two engines use different vocabularies: the live resolver
+    /// answers with OdooExecutionResolutionStatus, the generic one with a blocked reason. Both must
+    /// agree on runnable-or-not, and where both refuse, on the STABLE PUBLIC reason a caller would
+    /// see - which is the only thing a wire response ever exposes.
+    /// </summary>
+    public static TheoryData<string, long, long?, bool, bool, int?, string?, bool, string?>
+        OperationalConditions() => new()
+    {
+        // description, revision, verified, pending, legacySnapshot, schemaVersion, credentialRef,
+        // expected runnable, expected PUBLIC blocked reason
+        { "state 1 - pending secret mutation",
+          5L, 5L, true, false, null, null, false, OdooBlockedReason.RecoveryRequired },
+        { "state 2 - generic active",
+          5L, 5L, false, false, null, null, true, null },
+        { "state 3 - generic unverified update",
+          6L, 5L, false, false, null, null, false, OdooBlockedReason.NotVerified },
+        { "state 4 - legacy adoption candidate",
+          1L, null, false, true, null, null, true, null },
+        { "state 5 - generic initial unverified",
+          1L, null, false, false, null, null, false, OdooBlockedReason.NotVerified },
+        { "state 6 - legacy managed",
+          0L, null, false, true, null, null, true, null },
+        { "state 7 - unconfigured generic",
+          0L, null, false, false, null, null, false, OdooBlockedReason.Unconfigured },
+        { "schema version the provider does not serve",
+          5L, 5L, false, false, 999, null, false, OdooBlockedReason.SchemaUnsupported },
+        { "credential reference present but unusable",
+          5L, 5L, false, false, null, "not-a-canonical-reference", false,
+          OdooBlockedReason.CredentialInvalid },
+        { "pending marker outranks an otherwise perfect row",
+          5L, 5L, true, true, null, null, false, OdooBlockedReason.RecoveryRequired },
+        { "pending marker outranks a legacy-managed row",
+          0L, null, true, true, null, null, false, OdooBlockedReason.RecoveryRequired },
+    };
+
+    [Theory]
+    [MemberData(nameof(OperationalConditions))]
+    public async Task EveryOperationalCondition_MeansTheSameThingInBothEngines(
+        string description, long revision, long? verified, bool pending, bool legacySnapshot,
+        int? schemaVersion, string? credentialRef, bool expectedRunnable, string? expectedReason)
+    {
+        var rig = Build(revision, verified, pending ? Guid.NewGuid() : null, legacySnapshot,
+            schemaVersion, credentialRef);
+
+        var live = await rig.Live.ResolveOperationalAsync(OrgA, ConnectorId);
+        var generic = await rig.Generic.ResolveOperationalAsync(Context());
+
+        live.IsRunnable.Should().Be(expectedRunnable, description);
+        generic.IsEligible.Should().Be(expectedRunnable, description);
+
+        if (expectedRunnable)
+        {
+            // Same store, same projected fields - the two engines share one projection helper, and
+            // this is what proves they still do.
+            generic.Configuration!.Scope.Should().Be(live.Configuration!.Scope, description);
+            generic.Configuration.Url.Should().Be(live.Configuration.Url, description);
+            generic.Configuration.Database.Should().Be(live.Configuration.Database, description);
+            generic.Configuration.Username.Should().Be(live.Configuration.Username, description);
+            generic.Configuration.ConfigurationRevision
+                .Should().Be(live.Configuration.ConfigurationRevision, description);
+            generic.CanVerify.Should().Be(live.CanVerify, description);
+            return;
+        }
+
+        // BOTH refuse. They must refuse for the same PUBLIC reason - the only thing a caller ever
+        // sees - even though their internal vocabularies differ.
+        OdooBlockedReason.From(live.Status).Should().Be(expectedReason, description);
+        PublicReason(generic.BlockedReason).Should().Be(expectedReason, description);
+        rig.Builder.Invocations.Should().Be(0, description);
+    }
+
+    /// <summary>
+    /// The generic layer's internal reason projected onto the STABLE public vocabulary the sync wire
+    /// already uses. This mapping is what a future source-side mapper will perform; asserting it
+    /// here proves the vocabularies line up 1:1 before any consumer depends on it.
+    /// </summary>
+    private static string PublicReason(ConnectorExecutionBlockedReason? reason) => reason switch
+    {
+        ConnectorExecutionBlockedReason.RecoveryRequired => OdooBlockedReason.RecoveryRequired,
+        ConnectorExecutionBlockedReason.NotVerified => OdooBlockedReason.NotVerified,
+        ConnectorExecutionBlockedReason.SchemaUnsupported => OdooBlockedReason.SchemaUnsupported,
+        ConnectorExecutionBlockedReason.CredentialInvalid => OdooBlockedReason.CredentialInvalid,
+        ConnectorExecutionBlockedReason.Unconfigured => OdooBlockedReason.Unconfigured,
+        _ => NoPublicReason,
+    };
+
+    private const string NoPublicReason = "<<none>>";
+
+    /// <summary>
+    /// The mapping above must be TOTAL. A new member added to the internal vocabulary without a
+    /// public counterpart would otherwise fall into the default arm and silently reach a live wire
+    /// with no reason at all.
+    /// </summary>
+    [Fact]
+    public void EveryInternalBlockedReason_HasAStablePublicCounterpart()
+    {
+        foreach (var reason in Enum.GetValues<ConnectorExecutionBlockedReason>())
+        {
+            PublicReason(reason).Should().NotBe(NoPublicReason,
+                "{0} has no stable public reason to map onto", reason);
+        }
+    }
+
+    /// <summary>
+    /// A connector whose registered provider is missing. Separate from the theory because it needs
+    /// an eligibility service composed over an EMPTY provider set, which the shared rig does not
+    /// build - and it must still agree with the live engine.
+    /// </summary>
+    [Fact]
+    public async Task AMissingConfigurationProvider_MeansTheSameThingInBothEngines()
+    {
+        var repo = new InMemoryConnectorRepository();
+        var cfg = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
+
+        var record = new OrqentraApi.Connectors.Models.ConnectorRecord
+        {
+            ConnectorId = ConnectorId,
+            OrganizationId = OrgA,
+            ConnectorType = "erp",
+            SourceSystem = OdooConnectorAdapter.OdooSourceSystem,
+            AuthMethod = "api_key",
+            TransportMode = "polling",
+            PollingIntervalSec = 300,
+            CredentialRef =
+                $"vault:secret/orqentra/development/organizations/{OrgA}/connectors/{ConnectorId}",
+            Version = "17.0",
+            Enabled = true,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        repo.CreateAsync(record).GetAwaiter().GetResult();
+
+        var configuration = new LegacyBackedConfigurationRepository(repo);
+        configuration.SetColumns(
+            ConnectorId, revision: 5,
+            schemaVersion: OdooConfigurationProvider.CurrentSchemaVersion,
+            verifiedRevision: 5, document: GenericDocument());
+
+        // No providers registered at all - the same empty set for both engines.
+        var providers = new ConnectorConfigurationProviderResolver([]);
+
+        var live = new OdooExecutionConfigurationResolver(configuration, providers, cfg);
+        var builder = new CountingBuilder();
+        var generic = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
+            configuration, providers, cfg, builder);
+
+        var liveResult = await live.ResolveOperationalAsync(OrgA, ConnectorId);
+        var genericResult = await generic.ResolveOperationalAsync(Context());
+
+        liveResult.IsRunnable.Should().BeFalse();
+        genericResult.IsEligible.Should().BeFalse();
+
+        OdooBlockedReason.From(liveResult.Status).Should().Be(OdooBlockedReason.CredentialInvalid);
+        PublicReason(genericResult.BlockedReason).Should().Be(OdooBlockedReason.CredentialInvalid);
+        builder.Invocations.Should().Be(0);
+    }
+
+    /// <summary>
+    /// OD-2 AT THE ELIGIBILITY LEVEL.
+    ///
+    /// The ownership suite proves the invariant on the row: fallback permitted implies a snapshot
+    /// exists. This proves the CONSEQUENCE the two engines depend on - that across the whole column
+    /// space there is no row where one answers "unconfigured" and the other "credential invalid".
+    /// Together they close the operational audit's DELTA-F: it is unreachable by construction, so
+    /// no production behaviour needed correcting.
+    /// </summary>
+    [Fact]
+    public async Task NoColumnCombination_MakesTheTwoEnginesDisagree()
+    {
+        long[] revisions = [0, 1, 5, 6];
+        long?[] verifieds = [null, 5];
+        bool[] markers = [false, true];
+        bool[] snapshots = [false, true];
+
+        var compared = 0;
+
+        foreach (var revision in revisions)
+        foreach (var verified in verifieds)
+        foreach (var marker in markers)
+        foreach (var snapshot in snapshots)
+        {
+            // V035 guarantees verified <= revision, so a row the database cannot produce is not a
+            // counter-example and must not be fabricated here.
+            if (verified is { } v && v > revision) continue;
+
+            var rig = Build(revision, verified, marker ? Guid.NewGuid() : null, snapshot);
+
+            var live = await rig.Live.ResolveOperationalAsync(OrgA, ConnectorId);
+            var generic = await rig.Generic.ResolveOperationalAsync(Context());
+
+            var shape =
+                $"revision={revision} verified={verified} marker={marker} snapshot={snapshot}";
+
+            generic.IsEligible.Should().Be(live.IsRunnable, shape);
+
+            if (!live.IsRunnable)
+            {
+                PublicReason(generic.BlockedReason)
+                    .Should().Be(OdooBlockedReason.From(live.Status), shape);
+            }
+
+            compared++;
+        }
+
+        // Anti-vacuity: a sweep that compared nothing would satisfy every assertion above.
+        compared.Should().BeGreaterThan(20, "the sweep must actually walk the column space");
+    }
+
     // ── 4. SOURCE-SYSTEM SAFETY ───────────────────────────────────────────────
 
     [Fact]

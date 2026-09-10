@@ -131,6 +131,28 @@ Databases never talk to each other directly. Only services communicate with data
 | A rejected verification is discarded | Stale, secret-mutation-in-progress and not-found all mean nothing was certified. No retry, no re-read, no second compare-and-set on any path. |
 | Audit is owned by the framework | The mandatory request/outcome audit pair for an audited generic operation is a constructor dependency of the orchestrating layer, never something each connector author wires. |
 
+### Connector Operational Execution Rules
+
+| Rule | Detail |
+|------|--------|
+| Operational eligibility is owned by the framework | **Once an operation is migrated to generic operational execution**, its eligibility is owned by the generic operational orchestration layer, never by the source service being gated. A source service must not be the thing trusted to call the eligibility gate: holding the gate means being able to not call it. |
+| Source executors receive an already-approved configuration | A source operation executor receives a trusted execution context, an ALREADY-APPROVED typed runtime configuration, and the operation's already-validated request. Never a connector id, never an ownership row, never a connector record. |
+| Source executors cannot resolve or construct their own eligibility | An executor may hold no configuration repository, no eligibility service, no runtime-configuration builder and no source-specific execution resolver. It cannot obtain a runtime configuration except from the orchestrator, so the failure mode of a mis-wired connector is "nothing runs", never "something unadmitted runs". |
+| An executor is consumed only by the orchestrator | Production code other than the generic orchestrator must not inject or invoke an operation executor. A service holding one could build a configuration itself and execute an unadmitted connector, which would make the admission boundary decorative. |
+| No post-gate ownership or configuration re-read | Exactly one ownership row version backs an operational run. Nothing re-reads the connector or its configuration after the gate, before or after execution. Ownership derived across two reads can describe a state the database was never in. |
+| Operational execution is start-time admission | Admission is decided once, before execution. A post-operation revision fence is required ONLY where an operation writes a durable claim that a configuration epoch has been proven — as ordinary test-connection verification does. Operational runs write observations, not claims, so they need no such fence. An existing claim-like write, such as a runtime detection hint, remains responsible for its own revision compare-and-set. |
+
+**Current migration state — the rules above are the binding TARGET, not a description of every
+path today.** The generic operational orchestrator exists and has **zero live consumers**. Odoo
+discovery, sync and backfill still resolve their own eligibility through
+`IOdooExecutionConfigurationResolver.ResolveOperationalAsync`, and the scheduler still reaches sync
+through that same shared method; those cutovers are separately approved slices and are not yet done.
+Every operation migrated from here on, and every new connector, is bound by the rules above. Two of
+them — one ownership row version per run with no post-gate re-read, and start-time admission — are
+already true of the current Odoo path as well.
+
+**Why start-time admission is not a weaker rule.** A verification compare-and-set exists because `verified_configuration_revision` is itself what unblocks all future execution: a claim written after the epoch moved would unblock work nobody proved. A sync that runs to completion under a configuration that has since changed has published events genuinely fetched under the configuration that was approved, and the connector is already ineligible for the NEXT operation. Re-reading mid-run to build a fence would reintroduce the two-row-version hazard the eligibility foundation exists to remove.
+
 ### Audit ordering and cancellation
 
 - A `*_requested` audit is written BEFORE any side effect and **fails closed**. It may honour the request cancellation token, because nothing has happened yet.
