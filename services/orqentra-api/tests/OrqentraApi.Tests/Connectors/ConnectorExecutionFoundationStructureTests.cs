@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Execution;
@@ -248,26 +249,25 @@ public sealed class ConnectorExecutionFoundationStructureTests
         => type.IsGenericType
            && type.GetGenericTypeDefinition() == typeof(IConnectorRuntimeConfigurationBuilder<>);
 
-    // ── THE RECORDED WORKSTREAM BLOCKER ───────────────────────────────────────
+    // ── VERIFICATION CAS OWNERSHIP, AND THE STILL-OPEN LIVE GAP ───────────────
 
     /// <summary>
-    /// GENERIC TEST-CONNECTION VERIFICATION IS NOT IMPLEMENTED, AND THIS PROVES IT.
+    /// WHO MAY IMPLEMENT ORDINARY RUNTIME VERIFICATION. An inventory, not a prohibition.
     ///
-    /// <c>TryMarkConfigurationVerifiedAsync</c> is the ONLY writer of
-    /// <c>verified_configuration_revision</c>, and its only production caller is legacy ACTIVATION.
-    /// No generic path — not this foundation, not ordinary test-connection — ever marks a generic
-    /// configuration verified.
+    /// <c>TryMarkConfigurationVerifiedAsync</c> is the only writer of
+    /// <c>verified_configuration_revision</c>. Exactly two production paths may reach it:
     ///
-    /// The consequence is load-bearing for the workstream: a brand-new connector can only ever reach
-    /// GenericInitialUnverified, and would therefore be PERMANENTLY BLOCKED for discovery, sync and
-    /// backfill. A second connector must not be started until that path exists.
+    ///   - <c>ConnectorTestConnectionOrchestrator</c> — ordinary runtime verification: generic,
+    ///     source-agnostic, and the only place a source connection test can certify an epoch;
+    ///   - <c>OdooLegacyAdoptionService</c> — the separately Manage-gated legacy ownership cutover,
+    ///     a different operation with an If-Match precondition and a pre-action audit.
     ///
-    /// This test is deliberately an INVENTORY, not a prohibition: when the verification slice lands
-    /// it should FAIL and be updated with the new caller, which is how the blocker gets closed
-    /// deliberately rather than forgotten.
+    /// A source-specific service appearing here would mean a connector author had taken the
+    /// verification decision into their own hands, which is the failure the orchestrator exists to
+    /// prevent. When that happens this test fails and names the file.
     /// </summary>
     [Fact]
-    public void OnlyLegacyActivation_WritesTheVerificationLatch_TodayAndThisIsTheBlocker()
+    public void TheVerificationCas_IsOwnedByTheGenericOrchestratorAndLegacyActivationOnly()
     {
         var srcRoot = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
@@ -285,27 +285,298 @@ public sealed class ConnectorExecutionFoundationStructureTests
                 "IConnectorConfigurationRepository.cs",
                 // the implementation
                 "PostgresConnectorRepository.cs",
-                // the ONE production caller — legacy activation
+                // ordinary runtime verification — generic, and the only source-agnostic owner
+                "ConnectorTestConnectionOrchestrator.cs",
+                // the separately Manage-gated legacy ownership cutover
                 "OdooLegacyAdoptionService.cs",
             ],
-            "the verification CAS still has exactly one production caller. When a generic " +
-            "test-connection verification path is added, this list gains its file and this test " +
-            "must be updated deliberately — that update is how the recorded blocker gets closed");
+            "ordinary runtime verification belongs to the generic orchestrator and legacy " +
+            "activation alone; any other file here is a source deciding for itself what a test proved");
+    }
+
+    /// <summary>
+    /// THE GAP THAT IS STILL OPEN, PINNED SEPARATELY FROM THE ONE THAT CLOSED.
+    ///
+    /// This slice built the orchestration and the CAS call site, so "only legacy activation writes
+    /// verification" is no longer true at the SOURCE level. It is still true at the RUNTIME level:
+    /// nothing reachable from an HTTP request resolves the orchestrator. <c>OdooConnectorAdapter</c>
+    /// still routes test-connection through <c>IOdooConnectorService</c>, so in production behaviour
+    /// legacy activation remains the only path that can move the latch.
+    ///
+    /// Conflating the two would let the live cutover happen by accident. This test fails the moment
+    /// a live consumer is wired, which is exactly when that cutover must be reviewed on its own terms.
+    /// </summary>
+    [Fact]
+    public void NoLiveConsumer_ReachesTheOrchestrator_UntilTheCutoverSlice()
+    {
+        var srcRoot = Path.Combine(RepoRoot(), "src/OrqentraApi");
+
+        // CODE references only. Several contracts name the orchestrator in prose to explain what a
+        // consumer is supposed to inject, and prose is not a dependency.
+        var consumers = Directory
+            .EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(path => StripComments(File.ReadAllText(path))
+                .Contains("IConnectorTestConnectionOrchestrator", StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToList();
+
+        consumers.Should().BeEquivalentTo(
+            [
+                // its own definition and implementation
+                "ConnectorTestConnectionOrchestrator.cs",
+                // composition root: registered so lifetimes are proven before the cutover
+                "OrqentraApiServiceRegistration.cs",
+            ],
+            "the orchestrator must have NO live consumer in this slice — wiring one changes what an " +
+            "HTTP test-connection does to the verification latch, and is its own reviewed step");
+    }
+
+    /// <summary>
+    /// The eligibility gate itself still writes nothing. Narrowed from the whole Execution namespace
+    /// to the gate's own files, because the orchestrator that legitimately owns the CAS now lives
+    /// beside them — asserting over the directory would have quietly stopped meaning anything.
+    /// </summary>
+    [Theory]
+    [InlineData("ConnectorExecutionEligibilityService.cs")]
+    [InlineData("ApprovedExecutionFacts.cs")]
+    [InlineData("ConnectorExecutionResolution.cs")]
+    [InlineData("IConnectorRuntimeConfigurationBuilder.cs")]
+    [InlineData("ConnectorVerificationCandidate.cs")]
+    public void TheEligibilityGate_WritesNoVerification(string fileName)
+    {
+        var file = Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Connectors/Framework/Execution", fileName);
+
+        File.Exists(file).Should().BeTrue("{0} must exist to be inspected", fileName);
+
+        // The CALL form, not the name: these files discuss the CAS in prose, and prose is not a write.
+        File.ReadAllText(file).Should().NotContain("TryMarkConfigurationVerifiedAsync(",
+            "{0} resolves eligibility or carries facts; deciding to certify an epoch belongs to the " +
+            "orchestrator alone", fileName);
+    }
+
+    // ── TESTER PURITY AND CANDIDATE CONTROL ───────────────────────────────────
+
+    private static IEnumerable<Type> ConnectionTesters() =>
+        typeof(OdooConnectionTester).Assembly
+            .GetTypes()
+            .Where(t => !t.IsAbstract && !t.IsInterface)
+            .Where(t => t.GetInterfaces().Any(i =>
+                i.IsGenericType &&
+                i.GetGenericTypeDefinition() == typeof(IConnectorConnectionTester<>)));
+
+    [Fact]
+    public void TheGuardFindsAtLeastOneConnectionTester()
+    {
+        // Anti-vacuity: every assertion below iterates this set.
+        ConnectionTesters().Should().NotBeEmpty();
+    }
+
+    /// <summary>
+    /// A TESTER PERFORMS A NETWORK TEST. IT DOES NOT DECIDE WHAT THAT TEST PROVED.
+    ///
+    /// The dangerous dependency is <c>IConnectorConfigurationRepository</c>: it carries the
+    /// verification CAS, so a tester holding it could certify the epoch it just tested on its own
+    /// terms. Runtime-hint persistence — which a tester genuinely needs — arrives instead as the
+    /// narrow <c>IOdooRuntimeHintStore</c> capability, which is why this exclusion costs nothing.
+    /// </summary>
+    [Fact]
+    public void NoConnectionTester_TakesTheConfigurationRepositoryOrTheEligibilityGate()
+    {
+        var offenders = new List<string>();
+
+        foreach (var tester in ConnectionTesters())
+        {
+            var dependencies = tester.GetConstructors()
+                .SelectMany(c => c.GetParameters())
+                .Select(p => p.ParameterType)
+                .ToList();
+
+            foreach (var forbidden in new[]
+                     {
+                         typeof(IConnectorConfigurationRepository), // carries the verification CAS
+                         typeof(IOdooExecutionConfigurationResolver),
+                     })
+            {
+                if (dependencies.Any(d => forbidden.IsAssignableFrom(d)))
+                    offenders.Add($"{tester.Name} -> {forbidden.Name}");
+            }
+
+            if (dependencies.Any(d => d.IsGenericType &&
+                    d.GetGenericTypeDefinition() == typeof(IConnectorExecutionEligibilityService<>)))
+                offenders.Add($"{tester.Name} -> IConnectorExecutionEligibilityService<>");
+        }
+
+        offenders.Should().BeEmpty(string.Join(", ", offenders));
     }
 
     [Fact]
-    public void TheFoundation_WritesNoVerification()
+    public void NoConnectionTester_MentionsTheCasTheOwnershipReadOrTheCandidate()
     {
-        var executionDir = Path.Combine(
-            RepoRoot(), "src/OrqentraApi/Connectors/Framework/Execution");
+        var root = RepoRoot();
+        var offenders = new List<string>();
 
-        foreach (var file in Directory.EnumerateFiles(executionDir, "*.cs", SearchOption.AllDirectories))
+        foreach (var tester in ConnectionTesters())
         {
-            // The CALL form, not the name: ConnectorExecutionResolution's own doc comment explains
-            // why it carries the two CAS arguments, and prose about a write is not a write.
-            File.ReadAllText(file).Should().NotContain("TryMarkConfigurationVerifiedAsync(",
-                "this foundation slice resolves eligibility and writes nothing");
+            var file = Directory
+                .EnumerateFiles(Path.Combine(root, "src/OrqentraApi"), $"{tester.Name}.cs",
+                    SearchOption.AllDirectories)
+                .FirstOrDefault();
+
+            file.Should().NotBeNull("{0} must have a source file to inspect", tester.Name);
+
+            // CODE only. A tester's own doc comment explains why it cannot certify an epoch, and
+            // saying so is not doing so.
+            var source = StripComments(File.ReadAllText(file!));
+            foreach (var forbidden in new[]
+                     {
+                         "TryMarkConfigurationVerifiedAsync",  // certifying is not a tester's job
+                         "GetOwnershipRowAsync",               // eligibility is already decided
+                         "ConnectorVerificationCandidate",     // it must not mint one
+                         "IConnectorConfigurationRepository",
+                         // IDENTITY PURITY. A tester acts on the connector it was GIVEN. Discovering
+                         // which connector it is — by id, by listing, or by source system — would let
+                         // it act on one the eligibility gate never approved.
+                         "GetByIdAsync",
+                         "ListByOrgAsync",
+                         "ListAllEnabledBySourceSystemAsync",
+                         "ResolveSoleAsync",
+                         "TryResolveSoleConnectorIdAsync",
+                         "RequireSoleConnectorIdAsync",
+                     })
+            {
+                if (source.Contains(forbidden, StringComparison.Ordinal))
+                    offenders.Add($"{tester.Name} references {forbidden}");
+            }
         }
+
+        offenders.Should().BeEmpty(string.Join(", ", offenders));
+    }
+
+    /// <summary>
+    /// THE ONE CONNECTOR READ A TESTER STILL PERFORMS — AN INVENTORY, AND AN OPEN QUESTION.
+    ///
+    /// <c>OdooConnectionTester.TestAsync</c> loads the connector record because Odoo's health write
+    /// mutates that record and saves it, and no repository primitive exists to write health by
+    /// (organization, connector) without first reading. The lookup is exact-instance
+    /// (<c>OdooConnectorInstance.RequireAsync</c> → <c>FindAsync(connectorId, organizationId)</c>),
+    /// both arguments come from the trusted execution context, and it enumerates nothing — but it IS
+    /// a read, and a tester ideally performs none.
+    ///
+    /// It is pinned here rather than quietly omitted from the purity guard above, so the exception is
+    /// visible in review and cannot silently grow. Removing it needs either a health-write primitive
+    /// that takes no record, or the record threaded down from a caller that already has one — both
+    /// beyond a boundary-verification change.
+    /// </summary>
+    [Fact]
+    public void TheOnlyConnectorReadInAnyTester_IsTheExactInstanceLookupForOdooHealth()
+    {
+        var root = RepoRoot();
+        var readers = new List<string>();
+
+        foreach (var tester in ConnectionTesters())
+        {
+            var file = Directory
+                .EnumerateFiles(Path.Combine(root, "src/OrqentraApi"), $"{tester.Name}.cs",
+                    SearchOption.AllDirectories)
+                .FirstOrDefault();
+
+            file.Should().NotBeNull("{0} must have a source file to inspect", tester.Name);
+
+            var source = StripComments(File.ReadAllText(file!));
+            if (source.Contains("OdooConnectorInstance.RequireAsync", StringComparison.Ordinal))
+                readers.Add(tester.Name);
+        }
+
+        readers.Should().BeEquivalentTo(
+            ["OdooConnectionTester"],
+            "exactly one tester performs an exact-instance connector read, and only to obtain the " +
+            "record Odoo's health write mutates. A new name here is a tester discovering connectors " +
+            "for itself, which is what the eligibility gate exists to prevent");
+    }
+
+    /// <summary>
+    /// THE CANDIDATE IS NOT MINTABLE BY SOURCE CODE.
+    ///
+    /// It is internal, with a private constructor and one internal factory, so no source-specific
+    /// service can fabricate "this epoch was tested". Reflection rather than a compile-time reference
+    /// is the point: this test project genuinely cannot name the type, which is the property being
+    /// asserted.
+    /// </summary>
+    [Fact]
+    public void TheVerificationCandidate_IsInternalAndCannotBeConstructedBySourceCode()
+    {
+        var candidate = typeof(ApprovedExecutionFacts).Assembly
+            .GetType("OrqentraApi.Connectors.Framework.Execution.ConnectorVerificationCandidate");
+
+        candidate.Should().NotBeNull("the verification candidate must exist");
+        candidate!.IsPublic.Should().BeFalse(
+            "source connectors neither construct nor consume the candidate");
+        candidate.IsSealed.Should().BeTrue();
+
+        candidate.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .Should().BeEmpty("no public constructor may mint an 'already tested' epoch");
+
+        var factories = candidate
+            .GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(m => m.Name == "TryCreate")
+            .ToList();
+
+        factories.Should().HaveCount(1, "there must be exactly one way to mint a candidate");
+        factories[0].IsPublic.Should().BeFalse("the factory is framework-internal");
+
+        // It carries the CAS arguments, and nothing that could be re-derived later.
+        candidate.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(p => p.Name)
+            .Should().Contain(
+                ["OrganizationId", "ConnectorId", "ConfigurationRevision", "ConfigurationSchemaVersion"]);
+    }
+
+    /// <summary>
+    /// THE ORCHESTRATOR NEVER RE-READS AFTER THE NETWORK CALL.
+    ///
+    /// "Test succeeded, now load the connector and certify what is current" is the one implementation
+    /// that would defeat the whole design, and it is invisible to a behavioural test whenever nothing
+    /// happens to change concurrently. Asserting over the source catches it whether or not a race is
+    /// exercised.
+    /// </summary>
+    [Fact]
+    public void TheOrchestrator_ReadsNothingAfterTheSourceTest()
+    {
+        var source = File.ReadAllText(Path.Combine(
+            RepoRoot(),
+            "src/OrqentraApi/Connectors/Framework/Execution/ConnectorTestConnectionOrchestrator.cs"));
+
+        var code = StripComments(source);
+
+        foreach (var forbidden in new[]
+                 {
+                     "GetOwnershipRowAsync",
+                     "GetConfigurationSnapshotAsync",
+                     "GetByIdAsync",
+                     "FindAsync",
+                     "ResolveOperationalAsync",
+                 })
+        {
+            code.Should().NotContain(forbidden,
+                "the orchestrator must certify the epoch it captured before the network call, never " +
+                "one it looked up afterwards");
+        }
+
+        // Exactly one resolution and exactly one CAS call site: no retry loop can exist.
+        Regex.Matches(code, @"ResolveDesiredForVerificationAsync\(").Should().HaveCount(1);
+        Regex.Matches(code, @"TryMarkConfigurationVerifiedAsync\(").Should().HaveCount(1);
+    }
+
+    /// <summary>
+    /// Same shape as ConnectorConfigurationBypassGuardTests. These guards are about what code
+    /// DEPENDS ON; a file explaining why it must not do something would otherwise indict itself.
+    /// </summary>
+    private static string StripComments(string source)
+    {
+        var withoutBlock = Regex.Replace(source, @"/\*.*?\*/", "", RegexOptions.Singleline);
+        return Regex.Replace(withoutBlock, @"//.*?$", "", RegexOptions.Multiline);
     }
 
     private static string RepoRoot()

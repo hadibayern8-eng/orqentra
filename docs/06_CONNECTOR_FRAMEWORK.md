@@ -1878,3 +1878,205 @@ by being forgotten.
 
 **No migration.** V037 remains head; V038 does not exist. No RLS, grant or repository-query change —
 the existing `GetOwnershipRowAsync` read is reused byte-for-byte, so no new real-RLS proof is required.
+
+> **STATUS UPDATE — the blocker above is now half closed.** The generic verification path EXISTS in
+> production code; it has no live HTTP consumer yet. See the next section.
+
+---
+
+## Generic Test-Connection Verification CAS — SLICE A (COMPLETE)
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**Slice A: COMPLETE.** The overall workstream — **Generic Test-Connection Verification CAS — remains
+IN PROGRESS**: **Slice B, the live Odoo test-connection cutover, is the NEXT REQUIRED slice and is NOT
+STARTED**, and a **second connector remains BLOCKED** until it lands.
+
+What Slice A establishes, durably:
+
+- A **generic typed orchestrator** owns ordinary runtime verification, so no connector author has to
+  remember to certify a tested epoch.
+- The **exact tested epoch is captured before the external call** and is the only input to the
+  compare-and-set; there is **no post-test re-read** and **no retry** on any rejection.
+- **A change arriving during the test is caught by the write, not by the gate** — the eligibility read
+  already happened, and the CAS is the fence.
+- **One source identity, ordinal, at every hand-off**: persisted `source_system` ≡ builder ≡ tester.
+- The **live route is unchanged**; the orchestrator has no HTTP consumer, so production verification
+  behaviour is exactly what it was.
+- **No migration**: V037 remains head; V038 does not exist.
+
+**ZERO public behaviour change.** No HTTP response, status vocabulary or error code moved:
+`ConnectorOperationOutcome`, `ConnectorTestConnectionResponse`, `docs/05_API_SPEC.md` and
+`contracts/error-codes.md` are untouched, and `partially_succeeded` mapping belongs to Slice B. The
+live route still enters through `OdooConnectorService.TestConnectionAsync`, so **nothing reachable
+from an HTTP request can move the verification latch** — legacy activation remains the only path that
+does in production behaviour.
+
+### Why an orchestrator rather than "remember to call the CAS"
+
+The same argument as the eligibility gate. "Every connector author should call
+`TryMarkConfigurationVerifiedAsync` after a successful test" is a convention: connector #2 forgets,
+its configuration never becomes verified, it is permanently blocked for discovery/sync/backfill, and
+nothing in the build fails. `ConnectorTestConnectionOrchestrator<TConfiguration>` owns the decision,
+so a source implements only its own network semantics.
+
+```
+IConnectorTestConnectionOrchestrator<TConfiguration>        ← the only thing a consumer injects
+  └─ ConnectorTestConnectionOrchestrator<TConfiguration>
+       ├─ IConnectorExecutionEligibilityService<TConfiguration>
+       ├─ IConnectorConnectionTester<TConfiguration>        ← composed, never a method argument
+       └─ IConnectorConfigurationRepository                 ← the CAS lives HERE and nowhere else
+```
+
+### The order is the safety property
+
+```
+1. resolve the DESIRED configuration        ← ONE ownership row read
+2. capture ConnectorVerificationCandidate   ← BEFORE any network call
+3. run the source test                      ← slow, external, racy by nature
+4. compare-and-set the CAPTURED epoch       ← exactly once, never re-read, never retried
+```
+
+Step 2 before step 3 is the whole design. The forbidden alternative — test, then read the connector,
+then certify what is current — certifies a configuration nobody tested. `ConnectorVerificationCandidate`
+is **internal**, with a private constructor and one internal factory, so no source-specific service can
+mint "this epoch was tested"; it exists only when the resolution is eligible, `CanVerify` is true, a
+schema version is present and the context carries an exact connector id.
+
+### THE GATE CANNOT SEE A LATER MARKER, AND IS NOT SUPPOSED TO
+
+There are two pending-mutation timings and they resolve in different places:
+
+| Timing | Who catches it |
+|---|---|
+| marker exists **before** the eligibility read | the **gate** — tester never invoked, CAS never called |
+| marker appears **after** the read, during the test | the **CAS** — tester runs, succeeds, verification refused |
+
+The second case cannot be caught by the gate: the read already happened, and looking again would only
+move the race while reintroducing the two-row-version hazard the eligibility foundation removed. **The
+post-test compare-and-set is the fence**, and it sees the row as it actually is at write time. Every
+rejection — `VerificationStale`, `SecretMutationInProgress`, `NotFound` — **discards** the result. There
+is no retry loop and no second CAS on any path, asserted structurally over the source.
+
+### The tester owns the network, and only the network
+
+`IConnectorConnectionTester<TConfiguration>` receives an already-approved typed configuration and
+returns `Succeeded`, which has exactly one meaning: **the real connection and authentication test
+succeeded against the live instance.** There is deliberately no mock-mode or "would-have-worked"
+success on this contract — a non-network success reaching the orchestrator would certify an epoch
+nobody proved.
+
+`OdooConnectionTester` is an **extraction**, not a second implementation: the live
+`OdooConnectorService.RunTestAsync` now delegates to it, so ordinary test-connection and first legacy
+activation still prove the same thing through one copy. Secret presence, Vault retrieval,
+auto-detect/explicit mode, runtime-hint patching, health and every message are unchanged.
+
+**Odoo's unconfigured local-dev mock success is deliberately preserved, and deliberately OUTSIDE the
+tester.** `UnconfiguredGeneric` still returns a mock success with `mock_mode: true` and wire status
+`succeeded` on the live path, because that branch sits ABOVE the delegation in `RunTestAsync`. The
+generic layer remains correct and unpolluted — it blocks `Unconfigured`, invokes no tester, mints no
+candidate and calls no CAS — so **a future connector does not inherit Odoo's compatibility affordance**.
+Translating that blocked-unconfigured outcome back into today's mock response is Slice B's job.
+
+### The tester read boundary, and the ONE accepted exception
+
+The binding rule is precise, and it is not "a tester performs no reads":
+
+> **SOURCE TESTERS MUST NOT PERFORM IDENTITY, CONFIGURATION, ELIGIBILITY OR OWNERSHIP READS.**
+
+A tester acts on the connector it was **given**. Discovering which connector it is — by id, by
+listing, or by source system — would let it act on one the eligibility gate never approved. Enforced
+structurally: no tester may name `IConnectorConfigurationRepository`, `GetOwnershipRowAsync`,
+`TryMarkConfigurationVerifiedAsync`, `ConnectorVerificationCandidate`, `GetByIdAsync`,
+`ListByOrgAsync`, `ListAllEnabledBySourceSystemAsync`, `ResolveSoleAsync`,
+`TryResolveSoleConnectorIdAsync` or `RequireSoleConnectorIdAsync`.
+
+**ACCEPTED, BOUNDED, NON-PRECEDENTIAL EXCEPTION.** `OdooConnectionTester` performs exactly one
+connector read — `OdooConnectorInstance.RequireAsync` → `FindAsync(connectorId, organizationId)` —
+**solely because the existing Odoo health persistence API mutates and saves a `ConnectorRecord`**, and
+no repository primitive writes health without one. It is:
+
+- **exact-instance**: both arguments come from the trusted `ConnectorExecutionContext` (JWT org, route
+  connector id). No enumeration, no sole-instance resolution, no cross-tenant reach;
+- **excluded from every decision that matters**: it does not determine eligibility, does not construct
+  the verification candidate, does not supply the configuration revision or schema version, does not
+  supply the `source_system` used for identity matching, and does not choose the CAS epoch. The
+  post-test compare-and-set still uses **only** the candidate captured from the original
+  ownership-row resolution;
+- **permanently inventoried** by a structural test naming it as the single exception, so it stays
+  review-visible and cannot silently expand.
+
+**Future connector testers must not copy this pattern** without separate justification. Removing it
+would need either a health-write primitive that takes no record, or the record threaded down from a
+caller that already holds one.
+
+### ONE SOURCE IDENTITY, ENFORCED AT EVERY HAND-OFF
+
+A binding rule, not a convention:
+
+```
+persisted source_system  ≡  runtime builder SourceSystem  ≡  connection tester SourceSystem
+```
+
+**Exact ordinal identity — no trim, no case-fold, no alias, no normalisation.** The eligibility gate
+already compares the composed builder against the row; the orchestrator now compares the composed
+tester the same way, **before invoking it**. Both mismatches throw `InvalidOperationException`: since
+each collaborator arrives by construction, a disagreement means DI resolved the wrong closed generic
+for this connector — a composition fault, not a connector state, so it must not be given a blocked
+reason or a wire value. Nothing is live, so neither reaches an HTTP response, and **no public error
+code was added**.
+
+The identity compared is the **persisted** one, carried on `ConnectorExecutionResolution<T>.SourceSystem`
+from the single ownership row. It is never re-read, never taken from a request, and never inferred
+from `TConfiguration` — which a miswired registration would get wrong in exactly the same way the
+check exists to catch.
+
+Without this, `IConnectorConnectionTester<T>.SourceSystem` would be decorative metadata, and a
+registration naming the wrong adapter would authenticate one source's connector against another
+source's client and then certify the epoch on the strength of it. Two guards pin it: a runtime test
+(mismatched tester ⇒ throws, tester invocations 0, CAS calls 0) and a composition test resolving the
+real graph so a miswired pair fails during development rather than on first contact with a connector.
+
+### Health is not verification
+
+Health is written by the source tester, where the source semantics are known, and is **independent of
+the CAS outcome**: a successful test against a since-changed revision still means Odoo answered.
+Execution eligibility reads no health, and no verification outcome changes health. Unchanged from
+before this slice; `OdooConnectorHealth` is one shared copy rather than two.
+
+### A narrowing that came free, and matters
+
+`OdooConnectorService` previously held `IConnectorConfigurationRepository` for one legitimate purpose —
+patching runtime hints — which also handed the live service `TryMarkConfigurationVerifiedAsync`. It now
+takes the one-method `IOdooRuntimeHintStore` instead. **No Odoo execution service can reach the
+verification CAS at all**, and two pre-existing guards were updated to assert the stronger property.
+
+### Evidence
+
+- **Races, all deterministic** (TaskCompletionSource, no sleeps): marker before the read → tester 0,
+  CAS 0; marker during the test → tester ran, CAS refused once, latch untouched; revision changed
+  during the test → `VerificationStale`, CAS called with the **captured** epoch 7 and never 8;
+  secret mutation started *and completed* during the test → the new epoch is not certified by the old
+  secret; no concurrent change → the exact tested epoch verified; failed test → CAS 0 and the older
+  verified revision **not erased**; both legacy states → tester ran, CAS 0, latch still null.
+- **Structural**: the CAS caller inventory is now {contract, implementation, orchestrator, legacy
+  activation}; **no live consumer resolves the orchestrator**; no tester may name the configuration
+  repository, the CAS, `GetOwnershipRowAsync` or the candidate; the orchestrator performs no read after
+  the tester; the candidate is internal with one internal factory. Each verified non-vacuous by
+  injecting the defect and observing the precise expected failure, then reverting to byte-identical
+  source (SHA-256 checked).
+- **Suites**: 16 orchestrator + 22 structural tests pass; 303 focused Odoo/execution/composition/guard
+  tests pass; full `orqentra-api` suite **1825 passed / 0 failed / 180 skipped / 2005 total**, measured
+  against the same suite at `c83d4f9` **in the same session** (1979 total, identical 180 skips) — the
+  delta is exactly **+26**, the new tests and nothing else. The 180 skips are the infra-gated real
+  PostgreSQL/Vault harnesses, not running in this session.
+
+### Database
+
+**No migration. No SQL change. No repository-query change.** The existing
+`TryMarkConfigurationVerifiedAsync` primitive is reused byte-for-byte — it already checks organization,
+connector, expected revision, expected schema version and marker-is-null in one statement, and already
+has real-PostgreSQL race and RLS proof under the restricted runtime role
+(`ConnectorConfigurationCasRlsTests`, `ConnectorSecretMutationCasRlsTests`). **REAL-RLS NOT REQUIRED**
+for this slice: it adds orchestration over an unchanged primitive and no live HTTP path reaches it.
+V037 remains head; V038 does not exist.

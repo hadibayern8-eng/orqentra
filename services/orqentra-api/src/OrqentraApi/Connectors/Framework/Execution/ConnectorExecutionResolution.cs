@@ -71,6 +71,17 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
     public int? ConfigurationSchemaVersion { get; private init; }
 
     /// <summary>
+    /// The connector's PERSISTED adapter identity, taken from the same ownership row that produced
+    /// this resolution. Populated only when eligible.
+    ///
+    /// It exists so a downstream source-specific collaborator can be checked against the row it is
+    /// about to act on WITHOUT re-reading anything. Never client input, never inferred from
+    /// TConfiguration, and never normalised: comparisons against it are ordinal and exact, which is
+    /// the same identity rule every other connector registry uses.
+    /// </summary>
+    public string? SourceSystem { get; private init; }
+
+    /// <summary>
     /// Whether a successful external test against THIS resolution may later record verification.
     ///
     /// False for a source-managed fallback, which has no epoch to verify — the property that stops
@@ -96,7 +107,8 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
         };
 
     internal static ConnectorExecutionResolution<TConfiguration> Eligible(
-        TConfiguration configuration, long revision, int? schemaVersion, bool canVerify) =>
+        TConfiguration configuration, long revision, int? schemaVersion, bool canVerify,
+        string sourceSystem) =>
         new()
         {
             Eligibility = ConnectorExecutionEligibility.Eligible,
@@ -104,5 +116,6 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
             ConfigurationRevision = revision,
             ConfigurationSchemaVersion = schemaVersion,
             CanVerify = canVerify,
+            SourceSystem = sourceSystem,
         };
 }

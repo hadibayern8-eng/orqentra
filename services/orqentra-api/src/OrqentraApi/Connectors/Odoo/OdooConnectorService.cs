@@ -18,7 +18,8 @@ public sealed class OdooConnectorService(
     OdooModelSyncOrchestrator     orchestrator,
     IEventRepository              eventRepository,
     IOdooExecutionConfigurationResolver resolver,
-    IConnectorConfigurationRepository   configurationRepository,
+    IOdooRuntimeHintStore               runtimeHints,
+    OdooConnectionTester                connectionTester,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -31,9 +32,7 @@ public sealed class OdooConnectorService(
     // Surfaced when a CONFIGURED connector's required secret is absent from the secret store.
     // Deliberately describes the operator action without naming the backing store implementation
     // (PostgreSQL/Vault) to the caller.
-    private const string MissingCredentialMessage =
-        "Odoo connector credential is missing from the secret store. " +
-        "Reconfigure the connector with a valid API key.";
+    private const string MissingCredentialMessage = OdooConnectionTester.MissingCredentialMessage;
 
     private static readonly (string Name, string Partner, double Amount, int Id)[] MockOrderData =
     {
@@ -145,34 +144,16 @@ public sealed class OdooConnectorService(
                     MockMode:  true);
         }
 
-        var config = resolution.Configuration!;
-        var reference = config.CredentialReference;
-        var hasKey = await secretStore.HasSecretAsync(reference, "api_key", ct);
-
-        // A configured connector whose required secret is absent is a hard credential failure. It
-        // must never be reported as a successful mock connection.
-        if (!hasKey)
-        {
-            logger.LogError(
-                "Odoo test connection aborted — credential missing connector_id={ConnectorId} org={OrgId}",
-                connector.ConnectorId, organizationId);
-            await UpdateHealthAsync(connector, organizationId, "failed", ct, MissingCredentialMessage);
-            return new OdooTestResult(
-                Success:   false,
-                Message:   MissingCredentialMessage,
-                CheckedAt: DateTimeOffset.UtcNow,
-                MockMode:  false);
-        }
-
-        var apiKey = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
-
-        return config.ApiMode == OdooApiMode.Auto
-            ? await TestWithAutoDetectAsync(
-                connector, organizationId, config, config.Url, config.Database,
-                config.Username, apiKey, ct)
-            : await TestWithExplicitModeAsync(
-                connector, organizationId, config, config.Url, config.Database,
-                config.Username, apiKey, config.ApiMode, ct);
+        // EVERYTHING BELOW THE STATE SWITCH NOW LIVES IN ONE PLACE. OdooConnectionTester holds the
+        // secret check, the Vault read, auto-detect/explicit mode, the runtime-hint patch, health
+        // and every message — unchanged. Ordinary test-connection and first legacy activation both
+        // arrive here, so they still prove the same thing in the same way.
+        //
+        // The blocked and UNCONFIGURED branches stay ABOVE this call on purpose: the local-dev mock
+        // success is an Odoo compatibility affordance and must never look like evidence that a real
+        // instance answered.
+        return await connectionTester.RunAsync(
+            connector, organizationId, resolution.Configuration!, ct);
     }
 
     public async Task<OdooSyncResult> SyncNowAsync(
@@ -503,81 +484,6 @@ public sealed class OdooConnectorService(
 
     // ── Connection test helpers ───────────────────────────────────────────────
 
-    private async Task<OdooTestResult> TestWithAutoDetectAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
-        string url, string db, string username, string apiKey,
-        CancellationToken ct)
-    {
-        var xmlClient = apiClientFactory.Create(url, OdooApiMode.XmlRpc);
-        var xmlAuth   = await xmlClient.AuthenticateAsync(db, username, apiKey, ct);
-
-        if (xmlAuth.Success)
-        {
-            await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
-            return new OdooTestResult(
-                Success:  true,
-                Message:  BuildSuccessMessage(OdooApiMode.XmlRpc, xmlAuth.OdooVersion),
-                CheckedAt: DateTimeOffset.UtcNow,
-                MockMode:  false,
-                DetectedApiMode: OdooApiMode.XmlRpc,
-                OdooVersion: xmlAuth.OdooVersion);
-        }
-
-        var j2Client = apiClientFactory.Create(url, OdooApiMode.Json2);
-        var j2Auth   = await j2Client.AuthenticateAsync(db, username, apiKey, ct);
-
-        if (j2Auth.Success)
-        {
-            await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
-            return new OdooTestResult(
-                Success:  true,
-                Message:  BuildSuccessMessage(OdooApiMode.Json2, j2Auth.OdooVersion),
-                CheckedAt: DateTimeOffset.UtcNow,
-                MockMode:  false,
-                DetectedApiMode: OdooApiMode.Json2,
-                OdooVersion: j2Auth.OdooVersion);
-        }
-
-        var errorMsg = BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error);
-        await UpdateHealthAsync(connector, organizationId, "failed", ct, errorMsg);
-        return new OdooTestResult(
-            Success: false, Message: errorMsg,
-            CheckedAt: DateTimeOffset.UtcNow, MockMode: false);
-    }
-
-    private async Task<OdooTestResult> TestWithExplicitModeAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
-        string url, string db, string username, string apiKey,
-        string apiMode, CancellationToken ct)
-    {
-        var client = apiClientFactory.Create(url, apiMode);
-        var auth   = await client.AuthenticateAsync(db, username, apiKey, ct);
-
-        if (auth.Success)
-        {
-            await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, apiMode, auth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
-            return new OdooTestResult(
-                Success:  true,
-                Message:  BuildSuccessMessage(apiMode, auth.OdooVersion),
-                CheckedAt: DateTimeOffset.UtcNow,
-                MockMode:  false,
-                DetectedApiMode: apiMode,
-                OdooVersion: auth.OdooVersion);
-        }
-
-        var err = auth.Error ?? "Connection failed";
-        await UpdateHealthAsync(connector, organizationId, "failed", ct, err);
-        return new OdooTestResult(
-            Success: false, Message: err,
-            CheckedAt: DateTimeOffset.UtcNow, MockMode: false);
-    }
-
     // ── Client resolution ─────────────────────────────────────────────────────
 
     private async Task<(IOdooApiClient? Client, int Uid, string? Error)>
@@ -620,7 +526,7 @@ public sealed class OdooConnectorService(
             return (j2Client, j2Auth.Uid, null);
         }
 
-        return (null, 0, BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error));
+        return (null, 0, OdooConnectionTester.BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error));
     }
 
     // ── Mapping ───────────────────────────────────────────────────────────────
@@ -765,16 +671,8 @@ public sealed class OdooConnectorService(
         if (odooVersion is not null)
             hint[OdooRuntimeHintKeys.DetectedOdooVersion] = odooVersion;
 
-        var stored = runtime.Scope == OdooConfigurationScope.Generic
-            // CAS-bound to the revision this detection was observed FOR. A test against revision 5
-            // that finishes after an admin saved revision 6 must not install revision 5's dialect
-            // as revision 6's hint: revision 5 may have pointed at an entirely different endpoint.
-            ? await configurationRepository.TryPatchGenericRuntimeHintAsync(
-                  organizationId, connector.ConnectorId, runtime.ConfigurationRevision, hint, ct)
-            // Permitted only while legacy may still own execution — the latch unset, the snapshot
-            // present, and no marker held.
-            : await configurationRepository.TryPatchLegacyRuntimeHintAsync(
-                  organizationId, connector.ConnectorId, hint, ct);
+        var stored = await runtimeHints.SaveDetectedAsync(
+            organizationId, connector.ConnectorId, runtime, apiMode, odooVersion, ct);
 
         if (!stored)
         {
@@ -829,21 +727,7 @@ public sealed class OdooConnectorService(
         ConnectorRecord connector, string orgId, string status,
         CancellationToken ct, string? errorMessage = null)
     {
-        connector.Health.HealthStatus = status;
-        if (errorMessage is not null)
-        {
-            connector.Health.LastError = new ConnectorLastError(errorMessage, DateTimeOffset.UtcNow);
-        }
-        else if (status == "healthy")
-        {
-            // LastError represents the CURRENT unresolved problem, not a history log. A successful
-            // operation resolves it, so it must be cleared — otherwise a healthy connector keeps
-            // showing a stale error badge forever. Historical failures are preserved separately in
-            // odoo_sync_runs.error_message and the audit log.
-            connector.Health.LastError = null;
-        }
-        connector.UpdatedAt = DateTimeOffset.UtcNow;
-        await repository.UpdateAsync(connector, ct);
+        await OdooConnectorHealth.ApplyAsync(repository, connector, status, ct, errorMessage);
     }
 
     // ── Idempotency ───────────────────────────────────────────────────────────
@@ -859,27 +743,4 @@ public sealed class OdooConnectorService(
 
     // ── Message helpers ───────────────────────────────────────────────────────
 
-    private static string BuildSuccessMessage(string apiMode, string? version)
-    {
-        var modeLabel = apiMode switch
-        {
-            OdooApiMode.XmlRpc        => "XML-RPC",
-            OdooApiMode.Json2         => "JSON-2 (REST)",
-            OdooApiMode.LegacyJsonRpc => "Legacy JSON-RPC",
-            _                         => apiMode,
-        };
-        var versionPart = version is not null ? $" · Odoo {version}" : "";
-        return $"Connected using {modeLabel}{versionPart}";
-    }
-
-    private static string BuildDiagnosticError(
-        string url, string? xmlRpcError, string? json2Error)
-    {
-        var parts = new List<string> { $"Cannot connect to Odoo at {url}." };
-        if (!string.IsNullOrEmpty(xmlRpcError))
-            parts.Add($"XML-RPC: {xmlRpcError}");
-        if (!string.IsNullOrEmpty(json2Error))
-            parts.Add($"JSON-2: {json2Error}");
-        return string.Join(" ", parts);
-    }
 }

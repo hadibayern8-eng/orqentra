@@ -7,6 +7,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Tests.Composition;
@@ -170,6 +172,39 @@ public sealed class ProductionCompositionTests
             .Should().NotBeSameAs(
                 second.ServiceProvider.GetRequiredService<ISecretStore>(),
                 "a scoped store shared across requests would carry one request's state into another");
+    }
+
+    /// <summary>
+    /// ONE SOURCE IDENTITY PER CLOSED GENERIC, PROVEN AGAINST THE REAL GRAPH.
+    ///
+    /// Each source registers a closed generic pair — a runtime-configuration builder and a connection
+    /// tester — and both declare a SourceSystem. At runtime each is checked ordinally against the
+    /// connector's PERSISTED source_system, so a mismatch is caught before anything executes. That
+    /// runtime check is the safety property; this is the DEVELOPMENT one: registering a tester whose
+    /// identity disagrees with its paired builder is a wiring mistake that should fail here, in
+    /// composition, rather than at the first request against a real connector.
+    ///
+    /// Resolved from the production graph, so it is the actual registrations being compared.
+    /// </summary>
+    [Fact]
+    public void ARegisteredBuilderAndTester_DeclareTheSameSourceSystem()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var builder = scope.ServiceProvider
+            .GetRequiredService<IConnectorRuntimeConfigurationBuilder<OdooRuntimeConfiguration>>();
+        var tester = scope.ServiceProvider
+            .GetRequiredService<IConnectorConnectionTester<OdooRuntimeConfiguration>>();
+
+        // Anti-vacuity: an empty or null identity would satisfy an equality check while proving
+        // nothing about either registration.
+        builder.SourceSystem.Should().NotBeNullOrWhiteSpace();
+        tester.SourceSystem.Should().NotBeNullOrWhiteSpace();
+
+        tester.SourceSystem.Should().Be(builder.SourceSystem,
+            "a source's builder and tester are one closed generic pair and must name the same " +
+            "adapter — exact and ordinal, with no alias, trim or case-fold");
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────

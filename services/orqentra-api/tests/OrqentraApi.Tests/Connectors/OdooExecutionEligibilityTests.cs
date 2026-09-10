@@ -273,23 +273,34 @@ public sealed class OdooExecutionEligibilityTests
     /// <summary>
     /// No execution service may be HANDED the configuration repository directly — that is the one
     /// dependency from which a private, ungated read could be built.
+    ///
+    /// THE LAST EXCEPTION IS NOW GONE. OdooConnectorService used to take it for one legitimate
+    /// purpose — patching runtime hints — but the same interface also carries
+    /// <c>TryMarkConfigurationVerifiedAsync</c>, so the exception quietly handed the live service the
+    /// authority to certify its own configuration. It now takes the one-method
+    /// <c>IOdooRuntimeHintStore</c> instead, and NO Odoo execution service can reach the verification
+    /// CAS. That authority belongs to the generic orchestrator alone.
     /// </summary>
     [Fact]
     public void NoOdooExecutionService_TakesTheConfigurationRepositoryForItsOwnReads()
     {
-        foreach (var type in new[] { typeof(OdooDiscoveryService), typeof(OdooBackfillService) })
+        foreach (var type in new[]
+                 {
+                     typeof(OdooDiscoveryService),
+                     typeof(OdooBackfillService),
+                     typeof(OdooConnectorService),
+                 })
         {
             type.GetConstructors().Single().GetParameters()
                 .Select(p => p.ParameterType)
                 .Should().NotContain(typeof(IConnectorConfigurationRepository),
-                    $"{type.Name} must go through the resolver, not read columns for itself");
+                    $"{type.Name} must go through the resolver, not read columns for itself, and " +
+                    "must not hold the interface that carries the verification compare-and-set");
         }
 
-        // OdooConnectorService is the deliberate exception and takes it for ONE purpose: patching
-        // runtime hints through the narrow CAS primitives. It still resolves CONFIGURATION through
-        // the resolver like everyone else.
+        // Anti-vacuity: the hint capability it takes instead really is the narrow one.
         typeof(OdooConnectorService).GetConstructors().Single().GetParameters()
             .Select(p => p.ParameterType)
-            .Should().Contain(typeof(IConnectorConfigurationRepository));
+            .Should().Contain(typeof(IOdooRuntimeHintStore));
     }
 }

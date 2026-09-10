@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Tests.Events;
@@ -31,6 +32,27 @@ public static class D5TestWiring
     }
 
     /// <summary>
+    /// The real hint store over the SAME configuration repository. Not a stub: the hint CAS is part
+    /// of what every detection test proves.
+    /// </summary>
+    public static IOdooRuntimeHintStore Hints(IConnectorConfigurationRepository configuration)
+        => new OdooRuntimeHintStore(
+            configuration, Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooRuntimeHintStore>.Instance);
+
+    /// <summary>
+    /// The real connection tester. It now holds the secret check, the Vault read, auto-detect and
+    /// explicit mode, the hint patch and the health write — so the Odoo service tests still exercise
+    /// exactly that code, through one shared copy rather than a stub.
+    /// </summary>
+    public static OdooConnectionTester Tester(
+        IConnectorRepository repository,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IConnectorConfigurationRepository configuration)
+        => new(repository, secretStore, apiClientFactory, Hints(configuration),
+               Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectionTester>.Instance);
+
+    /// <summary>
     /// Builds the Odoo service with its D5 dependencies wired to ONE configuration repository.
     ///
     /// The single instance matters: the resolver reads the columns and the detection writer patches
@@ -50,7 +72,8 @@ public static class D5TestWiring
         return new OdooConnectorService(
             repository, secretStore, apiClientFactory, httpClientFactory, configuration,
             history, orchestrator, new InMemoryEventRepository(),
-            resolver, configRepo,
+            resolver, Hints(configRepo),
+            Tester(repository, secretStore, apiClientFactory, configRepo),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
     }
 }

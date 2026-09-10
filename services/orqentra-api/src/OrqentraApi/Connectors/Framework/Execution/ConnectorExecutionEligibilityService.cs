@@ -245,7 +245,10 @@ public sealed class ConnectorExecutionEligibilityService<TConfiguration>(
             useFallback ? null : row.ConfigurationSchemaVersion,
             // A fallback can never be verified: it has no epoch, and verifying it would be an
             // ownership transition, which belongs to one separately gated route.
-            canVerify: !useFallback);
+            canVerify: !useFallback,
+            // The PERSISTED identity, from the same row version everything else here came from.
+            // Carried so a downstream collaborator can be checked against it without a second read.
+            sourceSystem: row.SourceSystem);
     }
 
     private CredentialReference? TryCredential(ConnectorOwnershipRow row)

@@ -239,7 +239,8 @@ public sealed class OdooDiscoveryServiceTests
             httpFactory,
             cfg, historyRepo, orchestrator,
             new InMemoryEventRepository(),
-            d5.Resolver, d5.Configuration,
+            d5.Resolver, D5TestWiring.Hints(d5.Configuration),
+            D5TestWiring.Tester(connRepo, store, odooFactory, d5.Configuration),
             NullLogger<OdooConnectorService>.Instance);
 
         // ONE resolver for the service and for discovery: in production they read the same row, so

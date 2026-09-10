@@ -73,11 +73,13 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
 
+        var odooFactory = new VaultRuntimeOdooApiClientFactory();
         var svc = new OdooConnectorService(
-            repo, store, new VaultRuntimeOdooApiClientFactory(), httpFactory, cfg, history,
+            repo, store, odooFactory, httpFactory, cfg, history,
             orchestrator, new InMemoryEventRepository(),
             d5.Resolver,
-            d5.Configuration,
+            D5TestWiring.Hints(d5.Configuration),
+            D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             NullLogger<OdooConnectorService>.Instance);
 
         return new Harness(svc, repo, vault, store, history, ingest, cfg);
@@ -417,10 +419,13 @@ public sealed class OdooVaultRuntimeStoreTests
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
         var d5 = D5TestWiring.BuildResolver(h.Repo, h.Config);
+        var store = new VaultSecretStore(vault);
+        var odooFactory = new VaultRuntimeOdooApiClientFactory();
         return new OdooConnectorService(
-            h.Repo, new VaultSecretStore(vault), new VaultRuntimeOdooApiClientFactory(),
+            h.Repo, store, odooFactory,
             httpFactory, h.Config, h.History, orchestrator, new InMemoryEventRepository(),
-            d5.Resolver, d5.Configuration,
+            d5.Resolver, D5TestWiring.Hints(d5.Configuration),
+            D5TestWiring.Tester(h.Repo, store, odooFactory, d5.Configuration),
             NullLogger<OdooConnectorService>.Instance);
     }
 }

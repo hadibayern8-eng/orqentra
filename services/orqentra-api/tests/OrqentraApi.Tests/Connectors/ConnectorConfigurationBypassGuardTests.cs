@@ -306,12 +306,19 @@ public sealed class ConnectorConfigurationBypassGuardTests
         //
         // The replacement guarantee is stronger than dormancy and lives in the behavioural suite
         // (T17): generic execution EXISTS, and is eligible only in GENERIC_ACTIVE.
+        // NARROWED AGAIN BY THE TEST-CONNECTION VERIFICATION SLICE.
+        //
+        // OdooConnectorService used to appear here because it held IConnectorConfigurationRepository
+        // to patch runtime hints — which also handed it TryMarkConfigurationVerifiedAsync, an
+        // authority it must never exercise. It now takes the one-method IOdooRuntimeHintStore
+        // instead, so the live Odoo service can no longer reach the verification CAS at all, and the
+        // narrow port is the consumer in its place.
         consumers.Should().BeEquivalentTo(
             new[]
             {
                 "OdooExecutionConfigurationResolver.cs",  // owns the eligibility decision
                 "OdooLegacyAdoptionService.cs",           // adoption + activation CAS
-                "OdooConnectorService.cs",                // consumes the resolver; patches hints
+                "OdooRuntimeHintStore.cs",                // the narrow hint-patch capability
             },
             "generic configuration has a CLOSED set of Odoo consumers, and every one of them goes " +
             "through the ownership resolver rather than reading columns for itself");

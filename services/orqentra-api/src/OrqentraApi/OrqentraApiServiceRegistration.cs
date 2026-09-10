@@ -211,6 +211,26 @@ public static class OrqentraApiServiceRegistration
             IConnectorExecutionEligibilityService<OdooRuntimeConfiguration>,
             ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>>();
 
+        // GENERIC TEST-CONNECTION VERIFICATION — SLICE A. REGISTERED, STILL NOT CONSUMED.
+        //
+        // The orchestrator is the ONLY place ordinary runtime verification is written, and nothing in
+        // production resolves it yet: OdooConnectorAdapter still routes test-connection through
+        // IOdooConnectorService, so the verification CAS remains unreachable from any HTTP path and
+        // wire behaviour is unchanged. Registering it now proves composition, lifetimes and
+        // ValidateScopes before the live cutover rather than during it.
+        //
+        // OdooConnectionTester is registered CONCRETE and then exposed under the generic contract as
+        // the SAME scoped instance — the live Odoo service injects the concrete type for its
+        // Odoo-typed RunAsync, and two instances per request would mean two health writers. Same
+        // shape as VaultSecretStore below.
+        services.AddScoped<IOdooRuntimeHintStore, OdooRuntimeHintStore>();
+        services.AddScoped<OdooConnectionTester>();
+        services.AddScoped<IConnectorConnectionTester<OdooRuntimeConfiguration>>(
+            sp => sp.GetRequiredService<OdooConnectionTester>());
+        services.AddScoped<
+            IConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>,
+            ConnectorTestConnectionOrchestrator<OdooRuntimeConfiguration>>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.
