@@ -261,6 +261,19 @@ public static class OrqentraApiServiceRegistration
             typeof(IConnectorOperationOrchestrator<,,>),
             typeof(ConnectorOperationOrchestrator<,,>));
 
+        // THE FIRST PRODUCTION OPERATION EXECUTOR. Discovery is live on the generic operational
+        // orchestrator; sync and backfill still gate themselves through
+        // IOdooExecutionConfigurationResolver.ResolveOperationalAsync and are separate slices.
+        //
+        // Registering the concrete type here NAMES it; it does not consume it. Only
+        // ConnectorOperationOrchestrator<,,> may invoke an executor, and a structural guard keeps
+        // that inventory closed — a source service holding one could build a configuration itself
+        // and execute an unadmitted connector.
+        services.AddScoped<
+            IConnectorOperationExecutor<
+                OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>,
+            OdooDiscoveryExecutor>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.

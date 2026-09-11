@@ -1,5 +1,6 @@
 using System.Reflection;
 using FluentAssertions;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Controllers;
 
@@ -69,6 +70,18 @@ public sealed class InstanceSafeContractTests
 
         foreach (var method in methods)
         {
+            // A method that takes the trusted ConnectorExecutionContext is instance-addressed
+            // THROUGH that context, and is covered by the stronger behavioural proof below rather
+            // than by a parameter-shape rule. The context's ConnectorId is nullable by design — a
+            // non-HTTP caller may legitimately not have one — so the guarantee that matters is that
+            // an operational entry point REFUSES a context without one, which a signature cannot
+            // express and a test can.
+            if (method.GetParameters()
+                    .Any(p => p.ParameterType == typeof(ConnectorExecutionContext)))
+            {
+                continue;
+            }
+
             var connectorIdParam = method.GetParameters()
                 .SingleOrDefault(p => p.Name is "connectorId");
 
@@ -77,6 +90,48 @@ public sealed class InstanceSafeContractTests
             connectorIdParam!.ParameterType.Should().Be<Guid>();
             connectorIdParam.HasDefaultValue.Should().BeFalse();
         }
+    }
+
+    /// <summary>
+    /// THE REPLACEMENT GUARANTEE FOR CONTEXT-ADDRESSED OPERATIONS, AND IT IS STRONGER.
+    ///
+    /// The signature rule above exists because a nullable or defaulted connector id lets a caller
+    /// omit the instance and silently fall back to sole-instance behaviour. An operation that takes
+    /// a ConnectorExecutionContext cannot express "non-null id" in its signature, so the same
+    /// hazard is closed by proving the refusal actually happens — at the source facade AND again
+    /// inside the generic eligibility gate, which throws for the identical reason.
+    /// </summary>
+    [Fact]
+    public async Task AContextAddressedOperation_RefusesAContextWithoutAConnectorId()
+    {
+        var repo = new InMemoryConnectorRepository();
+        var cfg = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
+        var (_, configuration) = D5TestWiring.BuildResolver(repo, cfg);
+
+        var discovery = D5TestWiring.BuildDiscoveryService(
+            new RecordingOdooConnectorService(),
+            new InMemoryOdooDiscoveryRepository(),
+            new InMemorySecretStore(),
+            new NoOpDiscoveryApiClientFactory(),
+            configuration,
+            cfg);
+
+        // Organization only — no instance named.
+        var withoutInstance = ConnectorExecutionContext.ForOrganization(
+            "0f100000-0000-4000-8000-00000000000a");
+
+        var act = async () => await discovery.RunDiscoveryAsync(withoutInstance);
+
+        await act.Should().ThrowAsync<ArgumentException>(
+            "an organization may own several Odoo connector instances, so the instance must never " +
+            "be inferred from the organization alone");
+    }
+
+    private sealed class NoOpDiscoveryApiClientFactory : IOdooApiClientFactory
+    {
+        public IOdooApiClient Create(string baseUrl, string apiMode)
+            => throw new InvalidOperationException(
+                "no source call may occur for a context that names no instance");
     }
 
     [Fact]

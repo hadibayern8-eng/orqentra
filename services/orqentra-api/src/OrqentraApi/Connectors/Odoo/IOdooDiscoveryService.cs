@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework;
+
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
@@ -7,11 +9,23 @@ namespace OrqentraApi.Connectors.Odoo;
 public interface IOdooDiscoveryService
 {
     /// <summary>
-    /// Runs full discovery against the tenant's Odoo instance, persists the snapshot,
-    /// and returns the result. Never throws — errors are reflected in snapshot.Status.
+    /// Runs full discovery against the tenant's Odoo instance, persists the snapshot, and returns
+    /// the result.
+    ///
+    /// TAKES THE TRUSTED EXECUTION CONTEXT, NOT LOOSE IDENTIFIERS. The generic route already holds
+    /// a context built from the validated JWT, the route connector id, the subject claim and the
+    /// request provenance; passing (organizationId, connectorId) would discard the attribution the
+    /// platform already established. The connector id remains MANDATORY — a context without one is
+    /// refused rather than resolved to a tenant's sole instance.
+    ///
+    /// ERRORS ARE REFLECTED IN snapshot.Status, WITH TWO DELIBERATE EXCEPTIONS:
+    ///   - a missing or cross-tenant connector throws KeyNotFoundException (-> 404), because a
+    ///     failure body would silently replace a security-relevant not-found; and
+    ///   - an unreachable credential store propagates its own exception (-> 503).
+    /// Both predate this contract and are preserved rather than described away.
     /// </summary>
     Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default);
+        ConnectorExecutionContext context, CancellationToken ct = default);
 
     /// <summary>
     /// Returns the most recent persisted discovery snapshot for the tenant, or null if

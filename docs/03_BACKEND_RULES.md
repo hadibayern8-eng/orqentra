@@ -142,16 +142,28 @@ Databases never talk to each other directly. Only services communicate with data
 | No post-gate ownership or configuration re-read | Exactly one ownership row version backs an operational run. Nothing re-reads the connector or its configuration after the gate, before or after execution. Ownership derived across two reads can describe a state the database was never in. |
 | Operational execution is start-time admission | Admission is decided once, before execution. A post-operation revision fence is required ONLY where an operation writes a durable claim that a configuration epoch has been proven — as ordinary test-connection verification does. Operational runs write observations, not claims, so they need no such fence. An existing claim-like write, such as a runtime detection hint, remains responsible for its own revision compare-and-set. |
 
-**Current migration state — the rules above are the binding TARGET, not a description of every
-path today.** The generic operational orchestrator exists and has **zero live consumers**. Odoo
-discovery, sync and backfill still resolve their own eligibility through
+**Current migration state — the rules above are the binding TARGET, and one operation now meets
+it.** **Discovery is MIGRATED**: both its entry points run through the generic operational
+orchestrator, and `OdooDiscoveryService` no longer holds an eligibility decision of its own. **Sync
+and backfill are NOT**: they still resolve their own eligibility through
 `IOdooExecutionConfigurationResolver.ResolveOperationalAsync`, and the scheduler still reaches sync
-through that same shared method; those cutovers are separately approved slices and are not yet done.
-Every operation migrated from here on, and every new connector, is bound by the rules above. Two of
-them — one ownership row version per run with no post-gate re-read, and start-time admission — are
-already true of the current Odoo path as well.
+through that same shared method. Those two cutovers are separately approved slices and are not yet
+done. Every operation migrated from here on, and every new connector, is bound by the rules above.
+Two of them — one ownership row version per run with no post-gate re-read, and start-time admission —
+are already true of the unmigrated Odoo path as well.
 
 **Why start-time admission is not a weaker rule.** A verification compare-and-set exists because `verified_configuration_revision` is itself what unblocks all future execution: a claim written after the epoch moved would unblock work nobody proved. A sync that runs to completion under a configuration that has since changed has published events genuinely fetched under the configuration that was approved, and the connector is already ineligible for the NEXT operation. Re-reading mid-run to build a fence would reintroduce the two-row-version hazard the eligibility foundation exists to remove.
+
+### Request provenance on execution contexts
+
+| Rule | Detail |
+|------|--------|
+| HTTP-originated execution carries the request's own provenance | Every controller that builds a connector `ConnectorExecutionContext` populates its provenance from the request it is serving: the **middleware** request id (not `HttpContext.TraceIdentifier`, which the caller never receives) and the immediate socket peer, with an IPv4-mapped IPv6 peer normalised back to IPv4 and an absent peer recorded as NULL. |
+| `System` provenance means an actual non-HTTP caller | It is the truthful value for background, scheduled and in-process execution, which has no request to describe. An HTTP request must never record it — that would make a real call describe itself as internal execution, and the mistake is invisible precisely because the field is descriptive. |
+| One extraction, shared by every HTTP entry point | The HttpContext → provenance conversion lives in one controller-boundary helper. Two copies would let the same request look different in the audit trail depending on which route it arrived through. |
+| Provenance never crosses below the controller | `HttpContext` stops at the controller boundary and there is no `IHttpContextAccessor` in the service. Forwarded headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) are not read — see `docs/08_SECURITY_RULES.md` for the gateway limitation that follows from that. |
+
+**Provenance is DESCRIPTIVE ONLY.** It must never influence authentication, authorization, tenant identity, connector identity, source identity or operational eligibility. This is enforced structurally, not by convention: a guard proves neither the request id nor the address appears in the eligibility service, the verification candidate, the approved facts, any runtime builder or any connection tester. Being wrong about an address is a reporting defect, never an access decision.
 
 ### Audit ordering and cancellation
 

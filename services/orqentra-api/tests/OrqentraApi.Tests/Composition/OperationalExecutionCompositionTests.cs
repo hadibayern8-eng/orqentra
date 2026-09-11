@@ -169,13 +169,13 @@ public sealed class OperationalExecutionCompositionTests
     /// <summary>
     /// THE FOUNDATION'S DEFINING PROPERTY, PROVEN AT THE COMPOSITION ROOT.
     ///
-    /// Without the test executor added above, the production graph can close NO form of this
-    /// orchestrator — because no production executor is registered. That is what "zero live
-    /// consumers" means in registration terms, and it will stop being true on the first cutover
-    /// slice, at which point this test must be updated deliberately.
+    /// The composition root must name exactly the executors whose operations have been cut over.
+    /// The foundation slice asserted this set was empty; the discovery cutover made it a
+    /// single-entry exact set. A sync or backfill cutover that registered an executor without
+    /// updating this list fails here, which is how the ledger stays honest.
     /// </summary>
     [Fact]
-    public void ProductionRegistersNoOperationExecutor()
+    public void ProductionRegistersExactlyTheMigratedExecutors()
     {
         var services = new ServiceCollection();
         services.AddSingleton<IWebHostEnvironment>(CompositionHostEnvironment.Instance);
@@ -205,9 +205,14 @@ public sealed class OperationalExecutionCompositionTests
                         == typeof(IConnectorOperationExecutor<,,>))
             .ToList();
 
-        executorRegistrations.Should().BeEmpty(
-            "no source executor is registered in this foundation, so no closed orchestrator can " +
-            "be requested by production code at all");
+        executorRegistrations.Select(d => d.ImplementationType!.Name)
+            .Should().BeEquivalentTo(new[] { "OdooDiscoveryExecutor" },
+                "discovery is the only migrated operation; sync and backfill each register their " +
+                "own executor when they are cut over");
+
+        executorRegistrations.Should().OnlyContain(d => d.Lifetime == ServiceLifetime.Scoped,
+            "an executor composes scoped source dependencies; a singleton would be the " +
+            "captive-dependency defect D3C-C shipped");
 
         // Anti-vacuity: the orchestrator itself IS registered, so an empty executor set means
         // "nothing consumes it yet", not "the sweep looked at the wrong graph".

@@ -3,6 +3,7 @@ using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Controllers;
@@ -187,7 +188,27 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> RunDiscovery()
     {
         var orgId = RequireOrgId();
-        var snapshot = await discoveryService.RunDiscoveryAsync(orgId, await RequireSoleInstanceAsync(orgId));
+
+        // The legacy route carries no connector id, so the SOLE instance is resolved first and the
+        // trusted context is built entirely from values this controller already holds: the validated
+        // tenant, that exact resolved instance, the subject claim, and the request's own provenance.
+        //
+        // PROVENANCE IS THE REQUEST'S, NOT System. This is a real authenticated HTTP request and its
+        // trusted metadata is available right here, so recording ConnectorRequestProvenance.System
+        // would make an HTTP call describe itself as internal execution. Discovery writes no audit
+        // today, which is exactly why the meaning had to be fixed now rather than when a consumer
+        // appears. System stays correct for actual non-HTTP callers.
+        //
+        // The SAME helper the generic connector-id routes use, so one request cannot look different
+        // depending on which route it arrived through.
+        var soleConnectorId = await RequireSoleInstanceAsync(orgId);
+        var context = ConnectorExecutionContext.ForOrganization(
+            orgId,
+            soleConnectorId,
+            HttpContext.User.FindFirst("sub")?.Value,
+            HttpContext.GetConnectorRequestProvenance());
+
+        var snapshot = await discoveryService.RunDiscoveryAsync(context, HttpContext.RequestAborted);
         return Ok(ResponseHelper.Ok(snapshot, HttpContext));
     }
 

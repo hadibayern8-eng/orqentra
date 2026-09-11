@@ -41,19 +41,25 @@ public sealed class OperationalExecutionStructureTests
                 i.GetGenericTypeDefinition() == typeof(IConnectorOperationExecutor<,,>)));
 
     /// <summary>
-    /// ANTI-VACUITY, STATED HONESTLY. There is deliberately NO production executor in this
-    /// foundation, so the purity sweep below iterates an empty set and would pass vacuously. That is
-    /// the correct state right now, and it is exactly why this test asserts the count rather than
-    /// letting the emptiness pass unremarked: the moment the discovery cutover adds
-    /// <c>OdooDiscoveryExecutor</c>, THIS test fails and forces the author to confirm the purity
-    /// guard is now doing real work.
+    /// THE PRODUCTION EXECUTOR INVENTORY, AS AN EXACT SET.
+    ///
+    /// The foundation slice asserted this set was EMPTY, which kept the purity sweeps below honest
+    /// while they were vacuous. The discovery cutover made <c>OdooDiscoveryExecutor</c> the first
+    /// real one, so the emptiness assertion became an exact-set assertion rather than being deleted:
+    /// the sync and backfill cutovers must each land here deliberately, and cannot arrive by
+    /// accident.
+    ///
+    /// It also re-establishes the anti-vacuity guarantee for everything below — those sweeps now
+    /// iterate a non-empty set, so they are doing real work.
     /// </summary>
     [Fact]
-    public void ThereIsStillNoProductionOperationExecutor()
+    public void TheOnlyProductionOperationExecutor_IsDiscovery()
     {
-        OperationExecutors().Should().BeEmpty(
-            "this foundation has ZERO live consumers by design. When the first source executor " +
-            "lands, update this test and confirm NoOperationExecutor_* below stopped being vacuous");
+        OperationExecutors().Select(t => t.Name).Should().BeEquivalentTo(
+            new[] { "OdooDiscoveryExecutor" },
+            "discovery is the only migrated operation. Sync and backfill still gate themselves " +
+            "through IOdooExecutionConfigurationResolver.ResolveOperationalAsync, and each cutover " +
+            "must update this inventory on purpose");
     }
 
     /// <summary>
@@ -159,7 +165,9 @@ public sealed class OperationalExecutionStructureTests
     private static readonly string[] PermittedExecutorReferences =
     [
         "IConnectorOperationExecutor.cs",     // the contract itself
-        "ConnectorOperationOrchestrator.cs",  // the ONE permitted consumer
+        "ConnectorOperationOrchestrator.cs",  // the ONE permitted CONSUMER
+        "OdooDiscoveryExecutor.cs",           // an implementation, declaring itself
+        "OrqentraApiServiceRegistration.cs",  // composition root: NAMES the type, never invokes it
     ];
 
     [Fact]
@@ -302,11 +310,12 @@ public sealed class OperationalExecutionStructureTests
     [InlineData("IConnectorOperationExecutor.cs")]
     [InlineData("ConnectorOperationOrchestrator.cs")]
     [InlineData("ConnectorOperationalRun.cs")]
+    [InlineData("OdooDiscoveryExecutor.cs")]
     public void NoConnectorRecord_CrossesTheGenericOperationalContracts(string fileName)
     {
         var file = Directory
             .EnumerateFiles(
-                Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors/Framework/Execution"),
+                Path.Combine(RepoRoot(), "src/OrqentraApi"),
                 fileName, SearchOption.AllDirectories)
             .FirstOrDefault();
 
@@ -315,6 +324,31 @@ public sealed class OperationalExecutionStructureTests
         StripComments(File.ReadAllText(file!))
             .Should().NotContain("ConnectorRecord",
                 "{0} must not admit connector persistence state into source execution", fileName);
+    }
+
+    /// <summary>
+    /// The first production executor's dependency set, exactly. Discovery needs four things and
+    /// nothing else; anything added here later must be a genuine source-runtime need, not a
+    /// convenience that reopens the admission decision.
+    /// </summary>
+    [Fact]
+    public void TheDiscoveryExecutor_HoldsOnlyItsFourSourceDependencies()
+    {
+        var dependencies = typeof(OdooDiscoveryExecutor)
+            .GetConstructors()
+            .SelectMany(c => c.GetParameters())
+            .Select(p => p.ParameterType.IsGenericType
+                ? p.ParameterType.GetGenericTypeDefinition()
+                : p.ParameterType)
+            .ToList();
+
+        dependencies.Should().BeEquivalentTo(new[]
+        {
+            typeof(OrqentraApi.Secrets.ISecretStore),   // resolve the approved credential reference
+            typeof(IOdooApiClientFactory),              // reach the source
+            typeof(IOdooDiscoveryRepository),           // persist the snapshot it produced
+            typeof(Microsoft.Extensions.Logging.ILogger<>),
+        }, "the executor owns source execution and nothing about admission");
     }
 
     [Fact]
@@ -406,15 +440,15 @@ public sealed class OperationalExecutionStructureTests
     // ── NO LIVE CONSUMER ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// THE DEFINING PROPERTY OF THIS FOUNDATION, PROVEN RATHER THAN ASSERTED.
+    /// THE LIVE-MIGRATION LEDGER, AS AN EXACT SET.
     ///
-    /// Production may name the orchestrator only in the framework that defines it and in the
-    /// composition root that registers it. The moment an Odoo service, adapter, controller or the
-    /// scheduler names it, this test fails — which is correct, because that IS the live cutover and
-    /// it is a separately approved slice.
+    /// The foundation slice asserted NOTHING in production named the orchestrator. Discovery is now
+    /// migrated, so this became a ledger of exactly which consumers have moved rather than a
+    /// blanket prohibition. A sync or backfill cutover that forgot to update this list would fail
+    /// here, which is the point: the inventory advances on purpose or not at all.
     /// </summary>
     [Fact]
-    public void NoProductionConsumer_ResolvesTheOperationalOrchestratorYet()
+    public void OnlyMigratedConsumers_ResolveTheOperationalOrchestrator()
     {
         var root = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
@@ -430,34 +464,105 @@ public sealed class OperationalExecutionStructureTests
         {
             "ConnectorOperationOrchestrator.cs",   // contract + implementation
             "OrqentraApiServiceRegistration.cs",   // composition root
+            "OdooDiscoveryService.cs",             // MIGRATED: the discovery cutover
         },
-        "this foundation has ZERO live operational consumers. Discovery, sync and backfill still " +
-        "gate themselves through IOdooExecutionConfigurationResolver.ResolveOperationalAsync, and " +
-        "switching any of them is a separately approved slice");
+        "discovery is the only migrated operational consumer. Sync and backfill still gate " +
+        "themselves through IOdooExecutionConfigurationResolver.ResolveOperationalAsync");
     }
 
     /// <summary>
-    /// The other half of the same statement: the engine being replaced is still the live one, so
-    /// this foundation demonstrably changed no runtime behaviour.
+    /// DISCOVERY IS MIGRATED, POSITIVELY ASSERTED.
+    ///
+    /// Not merely "it stopped using the old resolver" — it must actively hold the generic
+    /// orchestrator, so a cutover that deleted the old dependency without wiring the new one would
+    /// fail here rather than silently executing nothing.
+    /// </summary>
+    [Fact]
+    public void Discovery_IsMigratedToTheOperationalOrchestrator()
+    {
+        var code = ProductionSource("OdooDiscoveryService.cs");
+
+        code.Should().Contain("IConnectorOperationOrchestrator",
+            "discovery executes through the generic operational admission boundary");
+        code.Should().NotContain("IOdooExecutionConfigurationResolver",
+            "discovery must no longer own an eligibility decision of its own");
+        code.Should().NotContain("IConnectorOperationExecutor",
+            "the facade invokes the ORCHESTRATOR; holding the executor would be the bypass");
+    }
+
+    /// <summary>
+    /// The unmigrated half of the ledger. The sync and backfill cutovers must each flip their own
+    /// row here deliberately — this test failing is how a half-finished cutover announces itself.
     /// </summary>
     [Theory]
-    [InlineData("OdooDiscoveryService.cs")]
     [InlineData("OdooConnectorService.cs")]
     [InlineData("OdooBackfillService.cs")]
-    public void TheLiveOperationalConsumers_StillGateThroughTheOldResolver(string fileName)
+    public void SyncAndBackfill_StillGateThroughTheOldResolver(string fileName)
+    {
+        var code = ProductionSource(fileName);
+
+        code.Should().Contain("IOdooExecutionConfigurationResolver",
+            "{0} must remain on the live resolver until its own cutover slice", fileName);
+        code.Should().NotContain("IConnectorOperationOrchestrator",
+            "{0} must not consume the new boundary yet", fileName);
+    }
+
+    /// <summary>
+    /// The scheduler is untouched by this slice: it reaches sync through the shared SyncNowAsync
+    /// method and must never grow an execution path of its own.
+    /// </summary>
+    [Fact]
+    public void TheScheduler_HoldsNoOperationalExecutionDependency()
+    {
+        var code = ProductionSource("OdooSchedulerService.cs");
+
+        code.Should().NotContain("IConnectorOperationOrchestrator");
+        code.Should().NotContain("IConnectorOperationExecutor");
+        code.Should().NotContain("IOdooExecutionConfigurationResolver");
+    }
+
+    /// <summary>
+    /// The old engine's operational entry point, by exact production caller set. It is NOT deleted
+    /// in this slice — two callers remain — and the count shrinking is what proves the cutover
+    /// actually moved discovery off it.
+    /// </summary>
+    [Fact]
+    public void TheOldOperationalResolver_HasExactlyTwoRemainingCallers()
+    {
+        var root = Path.Combine(RepoRoot(), "src/OrqentraApi");
+
+        // A caller of the OLD engine both HOLDS IOdooExecutionConfigurationResolver and invokes its
+        // operational entry point. Matching the method name alone would also catch the generic
+        // eligibility service, whose method is deliberately named identically — the two engines
+        // answer the same question, which is the whole reason one can replace the other.
+        var callers = Directory
+            .EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
+            .Select(f => (Name: Path.GetFileName(f), Code: StripComments(File.ReadAllText(f))))
+            .Where(f => f.Code.Contains(".ResolveOperationalAsync(", StringComparison.Ordinal)
+                     && f.Code.Contains("IOdooExecutionConfigurationResolver", StringComparison.Ordinal))
+            .Select(f => f.Name)
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToList();
+
+        callers.Should().BeEquivalentTo(new[]
+        {
+            "OdooConnectorService.cs",   // sync — not yet migrated
+            "OdooBackfillService.cs",    // backfill — not yet migrated
+        },
+        "discovery no longer calls the old operational resolver. ResolveOperationalAsync is NOT " +
+        "retired in this slice: it still serves sync and backfill");
+    }
+
+    private static string ProductionSource(string fileName)
     {
         var file = Directory
             .EnumerateFiles(Path.Combine(RepoRoot(), "src/OrqentraApi"), fileName,
                 SearchOption.AllDirectories)
             .FirstOrDefault();
 
+        // Anti-vacuity: a renamed or deleted file must fail loudly rather than pass silently.
         file.Should().NotBeNull("{0} must exist to be inspected", fileName);
-
-        var code = StripComments(File.ReadAllText(file!));
-        code.Should().Contain("IOdooExecutionConfigurationResolver",
-            "{0} must remain on the live resolver until its own cutover slice", fileName);
-        code.Should().NotContain("IConnectorOperationOrchestrator",
-            "{0} must not consume the new boundary yet", fileName);
+        return StripComments(File.ReadAllText(file!));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

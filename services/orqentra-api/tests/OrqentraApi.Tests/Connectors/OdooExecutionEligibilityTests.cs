@@ -251,8 +251,11 @@ public sealed class OdooExecutionEligibilityTests
     {
         foreach (var type in new[]
                  {
+                     // OdooDiscoveryService is DELIBERATELY ABSENT: the discovery cutover moved it
+                     // onto the generic operational orchestrator, which owns the gate on its
+                     // behalf. Its migration is asserted positively in
+                     // OperationalExecutionStructureTests.Discovery_IsMigratedToTheOperationalOrchestrator.
                      typeof(OdooConnectorService),
-                     typeof(OdooDiscoveryService),
                      typeof(OdooBackfillService),
                  })
         {

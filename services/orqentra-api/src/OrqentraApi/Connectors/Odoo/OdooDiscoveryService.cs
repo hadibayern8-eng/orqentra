@@ -1,273 +1,90 @@
-using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
-/// Discovers available Odoo models, fields, and modules for a tenant's connector,
-/// then builds a prioritized sync plan.
+/// The shared Odoo discovery facade: one entry point for the generic connector-id route and the
+/// legacy sole-instance route, and the place Odoo maps a generic run onto the answer each of those
+/// routes already owes its caller.
 ///
-/// SaaS safety: never assumes any module is installed. Never crashes when a model
-/// is missing, unavailable, or access-denied. Never exposes API keys or secrets.
+/// LIVE ON THE GENERIC OPERATIONAL ORCHESTRATOR. Ordinary discovery no longer resolves its own
+/// eligibility: it hands a trusted context to
+/// <see cref="IConnectorOperationOrchestrator{TConfiguration, TRequest, TResult}"/>, which performs
+/// the one ownership read, applies the generic operational invariant, proves the executor's source
+/// identity against the persisted one, and only then reaches
+/// <see cref="OdooDiscoveryExecutor"/> with an already-approved configuration. This service holds
+/// no eligibility service, no runtime-configuration builder, no configuration repository, no secret
+/// store, no API client factory and no executor — there is nothing here to bypass the gate with.
+///
+/// IT NO LONGER READS THE CONNECTOR ROW TO EXECUTE. That read existed to echo back an id the caller
+/// already had and to re-assert the source system from a SEPARATE row version. The generic gate now
+/// reads ownership once and checks source identity twice against THAT row — the builder's identity
+/// inside the eligibility service and the executor's inside the orchestrator — so the extra read
+/// added a second row version without adding a fact. Discovery writes no health, so nothing after
+/// admission needs the connector record at all. The remaining reads are the controller's tenant
+/// boundary and the gate's own ownership read.
+///
+/// THREE OUTCOMES, NOT TWO. A missing or cross-tenant connector is NOT an ordinary block: mapping
+/// every refused run onto a failed snapshot would turn a deletion race — and every cross-tenant id —
+/// into HTTP 200 with a failure body, silently replacing a security-relevant 404. NotFound is
+/// therefore rethrown as the same <see cref="KeyNotFoundException"/> the previous connector read
+/// produced, and no second read is performed to recover it: the run already says so.
 /// </summary>
 public sealed class OdooDiscoveryService(
-    IOdooConnectorService       connectorService,
-    IOdooApiClientFactory       apiClientFactory,
-    IOdooDiscoveryRepository    discoveryRepo,
-    ISecretStore                secretStore,
-    IConfiguration              configuration,
-    IOdooExecutionConfigurationResolver resolver,
-    ILogger<OdooDiscoveryService> logger) : IOdooDiscoveryService
+    IOdooConnectorService connectorService,
+    IOdooDiscoveryRepository discoveryRepo,
+    IConnectorOperationOrchestrator<
+        OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot> discovery)
+    : IOdooDiscoveryService
 {
-    // ── Model catalog ─────────────────────────────────────────────────────────
-
-    private sealed record ModelSpec(
-        string Model,
-        string Priority,
-        string Domain,
-        string[] RequiredFields,
-        bool SyncRecommended,
-        string SyncType = "event_and_snapshot");
-
-    private static readonly IReadOnlyList<ModelSpec> Catalog =
-    [
-        // ── Company/context ────────────────────────────────────────────
-        new("res.company",    ModelPriority.Context,  ModelDomain.CompanyContext,
-            ["name"], false, "snapshot"),
-        new("res.users",      ModelPriority.Context,  ModelDomain.CompanyContext,
-            ["name", "tz"], false, "snapshot"),
-        new("res.partner",    ModelPriority.Core,     ModelDomain.Sales,
-            ["name", "email"], true),
-        new("res.currency",   ModelPriority.Context,  ModelDomain.CompanyContext,
-            ["name", "symbol"], false, "snapshot"),
-        new("res.country",    ModelPriority.Context,  ModelDomain.CompanyContext,
-            ["name", "code"], false, "snapshot"),
-        new("res.lang",       ModelPriority.Context,  ModelDomain.CompanyContext,
-            ["name", "code"], false, "snapshot"),
-
-        // ── Sales/CRM ──────────────────────────────────────────────────
-        new("sale.order",     ModelPriority.Core,     ModelDomain.Sales,
-            ["name", "state", "date_order", "partner_id", "amount_total"], true),
-        new("sale.order.line",ModelPriority.Core,     ModelDomain.Sales,
-            ["order_id", "product_id", "price_unit", "product_uom_qty"], true),
-        new("crm.lead",       ModelPriority.Optional, ModelDomain.Crm,
-            ["name", "partner_id", "expected_revenue", "stage_id"], true),
-        new("crm.stage",      ModelPriority.Context,  ModelDomain.Crm,
-            ["name", "sequence"], false, "snapshot"),
-
-        // ── Finance ────────────────────────────────────────────────────
-        new("account.move",   ModelPriority.Core,     ModelDomain.Finance,
-            ["name", "partner_id", "amount_total", "state", "move_type"], true),
-        new("account.move.line",ModelPriority.Core,   ModelDomain.Finance,
-            ["move_id", "account_id", "debit", "credit"], true),
-        new("account.payment",ModelPriority.Core,     ModelDomain.Finance,
-            ["name", "amount", "payment_type", "state"], true),
-        new("account.journal",ModelPriority.Context,  ModelDomain.Finance,
-            ["name", "type"], false, "snapshot"),
-        new("account.account",ModelPriority.Context,  ModelDomain.Finance,
-            ["name", "code"], false, "snapshot"),
-        new("account.tax",    ModelPriority.Context,  ModelDomain.Finance,
-            ["name", "amount", "type_tax_use"], false, "snapshot"),
-
-        // ── Inventory/Warehouse ────────────────────────────────────────
-        new("stock.picking",  ModelPriority.Core,     ModelDomain.Inventory,
-            ["name", "state", "partner_id", "picking_type_id"], true),
-        new("stock.move",     ModelPriority.Core,     ModelDomain.Inventory,
-            ["product_id", "product_uom_qty", "state", "picking_id"], true),
-        new("stock.move.line",ModelPriority.Optional, ModelDomain.Inventory,
-            ["move_id", "product_id", "qty_done"], true),
-        new("stock.quant",    ModelPriority.Optional, ModelDomain.Inventory,
-            ["product_id", "location_id", "quantity"], true),
-        new("stock.warehouse",ModelPriority.Context,  ModelDomain.Inventory,
-            ["name", "code"], false, "snapshot"),
-        new("stock.location", ModelPriority.Context,  ModelDomain.Inventory,
-            ["name", "usage"], false, "snapshot"),
-
-        // ── Purchase ───────────────────────────────────────────────────
-        new("purchase.order",     ModelPriority.Core, ModelDomain.Purchase,
-            ["name", "state", "partner_id", "amount_total"], true),
-        new("purchase.order.line",ModelPriority.Core, ModelDomain.Purchase,
-            ["order_id", "product_id", "price_unit", "product_qty"], true),
-
-        // ── Products ───────────────────────────────────────────────────
-        new("product.product",  ModelPriority.Core,    ModelDomain.Products,
-            ["name", "default_code", "list_price"], true),
-        new("product.template", ModelPriority.Core,    ModelDomain.Products,
-            ["name", "list_price", "type"], true),
-        new("product.category", ModelPriority.Context, ModelDomain.Products,
-            ["name"], false, "snapshot"),
-        new("product.pricelist",ModelPriority.Optional,ModelDomain.Products,
-            ["name", "currency_id"], true),
-        new("product.pricelist.item",ModelPriority.Optional,ModelDomain.Products,
-            ["pricelist_id", "compute_price", "price_discount"], true),
-        new("uom.uom",          ModelPriority.Context, ModelDomain.Products,
-            ["name", "category_id"], false, "snapshot"),
-
-        // ── POS ────────────────────────────────────────────────────────
-        new("pos.order",        ModelPriority.Optional,ModelDomain.Pos,
-            ["name", "state", "amount_total", "date_order"], true),
-        new("pos.order.line",   ModelPriority.Optional,ModelDomain.Pos,
-            ["order_id", "product_id", "qty", "price_unit"], true),
-        new("pos.session",      ModelPriority.Optional,ModelDomain.Pos,
-            ["name", "state", "config_id"], true),
-        new("pos.config",       ModelPriority.Context, ModelDomain.Pos,
-            ["name"], false, "snapshot"),
-
-        // ── Manufacturing ─────────────────────────────────────────────
-        new("mrp.production",   ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["name", "state", "product_id", "product_qty"], true),
-        new("mrp.workorder",    ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["name", "state", "production_id"], true),
-        new("mrp.bom",          ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["product_tmpl_id", "product_qty"], false, "snapshot"),
-        new("mrp.bom.line",     ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["bom_id", "product_id", "product_qty"], false, "snapshot"),
-        new("quality.check",    ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["name", "quality_state"], true),
-        new("maintenance.request",ModelPriority.Optional,ModelDomain.Manufacturing,
-            ["name", "stage_id", "equipment_id"], true),
-
-        // ── Projects/Service ──────────────────────────────────────────
-        new("project.project",  ModelPriority.Optional,ModelDomain.Projects,
-            ["name", "partner_id", "date_start"], true),
-        new("project.task",     ModelPriority.Optional,ModelDomain.Projects,
-            ["name", "project_id", "stage_id", "user_ids"], true),
-        new("helpdesk.ticket",  ModelPriority.Optional,ModelDomain.Projects,
-            ["name", "team_id", "stage_id", "partner_id"], true),
-        new("calendar.event",   ModelPriority.Optional,ModelDomain.Projects,
-            ["name", "start", "stop", "partner_ids"], true),
-        new("mail.activity",    ModelPriority.Optional,ModelDomain.Projects,
-            ["activity_type_id", "res_model", "user_id", "date_deadline"], true),
-        new("mail.message",     ModelPriority.Optional,ModelDomain.Projects,
-            ["res_model", "res_id", "message_type", "body"], true),
-    ];
-
-    private static readonly IReadOnlyDictionary<string, string> DomainPriority =
-        new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [ModelDomain.CompanyContext] = ModelPriority.Context,
-            [ModelDomain.Sales]         = ModelPriority.Core,
-            [ModelDomain.Crm]           = ModelPriority.Optional,
-            [ModelDomain.Finance]       = ModelPriority.Core,
-            [ModelDomain.Inventory]     = ModelPriority.Core,
-            [ModelDomain.Purchase]      = ModelPriority.Core,
-            [ModelDomain.Products]      = ModelPriority.Core,
-            [ModelDomain.Pos]           = ModelPriority.Optional,
-            [ModelDomain.Manufacturing] = ModelPriority.Optional,
-            [ModelDomain.Projects]      = ModelPriority.Optional,
-        };
-
-    // ── Public API ────────────────────────────────────────────────────────────
-
+    /// <summary>
+    /// Runs discovery for the connector named on the trusted context.
+    ///
+    /// THE CONTEXT IS PASSED THROUGH, NOT REBUILT. On the generic route it is the exact instance the
+    /// controller minted from the validated JWT, the route id, the subject claim and the request
+    /// provenance; reconstructing a thinner one here would discard attribution the platform already
+    /// established. Provenance stays descriptive and is never an eligibility input.
+    /// </summary>
     public async Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, Guid requestedConnectorId, CancellationToken ct = default)
+        ConnectorExecutionContext context, CancellationToken ct = default)
     {
-        var connector = await connectorService.GetConnectorAsync(organizationId, requestedConnectorId, ct);
-        if (connector is null)
-            return FailSnapshot(organizationId, Guid.Empty, "Odoo connector not configured");
+        ArgumentNullException.ThrowIfNull(context);
 
-        var connectorId = connector.ConnectorId;
+        // Named for the caller's benefit only — the gate reads the connector id off the context
+        // itself and refuses a context without one rather than inferring a sole instance.
+        var connectorId = context.ConnectorId
+            ?? throw new ArgumentException(
+                "Odoo discovery requires an explicit ConnectorId on the execution context. An "
+                + "organization may own several Odoo connector instances, so the instance cannot be "
+                + "inferred from the organization alone.",
+                nameof(context));
 
-        // OPERATIONAL resolver — the same gate sync uses, applied where this service used to read
-        // ues_mapping["_odoo_config"] directly. Discovery enumerates a live external system with a
-        // stored credential, so it is operational execution in every sense that matters.
-        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
-        if (!resolution.IsRunnable)
-            return FailSnapshot(organizationId, connectorId,
-                resolution.Reason ?? "Configuration is not eligible for execution.");
+        var run = await discovery.RunAsync(context, default, ct);
 
-        var runtime   = resolution.Configuration!;
-        var reference = runtime.CredentialReference;
-        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
+        // ── NOT FOUND: missing, or another tenant's. Deliberately the same answer ──
+        // The generic layer already established this from its own ownership read, so recovering the
+        // 404 costs no second read. The message matches what the previous connector read produced,
+        // because a caller must not be able to tell the two implementations apart.
+        if (run.Eligibility == ConnectorExecutionEligibility.NotFound)
+            throw new KeyNotFoundException($"Connector {connectorId} not found");
 
-        if (!hasKey)
-            return FailSnapshot(organizationId, connectorId,
-                "No API key configured — cannot run discovery");
+        // ── REFUSED BY STATE: the existing failed snapshot, unchanged ─────────────
+        // No Vault call, no network call and no snapshot row: the executor was never reached. The
+        // reason is the generic layer's own bounded diagnostic, which carries the same wording the
+        // previous resolver produced for every reachable state.
+        if (!run.Ran)
+            return OdooDiscoverySnapshotFactory.Failed(
+                context.OrganizationId, connectorId,
+                run.Reason ?? "Configuration is not eligible for execution.");
 
-        var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
-        var url      = runtime.Url;
-        var db       = runtime.Database;
-        var username = runtime.Username;
-        var apiMode  = runtime.ApiMode;
-        var connTz   = runtime.Timezone;
-        var connFmt  = runtime.DateFormat;
-
-        // Resolve real API mode (first successful auth wins)
-        var (client, resolvedMode) = await ResolveClientAsync(url, db, username, apiKey, apiMode, ct);
-        if (client is null)
-            return FailSnapshot(organizationId, connectorId,
-                $"Cannot authenticate — check URL, database, username, and API key");
-
-        var authResult = await client.AuthenticateAsync(db, username, apiKey, ct);
-        if (!authResult.Success)
-            return FailSnapshot(organizationId, connectorId,
-                $"Authentication failed: {authResult.Error}");
-
-        var uid     = authResult.Uid;
-        var version = authResult.OdooVersion;
-
-        // Read contextual info (timezone, lang, company)
-        OdooContextInfo ctx;
-        try { ctx = await client.GetContextInfoAsync(db, uid, apiKey, ct); }
-        catch { ctx = new OdooContextInfo(null, null, null); }
-
-        var effectiveTz = connTz ?? ctx.UserTimezone;
-
-        // Discover all models
-        var discoveryResults = new Dictionary<string, ModelDiscoveryInfo>(StringComparer.Ordinal);
-        foreach (var spec in Catalog)
-        {
-            try
-            {
-                var info = await client.DiscoverModelAsync(db, uid, apiKey, spec.Model, ct);
-                discoveryResults[spec.Model] = info;
-            }
-            catch (Exception ex)
-            {
-                discoveryResults[spec.Model] = new ModelDiscoveryInfo(
-                    spec.Model, false, false,
-                    new HashSet<string>(StringComparer.Ordinal),
-                    ex.Message);
-                logger.LogWarning(
-                    "Discovery failed for model {Model} org={OrgId}: {Error}",
-                    spec.Model, organizationId, ex.Message);
-            }
-        }
-
-        var syncPlan = BuildSyncPlan(
-            organizationId, connectorId.ToString(),
-            version, resolvedMode, effectiveTz, connFmt,
-            discoveryResults);
-
-        var snapshot = new OdooDiscoverySnapshot
-        {
-            SnapshotId      = Guid.NewGuid(),
-            OrganizationId  = organizationId,
-            ConnectorId     = connectorId.ToString(),
-            OdooVersion     = version,
-            ApiMode         = resolvedMode,
-            Timezone        = effectiveTz,
-            DateFormat      = connFmt,
-            Modules         = [],
-            SyncPlan        = syncPlan,
-            Status          = "success",
-            Error           = null,
-            DiscoveredAt    = DateTimeOffset.UtcNow,
-        };
-
-        try
-        {
-            await discoveryRepo.SaveSnapshotAsync(snapshot, ct);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                "Failed to persist discovery snapshot org={OrgId}: {Error}",
-                organizationId, ex.Message);
-            // Return the snapshot anyway; persistence failure doesn't fail discovery
-        }
-
-        return snapshot;
+        return run.Result!;
     }
+
+    // ── Persisted reads ───────────────────────────────────────────────────────
+    // These serve the legacy sole-instance GET routes only: the generic connector-id read path goes
+    // ConnectorReadController -> OdooDiscoveryReadProvider -> repository and never enters this
+    // service. Left exactly as they were — this slice cuts over EXECUTION.
 
     public async Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
@@ -284,153 +101,4 @@ public sealed class OdooDiscoveryService(
         var snap = await GetLatestSnapshotAsync(organizationId, connectorId, ct);
         return snap?.SyncPlan;
     }
-
-    // ── Sync plan builder ─────────────────────────────────────────────────────
-
-    private static OdooSyncPlanResponse BuildSyncPlan(
-        string organizationId,
-        string connectorId,
-        string? version,
-        string? apiMode,
-        string? timezone,
-        string? dateFormat,
-        IReadOnlyDictionary<string, ModelDiscoveryInfo> discovered)
-    {
-        // Group specs by domain
-        var domainGroups = Catalog.GroupBy(s => s.Domain);
-
-        var domainResults = new List<OdooDiscoveryDomain>();
-        var recommended   = new List<string>();
-
-        foreach (var group in domainGroups.OrderBy(g => g.Key))
-        {
-            var modelResults = new List<OdooDiscoveryModelResult>();
-            foreach (var spec in group)
-            {
-                discovered.TryGetValue(spec.Model, out var info);
-                var available   = info?.Exists    == true;
-                var accessible  = info?.Accessible == true;
-                var fields      = info?.AvailableFields ?? new HashSet<string>(StringComparer.Ordinal);
-                var missingRequired = spec.RequiredFields
-                    .Where(f => !fields.Contains(f))
-                    .ToList();
-                var requiredOk  = accessible && missingRequired.Count == 0;
-
-                var warnings = new List<string>();
-                if (available && !accessible && info?.AccessError is not null)
-                    warnings.Add($"Access denied: {info.AccessError}");
-                if (accessible && missingRequired.Count > 0)
-                    warnings.Add($"Missing recommended fields: {string.Join(", ", missingRequired)}");
-
-                var result = new OdooDiscoveryModelResult
-                {
-                    Model                  = spec.Model,
-                    Available              = available,
-                    Accessible             = accessible,
-                    SyncEnabledRecommended = spec.SyncRecommended && requiredOk,
-                    SyncType               = accessible ? spec.SyncType : "none",
-                    Priority               = spec.Priority,
-                    RequiredFieldsAvailable= requiredOk,
-                    AvailableFields        = fields.OrderBy(f => f).ToList(),
-                    MissingFields          = missingRequired,
-                    Warnings               = warnings,
-                    AccessError            = info?.AccessError,
-                };
-                modelResults.Add(result);
-
-                if (result.SyncEnabledRecommended)
-                    recommended.Add(spec.Model);
-            }
-
-            var accessibleCount = modelResults.Count(m => m.Accessible);
-            string domainStatus;
-            if      (accessibleCount == 0)                        domainStatus = "unavailable";
-            else if (accessibleCount == modelResults.Count)       domainStatus = "available";
-            else                                                   domainStatus = "partial";
-
-            domainResults.Add(new OdooDiscoveryDomain
-            {
-                Domain   = group.Key,
-                Status   = domainStatus,
-                Priority = DomainPriority.GetValueOrDefault(group.Key, ModelPriority.Optional),
-                Models   = modelResults,
-            });
-        }
-
-        return new OdooSyncPlanResponse
-        {
-            OrganizationId     = organizationId,
-            ConnectorId        = connectorId,
-            OdooVersion        = version,
-            ApiMode            = apiMode,
-            Timezone           = timezone,
-            DateFormat         = dateFormat,
-            ModulesDetected    = [],
-            Domains            = domainResults,
-            RecommendedNextSyncs = recommended
-                .OrderBy(m => GetModelSortKey(m))
-                .ToList(),
-        };
-    }
-
-    private static int GetModelSortKey(string model) => model switch
-    {
-        "res.partner"      => 1,
-        "product.product"  => 2,
-        "product.template" => 3,
-        "sale.order"       => 4,
-        "sale.order.line"  => 5,
-        "account.move"     => 6,
-        "account.payment"  => 7,
-        "stock.picking"    => 8,
-        "stock.move"       => 9,
-        "purchase.order"   => 10,
-        _                  => 100,
-    };
-
-    // ── Helpers ───────────────────────────────────────────────────────────────
-
-    private async Task<(IOdooApiClient? Client, string? Mode)> ResolveClientAsync(
-        string url, string db, string username, string apiKey,
-        string apiMode, CancellationToken ct)
-    {
-        if (apiMode != OdooApiMode.Auto)
-        {
-            var c = apiClientFactory.Create(url, apiMode);
-            return (c, apiMode);
-        }
-
-        // Auto-detect: try XmlRpc → Json2 → LegacyJsonRpc
-        foreach (var mode in new[] { OdooApiMode.XmlRpc, OdooApiMode.Json2, OdooApiMode.LegacyJsonRpc })
-        {
-            var c    = apiClientFactory.Create(url, mode);
-            var auth = await c.AuthenticateAsync(db, username, apiKey, ct);
-            if (auth.Success) return (c, mode);
-        }
-        return (null, null);
-    }
-
-    // GetOdooConfig was REMOVED in D5-B. Configuration now arrives through
-    // IOdooExecutionConfigurationResolver, which decides ownership from one row version and refuses
-    // to hand back a configuration that is not eligible to run. Reading the legacy snapshot
-    // directly here would bypass that decision entirely — which is exactly what the structural
-    // guard now forbids.
-
-    private static OdooDiscoverySnapshot FailSnapshot(
-        string organizationId, Guid connectorId, string error) =>
-        new()
-        {
-            SnapshotId     = Guid.NewGuid(),
-            OrganizationId = organizationId,
-            ConnectorId    = connectorId.ToString(),
-            Status         = "failed",
-            Error          = error,
-            DiscoveredAt   = DateTimeOffset.UtcNow,
-            SyncPlan       = new OdooSyncPlanResponse
-            {
-                OrganizationId = organizationId,
-                ConnectorId    = connectorId.ToString(),
-            },
-        };
 }
-

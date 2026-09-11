@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Connectors;
@@ -68,7 +69,10 @@ internal static class LegacySoleInstanceTestExtensions
         this IOdooDiscoveryService discovery, IOdooConnectorService connectors,
         string organizationId, CancellationToken ct = default)
         => await discovery.RunDiscoveryAsync(
-            organizationId, await connectors.RequireSoleConnectorIdAsync(organizationId, ct), ct);
+            ConnectorExecutionContext.ForOrganization(
+                organizationId,
+                await connectors.RequireSoleConnectorIdAsync(organizationId, ct)),
+            ct);
 
     public static async Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
         this IOdooDiscoveryService discovery, IOdooConnectorService connectors,

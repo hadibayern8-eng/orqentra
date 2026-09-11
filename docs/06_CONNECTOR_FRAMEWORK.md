@@ -2453,3 +2453,217 @@ a wire with no reason.
 **No migration. No SQL change. No RLS or grant change. No public contract change.** V037 remains head;
 V038 does not exist. Real-PostgreSQL proof is **not required** for this slice — no live consumer was
 switched and no query changed — and each live cutover slice carries its own mandatory real-PG gate.
+
+
+---
+
+## Odoo Discovery Cutover — COMPLETE
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**DISCOVERY IS THE FIRST LIVE OPERATIONAL CONSUMER OF THE GENERIC ORCHESTRATOR**, and
+`OdooDiscoveryExecutor` is the **first production `IConnectorOperationExecutor<,,>`**. Sync, backfill
+and the scheduler are untouched and still gate themselves through
+`IOdooExecutionConfigurationResolver.ResolveOperationalAsync`.
+
+**Behaviour-preserving on the wire.** No status, message, HTTP code, route, DTO, migration or
+frontend change. `docs/05_API_SPEC.md` and `contracts/` have zero diff.
+
+### The live call graph
+
+```
+POST /v1/connectors/{connectorId}/discovery        [Authorize ConnectorOperate]
+  ConnectorExecutionController.ResolveAsync
+    GetByIdAsync(connectorId, org)                 READ 1  tenant boundary + adapter identity
+  ConnectorAdapterBase.DiscoverAsync
+    EnsureCapability(Discovery)                    422 before any Core method
+      OdooConnectorAdapter.DiscoverCoreAsync       passes the EXACT context through
+        OdooDiscoveryService.RunDiscoveryAsync     thin facade
+          orchestrator.RunAsync(context, default(OdooDiscoveryRequest), ct)
+            eligibility.ResolveOperationalAsync
+              GetOwnershipRowAsync                 READ 2  the ONE eligibility row version
+              builder.SourceSystem == row.SourceSystem      ordinal, throws
+            NotFound -> return                     executor never reached
+            Blocked  -> return                     executor never reached
+            executor.SourceSystem == resolution.SourceSystem  ordinal, throws
+            OdooDiscoveryExecutor.ExecuteAsync(context, approvedConfiguration, request, ct)
+              Vault -> auth -> context info -> catalog walk -> sync plan -> snapshot INSERT
+          NotFound -> KeyNotFoundException         -> 404, unchanged
+          Blocked  -> OdooDiscoverySnapshotFactory.Failed(...)  -> 200 status failed, unchanged
+          Ran      -> run.Result!
+```
+
+`POST /v1/connectors/odoo/discovery/run` resolves its sole instance in the controller, builds a
+trusted context from the validated tenant, that exact instance and the subject claim, and then calls
+**the same** `RunDiscoveryAsync`. It therefore inherits the gate without being redesigned, and its
+response shape is unchanged.
+
+### Three reads became two, and why the removed one was redundant
+
+| | Before | After |
+|---|---|---|
+| controller tenant boundary | `GetByIdAsync` | unchanged |
+| **`OdooConnectorInstance.RequireAsync` -> `FindAsync`** | **present** | **REMOVED** |
+| eligibility ownership row | `GetOwnershipRowAsync` | unchanged |
+
+The removed read supplied exactly four things, and not one of them survived scrutiny:
+
+- **the connector id** — an echo. `FindAsync` runs `WHERE c.id = @id`, so the returned
+  `ConnectorId` was always the id already passed in.
+- **`AssertIsOdoo`** — superseded twice over. The persisted `source_system` now comes from the
+  eligibility row and is compared ordinally **twice** against the same row version: the builder's
+  identity inside the gate, then the executor's inside the orchestrator. A separate read could
+  disagree with the row the decision was made on; these cannot.
+- **a null check** — dead code. `RequireAsync` throws; it never returned null, so
+  `FailSnapshot(..., Guid.Empty, "Odoo connector not configured")` was unreachable.
+- **the 404** — the only live behaviour, and it is preserved without a read. See below.
+
+It supplied **no** health (discovery writes none), **no** response field, and **no** configuration.
+
+### D-3, proven before the read was removed
+
+A non-Odoo connector cannot reach the Odoo discovery facade on either entry family:
+
+- **Generic route** — `ConnectorAdapterResolver` is a `Dictionary<string, IConnectorAdapter>` built
+  with `StringComparer.Ordinal`, keyed by each adapter's declared identity and rejecting duplicates.
+  `TryResolve(connector.SourceSystem)` therefore returns *that* source's adapter or nothing (409
+  `UNSUPPORTED_CONNECTOR_SOURCE`). `OdooConnectorAdapter.DiscoverCoreAsync` is unreachable for a
+  connector whose persisted `source_system` is not exactly `"odoo"`.
+- **Legacy route** — `OdooConnectorInstance.FindAllAsync` filters
+  `.Where(c => string.Equals(c.SourceSystem, "odoo", StringComparison.Ordinal))` before the sole
+  instance is chosen, so only an Odoo id can enter.
+
+### NotFound is not a block, and this was the one real hazard
+
+Mapping every refused run onto a failed snapshot would have turned a deletion race — **and every
+cross-tenant id** — into HTTP 200 with a failure body, silently replacing a security-relevant 404.
+The facade distinguishes three outcomes instead:
+
+```csharp
+if (run.Eligibility == ConnectorExecutionEligibility.NotFound)
+    throw new KeyNotFoundException($"Connector {connectorId} not found");   // -> 404, unchanged
+if (!run.Ran)
+    return OdooDiscoverySnapshotFactory.Failed(...);                        // -> 200 failed, unchanged
+return run.Result!;
+```
+
+**No re-read recovers the 404** — the run already reports it. Note `ConnectorOperationalRun.NotFound`
+carries a **null** `Reason` (the eligibility service does not mint one), so the facade supplies the
+message itself and never surfaces a null diagnostic.
+
+### Trusted context, preserved on BOTH HTTP entry points
+
+The generic route passes the controller's exact `ConnectorExecutionContext` through — organization,
+connector id, actor and request provenance — instead of the pre-cutover
+`RunDiscoveryAsync(context.OrganizationId, RequireConnectorId(context), ct)`, which discarded the
+last two.
+
+The legacy sole-instance route builds its own context, and it builds a **complete** one: validated
+tenant, the exact resolved instance, the subject claim, and **the request's own provenance**. An
+earlier draft of this slice left it at `ConnectorRequestProvenance.System`, reasoning that discovery
+records no audit so the field is inert. That was the wrong meaning to establish: an authenticated
+HTTP request whose trusted metadata is sitting right there would have been describing itself as
+internal system execution, and the error would have been invisible until some later slice added an
+audit consumer — by which time the pattern would have been copied into sync and backfill. `System`
+remains correct for actual non-HTTP callers.
+
+Both routes now use **one** helper, `HttpContext.GetConnectorRequestProvenance()` in
+`Common/`, so a single request cannot look different depending on which route it arrived through.
+`HttpContext` still stops at the controller boundary; the helper is a controller-boundary extension,
+not a service, and there is no `IHttpContextAccessor` anywhere in `orqentra-api`. See
+`docs/03_BACKEND_RULES.md` for the durable rule.
+
+### The executor's boundary
+
+Four dependencies: `ISecretStore`, `IOdooApiClientFactory`, `IOdooDiscoveryRepository`,
+`ILogger<>`. The `IConfiguration` the old service carried was **dropped** — it was never read, and
+the compiler said so (`CS9113`).
+
+**No `ConnectorRecord` crosses the boundary**, enforced by a structural sweep now extended to the
+executor. **It cannot tell a generic document from a legacy fallback**: discovery reads no
+`OdooConfigurationScope`, only `Url`, `Database`, `Username`, `ApiMode`, `Timezone`, `DateFormat` and
+the credential reference — all of which mean the same thing in both stores.
+
+`OdooDiscoveryRequest` is a source-specific `readonly record struct` with no fields. The repository
+has no established zero-input request type, and inventing a framework-wide unit type from a single
+use case would be a generalisation on a sample of one.
+
+### Preserved failure semantics, moved line-for-line
+
+The execution logic was **extracted by exact line range**, not rewritten, because a code move is
+precisely when exception boundaries drift. Each is pinned by a regression test:
+
+| Semantics | Preserved behaviour |
+|---|---|
+| per-model failure | try/catch stays INSIDE the loop; failed model recorded with its message; later models still run; overall `status` stays `success`; snapshot still persisted |
+| context-info failure | catch stays around that ONE call; no logging added; configured timezone precedence unchanged; catalog walk continues |
+| snapshot persistence failure | `LogWarning` only; the successful snapshot is still returned; no HTTP failure |
+| missing Vault secret | admitted by the gate, then `"No API key configured — cannot run discovery"` |
+| structurally invalid credential reference | refused BY the gate; the credential store is never asked |
+| Vault unreachable | `VaultSecretStoreException` still propagates to 503 `SECRET_STORE_UNAVAILABLE` |
+
+**Known pre-existing behaviour, preserved deliberately:** the context-info catch-all also swallows
+cancellation. Fixing that is out of scope for this slice and is recorded rather than silently changed.
+
+`OdooDiscoverySnapshotFactory.Failed` exists because both sides of the admission boundary need the
+same failed shape — the executor for in-flight source failures, the facade for a refused run. It is
+`internal` and stays that way; the tests construct their own placeholder rather than asking for it to
+be widened.
+
+### Start-time admission, unchanged
+
+`odoo_discovery_snapshots` still has **no `configuration_revision`**. A configuration change after
+admission does not abort the run, the snapshot may still persist, and there is **no post-run
+compare-and-set, no ownership re-read and no mutation polling**. The revision column remains named
+deferred work requiring V038 or later.
+
+### Structural ledger, advanced deliberately
+
+| Guard | Change |
+|---|---|
+| `ThereIsStillNoProductionOperationExecutor` | **replaced** by `TheOnlyProductionOperationExecutor_IsDiscovery` — an exact set, not a deletion |
+| executor purity sweeps | unchanged, and now **genuinely non-vacuous** |
+| `NoProductionConsumer_ResolvesTheOperationalOrchestratorYet` | **replaced** by `OnlyMigratedConsumers_ResolveTheOperationalOrchestrator` — exact set including `OdooDiscoveryService` |
+| `TheLiveOperationalConsumers_StillGateThroughTheOldResolver` | **split** into `Discovery_IsMigratedToTheOperationalOrchestrator` (positive) and `SyncAndBackfill_StillGateThroughTheOldResolver` |
+| new | `TheOldOperationalResolver_HasExactlyTwoRemainingCallers`, `TheScheduler_HoldsNoOperationalExecutionDependency`, `TheDiscoveryExecutor_HoldsOnlyItsFourSourceDependencies` |
+| `InstanceSafeContractTests` | context-taking methods are exempt from the parameter-shape rule and covered by a **stronger behavioural proof** that an id-less context is refused |
+
+The old operational resolver keeps **exactly two** production callers — `OdooConnectorService` (sync)
+and `OdooBackfillService` (backfill). `ResolveOperationalAsync` is **not retired**;
+`ResolveDesiredAsync` and `ResolveCandidateForActivationAsync` are untouched.
+
+### Audit / health / history
+
+All three remain **zero** for discovery. No audit pair was added merely because a generic
+orchestrator now runs the operation, blocked eligibility mutates no health, and no history row is
+invented for a refused run.
+
+### Evidence
+
+- 21 focused cutover tests + 155 in the Tenancy real-RLS suite; **full `orqentra-api` suite 2135
+  passed / 0 failed / 38 skipped** (the 38 are the pre-existing real-Vault harness on its own
+  environment gate).
+- **REAL-POSTGRESQL GATE — GREEN. 13 passed / 0 failed / 0 SKIPPED**, against the disposable
+  `orqentra_rls_test` database as the actual restricted `orqentra_api` role, proved from the
+  database's own answer: `session_user = current_user = orqentra_api`, `rolsuper = f`,
+  `rolbypassrls = f`. Covered: `GenericActive` runs and persists exactly one snapshot;
+  `GenericInitialUnverified`, `GenericUnverifiedUpdate`, `RecoveryRequired`, `SchemaUnsupported` and
+  an unusable credential reference each return 200 `failed` with **Vault 0, network 0, snapshot 0**;
+  `LegacyManaged` and `LegacyAdoptionCandidate` run through the generic gate against the fallback
+  URL; a sibling connector in the same organization is untouched; a cross-tenant id is 404 with no
+  snapshot for either tenant; a deletion race is 404, not a failed snapshot. Snapshot assertions read
+  back **as the runtime role**, which holds `SELECT` on that table — stronger than borrowing the
+  admin connection. Only the two external seams are faked, and a positive composition test asserts
+  the host resolves the production orchestrator, executor, eligibility service,
+  `PostgresConnectorRepository`, `OdooDiscoveryService` and `PostgresOdooDiscoveryRepository`.
+- **The real database caught a fixture defect the mocks could not**: a `RecoveryRequired` row seeded
+  with `verified == revision` violates V036's `connectors_pending_secret_mutation_not_verified`. The
+  fixture was corrected to a row the schema permits; no production code or constraint changed.
+- Executor purity proven **non-vacuous** by injecting a forbidden
+  `IConnectorConfigurationRepository` as an optional parameter (so the probe compiled and the run was
+  not against a stale assembly), observing `NoOperationExecutor_CanResolveOrConstructItsOwnEligibility`
+  and `TheDiscoveryExecutor_HoldsOnlyItsFourSourceDependencies` both fail, then reverting to a
+  SHA-256-identical file.
+
+**No migration. No SQL change. No RLS or grant change. No public contract change. No frontend
+change.** V037 remains head; V038 does not exist.

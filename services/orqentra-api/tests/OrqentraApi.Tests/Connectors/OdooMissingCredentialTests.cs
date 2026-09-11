@@ -419,10 +419,9 @@ public sealed class OdooMissingCredentialTests
         var h = BuildHarness();
         await ConfigureThenRemoveSecretAsync(h);
 
-        var discovery = new OdooDiscoveryService(
-            h.Service, h.OdooFactory, new NoOpDiscoveryRepository(), h.Store, h.Config,
-            D5TestWiring.BuildResolver(h.Repo, h.Config).Resolver,
-            NullLogger<OdooDiscoveryService>.Instance);
+        var discovery = D5TestWiring.BuildDiscoveryService(
+            h.Service, new NoOpDiscoveryRepository(), h.Store, h.OdooFactory,
+            D5TestWiring.BuildResolver(h.Repo, h.Config).Configuration, h.Config);
 
         var snapshot = await discovery.RunDiscoveryAsync(h.Service, OrgId);
 

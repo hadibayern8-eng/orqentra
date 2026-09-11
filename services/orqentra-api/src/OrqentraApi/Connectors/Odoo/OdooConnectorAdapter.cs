@@ -194,7 +194,12 @@ public sealed class OdooConnectorAdapter(
         ConnectorExecutionContext context, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var snapshot = await discoveryService.RunDiscoveryAsync(context.OrganizationId, RequireConnectorId(context), ct);
+        // THE EXACT CONTEXT, NOT A REBUILT ONE. It already carries the actor and the request
+        // provenance the controller established; rebuilding it from (org, id) here would discard
+        // both. RequireConnectorId still runs so an id-less context fails at this boundary with the
+        // adapter's own message rather than deeper in the generic layer.
+        RequireConnectorId(context);
+        var snapshot = await discoveryService.RunDiscoveryAsync(context, ct);
 
         // Odoo groups models by functional domain. Flattened to generic entities, keeping the
         // domain as the generic Group so the grouping is not lost. The mapping itself lives in

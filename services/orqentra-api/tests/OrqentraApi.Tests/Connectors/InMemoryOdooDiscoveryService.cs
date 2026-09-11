@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Connectors;
@@ -12,8 +13,8 @@ public sealed class InMemoryOdooDiscoveryService : IOdooDiscoveryService
         new("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
 
     public Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult(MakeSnapshot(organizationId));
+        ConnectorExecutionContext context, CancellationToken ct = default)
+        => Task.FromResult(MakeSnapshot(context.OrganizationId));
 
     public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)

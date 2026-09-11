@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Connectors;
@@ -117,10 +118,13 @@ public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
     public List<string> RunDiscoveryOrgs => RunDiscoveryCalls.Select(c => c.OrgId).ToList();
 
     public Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
+        ConnectorExecutionContext context, CancellationToken ct = default)
     {
-        RunDiscoveryCalls.Add((organizationId, connectorId));
-        return Task.FromResult(MakeSnapshot(organizationId));
+        // The recorded id is the one the CONTEXT names — the same instance the generic gate will
+        // read ownership for. A null here would mean a caller reached discovery without naming an
+        // instance, which the service itself refuses.
+        RunDiscoveryCalls.Add((context.OrganizationId, context.ConnectorId ?? Guid.Empty));
+        return Task.FromResult(MakeSnapshot(context.OrganizationId));
     }
 
     public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(

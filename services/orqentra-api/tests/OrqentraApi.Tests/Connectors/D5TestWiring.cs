@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Tests.Events;
 
@@ -51,6 +52,37 @@ public static class D5TestWiring
         IConnectorConfigurationRepository configuration)
         => new(repository, secretStore, apiClientFactory, Hints(configuration),
                Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectionTester>.Instance);
+
+    /// <summary>
+    /// Composes the Odoo discovery facade the way DI composes it after the discovery cutover:
+    /// the REAL generic eligibility service over the SAME configuration repository, the REAL
+    /// generic operational orchestrator, and the REAL OdooDiscoveryExecutor.
+    ///
+    /// Nothing on the admission path is stubbed. A rig that faked the orchestrator or the gate
+    /// would let a test prove discovery behaviour for a connector state the platform would have
+    /// refused — which is precisely what these tests exist to rule out.
+    /// </summary>
+    public static OdooDiscoveryService BuildDiscoveryService(
+        IOdooConnectorService connectorService,
+        IOdooDiscoveryRepository discoveryRepo,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IConnectorConfigurationRepository configuration,
+        IConfiguration appConfiguration)
+    {
+        var eligibility = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
+            configuration, Providers, appConfiguration, new OdooRuntimeConfigurationBuilder());
+
+        var executor = new OdooDiscoveryExecutor(
+            secretStore, apiClientFactory, discoveryRepo,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooDiscoveryExecutor>.Instance);
+
+        var orchestrator = new ConnectorOperationOrchestrator<
+            OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
+                eligibility, executor);
+
+        return new OdooDiscoveryService(connectorService, discoveryRepo, orchestrator);
+    }
 
     /// <summary>
     /// Builds the Odoo service with its D5 dependencies wired to ONE configuration repository.

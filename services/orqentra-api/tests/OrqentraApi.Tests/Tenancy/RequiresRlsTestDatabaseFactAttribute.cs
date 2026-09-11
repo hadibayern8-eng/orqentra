@@ -35,6 +35,18 @@ public sealed class RequiresBothRlsConnectionsFactAttribute : FactAttribute
     }
 }
 
+/// <summary>Theory counterpart of <see cref="RequiresBothRlsConnectionsFactAttribute"/>.</summary>
+public sealed class RequiresBothRlsConnectionsTheoryAttribute : TheoryAttribute
+{
+    public RequiresBothRlsConnectionsTheoryAttribute()
+    {
+        var reason = RlsHarnessEnvironment.ApiSkipReason
+                  ?? RlsHarnessEnvironment.AdminSkipReason;
+        if (reason is not null)
+            Skip = reason;
+    }
+}
+
 /// <summary>
 /// A <see cref="FactAttribute"/> that runs only when the admin/seed connection to a DISPOSABLE
 /// test database is configured.
