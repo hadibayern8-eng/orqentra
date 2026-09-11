@@ -464,7 +464,10 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
                AND record_model    = ANY(@models)";
         delCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
         delCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        delCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array,
+        // An array parameter must name its ELEMENT type. Bound as a bare array flag, Npgsql 8 refuses
+        // the parameter outright, so a real reset_sync_state had never succeeded against PostgreSQL -
+        // it surfaced as a 400 carrying the driver's own message. Found by the backfill real-PG gate.
+        delCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text,
             modelNames.ToArray());
 
         var deleted = await delCmd.ExecuteNonQueryAsync(ct);
@@ -478,7 +481,7 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
                AND model_name      = ANY(@models)";
         resetCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
         resetCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        resetCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array,
+        resetCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text,
             modelNames.ToArray());
 
         await resetCmd.ExecuteNonQueryAsync(ct);

@@ -442,11 +442,10 @@ public sealed class OdooMissingCredentialTests
         var httpFactory = new MapHttpClientFactory(
             new Dictionary<string, HttpClient> { ["ingest"] = new(h.IngestHandler) });
 
-        var backfill = new OdooBackfillService(
+        var backfill = D5TestWiring.BuildBackfillService(
             h.Repo, h.Store, h.OdooFactory, new NoOpDiscoveryRepository(), h.History,
             new InMemoryEventRepository(), httpFactory, h.Config,
-            D5TestWiring.BuildResolver(h.Repo, h.Config).Resolver,
-            NullLogger<OdooBackfillService>.Instance);
+            D5TestWiring.BuildResolver(h.Repo, h.Config).Configuration);
 
         var act = async () => await backfill.RunBackfillAsync(
             h.Service, OrgId,

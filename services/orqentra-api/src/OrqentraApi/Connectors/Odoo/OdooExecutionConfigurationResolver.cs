@@ -5,29 +5,33 @@ using OrqentraApi.Secrets;
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
-/// Where Odoo execution gets its configuration from, and whether it is allowed to run at all.
+/// Where the two remaining LEGACY Odoo surfaces get their configuration from.
 ///
-/// ONE implementation of the eligibility rule, sitting BELOW every entry point. There are three
-/// ways into Odoo execution — the legacy <c>/v1/connectors/odoo/*</c> routes, the generic
-/// <c>/v1/connectors/{id}/*</c> routes through <see cref="OdooConnectorAdapter"/>, and
-/// <see cref="OdooSchedulerService"/>, which is neither — so a gate in a controller would leave the
-/// scheduler and every future caller uncovered. The three Odoo services consume this exactly where
-/// they used to read <c>ues_mapping["_odoo_config"]</c>.
+/// ORDINARY OPERATIONAL ELIGIBILITY IS NO LONGER THIS TYPE'S JOB, AND IT NO LONGER CAN BE.
+/// <c>ResolveOperationalAsync</c> was REMOVED once discovery, sync and backfill had all migrated to
+/// <c>IConnectorExecutionEligibilityService&lt;TConfiguration&gt;</c> behind
+/// <c>IConnectorOperationOrchestrator&lt;,,&gt;</c>. Leaving a method that answers "may this connector
+/// run" beside the gate that owns that question is exactly what a future author reaches for when the
+/// gate looks like a detour, so it is deleted rather than deprecated.
 ///
-/// THREE ENTRY POINTS, NOT ONE WITH A FLAG. <c>Resolve(..., bool allowUnverified)</c> would put the
-/// eligibility decision in the caller's hands, which is the one place it must never live.
+/// WHAT REMAINS IS NOT OPERATIONAL ELIGIBILITY, WHICH IS PRECISELY WHY IT REMAINS. Both surviving
+/// methods answer questions the generic gate deliberately does not:
+///
+///   <see cref="ResolveDesiredAsync"/>                — what an ordinary test-connection should test,
+///                                                      which for a changed configuration is exactly
+///                                                      the thing the operational gate refuses.
+///   <see cref="ResolveCandidateForActivationAsync"/> — the generic candidate of an adoption
+///                                                      candidate, for first activation only.
+///
+/// The type keeps its name: it still resolves Odoo execution configuration for those legacy paths, and
+/// renaming it would churn every reference without changing anything.
 /// </summary>
 public interface IOdooExecutionConfigurationResolver
 {
-    /// <summary>
-    /// What may be ACTED ON: sync, discovery, backfill, scheduler.
-    ///
-    /// Returns a runnable configuration only for a connector that is operationally eligible —
-    /// generic configuration whose current epoch is verified with no marker and a matching schema,
-    /// or frozen legacy configuration while legacy still owns execution.
-    /// </summary>
-    Task<OdooExecutionResolution> ResolveOperationalAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default);
+    // ResolveOperationalAsync WAS DECLARED HERE AND IS RETIRED. Sync, discovery and backfill are all
+    // live on the generic operational orchestrator, so nothing in production asks this type "may it
+    // run" any more. Removed rather than left unused: an unused method answering the platform's most
+    // load-bearing question is what a future caller reaches for instead of the gate.
 
     /// <summary>
     /// What an ORDINARY test-connection should test — which is not always what may be acted on.
@@ -149,44 +153,9 @@ public sealed class OdooExecutionConfigurationResolver(
     IConnectorConfigurationProviderResolver providers,
     IConfiguration appConfiguration) : IOdooExecutionConfigurationResolver
 {
-    public async Task<OdooExecutionResolution> ResolveOperationalAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-    {
-        var row = await configuration.GetOwnershipRowAsync(organizationId, connectorId, ct);
-        if (row is null) return NotFound();
-
-        switch (row.Ownership)
-        {
-            case ConnectorOwnershipState.RecoveryRequired:
-                // Reported from PostgreSQL alone. Resolving a credential merely to decide that a
-                // connector is blocked would contact Vault for a connector nobody may act on.
-                return Blocked(OdooExecutionResolutionStatus.BlockedRecovery, row,
-                    "A credential change is in flight and its outcome is not yet settled.");
-
-            case ConnectorOwnershipState.GenericActive:
-                return ResolveGeneric(row, forOperation: true);
-
-            case ConnectorOwnershipState.GenericUnverifiedUpdate:
-                // NEVER a fallback to legacy. The latch proves this connector already surrendered
-                // legacy ownership; reverting now would run configuration the operator replaced.
-                return Blocked(OdooExecutionResolutionStatus.BlockedUnverified, row,
-                    "The configuration changed and has not been verified since.");
-
-            case ConnectorOwnershipState.LegacyAdoptionCandidate:
-            case ConnectorOwnershipState.LegacyManaged:
-                return ResolveLegacy(row);
-
-            case ConnectorOwnershipState.GenericInitialUnverified:
-                // Identical columns to a candidate, opposite meaning: there is no fallback here.
-                return Blocked(OdooExecutionResolutionStatus.BlockedUnverified, row,
-                    "The configuration has never been verified.");
-
-            case ConnectorOwnershipState.UnconfiguredGeneric:
-            default:
-                return Blocked(OdooExecutionResolutionStatus.Unconfigured, row,
-                    "This connector has no configuration yet.");
-        }
-    }
+    // ResolveOperationalAsync WAS IMPLEMENTED HERE AND IS RETIRED — see the interface note above.
+    // The generic eligibility service owns the operational invariant now; the two methods below
+    // answer different questions: legacy test-connection, and legacy first activation.
 
     public async Task<OdooExecutionResolution> ResolveDesiredAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)

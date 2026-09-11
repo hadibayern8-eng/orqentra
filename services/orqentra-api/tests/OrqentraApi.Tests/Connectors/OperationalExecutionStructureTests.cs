@@ -42,25 +42,20 @@ public sealed class OperationalExecutionStructureTests
                 i.GetGenericTypeDefinition() == typeof(IConnectorOperationExecutor<,,>)));
 
     /// <summary>
-    /// THE PRODUCTION EXECUTOR INVENTORY, AS AN EXACT SET.
+    /// THE PRODUCTION EXECUTOR INVENTORY, AS AN EXACT SET — AND IT IS NOW COMPLETE.
     ///
-    /// The foundation slice asserted this set was EMPTY, which kept the purity sweeps below honest
-    /// while they were vacuous. The discovery cutover made <c>OdooDiscoveryExecutor</c> the first
-    /// real one, so the emptiness assertion became an exact-set assertion rather than being deleted:
-    /// the sync and backfill cutovers must each land here deliberately, and cannot arrive by
-    /// accident.
-    ///
-    /// It also re-establishes the anti-vacuity guarantee for everything below — those sweeps now
-    /// iterate a non-empty set, so they are doing real work.
+    /// The foundation slice asserted this set was EMPTY; each cutover then added exactly one executor
+    /// on purpose. Discovery, sync and backfill are the three ordinary Odoo operations and all three are
+    /// migrated, so a fourth executor here means a new operation or a new connector — which must land
+    /// deliberately rather than by accident.
     /// </summary>
     [Fact]
-    public void TheProductionOperationExecutors_AreDiscoveryAndSync()
+    public void TheProductionOperationExecutors_AreDiscoverySyncAndBackfill()
     {
         OperationExecutors().Select(t => t.Name).Should().BeEquivalentTo(
-            new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor" },
-            "discovery and sync are migrated. BACKFILL still gates itself through " +
-            "IOdooExecutionConfigurationResolver.ResolveOperationalAsync and is the next cutover, " +
-            "which must update this inventory on purpose rather than by accident");
+            new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor" },
+            "discovery, sync and backfill are the three migrated ordinary operations; any further " +
+            "executor must be added to this inventory on purpose");
     }
 
     /// <summary>
@@ -240,6 +235,7 @@ public sealed class OperationalExecutionStructureTests
         "ConnectorOperationOrchestrator.cs",  // the ONE permitted CONSUMER
         "OdooDiscoveryExecutor.cs",           // an implementation, declaring itself
         "OdooSyncExecutor.cs",                // an implementation, declaring itself
+        "OdooBackfillExecutor.cs",            // an implementation, declaring itself
         "OrqentraApiServiceRegistration.cs",  // composition root: NAMES the type, never invokes it
     ];
 
@@ -384,6 +380,10 @@ public sealed class OperationalExecutionStructureTests
     [InlineData("ConnectorOperationOrchestrator.cs")]
     [InlineData("ConnectorOperationalRun.cs")]
     [InlineData("OdooDiscoveryExecutor.cs")]
+    [InlineData("OdooSyncExecutor.cs")]
+    [InlineData("OdooBackfillExecutor.cs")]
+    // The backfill TRequest: a frozen plan must not become a way to smuggle the row across.
+    [InlineData("OdooBackfillExecution.cs")]
     public void NoConnectorRecord_CrossesTheGenericOperationalContracts(string fileName)
     {
         var file = Directory
@@ -422,6 +422,65 @@ public sealed class OperationalExecutionStructureTests
             typeof(IOdooDiscoveryRepository),           // persist the snapshot it produced
             typeof(Microsoft.Extensions.Logging.ILogger<>),
         }, "the executor owns source execution and nothing about admission");
+    }
+
+    /// <summary>
+    /// The backfill executor's dependency set, exactly. SEVEN, NOT EIGHT: the discovery repository
+    /// stayed in <c>OdooBackfillService</c>, which freezes the target-model plan ONCE before the audit.
+    /// An executor able to read discovery could re-resolve a DIFFERENT plan after the audit had already
+    /// recorded one — the audit/execution disagreement the frozen plan exists to prevent.
+    /// </summary>
+    [Fact]
+    public void TheBackfillExecutor_HoldsOnlyItsSevenSourceDependencies()
+    {
+        var dependencies = typeof(OdooBackfillExecutor)
+            .GetConstructors()
+            .SelectMany(c => c.GetParameters())
+            .Select(p => p.ParameterType.IsGenericType
+                ? p.ParameterType.GetGenericTypeDefinition()
+                : p.ParameterType)
+            .ToList();
+
+        dependencies.Should().BeEquivalentTo(new[]
+        {
+            typeof(OrqentraApi.Secrets.ISecretStore),                   // the approved credential
+            typeof(IOdooApiClientFactory),                              // reach the source
+            typeof(IOdooSyncHistoryRepository),                         // dedup claim/mark + the reset clear
+            typeof(OrqentraApi.Events.IEventRepository),                // the ClickHouse existence check
+            typeof(System.Net.Http.IHttpClientFactory),                 // the ingest boundary
+            typeof(Microsoft.Extensions.Configuration.IConfiguration),  // the ingest base URL
+            typeof(Microsoft.Extensions.Logging.ILogger<>),
+        }, "the executor owns source execution and nothing about admission or planning");
+    }
+
+    /// <summary>
+    /// BACKFILL WRITES NO CONNECTOR HEALTH, NO SYNC-RUN HISTORY, AND NEVER RE-READS DISCOVERY.
+    ///
+    /// Health: a historical replay contacts Odoo, but recording a reachability observation from it would
+    /// let recovery work move a connector's LIVE health. History: backfill is not a sync run, and
+    /// inventing run rows would bury real sync history under recovery operations. Discovery: the plan
+    /// arrives frozen, so a second snapshot read here could only ever DISAGREE with what was audited.
+    /// </summary>
+    [Fact]
+    public void TheBackfillExecutor_WritesNoHealthNoRunHistory_AndNeverReReadsDiscovery()
+    {
+        var code = ProductionSource("OdooBackfillExecutor.cs");
+
+        code.Should().Contain(".ClearSyncStateForModelsAsync(",
+            "anti-vacuity: the reset mutation must live HERE, behind the gate");
+
+        foreach (var forbidden in new[]
+                 {
+                     "IConnectorHealthWriter",
+                     "StartRunAsync",
+                     "FinishRunAsync",
+                     "IOdooDiscoveryRepository",
+                     "GetLatestSnapshotAsync",
+                 })
+        {
+            code.Should().NotContain(forbidden,
+                "OdooBackfillExecutor must not reference {0}", forbidden);
+        }
     }
 
     [Fact]
@@ -539,10 +598,11 @@ public sealed class OperationalExecutionStructureTests
             "OrqentraApiServiceRegistration.cs",   // composition root
             "OdooDiscoveryService.cs",             // MIGRATED: the discovery cutover
             "OdooConnectorService.cs",             // MIGRATED: the sync cutover
+            "OdooBackfillService.cs",              // MIGRATED: the backfill cutover
         },
-        "discovery and sync are migrated operational consumers. BACKFILL still gates itself " +
-        "through IOdooExecutionConfigurationResolver.ResolveOperationalAsync, and the scheduler " +
-        "holds NO orchestrator at all — it reaches sync only through the shared funnel");
+        "discovery, sync and backfill are ALL migrated operational consumers — the ledger is " +
+        "complete. The scheduler holds NO orchestrator at all: it reaches sync only through the " +
+        "shared funnel");
     }
 
     /// <summary>
@@ -566,18 +626,96 @@ public sealed class OperationalExecutionStructureTests
     }
 
     /// <summary>
-    /// The unmigrated half of the ledger, now exactly ONE row. The backfill cutover must flip it
-    /// deliberately — this test failing is how a half-finished cutover announces itself.
+    /// BACKFILL IS MIGRATED, POSITIVELY ASSERTED — the last ordinary operation to move.
+    ///
+    /// It must actively HOLD the orchestrator, and it must hold nothing it could act without the gate
+    /// with: no resolver, no executor, no connector repository (the redundant record read is gone), no
+    /// Vault, no source client, no ingest transport, and no health or sync-run writer.
     /// </summary>
     [Fact]
-    public void OnlyBackfill_StillGatesThroughTheOldResolver()
+    public void Backfill_IsMigratedToTheOperationalOrchestrator()
     {
         var code = ProductionSource("OdooBackfillService.cs");
 
-        code.Should().Contain("IOdooExecutionConfigurationResolver",
-            "backfill must remain on the live resolver until its own cutover slice");
-        code.Should().NotContain("IConnectorOperationOrchestrator",
-            "backfill must not consume the new boundary yet");
+        code.Should().Contain("IConnectorOperationOrchestrator",
+            "backfill executes through the generic operational admission boundary");
+
+        foreach (var forbidden in new[]
+                 {
+                     "IOdooExecutionConfigurationResolver",
+                     ".ResolveOperationalAsync(",
+                     "IConnectorOperationExecutor",
+                     "ClearSyncStateForModelsAsync",
+                     "IConnectorRepository",
+                     "ConnectorRecord",
+                     "FindAsync",
+                     "RequireAsync",
+                     "ISecretStore",
+                     "IOdooApiClientFactory",
+                     "IHttpClientFactory",
+                     "IConnectorHealthWriter",
+                     "StartRunAsync",
+                     "FinishRunAsync",
+                 })
+        {
+            code.Should().NotContain(forbidden,
+                "OdooBackfillService must not reference {0}", forbidden);
+        }
+    }
+
+    /// <summary>
+    /// THE AUDIT RECORDS THE REQUEST, SO IT MUST BE WRITTEN BEFORE THE GATE DECIDES.
+    ///
+    /// <c>backfill_started</c> records the privileged action a ConnectorManage holder ASKED FOR. Written
+    /// after eligibility, every refused privileged request would vanish from the trail. Exactly one
+    /// audit call and exactly one orchestrator call, in that order — so no branch can reach the gate
+    /// without the trail, and no retry loop can exist.
+    ///
+    /// Behavioural ordering is proven separately against real PostgreSQL; this pins the shape so a
+    /// refactor cannot quietly reorder it.
+    /// </summary>
+    [Fact]
+    public void TheBackfillAudit_IsWrittenBeforeTheOrchestratorIsInvoked()
+    {
+        var code = ProductionSource("OdooBackfillService.cs");
+
+        var audit = code.IndexOf("await WriteAuditLogAsync(", StringComparison.Ordinal);
+        var gate = code.IndexOf("await backfill.RunAsync(", StringComparison.Ordinal);
+
+        audit.Should().BeGreaterThan(0, "anti-vacuity: the audit call must exist");
+        gate.Should().BeGreaterThan(0, "anti-vacuity: the orchestrator call must exist");
+        audit.Should().BeLessThan(gate,
+            "the requested-action audit precedes eligibility, never follows it");
+
+        Regex.Matches(code, @"await WriteAuditLogAsync\(").Should().HaveCount(1);
+        Regex.Matches(code, @"\.RunAsync\(").Should().HaveCount(1);
+    }
+
+    /// <summary>
+    /// reset_sync_state CANNOT BYPASS THE GATE — STRUCTURALLY, NOT BY BRANCH DISCIPLINE.
+    ///
+    /// The durable dedup clear used to be called from the service BEFORE the only eligibility check
+    /// existed, which is exactly how an unverified or recovery-blocked connector could have its dedup
+    /// state deleted. Its only production CALLER is now the executor, which nothing reaches except
+    /// through the orchestrator. A declaration (the contract and its implementation) is not a call:
+    /// callers are matched by the member-access token.
+    /// </summary>
+    [Fact]
+    public void TheResetMutation_IsCalledOnlyFromBehindTheGate()
+    {
+        var root = Path.Combine(RepoRoot(), "src/OrqentraApi");
+
+        var callers = Directory
+            .EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
+            .Where(f => StripComments(File.ReadAllText(f))
+                .Contains(".ClearSyncStateForModelsAsync(", StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToList();
+
+        callers.Should().BeEquivalentTo(new[] { "OdooBackfillExecutor.cs" },
+            "the durable dedup clear may be invoked only by the backfill executor, which is reachable " +
+            "only after the generic operational gate admits the connector");
     }
 
     /// <summary>
@@ -587,7 +725,7 @@ public sealed class OperationalExecutionStructureTests
     /// correct: legacy test-connection calls <c>ResolveDesiredAsync</c>, which asks a different question
     /// from operational eligibility. So "the file names the resolver type" cannot be the test — it would
     /// report a migrated sync as unmigrated forever. What must be gone is the OPERATIONAL CALL, which
-    /// <see cref="TheOldOperationalResolver_HasExactlyOneRemainingCaller"/> asserts by call token.
+    /// <see cref="TheOldOperationalResolver_IsRetired_WithNoCallerAndNoDeclaration"/> asserts by call token.
     /// </summary>
     [Fact]
     public void Sync_IsMigratedToTheOperationalOrchestrator()
@@ -640,41 +778,56 @@ public sealed class OperationalExecutionStructureTests
     }
 
     /// <summary>
-    /// The old engine's operational entry point, by exact production caller set. It is NOT deleted in
-    /// this slice — ONE caller remains — and the count shrinking from two to one is what proves the
-    /// sync cutover actually moved sync off it.
+    /// THE OLD ENGINE'S OPERATIONAL ENTRY POINT IS RETIRED — NO CALLER, AND NO DECLARATION.
     ///
-    /// MATCHING IS BY CALL TOKEN, NOT BY TYPE PRESENCE, AND THAT IS LOAD-BEARING HERE.
-    /// <c>OdooConnectorService</c> still holds the resolver for legacy test-connection's
-    /// <c>ResolveDesiredAsync</c>, so a guard that merely looked for the TYPE would have reported sync
-    /// as still-unmigrated and would have had to be weakened or deleted — exactly the wrong outcome
-    /// for the guard whose job is to prove the migration.
+    /// Two halves, because either alone is weaker. The caller sweep proves nothing in production asks
+    /// the old engine "may this run". The reflection half proves the question can no longer even be
+    /// ASKED: an unused method answering the platform's most load-bearing question is precisely what a
+    /// future author reaches for when the gate looks like a detour, so it is gone rather than idle.
+    ///
+    /// MATCHING IS STILL BY CALL TOKEN ON RESOLVER HOLDERS. The generic eligibility service's method is
+    /// deliberately named identically, so a bare name search would be vacuous or wrong; restricting to
+    /// files that hold the OLD resolver type makes the sweep precise.
+    ///
+    /// The two surviving methods are pinned as PRESENT: legacy test-connection and first activation
+    /// still need them, and retiring the whole type would have been the wrong change.
     /// </summary>
     [Fact]
-    public void TheOldOperationalResolver_HasExactlyOneRemainingCaller()
+    public void TheOldOperationalResolver_IsRetired_WithNoCallerAndNoDeclaration()
     {
         var root = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
-        // A caller of the OLD engine both HOLDS IOdooExecutionConfigurationResolver and invokes its
-        // operational entry point. Matching the method name alone would also catch the generic
-        // eligibility service, whose method is deliberately named identically — the two engines
-        // answer the same question, which is the whole reason one can replace the other.
-        var callers = Directory
+        var holders = Directory
             .EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
             .Select(f => (Name: Path.GetFileName(f), Code: StripComments(File.ReadAllText(f))))
-            .Where(f => f.Code.Contains(".ResolveOperationalAsync(", StringComparison.Ordinal)
-                     && f.Code.Contains("IOdooExecutionConfigurationResolver", StringComparison.Ordinal))
-            .Select(f => f.Name)
-            .OrderBy(n => n, StringComparer.Ordinal)
+            .Where(f => f.Code.Contains("IOdooExecutionConfigurationResolver", StringComparison.Ordinal))
             .ToList();
 
-        callers.Should().BeEquivalentTo(new[]
+        holders.Should().NotBeEmpty(
+            "anti-vacuity: the resolver and its legacy consumers must still exist to be inspected");
+
+        holders
+            .Where(f => f.Code.Contains(".ResolveOperationalAsync(", StringComparison.Ordinal))
+            .Select(f => f.Name)
+            .Should().BeEmpty(
+                "discovery, sync and backfill are all migrated; nothing may call the old engine's " +
+                "operational entry point");
+
+        foreach (var type in new[]
+                 {
+                     typeof(IOdooExecutionConfigurationResolver),
+                     typeof(OdooExecutionConfigurationResolver),
+                 })
         {
-            "OdooBackfillService.cs",    // backfill — the LAST unmigrated operational caller
-        },
-        "discovery and sync no longer call the old operational resolver. ResolveOperationalAsync is " +
-        "NOT retired in this slice: backfill still uses it, and retiring it is the backfill slice's " +
-        "responsibility");
+            var names = type.GetMethods().Select(m => m.Name).ToList();
+
+            names.Should().NotContain("ResolveOperationalAsync",
+                "{0} must no longer declare the retired operational entry point", type.Name);
+            names.Should().Contain("ResolveDesiredAsync",
+                "{0} still serves legacy test-connection", type.Name);
+            names.Should().Contain("ResolveCandidateForActivationAsync",
+                "{0} still serves legacy first activation", type.Name);
+        }
     }
 
     private static string ProductionSource(string fileName)

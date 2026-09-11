@@ -270,10 +270,9 @@ public static class OrqentraApiServiceRegistration
             typeof(IConnectorOperationOrchestrator<,,>),
             typeof(ConnectorOperationOrchestrator<,,>));
 
-        // THE PRODUCTION OPERATION EXECUTORS. Discovery and sync are both live on the generic
-        // operational orchestrator. BACKFILL IS NOT: it still gates itself through
-        // IOdooExecutionConfigurationResolver.ResolveOperationalAsync and is the next slice — and is
-        // now that method's ONLY remaining operational caller.
+        // THE PRODUCTION OPERATION EXECUTORS. Discovery, sync AND backfill are live on the generic
+        // operational orchestrator. There is no unmigrated ordinary operation left, and
+        // ResolveOperationalAsync has been removed from the old resolver entirely.
         //
         // Registering a concrete type here NAMES it; it does not consume it. Only
         // ConnectorOperationOrchestrator<,,> may invoke an executor, and a structural guard keeps
@@ -293,6 +292,15 @@ public static class OrqentraApiServiceRegistration
             IConnectorOperationExecutor<
                 OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>,
             OdooSyncExecutor>();
+
+        // EXECUTOR #3, AND THE LAST ORDINARY OPERATION. With backfill migrated, no production path
+        // resolves its own operational eligibility: IOdooExecutionConfigurationResolver no longer even
+        // declares ResolveOperationalAsync. Scoped like the others — it composes a scoped secret store
+        // and history repository.
+        services.AddScoped<
+            IConnectorOperationExecutor<
+                OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>,
+            OdooBackfillExecutor>();
 
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable

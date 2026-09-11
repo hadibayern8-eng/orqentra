@@ -39,11 +39,9 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 /// second read, and it does not need to be: the connector becomes ineligible for the NEXT
 /// operation, which is where admission belongs.
 ///
-/// NOT LIVE IN THIS FOUNDATION. Nothing in production resolves this orchestrator: the Odoo execution
-/// services still gate themselves through
-/// <c>IOdooExecutionConfigurationResolver.ResolveOperationalAsync</c>, and the scheduler still
-/// reaches sync through that same shared method. It is registered so composition, lifetimes and
-/// scope validation are proven now rather than during the live cutover. HTTP behaviour is unchanged.
+/// LIVE FOR EVERY ORDINARY ODOO OPERATION. Discovery, sync (including the scheduler, through the
+/// shared sync funnel) and backfill all reach their executor only through this orchestrator. The Odoo
+/// resolver's old <c>ResolveOperationalAsync</c> they once gated themselves through is RETIRED.
 /// </summary>
 public interface IConnectorOperationOrchestrator<TConfiguration, TRequest, TResult>
     where TConfiguration : class

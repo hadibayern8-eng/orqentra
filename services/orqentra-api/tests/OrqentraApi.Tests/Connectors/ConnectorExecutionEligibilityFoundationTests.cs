@@ -33,10 +33,17 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
     private const string OrgA = "0e200000-0000-4000-8000-00000000000a";
     private static readonly Guid ConnectorId = Guid.Parse("0e200000-0000-4000-8000-000000000001");
 
+    // Named so an assertion can state WHICH store a projection came from, instead of comparing against
+    // a second engine's projection of the same row.
+    private const string LegacyUrl       = "https://legacy.example.com";
+    private const string LegacyDatabase  = "legacy_db";
+    private const string GenericUrl      = "https://generic.example.com";
+    private const string GenericDatabase = "generic_db";
+
     private static readonly Dictionary<string, string> LegacySnapshot = new(StringComparer.Ordinal)
     {
-        ["url"] = "https://legacy.example.com",
-        ["database"] = "legacy_db",
+        ["url"] = LegacyUrl,
+        ["database"] = LegacyDatabase,
         ["username"] = "legacy_user",
         ["api_mode"] = "auto",
     };
@@ -160,9 +167,9 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
         => ConnectorConfigurationDocument.Create(
         [
             new(OdooConfigurationProvider.Keys.Url,
-                ConnectorConfigurationValue.FromString("https://generic.example.com")),
+                ConnectorConfigurationValue.FromString(GenericUrl)),
             new(OdooConfigurationProvider.Keys.Database,
-                ConnectorConfigurationValue.FromString("generic_db")),
+                ConnectorConfigurationValue.FromString(GenericDatabase)),
             new(OdooConfigurationProvider.Keys.Username,
                 ConnectorConfigurationValue.FromString("generic_user")),
             new(OdooConfigurationProvider.Keys.ApiMode,
@@ -199,31 +206,36 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
     {
         var rig = Build(revision, verified, pending ? Guid.NewGuid() : null, legacySnapshot);
 
-        var live = await rig.Live.ResolveOperationalAsync(OrgA, ConnectorId);
+        // THE OLD ENGINE IS GONE, AND THE ASSERTION IS UNCHANGED. This used to cross-check the generic
+        // answer against the retired ResolveOperationalAsync. Every expectation here arrives from
+        // explicit InlineData, so dropping that comparison removes a redundant second opinion rather
+        // than the thing being proven.
         var generic = await rig.Generic.ResolveOperationalAsync(Context());
 
         generic.IsEligible.Should().Be(expectedRunnable);
         generic.BlockedReason.Should().Be(expectedReason);
 
-        // Equivalence against the live authority, on meaning rather than on enum names.
-        generic.IsEligible.Should().Be(live.IsRunnable,
-            "the generic service must agree with the live resolver about what may run");
-
         if (expectedRunnable)
         {
             generic.Configuration.Should().NotBeNull();
-            // Same store, same projected fields, same credential reference.
-            generic.Configuration!.Scope.Should().Be(live.Configuration!.Scope);
-            generic.Configuration.Url.Should().Be(live.Configuration.Url);
-            generic.Configuration.Database.Should().Be(live.Configuration.Database);
-            generic.Configuration.Username.Should().Be(live.Configuration.Username);
-            generic.Configuration.ApiMode.Should().Be(live.Configuration.ApiMode);
-            // CredentialReference is a reference type without value equality, so two separately
-            // parsed instances are never Equal even when identical. Compare the canonical form.
-            generic.Configuration.CredentialReference.ToString()
-                .Should().Be(live.Configuration.CredentialReference.ToString());
-            generic.Configuration.ConfigurationRevision.Should().Be(live.Configuration.ConfigurationRevision);
-            generic.CanVerify.Should().Be(live.CanVerify);
+
+            // ASSERTED AGAINST THE SEEDED STORE, NOT AGAINST A SECOND ENGINE. These lines used to
+            // compare field-by-field with the retired ResolveOperationalAsync's projection. The
+            // projection is the same helper either way, so what actually needed proving is that the
+            // fields come from the store this ownership state selects — which is now stated directly.
+            var legacyOwned = legacySnapshot && verified is null;
+
+            generic.Configuration!.Scope.Should().Be(
+                legacyOwned ? OdooConfigurationScope.Legacy : OdooConfigurationScope.Generic);
+            generic.Configuration.Url.Should().Be(legacyOwned ? LegacyUrl : GenericUrl);
+            generic.Configuration.Database.Should().Be(
+                legacyOwned ? LegacyDatabase : GenericDatabase);
+            generic.Configuration.Username.Should().Be(
+                legacyOwned ? "legacy_user" : "generic_user");
+            generic.Configuration.ApiMode.Should().Be(OdooApiMode.Auto);
+            // A LEGACY-scoped configuration carries revision 0 by design: the frozen snapshot is not an
+            // epoch, and nothing may fence or verify against it.
+            generic.Configuration.ConfigurationRevision.Should().Be(legacyOwned ? 0L : revision);
             rig.Builder.Invocations.Should().Be(1);
         }
         else
@@ -397,29 +409,32 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
         var rig = Build(revision, verified, pending ? Guid.NewGuid() : null, legacySnapshot,
             schemaVersion, credentialRef);
 
-        var live = await rig.Live.ResolveOperationalAsync(OrgA, ConnectorId);
         var generic = await rig.Generic.ResolveOperationalAsync(Context());
 
-        live.IsRunnable.Should().Be(expectedRunnable, description);
         generic.IsEligible.Should().Be(expectedRunnable, description);
 
         if (expectedRunnable)
         {
-            // Same store, same projected fields - the two engines share one projection helper, and
-            // this is what proves they still do.
-            generic.Configuration!.Scope.Should().Be(live.Configuration!.Scope, description);
-            generic.Configuration.Url.Should().Be(live.Configuration.Url, description);
-            generic.Configuration.Database.Should().Be(live.Configuration.Database, description);
-            generic.Configuration.Username.Should().Be(live.Configuration.Username, description);
-            generic.Configuration.ConfigurationRevision
-                .Should().Be(live.Configuration.ConfigurationRevision, description);
-            generic.CanVerify.Should().Be(live.CanVerify, description);
+            // The projected fields are asserted against the SEEDED values rather than against the
+            // retired engine's projection of them — a direct statement of what the store contains,
+            // which is what the cross-engine comparison was standing in for.
+            generic.Configuration!.Scope.Should().Be(
+                legacySnapshot && verified is null ? OdooConfigurationScope.Legacy
+                                                   : OdooConfigurationScope.Generic, description);
+            generic.Configuration.Url.Should().Be(
+                legacySnapshot && verified is null ? LegacyUrl : GenericUrl, description);
+            generic.Configuration.Database.Should().Be(
+                legacySnapshot && verified is null ? LegacyDatabase : GenericDatabase, description);
+            generic.Configuration.Username.Should().Be(
+                legacySnapshot && verified is null ? "legacy_user" : "generic_user", description);
+            generic.Configuration.ConfigurationRevision.Should().Be(
+                legacySnapshot && verified is null ? 0L : revision, description);
             return;
         }
 
-        // BOTH refuse. They must refuse for the same PUBLIC reason - the only thing a caller ever
-        // sees - even though their internal vocabularies differ.
-        OdooBlockedReason.From(live.Status).Should().Be(expectedReason, description);
+        // REFUSED, FOR THE STABLE PUBLIC REASON — the only thing a caller ever sees. This used to be
+        // asserted on both engines; with the old one retired the expectation comes from the theory
+        // data, which is where it was always declared.
         PublicReason(generic.BlockedReason).Should().Be(expectedReason, description);
         rig.Builder.Invocations.Should().Be(0, description);
     }
@@ -499,13 +514,9 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
         var generic = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
             configuration, providers, cfg, builder);
 
-        var liveResult = await live.ResolveOperationalAsync(OrgA, ConnectorId);
         var genericResult = await generic.ResolveOperationalAsync(Context());
 
-        liveResult.IsRunnable.Should().BeFalse();
         genericResult.IsEligible.Should().BeFalse();
-
-        OdooBlockedReason.From(liveResult.Status).Should().Be(OdooBlockedReason.CredentialInvalid);
         PublicReason(genericResult.BlockedReason).Should().Be(OdooBlockedReason.CredentialInvalid);
         builder.Invocations.Should().Be(0);
     }
@@ -540,19 +551,31 @@ public sealed class ConnectorExecutionEligibilityFoundationTests
 
             var rig = Build(revision, verified, marker ? Guid.NewGuid() : null, snapshot);
 
-            var live = await rig.Live.ResolveOperationalAsync(OrgA, ConnectorId);
             var generic = await rig.Generic.ResolveOperationalAsync(Context());
 
             var shape =
                 $"revision={revision} verified={verified} marker={marker} snapshot={snapshot}";
 
-            generic.IsEligible.Should().Be(live.IsRunnable, shape);
+            // THE RULE, STATED DIRECTLY RATHER THAN BORROWED. This sweep used to take its expectation
+            // from the retired engine, so deleting that reference would have deleted the assertion
+            // instead of a duplicate. The seven-state ownership rule the old engine encoded is written
+            // out here, in the order of precedence the platform actually applies:
+            //
+            //   1. a pending secret mutation outranks everything          -> RecoveryRequired
+            //   2. no configuration and no legacy snapshot                -> Unconfigured
+            //   3. a legacy snapshot while the latch is unset             -> ELIGIBLE on legacy
+            //   4. the latch set and verified == current revision         -> ELIGIBLE on generic
+            //   5. anything else with configuration present               -> NotVerified
+            var expectedReason =
+                marker ? ConnectorExecutionBlockedReason.RecoveryRequired
+                : revision == 0 && !snapshot ? ConnectorExecutionBlockedReason.Unconfigured
+                : snapshot && verified is null ? (ConnectorExecutionBlockedReason?)null
+                : verified is { } v2 && v2 == revision && revision > 0 ? null
+                : revision == 0 ? ConnectorExecutionBlockedReason.Unconfigured
+                : ConnectorExecutionBlockedReason.NotVerified;
 
-            if (!live.IsRunnable)
-            {
-                PublicReason(generic.BlockedReason)
-                    .Should().Be(OdooBlockedReason.From(live.Status), shape);
-            }
+            generic.IsEligible.Should().Be(expectedReason is null, shape);
+            generic.BlockedReason.Should().Be(expectedReason, shape);
 
             compared++;
         }

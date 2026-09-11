@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors;
 using System.Reflection;
 using FluentAssertions;
@@ -17,10 +19,12 @@ namespace OrqentraApi.Tests.Connectors;
 ///     old:  generic configuration is never consumed by execution
 ///     new:  generic configuration IS consumed, and only when it is eligible
 ///
-/// Everything routes through <see cref="IOdooExecutionConfigurationResolver"/>, which is why the
-/// matrix is proven here once rather than four times: sync, discovery, backfill and the scheduler
-/// all obtain configuration from it, and a structural test below pins that they cannot obtain it
-/// anywhere else.
+/// OPERATIONAL eligibility is asserted against the GENERIC engine —
+/// <c>IConnectorExecutionEligibilityService&lt;OdooRuntimeConfiguration&gt;</c> — which sync,
+/// discovery and backfill all reach through the generic operational orchestrator, and which the
+/// scheduler reaches by delegating to the shared sync funnel. The old resolver's operational entry
+/// point is RETIRED; what remains of it answers only the two legacy questions exercised further down
+/// (what an ordinary test should test, and what first activation may certify).
 /// </summary>
 public sealed class OdooExecutionEligibilityTests
 {
@@ -89,44 +93,66 @@ public sealed class OdooExecutionEligibilityTests
                 ConnectorConfigurationValue.FromString(OdooApiMode.Auto)),
         ]);
 
+    /// <summary>The operational answer, from the gate that actually decides it.</summary>
+    private static Task<ConnectorExecutionResolution<OdooRuntimeConfiguration>> OperationalAsync(
+        LegacyBackedConfigurationRepository config)
+        => D5TestWiring.OperationalEligibility(config)
+            .ResolveOperationalAsync(ConnectorExecutionContext.ForOrganization(OrgA, ConnectorId));
+
     // ── T17: the operational matrix ───────────────────────────────────────────
 
     /// <summary>
-    /// OPERATIONAL execution — sync, discovery, backfill, scheduler — in every state.
+    /// OPERATIONAL ELIGIBILITY — sync, discovery, backfill, scheduler — in EVERY ownership state,
+    /// asserted against the generic engine, which is now the only operational authority.
     ///
-    /// The two BlockedUnverified rows are the ones that matter most and they arrive from opposite
-    /// directions: state 3 has a working configuration it may no longer use, state 5 has never had
-    /// one. Neither may fall back, and state 3 specifically must not, because the latch proves it
-    /// already surrendered legacy ownership.
+    /// THE EXPECTATIONS ARE THE APPROVED SEVEN-STATE MODEL, WRITTEN OUT. This theory used to assert the
+    /// retired <c>ResolveOperationalAsync</c>'s own status vocabulary. The same seven rows are now pinned
+    /// against the gate's PUBLIC blocked reason and, for the three runnable states, against the STORE
+    /// the configuration came from — stronger than "runnable", because running state 4 on the generic
+    /// candidate would be exactly the ownership violation the model exists to prevent.
+    ///
+    /// The two NotVerified rows arrive from opposite directions: state 3 has a working configuration
+    /// it may no longer use, state 5 has never had one. Neither may fall back, and state 3 specifically
+    /// must not, because the latch proves it already surrendered legacy ownership.
     /// </summary>
     [Theory]
-    // state 1: marker held — refused from PostgreSQL alone, no Vault contact to decide it.
-    [InlineData(5L, 5L, true, false, OdooExecutionResolutionStatus.BlockedRecovery)]
-    // state 2: verified and current — the ONLY state generic configuration may be acted on.
-    [InlineData(5L, 5L, false, false, OdooExecutionResolutionStatus.GenericActive)]
-    // state 3: activated before, configuration since changed. NEVER a fallback.
-    [InlineData(6L, 5L, false, false, OdooExecutionResolutionStatus.BlockedUnverified)]
-    // state 4: adopted, unverified — keeps running on FROZEN legacy.
-    [InlineData(1L, null, false, true, OdooExecutionResolutionStatus.LegacyActive)]
-    // state 5: identical columns to state 4, and nothing to fall back to.
-    [InlineData(1L, null, false, false, OdooExecutionResolutionStatus.BlockedUnverified)]
-    // state 6: untouched legacy.
-    [InlineData(0L, null, false, true, OdooExecutionResolutionStatus.LegacyActive)]
-    // state 7: nothing anywhere.
-    [InlineData(0L, null, false, false, OdooExecutionResolutionStatus.Unconfigured)]
-    public async Task OperationalResolution_FollowsOwnershipState(
+    // state 1 RecoveryRequired: a held marker outranks everything — refused from PostgreSQL alone.
+    [InlineData(5L, 5L, true, false, ConnectorExecutionBlockedReason.RecoveryRequired, null)]
+    // state 2 GenericActive: verified and current — the ONLY state generic configuration may run.
+    [InlineData(5L, 5L, false, false, null, OdooConfigurationScope.Generic)]
+    // state 3 GenericUnverifiedUpdate: activated before, changed since. NEVER a fallback.
+    [InlineData(6L, 5L, false, false, ConnectorExecutionBlockedReason.NotVerified, null)]
+    // state 4 LegacyAdoptionCandidate: adopted, unverified — keeps running on FROZEN legacy.
+    [InlineData(1L, null, false, true, null, OdooConfigurationScope.Legacy)]
+    // state 5 GenericInitialUnverified: identical columns to state 4, nothing to fall back to.
+    [InlineData(1L, null, false, false, ConnectorExecutionBlockedReason.NotVerified, null)]
+    // state 6 LegacyManaged: untouched legacy.
+    [InlineData(0L, null, false, true, null, OdooConfigurationScope.Legacy)]
+    // state 7 UnconfiguredGeneric: nothing anywhere.
+    [InlineData(0L, null, false, false, ConnectorExecutionBlockedReason.Unconfigured, null)]
+    public async Task OperationalEligibility_FollowsTheSevenStateOwnershipModel(
         long revision, long? verified, bool pending, bool legacySnapshot,
-        OdooExecutionResolutionStatus expected)
+        ConnectorExecutionBlockedReason? expectedReason, OdooConfigurationScope? expectedScope)
     {
-        var (resolver, _, _) = Build(
+        var (_, _, config) = Build(
             revision, verified, pending ? Guid.NewGuid() : null, legacySnapshot);
 
-        var resolution = await resolver.ResolveOperationalAsync(OrgA, ConnectorId);
+        var resolution = await OperationalAsync(config);
 
-        resolution.Status.Should().Be(expected);
-        resolution.IsRunnable.Should().Be(
-            expected is OdooExecutionResolutionStatus.GenericActive
-                     or OdooExecutionResolutionStatus.LegacyActive);
+        resolution.BlockedReason.Should().Be(expectedReason);
+        resolution.IsEligible.Should().Be(expectedReason is null);
+
+        if (expectedScope is { } scope)
+        {
+            resolution.Configuration.Should().NotBeNull();
+            resolution.Configuration!.Scope.Should().Be(scope,
+                "a runnable connector must run on the store its ownership state selects");
+        }
+        else
+        {
+            resolution.Configuration.Should().BeNull(
+                "a refused connector must never be handed a configuration to act on");
+        }
     }
 
     /// <summary>
@@ -135,9 +161,9 @@ public sealed class OdooExecutionEligibilityTests
     [Fact]
     public async Task AnActiveGenericConnector_RunsOnTheGenericDocument_NotTheSnapshot()
     {
-        var (resolver, _, _) = Build(revision: 5, verified: 5, legacySnapshot: true);
+        var (_, _, config) = Build(revision: 5, verified: 5, legacySnapshot: true);
 
-        var resolution = await resolver.ResolveOperationalAsync(OrgA, ConnectorId);
+        var resolution = await OperationalAsync(config);
 
         resolution.Configuration!.Scope.Should().Be(OdooConfigurationScope.Generic);
         resolution.Configuration.Url.Should().Be("https://generic.example.com",
@@ -147,9 +173,9 @@ public sealed class OdooExecutionEligibilityTests
     [Fact]
     public async Task ACandidate_RunsOnTheFrozenSnapshot_NotTheGenericCandidate()
     {
-        var (resolver, _, _) = Build(revision: 1, verified: null, legacySnapshot: true);
+        var (_, _, config) = Build(revision: 1, verified: null, legacySnapshot: true);
 
-        var resolution = await resolver.ResolveOperationalAsync(OrgA, ConnectorId);
+        var resolution = await OperationalAsync(config);
 
         resolution.Configuration!.Scope.Should().Be(OdooConfigurationScope.Legacy);
         resolution.Configuration.Url.Should().Be("https://odoo.example.com",
@@ -160,20 +186,20 @@ public sealed class OdooExecutionEligibilityTests
     [Fact]
     public async Task AStoredSchemaFromAnotherVersion_BlocksExecution()
     {
-        var (resolver, _, _) = Build(revision: 5, verified: 5, schemaVersion: 99);
+        var (_, _, config) = Build(revision: 5, verified: 5, schemaVersion: 99);
 
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Status
-            .Should().Be(OdooExecutionResolutionStatus.SchemaUnsupported);
+        (await OperationalAsync(config)).BlockedReason
+            .Should().Be(ConnectorExecutionBlockedReason.SchemaUnsupported);
     }
 
     /// <summary>A present-but-unusable reference is Invalid, never "unconfigured".</summary>
     [Fact]
     public async Task AnUnusableCredentialReference_IsInvalid_NotUnconfigured()
     {
-        var (resolver, _, _) = Build(revision: 5, verified: 5, credentialRef: "nonsense");
+        var (_, _, config) = Build(revision: 5, verified: 5, credentialRef: "nonsense");
 
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Status
-            .Should().Be(OdooExecutionResolutionStatus.Invalid,
+        (await OperationalAsync(config)).BlockedReason
+            .Should().Be(ConnectorExecutionBlockedReason.CredentialInvalid,
                 "an operator with a corrupt reference must be sent to investigate, not to reconfigure");
     }
 
@@ -210,10 +236,10 @@ public sealed class OdooExecutionEligibilityTests
     [Fact]
     public async Task InTheInitialUnverifiedState_AnOrdinaryTestResolvesGenericAndMayVerify()
     {
-        var (resolver, _, _) = Build(revision: 1, verified: null, legacySnapshot: false);
+        var (resolver, _, config) = Build(revision: 1, verified: null, legacySnapshot: false);
 
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Status
-            .Should().Be(OdooExecutionResolutionStatus.BlockedUnverified);
+        (await OperationalAsync(config)).BlockedReason
+            .Should().Be(ConnectorExecutionBlockedReason.NotVerified);
 
         var desired = await resolver.ResolveDesiredAsync(OrgA, ConnectorId);
         desired.Configuration!.Scope.Should().Be(OdooConfigurationScope.Generic);
@@ -239,34 +265,43 @@ public sealed class OdooExecutionEligibilityTests
     // ── The structural half: nobody can get configuration anywhere else ───────
 
     /// <summary>
-    /// REPLACES the D4 allow-list guard. Every Odoo execution service takes the resolver, so the
-    /// matrix above governs all four callers rather than only the one it was measured on.
+    /// ONLY LEGACY TEST-CONNECTION STILL TAKES THE OLD RESOLVER — for a question the operational gate
+    /// deliberately does not answer.
     ///
-    /// The scheduler is deliberately included by construction rather than by its own dependency: it
-    /// calls SyncNowAsync, so it inherits the gate. That is why it must never grow a configuration
-    /// path of its own.
+    /// This used to assert that every Odoo execution service took the resolver, because the resolver
+    /// WAS the gate. Discovery, sync and backfill have all moved onto the generic operational
+    /// orchestrator and <c>ResolveOperationalAsync</c> no longer exists. What remains is
+    /// <c>OdooConnectorService</c>, whose legacy test-connection calls <c>ResolveDesiredAsync</c>: a
+    /// connector whose configuration changed after activation is operationally blocked, and a test is
+    /// precisely the way out of that state.
+    ///
+    /// The scheduler still must not resolve configuration itself — it delegates to the shared sync
+    /// funnel, and a configuration dependency here would be a second path to execution.
     /// </summary>
     [Fact]
-    public void EveryOdooExecutionService_TakesTheResolver()
+    public void OnlyLegacyTestConnection_StillTakesTheResolver()
     {
+        typeof(OdooConnectorService).GetConstructors().Single().GetParameters()
+            .Select(p => p.ParameterType)
+            .Should().Contain(typeof(IOdooExecutionConfigurationResolver),
+                "legacy test-connection resolves the DESIRED configuration through it");
+
         foreach (var type in new[]
                  {
-                     // OdooDiscoveryService is DELIBERATELY ABSENT: the discovery cutover moved it
-                     // onto the generic operational orchestrator, which owns the gate on its
-                     // behalf. Its migration is asserted positively in
-                     // OperationalExecutionStructureTests.Discovery_IsMigratedToTheOperationalOrchestrator.
-                     typeof(OdooConnectorService),
+                     typeof(OdooDiscoveryService),
                      typeof(OdooBackfillService),
+                     typeof(OdooSchedulerService),
+                     typeof(OdooDiscoveryExecutor),
+                     typeof(OdooSyncExecutor),
+                     typeof(OdooBackfillExecutor),
                  })
         {
             type.GetConstructors().Single().GetParameters()
                 .Select(p => p.ParameterType)
-                .Should().Contain(typeof(IOdooExecutionConfigurationResolver),
-                    $"{type.Name} must obtain configuration through the eligibility gate");
+                .Should().NotContain(typeof(IOdooExecutionConfigurationResolver),
+                    $"{type.Name} is operational: its admission belongs to the generic gate alone");
         }
 
-        // The scheduler must NOT resolve configuration itself — it delegates to SyncNowAsync, and a
-        // configuration dependency here would be a second path to execution.
         typeof(OdooSchedulerService).GetConstructors().Single().GetParameters()
             .Select(p => p.ParameterType)
             .Should().NotContain(typeof(IConnectorConfigurationRepository),
@@ -296,6 +331,7 @@ public sealed class OdooExecutionEligibilityTests
                      typeof(OdooConnectorService),
                      typeof(OdooDiscoveryExecutor),
                      typeof(OdooSyncExecutor),
+                     typeof(OdooBackfillExecutor),
                  })
         {
             type.GetConstructors().Single().GetParameters()

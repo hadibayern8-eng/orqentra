@@ -34,6 +34,23 @@ public static class D5TestWiring
     }
 
     /// <summary>
+    /// THE OPERATIONAL AUTHORITY, composed exactly as production composes it: the real generic
+    /// eligibility service, the real provider set and the real Odoo builder, over the given
+    /// configuration repository.
+    ///
+    /// Tests that used to observe "may this connector run" through the old resolver's
+    /// <c>ResolveOperationalAsync</c> ask THIS instead. That method is retired, and pointing the
+    /// observations at the gate that actually decides is stronger than keeping a second engine alive
+    /// purely so old tests have something to compare against.
+    /// </summary>
+    public static IConnectorExecutionEligibilityService<OdooRuntimeConfiguration> OperationalEligibility(
+        IConnectorConfigurationRepository configuration, IConfiguration? appConfiguration = null)
+        => new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
+            configuration, Providers,
+            appConfiguration ?? OrqentraApi.Tests.Secrets.TestVaultConfig.Build(),
+            new OdooRuntimeConfigurationBuilder());
+
+    /// <summary>
     /// The real hint store over the SAME configuration repository. Not a stub: the hint CAS is part
     /// of what every detection test proves.
     /// </summary>
@@ -121,6 +138,54 @@ public static class D5TestWiring
         return new ConnectorOperationOrchestrator<
             OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>(eligibility, executor);
     }
+
+    /// <summary>
+    /// Composes the Odoo BACKFILL chain the way DI composes it after the backfill cutover: the REAL
+    /// generic eligibility service over the SAME configuration repository, the REAL generic operational
+    /// orchestrator, and the REAL <see cref="OdooBackfillExecutor"/>.
+    ///
+    /// Nothing on the admission path is stubbed. Backfill is the operation that can CLEAR durable dedup
+    /// state, so a rig that faked the gate could prove a reset for a connector the platform would have
+    /// refused — which is exactly the defect this cutover closed.
+    /// </summary>
+    public static IConnectorOperationOrchestrator<
+        OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult> BuildBackfillOrchestrator(
+        IConnectorConfigurationRepository configuration,
+        IConfiguration appConfiguration,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IOdooSyncHistoryRepository history,
+        OrqentraApi.Events.IEventRepository events,
+        IHttpClientFactory httpClientFactory)
+    {
+        var eligibility = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
+            configuration, Providers, appConfiguration, new OdooRuntimeConfigurationBuilder());
+
+        var executor = new OdooBackfillExecutor(
+            secretStore, apiClientFactory, history, events, httpClientFactory, appConfiguration,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooBackfillExecutor>.Instance);
+
+        return new ConnectorOperationOrchestrator<
+            OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>(eligibility, executor);
+    }
+
+    /// <summary>The production Backfill service over the real chain above.</summary>
+    public static OdooBackfillService BuildBackfillService(
+        InMemoryConnectorRepository repository,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IOdooDiscoveryRepository discoveryRepo,
+        IOdooSyncHistoryRepository history,
+        OrqentraApi.Events.IEventRepository events,
+        IHttpClientFactory httpClientFactory,
+        IConfiguration appConfiguration,
+        IConnectorConfigurationRepository configuration)
+        => new(
+            discoveryRepo, appConfiguration,
+            BuildBackfillOrchestrator(
+                configuration, appConfiguration, secretStore, apiClientFactory,
+                history, events, httpClientFactory),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooBackfillService>.Instance);
 
     /// <summary>
     /// Builds the Odoo service with its D5 dependencies wired to ONE configuration repository.

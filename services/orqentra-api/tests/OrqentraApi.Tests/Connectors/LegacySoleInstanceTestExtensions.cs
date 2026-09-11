@@ -106,11 +106,33 @@ internal static class LegacySoleInstanceTestExtensions
             : null;
     }
 
+    /// <summary>
+    /// The sole-instance Backfill shim. It now builds the same trusted context shape a production caller
+    /// builds and converts the legacy wire mode exactly once, so a test exercising "the tenant's only
+    /// connector" still goes through the typed funnel.
+    ///
+    /// Provenance is System here: this helper stands in for a NON-HTTP caller. Tests that assert HTTP
+    /// provenance drive the real controller instead.
+    /// </summary>
     public static async Task<OdooBackfillResult> RunBackfillAsync(
         this IOdooBackfillService backfill, IOdooConnectorService connectors,
         string organizationId, OdooBackfillRequest request,
         string? actorUserId = null, CancellationToken ct = default)
         => await backfill.RunBackfillAsync(
-            organizationId, await connectors.RequireSoleConnectorIdAsync(organizationId, ct),
-            request, actorUserId, ct);
+            ConnectorExecutionContext.ForOrganization(
+                organizationId,
+                await connectors.RequireSoleConnectorIdAsync(organizationId, ct),
+                actorUserId),
+            new ConnectorBackfillRequest
+            {
+                Mode = OdooBackfillModes.FromWire(request.Mode),
+                Entities = request.Models,
+                From = string.IsNullOrWhiteSpace(request.From)
+                    ? null : DateTimeOffset.Parse(request.From),
+                To = string.IsNullOrWhiteSpace(request.To)
+                    ? null : DateTimeOffset.Parse(request.To),
+                DryRun = request.DryRun,
+                ConfirmForceRepublish = request.ConfirmForceRepublish,
+            },
+            ct);
 }

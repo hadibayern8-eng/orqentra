@@ -107,6 +107,47 @@ as before. No error code is defined for a discarded verification — it is not a
 
 ---
 
+## Connector Backfill Semantics
+
+`POST /v1/connectors/{connectorId}/backfill` requires **ConnectorManage**, not ConnectorOperate: it
+can republish unbounded volume and clear durable dedup state. Modes are unchanged — `rebuild_missing`,
+`force_republish` (which also requires `confirm_force_republish: true`) and `reset_sync_state`. The
+legacy `POST /v1/connectors/odoo/backfill` route keeps its own spelling of the first mode,
+`rebuild_missing_events`; each route rejects the other's spelling as an unknown mode.
+
+**Every mode requires an operationally eligible connector, and that now includes
+`reset_sync_state`.** An eligible connector is one with a verified current configuration epoch, a
+supported schema version, a usable credential reference and no credential change in flight — or a
+source-managed legacy configuration that still owns execution.
+
+> **Behaviour change.** `reset_sync_state` used to clear a connector's dedup and per-model sync state
+> WITHOUT checking operational eligibility, so a connector awaiting credential recovery, holding an
+> unverified configuration, or storing an unsupported schema version could still have that durable
+> state deleted. For a same-tenant connector that is not operationally eligible, the generic route now
+> answers **409 `CONFLICT`** and performs **no durable reset**.
+
+| Situation | Generic `POST /v1/connectors/{connectorId}/backfill` | Legacy `POST /v1/connectors/odoo/backfill` |
+|---|---|---|
+| Eligible connector | 200 with the backfill result | 200 with the backfill result |
+| Same-tenant connector not operationally eligible — any mode | **409 `CONFLICT`**; nothing is fetched, published or reset | **400 `BACKFILL_FAILED`**; nothing is fetched, published or reset |
+| Unknown or another tenant's connector, or a connector deleted before execution | 404 `NOT_FOUND` | 404 `NOT_FOUND` |
+| Unknown mode, or `force_republish` without confirmation | 400 `BAD_REQUEST` | 400 `INVALID_MODE` |
+| The backfill audit record cannot be written | 500 `INTERNAL_ERROR`; nothing executes | 500 `INTERNAL_ERROR`; nothing executes |
+
+**The two routes deliberately differ for a refused connector.** The legacy route maps the refusal to
+400 `BACKFILL_FAILED` itself, a pre-existing compatibility behaviour that is retained rather than
+silently aligned; clients of the generic route receive 409 `CONFLICT`.
+
+**The requested action is audited before eligibility.** When validation and planning succeed, the
+`backfill_started` audit record is written BEFORE the connector's operational eligibility is checked.
+A refused request is therefore still recorded, and so is a request whose connector was deleted before
+execution (which then answers 404). The record documents the privileged action requested, not proof
+that it executed.
+
+No route, request or response shape changed, and no error code was added.
+
+---
+
 ## Role Permission Matrix
 
 | Endpoint Group | Admin | Executive | Manager | Analyst | Employee |

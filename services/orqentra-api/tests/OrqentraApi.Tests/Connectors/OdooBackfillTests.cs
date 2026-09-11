@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 ﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -99,7 +100,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
             Mode = "force_republish",
         });
 
-        factory.BackfillService.Calls.Last().Request.Mode.Should().Be("force_republish");
+        factory.BackfillService.Calls.Last().Request.Mode.Should().Be(ConnectorBackfillMode.ForceRepublish);
     }
 
     [Fact]
@@ -113,7 +114,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
             Mode = "reset_sync_state",
         });
 
-        factory.BackfillService.Calls.Last().Request.Mode.Should().Be("reset_sync_state");
+        factory.BackfillService.Calls.Last().Request.Mode.Should().Be(ConnectorBackfillMode.ResetSyncState);
     }
 
     // ── Model selection ───────────────────────────────────────────────────────
@@ -131,7 +132,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         });
 
         var call = factory.BackfillService.Calls.Last();
-        call.Request.Models.Should().BeEquivalentTo(["sale.order", "account.move"]);
+        call.Request.Entities.Should().BeEquivalentTo(["sale.order", "account.move"]);
     }
 
     // ── Date range ────────────────────────────────────────────────────────────
@@ -150,8 +151,10 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
         });
 
         var call = factory.BackfillService.Calls.Last();
-        call.Request.From.Should().Be("2026-01-01");
-        call.Request.To.Should().Be("2026-06-01");
+        // The legacy DTO still posts ISO-8601 DATE TEXT; the controller parses it exactly once and
+        // everything past that boundary carries typed dates.
+        call.Request.From.Should().Be(DateTimeOffset.Parse("2026-01-01"));
+        call.Request.To.Should().Be(DateTimeOffset.Parse("2026-06-01"));
     }
 
     // ── Error handling ────────────────────────────────────────────────────────
@@ -317,7 +320,7 @@ public sealed class OdooBackfillTests(ApiWebApplicationFactory factory)
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var call = factory.BackfillService.Calls.Last();
-        call.Request.Mode.Should().Be("force_republish");
+        call.Request.Mode.Should().Be(ConnectorBackfillMode.ForceRepublish);
         call.Request.ConfirmForceRepublish.Should().BeTrue();
     }
 

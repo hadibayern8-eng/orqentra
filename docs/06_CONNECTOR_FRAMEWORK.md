@@ -3077,3 +3077,210 @@ second connector is framework-ready but deferred by sequencing; Item 10 remains 
 | `configuration_revision` on `odoo_sync_runs` | DEFERRED — needs V038+ |
 | `configuration_revision` on `odoo_discovery_snapshots` | DEFERRED — needs V038+ |
 | `reset_sync_state` gating | APPROVED but NOT implemented |
+
+## Odoo Backfill Cutover — COMPLETE
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**BACKFILL IS THE THIRD AND LAST ORDINARY OPERATIONAL CONSUMER** of the generic orchestrator, and
+`OdooBackfillExecutor` is the **third production `IConnectorOperationExecutor<,,>`**. With it, no
+ordinary Odoo operation resolves its own eligibility, and
+`IOdooExecutionConfigurationResolver.ResolveOperationalAsync` is **RETIRED** — removed from the
+interface and its implementation, not merely left without callers. (The generic
+`IConnectorExecutionEligibilityService.ResolveOperationalAsync` is the gate itself and is unaffected;
+only the Odoo resolver's method of the same name is gone.) The resolver survives for the two legacy
+questions the gate deliberately does not answer: `ResolveDesiredAsync` (legacy test-connection) and
+`ResolveCandidateForActivationAsync` (first activation).
+
+**One approved behaviour change: `reset_sync_state` is now gated.** It used to return from the service
+BEFORE the only eligibility call existed, so a connector awaiting secret recovery, holding an
+unverified epoch or storing an unsupported schema version could still have its dedup and per-model
+sync state deleted. Every mode now goes through one orchestrator call. `docs/05_API_SPEC.md` records the
+change under "Connector Backfill Semantics". No route, request or response shape changed, no error code
+was added, and `contracts/` has zero diff.
+
+### The live call graph
+
+```
+POST /v1/connectors/{connectorId}/backfill             [Authorize ConnectorManage]
+  ConnectorExecutionController.ResolveAsync
+    GetByIdAsync(connectorId, org)                     READ 1  tenant boundary + adapter identity
+  ConnectorAdapterBase.BackfillAsync
+    OdooConnectorAdapter.BackfillCoreAsync             EXACT context; From/To projected to their date
+      OdooBackfillService.RunBackfillAsync             thin funnel
+        mode + force-confirmation validation           400, before any side effect, no audit
+        ResolveBackfillPlanAsync                       ONE discovery-snapshot read -> frozen plan
+        WriteAuditLogAsync  backfill_started           fail-closed, BEFORE eligibility
+        orchestrator.RunAsync(context, execution, ct)
+          eligibility.ResolveOperationalAsync
+            GetOwnershipRowAsync                       READ 2  the ONE eligibility row version
+          ordinal source-identity check                executor vs PERSISTED source_system
+            OdooBackfillExecutor.ExecuteAsync          exhaustive mode switch
+              reset_sync_state -> ClearSyncStateForModelsAsync     no Vault, no network, no ingest
+              rebuild / force  -> Vault, authenticate, fetch with plan.FieldsFor(model), ingest
+```
+
+The legacy sole-instance route `POST /v1/connectors/odoo/backfill` resolves the sole Odoo instance
+(`ListByOrgAsync`, ordinal `"odoo"`), builds `ConnectorExecutionContext.ForOrganization(org,
+connectorId, actorUserId, HttpContext.GetConnectorRequestProvenance())` — the same shared provenance
+helper the generic routes use — converts the wire mode with `OdooBackfillModes.FromWire`, and reaches
+the SAME funnel.
+
+### Read counts
+
+| Path | Before | After |
+|------|--------|-------|
+| Generic HTTP rebuild / force | **3** — controller `GetByIdAsync`, service `GetOdooConnectorAsync`, resolver → `GetOwnershipRowAsync` | **2** — controller `GetByIdAsync`, the gate's `GetOwnershipRowAsync` |
+| Generic HTTP reset | 2 — controller `GetByIdAsync`, service `GetOdooConnectorAsync`; **no eligibility read at all** | **2** — controller `GetByIdAsync`, the gate's `GetOwnershipRowAsync` |
+| Shared service path alone | 2 (rebuild / force), 1 (reset) | **1** — the gate's ownership read, every mode |
+| Discovery-snapshot reads | 0, 1 or 2 depending on request shape and mode | **exactly 1**, before the audit |
+
+The connector-row read's only live use was echoing back the id the caller supplied. The generic route
+already selected the adapter from the persisted `source_system`, the legacy route already filters
+ordinally on `"odoo"`, and the gate reports a missing or cross-tenant connector as not-found from the
+same ownership row it uses for eligibility — so the read went with no loss.
+
+### The frozen plan
+
+`OdooBackfillPlan` (models, warnings, per-model available field sets) is resolved ONCE, before the
+audit. The audit names exactly those models and the executor fetches with exactly those field sets.
+Before this slice the rebuild path read the snapshot a second time for its field lists, so a
+concurrent discovery run could make the trail describe one plan while execution used another
+snapshot's fields. The executor has no discovery repository at all. The snapshot document itself does
+not cross the execution boundary — only its field sets do.
+
+### The audit precedes the gate — and the D-1 decision
+
+`backfill_started` records the privileged action a ConnectorManage holder REQUESTED. It is written
+fail-closed by the service, after validation and planning and BEFORE eligibility; it is never written
+inside the executor, and there is no completion audit.
+
+| Situation | Audit row | Outcome |
+|-----------|-----------|---------|
+| Eligible | exists | executes |
+| Same-tenant, refused by state (any mode) | **exists** | refused; executor, Vault, network, ingest and every mutation 0 |
+| Connector disappears after the audit, before the gate (**D-1**) | **exists — kept** | 404 `NOT_FOUND`; nothing executes |
+| Audit write fails | none | 500 `INTERNAL_ERROR`; the gate is never read, nothing executes |
+| Unknown or cross-tenant connector (generic) | none | 404 at the controller, before the service |
+| Invalid mode / force without confirmation | none | 400, before planning |
+
+**D-1 is approved as designed:** suppressing that row would require exactly the connector read this
+slice removed, and a row recording that an action was requested is true whether or not it ran. No
+connector read may be reintroduced to suppress it. `docs/03_BACKEND_RULES.md` records the ordering as
+a durable rule.
+
+### Generic and legacy refusal statuses deliberately differ
+
+| Refusal | Generic route | Legacy route |
+|---------|---------------|--------------|
+| Same-tenant connector not operationally eligible | **409 `CONFLICT`** (`GlobalExceptionFilter` maps `InvalidOperationException`) | **400 `BACKFILL_FAILED`** (the legacy controller catches it) |
+
+This divergence is pre-existing route-level mapping. It is retained as **compatibility debt** rather
+than normalised inside a cutover, and both halves are pinned by regression tests in the shared factory
+and in the real-PG suite.
+
+### No ConnectorRecord crosses the boundary
+
+`OdooBackfillExecutor` receives only a trusted `ConnectorExecutionContext`, an already-approved
+`OdooRuntimeConfiguration`, a closed `OdooBackfillExecution` (mode, dry-run, from, to, frozen plan) and
+a `CancellationToken`. Its seven dependencies are `ISecretStore`, `IOdooApiClientFactory`,
+`IOdooSyncHistoryRepository`, `IEventRepository`, `IHttpClientFactory`, `IConfiguration` and its
+logger. It holds no configuration repository, no connector repository, no discovery repository, no
+eligibility service, no runtime-configuration builder and no execution resolver. It writes no health
+and no sync-run history. `ClearSyncStateForModelsAsync` has exactly one production caller: this
+executor.
+
+Legacy-scoped runtime configurations carry `ConfigurationRevision = 0` through the shared
+`OdooRuntimeConfigurationProjection`, as for discovery and sync.
+
+### Two defects found and fixed in this slice
+
+- **A REGRESSION INTRODUCED DURING THIS SLICE, CAUGHT BY A FOCUSED TEST.** The adapter at first passed
+  the caller's full `From` / `To` instants through, where the pre-cutover code used their date
+  component only. The `OdooDateComponent` projection is restored in
+  `OdooConnectorAdapter.BackfillCoreAsync` and pinned. It deliberately preserves the pre-existing
+  server-local-midnight parse behaviour; that quirk is recorded, not fixed.
+- **A PRE-EXISTING PRODUCTION DEFECT, CAUGHT ONLY BY THE REAL-POSTGRESQL GATE.**
+  `PostgresOdooSyncHistoryRepository.ClearSyncStateForModelsAsync` bound its model list as a bare
+  `NpgsqlDbType.Array`, which Npgsql 8 refuses outright ("Cannot set NpgsqlDbType to just Array,
+  Binary-Or with the element type"). **A non-dry-run `reset_sync_state` had therefore never succeeded
+  against PostgreSQL** — it surfaced as a 400 carrying the driver's message. In-memory doubles cannot
+  see a driver's parameter rules, so the shared factory never noticed. Both bindings are now
+  `NpgsqlDbType.Array | NpgsqlDbType.Text`. This is a parameter-type correction only: no SQL text,
+  schema, grant or RLS change. It is pinned by the live eligible-reset test AND by a production-wide
+  structural guard, `EveryNpgsqlArrayParameter_NamesItsElementType`, which fails on any
+  `NpgsqlDbType.Array` not combined with an element type (in either operand order) anywhere in
+  `src/OrqentraApi`.
+
+### Recorded deviations
+
+- A request that names its models explicitly now reads the discovery snapshot once before the audit
+  (previously zero before the audit). So a discovery-table failure now stops the request before it is
+  audited, where previously an explicit-model request was audited first.
+- The audit's `from` / `to` are now normalised to `yyyy-MM-dd` on both routes. For the documented
+  date-only inputs they are identical to before.
+- The legacy route now passes the request's cancellation token (`HttpContext.RequestAborted`) into
+  backfill; before this slice it passed none, so a legacy backfill ran on after a client disconnect.
+  This matches the generic backfill route and the legacy sync and discovery routes migrated before it.
+
+### Evidence
+
+- **REAL-POSTGRESQL GATE — GREEN. `BackfillCutoverLiveRlsTests` 22 passed / 0 failed / 0 SKIPPED**
+  against the disposable `orqentra_rls_test` database as the actual restricted `orqentra_api` role
+  (`session_user = current_user = orqentra_api`, `rolsuper = false`, `rolbypassrls = false`, proved
+  from the database's own answer). Covers the production composition; an eligible rebuild; an
+  eligible reset clearing only the target model of only the addressed connector (another model and a
+  sibling connector byte-identical, audited models == executed models); eleven refused cases across
+  states and modes, each 409 `CONFLICT` with the audit row present and dedup rows byte-identical; both
+  source-managed fallbacks; cross-tenant 404 with no audit; **D-1** (404 `NOT_FOUND`, the audit row
+  remains); an audit failure (500 `INTERNAL_ERROR`, nothing executed); a dry-run reset; and the legacy
+  route's refused reset (400 `BACKFILL_FAILED`, audit present, nothing reset).
+- Audit rows are read back through the admin connection because `orqentra_api` holds INSERT only on
+  `audit_log` — no grant was changed to make them readable. They are scoped by `resource_id` and
+  `created_at` and never deleted. The audit-failure case holds an admin `ACCESS EXCLUSIVE` lock on
+  `audit_log` with a bounded `lock_timeout`; nothing is dropped or altered.
+- Faked seams in the live factory, stated honestly: the credential store, the Odoo client, ingest
+  HTTP, the ClickHouse-backed `IEventRepository` and the coordination store. Everything on the path
+  from the controller to PostgreSQL — the repositories, the gate, the orchestrator, the executor and
+  the audit — is the production composition.
+- `OdooBackfillCutoverTests` (DB-free) and `BackfillBlockedStatusCompatibilityTests` (shared factory)
+  cover the eligible modes, the dry-run reset, every refused state in every mode, not-found, both
+  fallbacks, source-identity mismatch, missing secret, auth failure, the frozen plan's field sets, an
+  audit failure stopping before the gate, one plan read, force without confirmation, a context with
+  no connector id, the adapter's exact-context and date projection, the legacy controller's context
+  and mode conversion, and the 409 / 400 divergence. Because the audit is inline Npgsql, post-audit
+  behaviour on the DB-free path (D-1, refused-with-audit, a real reset) is proven only in the live
+  suite — stated rather than simulated.
+- Tenancy real-RLS suite **207 / 0 / 0**. Full `orqentra-api` suite with the RLS environment ACTIVE
+  **2328 total: 2290 passed / 0 failed / 38 skipped**; the 38 are the pre-existing real-Vault suites
+  on their own environment variable, and there are ZERO RLS skips.
+- **Non-vacuity: seven probes, every one compiled, every revert SHA-256 byte-identical.** Smuggling
+  `IConnectorRepository` into the executor, smuggling `IConnectorConfigurationRepository` into it,
+  letting the service hold the executor, reintroducing `ResolveOperationalAsync` (declared and
+  called), calling the reset mutation from the service, moving the audit after the orchestrator, and
+  restoring one bare array binding — each failed its guards. One earlier probe did not compile (a
+  wrongly qualified type name) and was recorded INVALID and redone.
+
+**No migration. No SQL schema, RLS policy, grant or infra change. No public contract change.** V037
+remains head; V038 does not exist.
+
+**Status after this slice:** Connector Health Persistence Correction DONE (`289e56f`); Odoo Sync +
+Scheduler Cutover DONE (`2bcd96d`); **Odoo Backfill Cutover COMPLETE**; the old operational resolver
+method is **RETIRED**; **Generic Execution-Eligibility Abstraction DONE** — no ordinary Odoo operational
+consumer resolves its own eligibility, and the old operational resolver is retired; a second connector
+is framework-ready but deferred by sequencing; Item 10 remains IN PROGRESS.
+
+### Named debt carried forward
+
+| Debt | State |
+|------|-------|
+| Generic 409 vs legacy 400 `BACKFILL_FAILED` for a refused backfill | Compatibility debt, deliberately retained |
+| No completion audit for backfill; `audit_log.ip_address` not written | DEFERRED |
+| Reset's two DELETEs are not in one transaction, and only the first count is reported | DEFERRED |
+| Adapter date projection parses as server-local midnight | Pre-existing, preserved exactly |
+| `ConnectorRecord.Enabled` is not part of operational eligibility | DEFERRED |
+| Mock sync path (`RunMockSyncAsync`) | UNREACHABLE dead code, unchanged |
+| Cancellation can leave a `running` sync-run row | Unchanged |
+| Scheduler cross-tenant enumeration | DEFERRED — the fence stays shut |
+| `configuration_revision` on sync runs and discovery snapshots | DEFERRED — needs V038+ |
+| Legacy sole-instance route retirement | Separate, separately approved decision |

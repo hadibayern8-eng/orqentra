@@ -1,590 +1,252 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
-using OrqentraApi.Connectors.Models;
-using OrqentraApi.Connectors.Odoo.Adapters;
-using OrqentraApi.Events;
-using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
-/// SaaS-safe event recovery for the Odoo connector.
-/// Tenant-isolated: every query is scoped to organization_id and connector_id.
-/// Never exposes api_key, credential_ref, or sensitive payloads in logs or responses.
+/// SaaS-safe event recovery for the Odoo connector: the shared funnel both the generic connector-id
+/// route and the legacy sole-instance route reach.
+///
+/// LIVE ON THE GENERIC OPERATIONAL ORCHESTRATOR — THE LAST ORDINARY OPERATION TO MIGRATE. It resolves
+/// no eligibility of its own, reads no credential, contacts no source and mutates no dedup state. It
+/// hands a trusted <see cref="ConnectorExecutionContext"/> and a typed
+/// <see cref="OdooBackfillExecution"/> to
+/// <see cref="IConnectorOperationOrchestrator{TConfiguration, TRequest, TResult}"/>, which performs the
+/// one ownership read, applies the generic operational invariant, proves the executor's source identity
+/// against the PERSISTED one, and only then reaches <see cref="OdooBackfillExecutor"/>.
+///
+/// THE GATE NOW COVERS reset_sync_state, WHICH IS THE POINT OF THIS SLICE. That mode used to return
+/// from this method BEFORE the only eligibility call existed, so a connector awaiting secret recovery,
+/// holding an unverified epoch, or storing an unsupported schema version could still have its durable
+/// dedup state DELETED — weaker than every other operation in the platform. Every mode now goes through
+/// one orchestrator call, so the property is structural rather than a branch someone must remember.
+///
+/// THE AUDIT STAYS HERE, AND STAYS BEFORE ELIGIBILITY. <c>backfill_started</c> records the privileged
+/// action an operator REQUESTED, which is true whether or not connector state later permits execution.
+/// Moving it after the gate would lose every refused privileged request from the trail, and moving it
+/// into the executor would make it unreachable for exactly the requests most worth recording. It is
+/// fail-closed: if the audit cannot be written, nothing else happens.
+///
+/// IT NO LONGER READS THE CONNECTOR ROW. That read's only live use was <c>connector.ConnectorId</c> —
+/// echoing back the id the caller supplied. Its incidental benefits are both supplied upstream: the
+/// generic route already selected the adapter from the persisted <c>source_system</c> and the legacy
+/// route already filtered ordinally on "odoo", while the gate reports a missing or cross-tenant
+/// connector as not-found from the same ownership row it uses for eligibility.
 /// </summary>
 public sealed class OdooBackfillService(
-    IConnectorRepository        connectorRepository,
-    ISecretStore                secretStore,
-    IOdooApiClientFactory       apiClientFactory,
     IOdooDiscoveryRepository    discoveryRepository,
-    IOdooSyncHistoryRepository  syncHistoryRepository,
-    IEventRepository            eventRepository,
-    IHttpClientFactory          httpClientFactory,
     IConfiguration              configuration,
-    IOdooExecutionConfigurationResolver resolver,
+    IConnectorOperationOrchestrator<
+        OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult> backfill,
     ILogger<OdooBackfillService> logger) : IOdooBackfillService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
+    /// <summary>
+    /// THE ONE BACKFILL FUNNEL. Both HTTP entry points arrive here, which is why validation, the frozen
+    /// plan and the audit sit here rather than in either of them.
+    ///
+    /// THE ORDER IS THE SAFETY PROPERTY, AND IT IS DELIBERATELY UNUSUAL:
+    ///
+    ///   1. validate the mode and the force-republish confirmation   ← cheap, before any side effect
+    ///   2. freeze the target-model plan                             ← the audit must name it
+    ///   3. write the fail-closed backfill_started audit             ← BEFORE eligibility
+    ///   4. generic operational eligibility, then the executor
+    ///
+    /// Step 3 before step 4 is the load-bearing part. The audit records what a ConnectorManage holder
+    /// ASKED FOR; whether connector state then permits it is a different fact, and a trail that only
+    /// contained permitted requests would be missing exactly the ones worth reviewing.
+    /// </summary>
     public async Task<OdooBackfillResult> RunBackfillAsync(
-        string organizationId,
-        Guid requestedConnectorId,
-        OdooBackfillRequest request,
-        string? actorUserId = null,
+        ConnectorExecutionContext context,
+        ConnectorBackfillRequest request,
         CancellationToken ct = default)
     {
-        var startedAt = DateTimeOffset.UtcNow;
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(request);
 
-        ValidateMode(request.Mode);
+        var organizationId = context.OrganizationId;
 
-        // force_republish requires explicit opt-in to prevent accidental mass-republish.
-        if (request.Mode == "force_republish" && !request.ConfirmForceRepublish)
+        // Named for the caller's benefit only — the gate reads the connector id off the context itself
+        // and refuses a context without one rather than inferring a sole instance.
+        var connectorId = context.ConnectorId
+            ?? throw new ArgumentException(
+                "An Odoo backfill requires an explicit ConnectorId on the execution context. An "
+                + "organization may own several Odoo connector instances, so the instance cannot be "
+                + "inferred from the organization alone.",
+                nameof(context));
+
+        // force_republish requires explicit opt-in to prevent accidental mass-republish. Checked here,
+        // before the audit, because a request that was never admissible should not be recorded as one.
+        if (request.Mode == ConnectorBackfillMode.ForceRepublish && !request.ConfirmForceRepublish)
             throw new ArgumentException(
                 "force_republish requires confirm_force_republish = true. " +
                 "Set this field explicitly to confirm you intend to re-dispatch all records " +
                 "regardless of what is already stored in ClickHouse.");
 
-        // Resolve connector record (tenant-safe — scoped to organizationId).
-        var connector = await GetOdooConnectorAsync(organizationId, requestedConnectorId, ct);
-        if (connector is null)
-            throw new KeyNotFoundException(
-                $"No Odoo connector registered for organization {organizationId}");
-
-        var connectorId = connector.ConnectorId;
-
-        // Determine target models — always from THIS tenant's discovery snapshot.
-        var (targetModels, resolveWarnings) = await ResolveTargetModelsAsync(
-            organizationId, connectorId, request, ct);
+        // ── THE FROZEN PLAN ───────────────────────────────────────────────────
+        // Resolved ONCE. The audit names these models and the executor uses these field sets, so there
+        // is no window in which a concurrent discovery run makes the trail describe a different plan
+        // from the one that ran.
+        var plan = await ResolveBackfillPlanAsync(organizationId, connectorId, request, ct);
 
         // Date range sanity warning (> 90 days is allowed but expensive).
-        var warnings = new List<string>(resolveWarnings);
-        var fromDate = TryParseDate(request.From);
-        var toDate   = TryParseDate(request.To);
-        if (fromDate.HasValue && toDate.HasValue && (toDate.Value - fromDate.Value).TotalDays > 90)
+        var warnings = new List<string>(plan.Warnings);
+        if (request.From is { } fromDate && request.To is { } toDate
+            && (toDate - fromDate).TotalDays > 90)
+        {
             warnings.Add(
-                $"Date range spans {(int)(toDate.Value - fromDate.Value).TotalDays} days. " +
+                $"Date range spans {(int)(toDate - fromDate).TotalDays} days. " +
                 "Only the most recent records per model are fetched (limit 500). " +
                 "Consider narrowing the range for complete coverage.");
+        }
 
+        plan = plan with { Warnings = warnings };
+
+        // ── FAIL-CLOSED AUDIT, BEFORE ELIGIBILITY ─────────────────────────────
+        // Throws AuditLogWriteException on any failure, which reaches the caller as a 500. Nothing
+        // below runs: no eligibility, no executor, no Vault, no network, no mutation.
         await WriteAuditLogAsync(
-            organizationId, connectorId, actorUserId,
-            request.Mode, targetModels, request.DryRun,
-            request.From, request.To, ct);
+            organizationId, connectorId, context.ActorUserId,
+            OdooBackfillModes.ToWire(request.Mode), plan.Models, request.DryRun,
+            request.From?.ToString("yyyy-MM-dd"), request.To?.ToString("yyyy-MM-dd"), ct);
 
-        if (request.Mode == "reset_sync_state")
-        {
-            return await ResetSyncStateAsync(
-                organizationId, connectorId, targetModels, request, warnings, startedAt, ct);
-        }
+        var run = await backfill.RunAsync(
+            context,
+            new OdooBackfillExecution
+            {
+                Mode   = request.Mode,
+                DryRun = request.DryRun,
+                From   = request.From,
+                To     = request.To,
+                Plan   = plan,
+            },
+            ct);
 
-        return await RebuildEventsAsync(
-            organizationId, connectorId, connector, targetModels, request, warnings, startedAt, ct);
-    }
+        // ── NOT FOUND: missing, or another tenant's. Deliberately the same answer ──
+        // The gate already established this from its own ownership read, so recovering the 404 costs no
+        // second read. The audit row above SURVIVES: it records that the action was requested, not that
+        // it executed, and suppressing it would require exactly the connector read this slice removed.
+        if (run.Eligibility == ConnectorExecutionEligibility.NotFound)
+            throw new KeyNotFoundException($"Connector {connectorId} not found");
 
-    // ── reset_sync_state ──────────────────────────────────────────────────────
-
-    private async Task<OdooBackfillResult> ResetSyncStateAsync(
-        string organizationId, Guid connectorId,
-        IReadOnlyList<string> targetModels,
-        OdooBackfillRequest request,
-        List<string> warnings,
-        DateTimeOffset startedAt, CancellationToken ct)
-    {
-        var cleared = request.DryRun
-            ? 0
-            : await syncHistoryRepository.ClearSyncStateForModelsAsync(
-                organizationId, connectorId, targetModels, ct);
-
-        logger.LogInformation(
-            "Odoo backfill reset_sync_state org={OrgId} connector={ConnectorId} " +
-            "models={Models} cleared={Cleared} dry_run={DryRun}",
-            organizationId, connectorId, string.Join(",", targetModels), cleared, request.DryRun);
-
-        var modelResults = targetModels.Select(m => new OdooBackfillModelResult
-        {
-            Model             = m,
-            RecordsScanned    = 0,
-            EventsMissing     = 0,
-            EventsRepublished = request.DryRun ? 0 : cleared,
-            EventsAlreadyPresent = 0,
-            FailedRecords     = 0,
-            Status            = request.DryRun ? "dry_run" : "cleared",
-        }).ToList();
-
-        return new OdooBackfillResult
-        {
-            Mode                      = request.Mode,
-            DryRun                    = request.DryRun,
-            Models                    = modelResults,
-            TotalRecordsScanned       = 0,
-            TotalEventsMissing        = 0,
-            TotalEventsRepublished    = request.DryRun ? 0 : cleared,
-            TotalEventsAlreadyPresent = 0,
-            TotalFailedRecords        = 0,
-            Status                    = request.DryRun ? "dry_run" : "success",
-            StartedAt                 = startedAt,
-            CompletedAt               = DateTimeOffset.UtcNow,
-            Warnings                  = warnings,
-        };
-    }
-
-    // ── rebuild_missing_events / force_republish ──────────────────────────────
-
-    private async Task<OdooBackfillResult> RebuildEventsAsync(
-        string organizationId, Guid connectorId,
-        ConnectorRecord connector,
-        IReadOnlyList<string> targetModels,
-        OdooBackfillRequest request,
-        List<string> warnings,
-        DateTimeOffset startedAt, CancellationToken ct)
-    {
-        // OPERATIONAL resolver. Backfill republishes historical records into the real pipeline,
-        // so it is the LAST place an unverified configuration should be allowed to run.
-        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
-        if (!resolution.IsRunnable)
+        // ── REFUSED BY STATE ──────────────────────────────────────────────────
+        // The executor was never reached, so Vault, the source network, ingest and every durable
+        // mutation are untouched — including the reset delete, which is the gap this slice closed.
+        //
+        // InvalidOperationException is the EXISTING mechanism: GlobalExceptionFilter maps it to
+        // 409 CONFLICT on the generic route, and the legacy controller catches it and answers
+        // 400 BACKFILL_FAILED. That divergence is pre-existing route-level mapping and is deliberately
+        // left alone here rather than normalised inside a cutover.
+        if (!run.Ran)
         {
             logger.LogWarning(
-                "Odoo backfill blocked by state org={OrgId} connector={ConnectorId} status={Status}",
-                organizationId, connectorId, resolution.Status);
+                "Odoo backfill blocked by state org={OrgId} connector={ConnectorId} reason={Reason}",
+                organizationId, connectorId, run.BlockedReason);
+
             throw new InvalidOperationException(
-                resolution.Reason ?? "Configuration is not eligible for execution.");
+                run.Reason ?? "Configuration is not eligible for execution.");
         }
 
-        var runtime   = resolution.Configuration!;
-        var reference = runtime.CredentialReference;
-        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
-
-        if (!hasKey)
-        {
-            logger.LogWarning(
-                "Odoo backfill attempted without credentials org={OrgId} connector={ConnectorId}",
-                organizationId, connectorId);
-            throw new InvalidOperationException(
-                "Odoo connector is not configured with credentials. " +
-                "Configure the connector with a real API key before running backfill.");
-        }
-
-        var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
-        var config   = RuntimeAsLegacyMap(runtime);
-        var url      = runtime.Url;
-        var db       = runtime.Database;
-        var username = runtime.Username;
-        var connTz   = runtime.Timezone;
-        var connFmt  = runtime.DateFormat;
-
-        var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
-            config, url, db, username, apiKey, ct);
-
-        if (resolveError is not null)
-        {
-            throw new InvalidOperationException(
-                $"Could not authenticate with Odoo: {resolveError}");
-        }
-
-        // requestedFrom/toDate were already parsed in RunBackfillAsync for the warning check.
-        var requestedFrom = TryParseDate(request.From);
-        var toDate        = TryParseDate(request.To);
-
-        var snapshot = await discoveryRepository.GetLatestSnapshotAsync(
-            organizationId, connectorId, ct);
-
-        var httpClient   = httpClientFactory.CreateClient("ingest");
-        var ingestUrl    = IngestBaseUrl();
-        var modelResults = new List<OdooBackfillModelResult>();
-
-        var totalScanned     = 0;
-        var totalMissing     = 0;
-        var totalRepublished = 0;
-        var totalPresent     = 0;
-        var totalFailed      = 0;
-
-        foreach (var modelName in targetModels)
-        {
-            if (!OdooAdapterRegistry.TryGet(modelName, out var adapter))
-            {
-                modelResults.Add(new OdooBackfillModelResult
-                {
-                    Model  = modelName,
-                    Status = "skipped",
-                    Error  = "No adapter registered for this model",
-                });
-                continue;
-            }
-
-            // Auto-detect the recovery window start from ClickHouse when no explicit override is given.
-            // force_republish intentionally skips this so all records are re-fetched unconditionally.
-            DateTimeOffset? fromDate       = requestedFrom;
-            DateTimeOffset? detectedFrom   = null;
-            if (fromDate is null && request.Mode != "force_republish")
-            {
-                detectedFrom = await eventRepository.GetLastEventTimeForModelAsync(
-                    organizationId, connectorId.ToString(), modelName, ct);
-                fromDate = detectedFrom;
-
-                logger.LogDebug(
-                    "Backfill auto-detected from={From} model={Model} org={OrgId}",
-                    detectedFrom?.ToString("O") ?? "null", modelName, organizationId);
-            }
-
-            var modelResult = await RunModelBackfillAsync(
-                organizationId, connectorId, adapter, snapshot,
-                client!, uid, apiKey, db,
-                connTz, connFmt,
-                fromDate, toDate,
-                request.Mode, request.DryRun,
-                detectedFrom,
-                ingestUrl, httpClient, ct);
-
-            modelResults.Add(modelResult);
-            totalScanned     += modelResult.RecordsScanned;
-            totalMissing     += modelResult.EventsMissing;
-            totalRepublished += modelResult.EventsRepublished;
-            totalPresent     += modelResult.EventsAlreadyPresent;
-            totalFailed      += modelResult.FailedRecords;
-        }
-
-        var overallStatus = totalFailed == 0 ? "success"
-            : totalRepublished > 0 ? "partial_success"
-            : "failed";
-
-        logger.LogInformation(
-            "Odoo backfill completed org={OrgId} connector={ConnectorId} mode={Mode} " +
-            "scanned={Scanned} missing={Missing} republished={Republished} " +
-            "present={Present} failed={Failed} dry_run={DryRun}",
-            organizationId, connectorId, request.Mode,
-            totalScanned, totalMissing, totalRepublished, totalPresent, totalFailed,
-            request.DryRun);
-
-        return new OdooBackfillResult
-        {
-            Mode                      = request.Mode,
-            DryRun                    = request.DryRun,
-            Models                    = modelResults,
-            TotalRecordsScanned       = totalScanned,
-            TotalEventsMissing        = totalMissing,
-            TotalEventsRepublished    = totalRepublished,
-            TotalEventsAlreadyPresent = totalPresent,
-            TotalFailedRecords        = totalFailed,
-            Status                    = request.DryRun ? "dry_run" : overallStatus,
-            StartedAt                 = startedAt,
-            CompletedAt               = DateTimeOffset.UtcNow,
-            Warnings                  = warnings,
-        };
+        return run.Result!;
     }
 
-    private async Task<OdooBackfillModelResult> RunModelBackfillAsync(
-        string organizationId, Guid connectorId,
-        IOdooModelSyncAdapter adapter, OdooDiscoverySnapshot? snapshot,
-        IOdooApiClient client, int uid, string apiKey, string db,
-        string? connTz, string? connFmt,
-        DateTimeOffset? fromDate, DateTimeOffset? toDate,
-        string mode, bool dryRun,
-        DateTimeOffset? detectedFrom,
-        string ingestUrl, HttpClient httpClient,
-        CancellationToken ct)
-    {
-        var modelName = adapter.ModelName;
-
-        // Build search domain: start from since=fromDate, then append to-filter manually.
-        var domain = new List<object[]>(adapter.BuildSearchDomain(fromDate) ?? []);
-        if (toDate.HasValue)
-        {
-            var toStr = toDate.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss");
-            domain.Add(["write_date", "<=", toStr]);
-        }
-
-        var availableFields = GetAvailableFieldsForModel(snapshot, modelName);
-        var fieldList       = adapter.BuildFieldList(availableFields);
-
-        OdooFetchRecordsResult fetchResult;
-        try
-        {
-            fetchResult = await client.FetchRecordsAsync(
-                db, uid, apiKey, modelName,
-                domain.Count > 0 ? domain : null,
-                fieldList, limit: 500, ct);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                "Backfill fetch threw model={Model} connector={ConnectorId}: {Error}",
-                modelName, connectorId, ex.Message);
-            return new OdooBackfillModelResult
-            {
-                Model  = modelName, Status = "failed",
-                Error  = ex.Message,
-            };
-        }
-
-        if (!fetchResult.Success)
-        {
-            return new OdooBackfillModelResult
-            {
-                Model  = modelName, Status = "failed",
-                Error  = fetchResult.Error,
-            };
-        }
-
-        // For rebuild_missing_events: load set of already-present (recordId, eventType) from ClickHouse.
-        IReadOnlySet<(string, string)> existingKeys = new HashSet<(string, string)>();
-        if (mode == "rebuild_missing_events")
-        {
-            existingKeys = await eventRepository.GetExistingEventKeysForModelAsync(
-                organizationId, connectorId.ToString(), modelName,
-                fromDate, toDate, ct);
-        }
-
-        var scanned         = fetchResult.Records.Count;
-        var missing         = 0;
-        var republished     = 0;
-        var present         = 0;
-        var failed          = 0;
-        string? firstError  = null;
-        var failedIds       = new List<string>();
-
-        foreach (var record in fetchResult.Records)
-        {
-            AdapterEvent? mapped;
-            try
-            {
-                mapped = adapter.MapRecord(
-                    record, connectorId.ToString(), organizationId, connTz, connFmt);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    "Backfill MapRecord threw model={Model} connector={ConnectorId}: {Error}",
-                    modelName, connectorId, ex.Message);
-                firstError ??= $"MapRecord error: {ex.Message}";
-                failed++;
-                continue;
-            }
-
-            if (mapped is null) { firstError ??= "Adapter returned null for a record"; failed++; continue; }
-
-            // Idempotency key (same algorithm as normal sync).
-            var iKey = ComputeIdempotencyKey(
-                organizationId, connectorId.ToString(),
-                modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
-
-            if (mode == "rebuild_missing_events")
-            {
-                var alreadyPresent = existingKeys.Contains((mapped.RecordId, mapped.EventType));
-                if (alreadyPresent) { present++; continue; }
-                missing++;
-            }
-
-            if (dryRun) { if (mode != "rebuild_missing_events") missing++; continue; }
-
-            // Dispatch to ingest — bypass normal idempotency claim for backfill.
-            try
-            {
-                var json    = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
-                using var c = new StringContent(json, Encoding.UTF8, "application/json");
-                using var r = await httpClient.PostAsync($"{ingestUrl}/v1/events", c, ct);
-
-                if (r.IsSuccessStatusCode)
-                {
-                    // Re-claim the record so future syncs recognise it as dispatched.
-                    await syncHistoryRepository.TryClaimSyncedRecordAsync(
-                        organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
-                    await syncHistoryRepository.MarkDispatchedAsync(organizationId, iKey, ct);
-                    republished++;
-                }
-                else
-                {
-                    var body = await r.Content.ReadAsStringAsync(ct);
-                    var bodySnippet = body.Length > 200 ? body[..200] : body;
-                    var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.StatusCode} — {bodySnippet}";
-                    logger.LogWarning(
-                        "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
-                        modelName, mapped.RecordId, (int)r.StatusCode, bodySnippet);
-                    firstError ??= errMsg;
-                    if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                    failed++;
-                }
-            }
-            catch (Exception ex)
-            {
-                var errMsg = $"Dispatch exception for record {mapped.RecordId}: {ex.Message}";
-                logger.LogError(
-                    "Backfill dispatch threw model={Model} record={RecordId}: {Error}",
-                    modelName, mapped.RecordId, ex.Message);
-                firstError ??= errMsg;
-                if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                failed++;
-            }
-        }
-
-        var status = failed == 0 ? "success"
-            : republished > 0 ? "partial_success"
-            : "failed";
-
-        return new OdooBackfillModelResult
-        {
-            Model                = modelName,
-            RecordsScanned       = scanned,
-            EventsMissing        = missing + republished,
-            EventsRepublished    = republished,
-            EventsAlreadyPresent = present,
-            FailedRecords        = failed,
-            Status               = dryRun ? "dry_run" : status,
-            Error                = failed > 0 ? firstError : null,
-            FailedRecordIds      = failedIds.Count > 0 ? failedIds : null,
-            DetectedFrom         = detectedFrom,
-        };
-    }
-
-    // ── Auth resolution ───────────────────────────────────────────────────────
-
-    private async Task<(IOdooApiClient? Client, int Uid, string? Error)>
-        ResolveClientAndAuthAsync(
-            Dictionary<string, string> config,
-            string url, string db, string username, string apiKey,
-            CancellationToken ct)
-    {
-        var detectedMode = config.GetValueOrDefault("detected_api_mode");
-        var apiMode      = config.GetValueOrDefault("api_mode") ?? OdooApiMode.Auto;
-
-        var modeToTry = !string.IsNullOrEmpty(detectedMode) ? detectedMode
-            : apiMode != OdooApiMode.Auto ? apiMode
-            : null;
-
-        if (modeToTry is not null)
-        {
-            var c = apiClientFactory.Create(url, modeToTry);
-            var a = await c.AuthenticateAsync(db, username, apiKey, ct);
-            return a.Success ? (c, a.Uid, null) : (null, 0, a.Error ?? "Authentication failed");
-        }
-
-        var xmlC = apiClientFactory.Create(url, OdooApiMode.XmlRpc);
-        var xmlA = await xmlC.AuthenticateAsync(db, username, apiKey, ct);
-        if (xmlA.Success) return (xmlC, xmlA.Uid, null);
-
-        var j2C = apiClientFactory.Create(url, OdooApiMode.Json2);
-        var j2A = await j2C.AuthenticateAsync(db, username, apiKey, ct);
-        if (j2A.Success) return (j2C, j2A.Uid, null);
-
-        return (null, 0, $"Auth failed. XmlRpc: {xmlA.Error}. Json2: {j2A.Error}");
-    }
+    // reset_sync_state, rebuild_missing_events / force_republish and source authentication now live in
+    // OdooBackfillExecutor, behind the gate.
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private Task<ConnectorRecord> GetOdooConnectorAsync(
-        string organizationId, Guid connectorId, CancellationToken ct)
-        => OdooConnectorInstance.RequireAsync(connectorRepository, organizationId, connectorId, ct);
-
-    private async Task<(IReadOnlyList<string> Models, List<string> Warnings)> ResolveTargetModelsAsync(
+    /// <summary>
+    /// Resolves and FREEZES the backfill plan: which models, which warnings, and the available source
+    /// fields per model — all from ONE discovery-snapshot read.
+    ///
+    /// WHY ONE READ, AND WHY THAT IS A CORRECTION. Before this cutover the service resolved target
+    /// models for the audit (reading the snapshot only when the caller named no models) and the rebuild
+    /// path then read the snapshot AGAIN for its field lists. Two reads of a table another request can
+    /// change in between meant the audit could name one plan while execution used a different
+    /// snapshot's fields. Freezing here closes that window and makes the read count deterministic: one,
+    /// always, rather than one or two depending on the request shape.
+    ///
+    /// FIELD SETS TRAVEL, THE SNAPSHOT DOES NOT. The snapshot's only use downstream was
+    /// "which fields does this model expose", so that is what the plan carries. Passing the document
+    /// itself would put a repository-sourced row across the generic execution boundary and let a future
+    /// edit read something else off it.
+    ///
+    /// Explicitly requested models are honoured as-is — including models the snapshot does not list,
+    /// which then get an empty field set exactly as the previous per-model lookup returned.
+    /// </summary>
+    private async Task<OdooBackfillPlan> ResolveBackfillPlanAsync(
         string organizationId, Guid connectorId,
-        OdooBackfillRequest request, CancellationToken ct)
+        ConnectorBackfillRequest request, CancellationToken ct)
     {
         var warnings = new List<string>();
 
-        if (request.Models is { Count: > 0 })
-            return (request.Models, warnings);
-
-        // Tenant-safe: always use THIS tenant's discovery snapshot.
+        // Tenant-safe: always THIS tenant's snapshot, and read once whatever the request looks like.
         var snapshot = await discoveryRepository.GetLatestSnapshotAsync(
             organizationId, connectorId, ct);
 
-        if (snapshot is null || snapshot.Status == "failed")
+        var fields = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
+        if (snapshot is not null)
+        {
+            foreach (var domain in snapshot.SyncPlan.Domains)
+            {
+                foreach (var m in domain.Models)
+                {
+                    fields[m.Model] = new HashSet<string>(m.AvailableFields, StringComparer.Ordinal);
+                }
+            }
+        }
+
+        IReadOnlyList<string> models;
+
+        if (request.Entities is { Count: > 0 })
+        {
+            models = request.Entities;
+        }
+        else if (snapshot is null || snapshot.Status == "failed")
         {
             warnings.Add(
                 "No discovery snapshot found for this connector. Falling back to sale.order only. " +
                 "Run Discovery first to enable multi-model backfill.");
-            return (["sale.order"], warnings);
+            models = ["sale.order"];
         }
-
-        var models = new List<string>();
-        foreach (var domain in snapshot.SyncPlan.Domains)
+        else
         {
-            foreach (var m in domain.Models)
+            var recommended = new List<string>();
+            foreach (var domain in snapshot.SyncPlan.Domains)
             {
-                if (m.SyncEnabledRecommended && m.Accessible)
-                    models.Add(m.Model);
+                foreach (var m in domain.Models)
+                {
+                    if (m.SyncEnabledRecommended && m.Accessible)
+                        recommended.Add(m.Model);
+                }
+            }
+
+            if (recommended.Count == 0)
+            {
+                warnings.Add(
+                    "Discovery snapshot exists but no models are marked accessible and recommended. " +
+                    "Falling back to sale.order only.");
+                models = ["sale.order"];
+            }
+            else
+            {
+                models = recommended;
             }
         }
 
-        if (models.Count == 0)
+        return new OdooBackfillPlan
         {
-            warnings.Add(
-                "Discovery snapshot exists but no models are marked accessible and recommended. " +
-                "Falling back to sale.order only.");
-            return (["sale.order"], warnings);
-        }
-
-        return (models, warnings);
-    }
-
-    private static IReadOnlySet<string> GetAvailableFieldsForModel(
-        OdooDiscoverySnapshot? snapshot, string modelName)
-    {
-        if (snapshot is null) return new HashSet<string>(StringComparer.Ordinal);
-        foreach (var domain in snapshot.SyncPlan.Domains)
-        {
-            foreach (var m in domain.Models)
-            {
-                if (m.Model == modelName)
-                    return new HashSet<string>(m.AvailableFields, StringComparer.Ordinal);
-            }
-        }
-        return new HashSet<string>(StringComparer.Ordinal);
+            Models = models,
+            Warnings = warnings,
+            AvailableFieldsByModel = fields,
+        };
     }
 
     // GetOdooConfig was REMOVED in D5-B — see OdooDiscoveryService for the reasoning.
-
-    /// <summary>
-    /// The resolved configuration in the flat shape ResolveClientAndAuthAsync still reads.
-    /// A translation at the boundary, not a store: the helper keeps its signature while its INPUT
-    /// stops being "whatever happened to be in ues_mapping".
-    /// </summary>
-    private static Dictionary<string, string> RuntimeAsLegacyMap(OdooRuntimeConfiguration runtime)
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["url"] = runtime.Url,
-            ["database"] = runtime.Database,
-            ["username"] = runtime.Username,
-            ["api_mode"] = runtime.ApiMode,
-        };
-        if (runtime.DetectedApiMode is { } dm) map["detected_api_mode"] = dm;
-        if (runtime.Timezone is { } tz) map["connector_timezone"] = tz;
-        if (runtime.DateFormat is { } df) map["date_format"] = df;
-        return map;
-    }
-
-    private static string ComputeIdempotencyKey(
-        string organizationId, string connectorId,
-        string modelName, string recordId, string eventType, string writeDate)
-    {
-        var input = $"{organizationId}:{connectorId}:odoo:{modelName}:{recordId}:{eventType}:{writeDate}";
-        var hash  = SHA256.HashData(Encoding.UTF8.GetBytes(input));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private static DateTimeOffset? TryParseDate(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        if (DateTimeOffset.TryParse(value, out var dto)) return dto;
-        return null;
-    }
-
-    private string IngestBaseUrl() =>
-        configuration["Odoo:IngestUrl"]
-        ?? configuration["INGEST_BASE_URL"]
-        ?? configuration["IngestBaseUrl"]
-        ?? "http://localhost:3001";
-
-    private static void ValidateMode(string mode)
-    {
-        if (mode is not ("rebuild_missing_events" or "force_republish" or "reset_sync_state"))
-            throw new ArgumentException(
-                $"Unknown backfill mode '{mode}'. " +
-                "Allowed: rebuild_missing_events, force_republish, reset_sync_state.");
-    }
 
     // ── Audit log ─────────────────────────────────────────────────────────────
 

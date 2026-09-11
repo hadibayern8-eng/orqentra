@@ -140,17 +140,17 @@ Databases never talk to each other directly. Only services communicate with data
 | Source executors cannot resolve or construct their own eligibility | An executor may hold no configuration repository, no eligibility service, no runtime-configuration builder and no source-specific execution resolver. It cannot obtain a runtime configuration except from the orchestrator, so the failure mode of a mis-wired connector is "nothing runs", never "something unadmitted runs". |
 | An executor is consumed only by the orchestrator | Production code other than the generic orchestrator must not inject or invoke an operation executor. A service holding one could build a configuration itself and execute an unadmitted connector, which would make the admission boundary decorative. |
 | No post-gate ownership or configuration re-read | Exactly one ownership row version backs an operational run. Nothing re-reads the connector or its configuration after the gate, before or after execution. Ownership derived across two reads can describe a state the database was never in. |
+| A privileged requested-action audit precedes the gate | Where an operation records the privileged action a caller REQUESTED — backfill's `backfill_started` — that audit is written fail-closed BEFORE operational eligibility, by the source service, never inside the executor. A request the gate then refuses is still recorded; an audit that cannot be written stops the request before the gate reads anything; and a connector that disappears after its request was audited answers 404 while the audit row stays. No connector read may be added merely to suppress that row. |
 | Operational execution is start-time admission | Admission is decided once, before execution. A post-operation revision fence is required ONLY where an operation writes a durable claim that a configuration epoch has been proven — as ordinary test-connection verification does. Operational runs write observations, not claims, so they need no such fence. An existing claim-like write, such as a runtime detection hint, remains responsible for its own revision compare-and-set. |
 
-**Current migration state — the rules above are the binding TARGET, and one operation now meets
-it.** **Discovery is MIGRATED**: both its entry points run through the generic operational
-orchestrator, and `OdooDiscoveryService` no longer holds an eligibility decision of its own. **Sync
-and backfill are NOT**: they still resolve their own eligibility through
-`IOdooExecutionConfigurationResolver.ResolveOperationalAsync`, and the scheduler still reaches sync
-through that same shared method. Those two cutovers are separately approved slices and are not yet
-done. Every operation migrated from here on, and every new connector, is bound by the rules above.
-Two of them — one ownership row version per run with no post-gate re-read, and start-time admission —
-are already true of the unmigrated Odoo path as well.
+**Current migration state — the rules above are no longer only a target: every ordinary Odoo
+operation meets them.** Discovery, sync and backfill all run through the generic operational
+orchestrator; the scheduler reaches sync only through the shared sync funnel; and
+`IOdooExecutionConfigurationResolver.ResolveOperationalAsync` has been **RETIRED** — removed from the
+interface and its implementation, not merely left without callers. The resolver survives only for the
+two legacy questions the operational gate deliberately does not answer: `ResolveDesiredAsync` (what an
+ordinary legacy test-connection should test) and `ResolveCandidateForActivationAsync` (what first
+activation may certify). Every new connector is bound by the rules above from its first line.
 
 **Why start-time admission is not a weaker rule.** A verification compare-and-set exists because `verified_configuration_revision` is itself what unblocks all future execution: a claim written after the epoch moved would unblock work nobody proved. A sync that runs to completion under a configuration that has since changed has published events genuinely fetched under the configuration that was approved, and the connector is already ineligible for the NEXT operation. Re-reading mid-run to build a fence would reintroduce the two-row-version hazard the eligibility foundation exists to remove.
 
@@ -162,7 +162,9 @@ are already true of the unmigrated Odoo path as well.
 | Sync | **MIGRATED** — generic operational orchestrator | `OdooSyncExecutor` |
 | Scheduler execution BELOW enumeration | **MIGRATED** — through the shared Sync funnel | Holds no orchestrator, no executor, no eligibility service, no resolver and no secret store |
 | Scheduler ENUMERATION | **STILL FENCED / DEFERRED** | `ListAllEnabledBySourceSystemAsync` throws `NotSupportedException`; cross-tenant enumeration has no scheduler identity, and `Odoo:PollingEnabled` is off by default |
-| Backfill | **NOT MIGRATED** | The LAST caller of `IOdooExecutionConfigurationResolver.ResolveOperationalAsync` |
+| Backfill | **MIGRATED** — generic operational orchestrator | `OdooBackfillExecutor`; every mode is gated, including `reset_sync_state`; the `backfill_started` audit is written BEFORE the gate |
+| Old operational resolver (`ResolveOperationalAsync`) | **RETIRED** | Removed from `IOdooExecutionConfigurationResolver` and its implementation; `ResolveDesiredAsync` and `ResolveCandidateForActivationAsync` remain for legacy test-connection and legacy activation |
+| Generic Execution-Eligibility Abstraction | **DONE** | No ordinary Odoo operational consumer resolves its own eligibility; the only holders of the gate, the builder and the executors are the framework and the composition root |
 
 **The trigger of an operational run is a CLOSED type, never a string.** `ConnectorSyncTrigger` is
 minted by the server at each entry point — Manual on both HTTP routes, Scheduled only by the poller —

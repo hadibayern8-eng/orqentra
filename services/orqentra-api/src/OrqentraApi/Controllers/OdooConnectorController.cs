@@ -269,11 +269,36 @@ public sealed class OdooConnectorController(
 
         try
         {
-            // connectorId is null: this legacy route carries no connector id, so the service
-            // resolves the organization's SOLE Odoo connector and fails with
-            // AMBIGUOUS_CONNECTOR_INSTANCE when there are several. See the class-level note.
+            // The legacy route carries no connector id, so the SOLE instance is resolved first and the
+            // trusted context is built entirely from values this controller already holds: the validated
+            // tenant, that exact resolved instance, the subject claim, and the request's own provenance
+            // — through the SAME helper the generic connector-id routes use, so one request cannot look
+            // different depending on which route it arrived through.
+            //
+            // THE MODE CONVERTS EXACTLY ONCE, HERE. OdooBackfillRequest.Mode is a frozen public wire
+            // string; everything past this line speaks the closed ConnectorBackfillMode. An unknown
+            // value throws the same ArgumentException it always did, so this route still answers 400
+            // INVALID_MODE with the identical message.
+            var soleConnectorId = await RequireSoleInstanceAsync(orgId);
+            var context = ConnectorExecutionContext.ForOrganization(
+                orgId,
+                soleConnectorId,
+                actorUserId,
+                HttpContext.GetConnectorRequestProvenance());
+
+            var contract = new ConnectorBackfillRequest
+            {
+                Mode = OdooBackfillModes.FromWire(request.Mode),
+                Entities = request.Models,
+                // The legacy DTO documents these as ISO-8601 DATES used for write_date scoping.
+                From = ParseLegacyBackfillDate(request.From),
+                To = ParseLegacyBackfillDate(request.To),
+                DryRun = request.DryRun,
+                ConfirmForceRepublish = request.ConfirmForceRepublish,
+            };
+
             var result = await backfillService.RunBackfillAsync(
-                orgId, await RequireSoleInstanceAsync(orgId), request, actorUserId);
+                context, contract, HttpContext.RequestAborted);
             return Ok(ResponseHelper.Ok(result, HttpContext));
         }
         catch (KeyNotFoundException ex)
@@ -319,6 +344,17 @@ public sealed class OdooConnectorController(
     /// Sole Odoo connector id, throwing KeyNotFoundException (→ 404) when the organization owns
     /// none — for routes that already 404 in that case.
     /// </summary>
+    /// <summary>
+    /// The legacy backfill DTO carries dates as text. Unparseable text becomes null — the same
+    /// tolerance the previous <c>TryParseDate</c> applied, so a malformed date still means "no bound"
+    /// rather than a new 400 this route never returned.
+    /// </summary>
+    private static DateTimeOffset? ParseLegacyBackfillDate(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        return DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
+    }
+
     private Task<Guid> RequireSoleInstanceAsync(string organizationId)
         => odooService.RequireSoleConnectorIdAsync(organizationId, HttpContext.RequestAborted);
 }

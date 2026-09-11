@@ -259,20 +259,24 @@ public sealed class OdooConnectorAdapter(
     {
         var startedAt = DateTimeOffset.UtcNow;
 
-        var odooRequest = new OdooBackfillRequest
+        // THE EXACT CONTEXT, PASSED THROUGH. This previously reduced the controller's trusted context to
+        // (organizationId, connectorId, actorUserId), discarding the request's own provenance on the way
+        // into a ConnectorManage operation. It now travels whole, and the closed mode stays a closed mode
+        // rather than being stringified.
+        //
+        // THE DATES ARE PROJECTED TO ODOO'S DATE COMPONENT, EXACTLY AS BEFORE. The Odoo backfill contract
+        // documents From/To as ISO-8601 DATES used for write_date scoping. The pre-cutover adapter
+        // formatted them as "yyyy-MM-dd" and the service parsed that text back, so Odoo only ever
+        // consumed the date. Passing the full instant through would move the write_date bound and the
+        // ClickHouse window, which is a behaviour change a cutover must not smuggle in — so the same
+        // format and the same parse are applied here, in Odoo's own mapper.
+        RequireConnectorId(context);
+        var odooRequest = request with
         {
-            Mode = MapBackfillMode(request.Mode),
-            Models = request.Entities,
-            // The Odoo contract documents these as ISO-8601 DATES ("2026-01-01") used for
-            // write_date scoping, so the date component is what it consumes.
-            From = request.From?.ToString("yyyy-MM-dd"),
-            To = request.To?.ToString("yyyy-MM-dd"),
-            DryRun = request.DryRun,
-            ConfirmForceRepublish = request.ConfirmForceRepublish,
+            From = OdooDateComponent(request.From),
+            To = OdooDateComponent(request.To),
         };
-
-        var result = await backfillService.RunBackfillAsync(
-            context.OrganizationId, RequireConnectorId(context), odooRequest, context.ActorUserId, ct);
+        var result = await backfillService.RunBackfillAsync(context, odooRequest, ct);
 
         return new ConnectorBackfillOutcome
         {
@@ -373,14 +377,19 @@ public sealed class OdooConnectorAdapter(
                + "inferred from the organization alone.",
                nameof(context));
 
-    private static string MapBackfillMode(ConnectorBackfillMode mode) => mode switch
-    {
-        ConnectorBackfillMode.RebuildMissing => "rebuild_missing_events",
-        ConnectorBackfillMode.ForceRepublish => "force_republish",
-        ConnectorBackfillMode.ResetSyncState => "reset_sync_state",
-        _ => throw new ArgumentOutOfRangeException(
-            nameof(mode), mode, "Unrecognised generic backfill mode."),
-    };
+    /// <summary>
+    /// The pre-cutover date handling, preserved byte-for-byte in behaviour: format the date component,
+    /// then parse that text back with the same lenient parse the service used to apply. An unparseable
+    /// value becomes null, which means "no bound", exactly as before.
+    /// </summary>
+    private static DateTimeOffset? OdooDateComponent(DateTimeOffset? value)
+        => value is { } v && DateTimeOffset.TryParse(v.ToString("yyyy-MM-dd"), out var parsed)
+            ? parsed
+            : null;
+
+    // MapBackfillMode was REMOVED by the backfill cutover. The adapter no longer builds an Odoo DTO,
+    // so it no longer stringifies the closed mode; OdooBackfillModes is the ONE place the wire text and
+    // the enum meet, in both directions.
 
     /// <summary>
     /// Projects the Odoo status vocabularies (sync, discovery and backfill each have their own)

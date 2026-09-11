@@ -35,9 +35,8 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 /// needs tenant-scoped persistence takes a NARROW capability port for it, the way
 /// <c>IOdooRuntimeHintStore</c> already does.
 ///
-/// NOT LIVE. No production executor exists yet: the Odoo execution services still resolve through
-/// <c>IOdooExecutionConfigurationResolver.ResolveOperationalAsync</c>. This foundation changes zero
-/// HTTP behaviour and is exercised only by tests.
+/// LIVE. The production executors are <c>OdooDiscoveryExecutor</c>, <c>OdooSyncExecutor</c> and
+/// <c>OdooBackfillExecutor</c>; a structural guard pins that exact set.
 /// </summary>
 /// <typeparam name="TConfiguration">The source's typed runtime configuration.</typeparam>
 /// <typeparam name="TRequest">

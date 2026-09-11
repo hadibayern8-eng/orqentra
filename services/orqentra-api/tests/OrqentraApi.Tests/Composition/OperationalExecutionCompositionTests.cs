@@ -206,7 +206,8 @@ public sealed class OperationalExecutionCompositionTests
             .ToList();
 
         executorRegistrations.Select(d => d.ImplementationType!.Name)
-            .Should().BeEquivalentTo(new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor" },
+            .Should().BeEquivalentTo(
+                new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor" },
                 "discovery and sync are migrated; BACKFILL registers its own executor when it is " +
                 "cut over, and must update this ledger to do so");
 

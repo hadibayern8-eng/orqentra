@@ -30,8 +30,16 @@ public sealed class InMemoryConnectorRepository : IConnectorRepository, IConnect
         return Task.FromResult(record);
     }
 
+    /// <summary>
+    /// Every exact-instance read. The configuration double's ownership read goes through here too, so a
+    /// chain that performs the gate's read and nothing else shows exactly ONE — a redundant record read
+    /// anywhere in a service or executor would make it two.
+    /// </summary>
+    public int FindCalls { get; private set; }
+
     public Task<ConnectorRecord?> FindAsync(Guid connectorId, string organizationId, CancellationToken ct = default)
     {
+        FindCalls++;
         _store.TryGetValue(connectorId, out var record);
         ConnectorRecord? result = record?.OrganizationId == organizationId ? record : null;
         return Task.FromResult(result);

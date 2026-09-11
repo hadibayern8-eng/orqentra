@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 using FluentAssertions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
@@ -85,6 +87,15 @@ public sealed class OdooRuntimeHintTests
                 ConnectorConfigurationValue.FromString(OdooApiMode.Auto)),
         ]);
 
+    /// <summary>
+    /// The configuration EXECUTION would receive, from the gate that admits it. Hint projection is
+    /// shared by the generic builder, so this observes exactly what sync and backfill act on.
+    /// </summary>
+    private static Task<ConnectorExecutionResolution<OdooRuntimeConfiguration>> OperationalAsync(
+        LegacyBackedConfigurationRepository config)
+        => D5TestWiring.OperationalEligibility(config)
+            .ResolveOperationalAsync(ConnectorExecutionContext.ForOrganization(OrgA, ConnectorId));
+
     private static Dictionary<string, string> Hint(string mode) =>
         new(StringComparer.Ordinal)
         {
@@ -109,7 +120,7 @@ public sealed class OdooRuntimeHintTests
             .Should().BeTrue();
 
         // The hint is usable while it describes the current revision.
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Configuration!
+        (await OperationalAsync(config)).Configuration!
             .DetectedApiMode.Should().Be(OdooApiMode.Json2);
 
         // The configuration moves on, and is re-verified so execution stays eligible.
@@ -122,7 +133,7 @@ public sealed class OdooRuntimeHintTests
         stored[OdooRuntimeHintKeys.ConfigurationRevision].Should().Be("5",
             "the stored hint still records the revision it was observed for");
 
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Configuration!
+        (await OperationalAsync(config)).Configuration!
             .DetectedApiMode.Should().BeNull(
                 "a hint for revision 5 must not drive revision 6 - the runtime re-detects instead");
     }
@@ -136,7 +147,7 @@ public sealed class OdooRuntimeHintTests
         (await config.TryPatchGenericRuntimeHintAsync(OrgA, ConnectorId, 1, Hint(OdooApiMode.Json2)))
             .Should().BeTrue();
 
-        var legacy = await resolver.ResolveOperationalAsync(OrgA, ConnectorId);
+        var legacy = await OperationalAsync(config);
         legacy.Configuration!.Scope.Should().Be(OdooConfigurationScope.Legacy);
         legacy.Configuration.DetectedApiMode.Should().BeNull(
             "the generic hint describes the generic document, not the frozen legacy one");
@@ -146,7 +157,7 @@ public sealed class OdooRuntimeHintTests
         (await repo2.FindAsync(ConnectorId, OrgA))!
             .UesMapping[ReservedConnectorMetadataKeys.OdooRuntimeLegacy] = Hint(OdooApiMode.XmlRpc);
 
-        var generic = await resolver2.ResolveOperationalAsync(OrgA, ConnectorId);
+        var generic = await OperationalAsync(config2);
         generic.Configuration!.Scope.Should().Be(OdooConfigurationScope.Generic);
         generic.Configuration.DetectedApiMode.Should().BeNull(
             "the legacy hint describes the snapshot this connector no longer runs on");
@@ -160,12 +171,12 @@ public sealed class OdooRuntimeHintTests
     [Fact]
     public async Task LegacyExecution_FallsBackToDetectionStillInsideTheFrozenSnapshot()
     {
-        var (_, repo, resolver) = Build(revision: 0, legacySnapshot: true);
+        var (config, repo, _) = Build(revision: 0, legacySnapshot: true);
         var record = (await repo.FindAsync(ConnectorId, OrgA))!;
         record.UesMapping[ReservedConnectorMetadataKeys.OdooConfig]["detected_api_mode"] =
             OdooApiMode.XmlRpc;
 
-        (await resolver.ResolveOperationalAsync(OrgA, ConnectorId)).Configuration!
+        (await OperationalAsync(config)).Configuration!
             .DetectedApiMode.Should().Be(OdooApiMode.XmlRpc,
                 "a pre-D5 row must keep its detection until the next run relocates it");
     }

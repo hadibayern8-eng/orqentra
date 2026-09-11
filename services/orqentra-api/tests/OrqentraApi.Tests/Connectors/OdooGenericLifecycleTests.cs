@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -47,6 +48,12 @@ public sealed class OdooGenericLifecycleTests
             new ConnectorService(repo, adapters, cfg, NullLogger<ConnectorService>.Instance),
             config, repo, resolver, new InMemorySecretStore());
     }
+
+    /// <summary>What may run, from the generic gate — the only operational authority now.</summary>
+    private static Task<ConnectorExecutionResolution<OdooRuntimeConfiguration>> OperationalAsync(
+        Rig rig, Guid connectorId)
+        => D5TestWiring.OperationalEligibility(rig.Config)
+            .ResolveOperationalAsync(ConnectorExecutionContext.ForOrganization(OrgA, connectorId));
 
     private static RegisterConnectorRequest OdooRegistration() => new()
     {
@@ -101,9 +108,9 @@ public sealed class OdooGenericLifecycleTests
             "revision 0 with NO snapshot is state 7 - never legacy, and freely writable");
 
         // Nothing is eligible to run yet, and the reason is specific.
-        var blocked1 = await rig.Resolver.ResolveOperationalAsync(OrgA, record.ConnectorId);
-        blocked1.Status.Should().Be(OdooExecutionResolutionStatus.Unconfigured);
-        blocked1.IsRunnable.Should().BeFalse();
+        var blocked1 = await OperationalAsync(rig, record.ConnectorId);
+        blocked1.BlockedReason.Should().Be(ConnectorExecutionBlockedReason.Unconfigured);
+        blocked1.IsEligible.Should().BeFalse();
 
         // ── 2. FIRST GENERIC WRITE, with the required secret. Epoch 0 -> 1.
         var write = await rig.Config.TryReplaceConfigurationAndBeginSecretMutationAsync(
@@ -124,10 +131,10 @@ public sealed class OdooGenericLifecycleTests
 
         // ── 3. STATE 5: operationally blocked, and with NO fallback — that is the whole
         //       difference between it and a candidate holding identical columns.
-        var blocked2 = await rig.Resolver.ResolveOperationalAsync(OrgA, record.ConnectorId);
-        blocked2.Status.Should().Be(OdooExecutionResolutionStatus.BlockedUnverified);
-        blocked2.IsRunnable.Should().BeFalse("there is nothing to fall back to");
-        OdooBlockedReason.From(blocked2.Status).Should().Be(OdooBlockedReason.NotVerified);
+        var blocked2 = await OperationalAsync(rig, record.ConnectorId);
+        blocked2.BlockedReason.Should().Be(ConnectorExecutionBlockedReason.NotVerified);
+        blocked2.IsEligible.Should().BeFalse("there is nothing to fall back to");
+        OdooBlockedReason.From(blocked2.BlockedReason).Should().Be(OdooBlockedReason.NotVerified);
 
         // But an ordinary test resolves the DESIRED configuration and MAY verify it: no legacy
         // ownership is being surrendered, and the write that created this state was already
@@ -148,8 +155,8 @@ public sealed class OdooGenericLifecycleTests
             .Should().BeTrue();
 
         // ── 5. EXECUTION now runs on the GENERIC document.
-        var running = await rig.Resolver.ResolveOperationalAsync(OrgA, record.ConnectorId);
-        running.Status.Should().Be(OdooExecutionResolutionStatus.GenericActive);
+        var running = await OperationalAsync(rig, record.ConnectorId);
+        running.IsEligible.Should().BeTrue();
         running.Configuration!.Scope.Should().Be(OdooConfigurationScope.Generic);
         running.Configuration.Url.Should().Be("https://new.example.com");
         running.Configuration.CredentialReference.ToString().Should().Be(record.CredentialRef);
@@ -221,9 +228,9 @@ public sealed class OdooGenericLifecycleTests
         row.Ownership.Should().Be(ConnectorOwnershipState.GenericUnverifiedUpdate);
         row.VerifiedConfigurationRevision.Should().Be(1, "verification went stale by derivation");
 
-        var blocked = await rig.Resolver.ResolveOperationalAsync(OrgA, record.ConnectorId);
-        blocked.Status.Should().Be(OdooExecutionResolutionStatus.BlockedUnverified);
-        blocked.IsRunnable.Should().BeFalse();
+        var blocked = await OperationalAsync(rig, record.ConnectorId);
+        blocked.BlockedReason.Should().Be(ConnectorExecutionBlockedReason.NotVerified);
+        blocked.IsEligible.Should().BeFalse();
         row.IsLegacyExecutionPermitted.Should().BeFalse(
             "the latch is set, so no amount of staleness brings legacy ownership back");
     }

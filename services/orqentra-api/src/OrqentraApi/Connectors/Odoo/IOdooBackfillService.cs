@@ -10,10 +10,19 @@ namespace OrqentraApi.Connectors.Odoo;
 /// </summary>
 public interface IOdooBackfillService
 {
+    /// <summary>
+    /// Runs a backfill for the instance named on the trusted context.
+    ///
+    /// THE CONTEXT ARRIVES WHOLE. Organization, connector, actor and request provenance travel on one
+    /// trusted value built where they are actually known, so no caller reconstructs a thinner one and
+    /// the actor the audit records is the authenticated subject rather than a separately passed string.
+    ///
+    /// THE MODE IS THE CLOSED <see cref="Framework.ConnectorBackfillMode"/>. The legacy route's
+    /// <see cref="OdooBackfillRequest"/> keeps its wire string — it is a frozen public DTO — and
+    /// converts exactly once, at that controller, before crossing this boundary.
+    /// </summary>
     Task<OdooBackfillResult> RunBackfillAsync(
-        string organizationId,
-        Guid connectorId,
-        OdooBackfillRequest request,
-        string? actorUserId = null,
+        OrqentraApi.Connectors.Framework.ConnectorExecutionContext context,
+        OrqentraApi.Connectors.Framework.ConnectorBackfillRequest request,
         CancellationToken ct = default);
 }

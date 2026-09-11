@@ -358,7 +358,8 @@ public sealed class ConnectorFrameworkTests
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorBackfillRequest { Mode = mode, ConfirmForceRepublish = true });
 
-        backfill.Calls.Should().ContainSingle().Which.Request.Mode.Should().Be(expectedOdooMode);
+        backfill.Calls.Should().ContainSingle().Which.Request.Mode
+            .Should().Be(OdooBackfillModes.FromWire(expectedOdooMode));
     }
 
     [Fact]
@@ -379,9 +380,9 @@ public sealed class ConnectorFrameworkTests
             });
 
         var call = backfill.Calls.Should().ContainSingle().Subject;
-        call.Request.Models.Should().Equal("sale.order", "account.move");
-        call.Request.From.Should().Be("2026-01-15");
-        call.Request.To.Should().Be("2026-06-01");
+        call.Request.Entities.Should().Equal("sale.order", "account.move");
+        call.Request.From.Should().Be(DateTimeOffset.Parse("2026-01-15"));
+        call.Request.To.Should().Be(DateTimeOffset.Parse("2026-06-01"));
         call.Request.DryRun.Should().BeTrue();
 
         outcome.Operation.Should().Be(ConnectorOperation.Backfill);

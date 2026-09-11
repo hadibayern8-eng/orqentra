@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -46,7 +47,9 @@ public sealed class AuditLogIntegrityTests
         // Legacy sole-instance resolution, exactly as the id-less backfill route performs it.
         var connectorId = (await OdooConnectorInstance.ResolveSoleAsync(connectors, org)).ConnectorId;
 
-        Func<Task> act = () => service.RunBackfillAsync(org, connectorId, BackfillRequestWithExplicitModels());
+        Func<Task> act = () => service.RunBackfillAsync(
+            ConnectorExecutionContext.ForOrganization(org, connectorId),
+            BackfillRequestWithExplicitModels());
 
         await act.Should().ThrowAsync<AuditLogWriteException>(
             "a missing audit connection must abort the backfill, never silently succeed or degrade");
@@ -75,7 +78,9 @@ public sealed class AuditLogIntegrityTests
         // Legacy sole-instance resolution, exactly as the id-less backfill route performs it.
         var connectorId = (await OdooConnectorInstance.ResolveSoleAsync(connectors, org)).ConnectorId;
 
-        Func<Task> act = () => service.RunBackfillAsync(org, connectorId, BackfillRequestWithExplicitModels());
+        Func<Task> act = () => service.RunBackfillAsync(
+            ConnectorExecutionContext.ForOrganization(org, connectorId),
+            BackfillRequestWithExplicitModels());
 
         await act.Should().ThrowAsync<AuditLogWriteException>();
     }
@@ -103,24 +108,41 @@ public sealed class AuditLogIntegrityTests
         return repo;
     }
 
+    /// <summary>
+    /// The service over the REAL generic chain, with every seam PAST the audit a THROWING double.
+    ///
+    /// That combination is the assertion: the audit is written BEFORE eligibility, so if the audit
+    /// aborts correctly nothing below it runs — and "nothing below it runs" is proven by every seam it
+    /// would then touch (secret store, source client factory, ingest factory) throwing on contact.
+    ///
+    /// DISCOVERY IS DELIBERATELY A BENIGN, EMPTY DOUBLE, AND THAT IS THE BACKFILL CUTOVER, NOT A
+    /// WEAKENING. The target-model plan is now frozen ONCE, before the audit, so the audit and the
+    /// executed plan can never come from two different snapshots. The discovery read is therefore a
+    /// legitimate PRE-audit step; a throwing double there would abort the request before reaching the
+    /// audit and prove nothing about audit integrity.
+    /// </summary>
     private static OdooBackfillService BuildService(
         InMemoryConnectorRepository connectors, IConfiguration config) =>
-        new(connectors,
+        D5TestWiring.BuildBackfillService(
+            connectors,
             new ThrowingSecretStore(),
             new ThrowingApiClientFactory(),
-            new ThrowingDiscoveryRepository(),
+            new EmptyDiscoveryRepository(),
             new InMemoryOdooSyncHistoryRepository(),
             new InMemoryEventRepository(),
             new ThrowingHttpClientFactory(),
             config,
-            D5TestWiring.BuildResolver(connectors, config).Resolver,
-            NullLogger<OdooBackfillService>.Instance);
+            D5TestWiring.BuildResolver(connectors, config).Configuration);
 
-    private static OdooBackfillRequest BackfillRequestWithExplicitModels() => new()
+    /// <summary>
+    /// A typed request, as both HTTP routes now deliver one. Dry-run with an explicit model, so even a
+    /// run that somehow got past the audit could mutate nothing.
+    /// </summary>
+    private static ConnectorBackfillRequest BackfillRequestWithExplicitModels() => new()
     {
-        Mode   = "rebuild_missing_events",
-        DryRun = true,
-        Models = new List<string> { "sale.order" }, // explicit models → no discovery call
+        Mode     = ConnectorBackfillMode.RebuildMissing,
+        DryRun   = true,
+        Entities = new List<string> { "sale.order" },
     };
 
     // ── Minimal stubs for dependencies not exercised before the audit write ──
@@ -144,12 +166,16 @@ public sealed class AuditLogIntegrityTests
             => throw new NotSupportedException("not used before audit write");
     }
 
-    private sealed class ThrowingDiscoveryRepository : IOdooDiscoveryRepository
+    /// <summary>
+    /// No snapshot exists — the ordinary answer for a connector never discovered. Saving is not a
+    /// backfill operation at all, so it still throws: backfill must never write a snapshot.
+    /// </summary>
+    private sealed class EmptyDiscoveryRepository : IOdooDiscoveryRepository
     {
         public Task<Guid> SaveSnapshotAsync(OdooDiscoverySnapshot snapshot, CancellationToken ct = default)
-            => throw new NotSupportedException("not used before audit write");
+            => throw new NotSupportedException("backfill never writes a discovery snapshot");
         public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(string organizationId, Guid connectorId, CancellationToken ct = default)
-            => throw new NotSupportedException("not used before audit write");
+            => Task.FromResult<OdooDiscoverySnapshot?>(null);
     }
 
     private sealed class ThrowingHttpClientFactory : IHttpClientFactory

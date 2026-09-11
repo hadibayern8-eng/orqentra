@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
 namespace OrqentraApi.Tests.Connectors;
@@ -8,7 +9,17 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public sealed class InMemoryOdooBackfillService : IOdooBackfillService
 {
-    public record BackfillCall(string OrgId, OdooBackfillRequest Request, string? ActorUserId, Guid ConnectorId = default);
+    /// <summary>
+    /// One recorded call. The CONTEXT is kept whole rather than flattened, so a test can assert the
+    /// actor and the request provenance a ConnectorManage operation carried — the attribution the
+    /// adapter used to discard on its way into execution.
+    /// </summary>
+    public record BackfillCall(
+        string OrgId,
+        ConnectorBackfillRequest Request,
+        string? ActorUserId,
+        Guid ConnectorId = default,
+        ConnectorExecutionContext? Context = null);
 
     public List<BackfillCall> Calls { get; } = new();
 
@@ -19,13 +30,13 @@ public sealed class InMemoryOdooBackfillService : IOdooBackfillService
     public Exception? NextException { get; set; }
 
     public Task<OdooBackfillResult> RunBackfillAsync(
-        string organizationId,
-        Guid connectorId,
-        OdooBackfillRequest request,
-        string? actorUserId = null,
+        ConnectorExecutionContext context,
+        ConnectorBackfillRequest request,
         CancellationToken ct = default)
     {
-        Calls.Add(new BackfillCall(organizationId, request, actorUserId, connectorId));
+        Calls.Add(new BackfillCall(
+            context.OrganizationId, request, context.ActorUserId,
+            context.ConnectorId ?? Guid.Empty, context));
 
         if (NextException is not null)
         {
@@ -39,10 +50,10 @@ public sealed class InMemoryOdooBackfillService : IOdooBackfillService
         return Task.FromResult(result);
     }
 
-    private static OdooBackfillResult BuildDefaultResult(OdooBackfillRequest request) =>
+    private static OdooBackfillResult BuildDefaultResult(ConnectorBackfillRequest request) =>
         new()
         {
-            Mode                      = request.Mode,
+            Mode                      = OdooBackfillModes.ToWire(request.Mode),
             DryRun                    = request.DryRun,
             Models                    =
             [

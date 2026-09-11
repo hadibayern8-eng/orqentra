@@ -187,20 +187,24 @@ public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
 
 public sealed class RecordingOdooBackfillService : IOdooBackfillService
 {
-    public List<(string OrgId, OdooBackfillRequest Request, Guid ConnectorId, string? ActorUserId)> Calls { get; } = [];
+    public List<(string OrgId, ConnectorBackfillRequest Request, Guid ConnectorId, string? ActorUserId)>
+        Calls { get; } = [];
+
+    /// <summary>The FULL context each call carried, so attribution loss is observable.</summary>
+    public List<ConnectorExecutionContext> Contexts { get; } = [];
 
     public Task<OdooBackfillResult> RunBackfillAsync(
-        string organizationId,
-        Guid connectorId,
-        OdooBackfillRequest request,
-        string? actorUserId = null,
+        ConnectorExecutionContext context,
+        ConnectorBackfillRequest request,
         CancellationToken ct = default)
     {
-        Calls.Add((organizationId, request, connectorId, actorUserId));
+        Contexts.Add(context);
+        Calls.Add((context.OrganizationId, request,
+                   context.ConnectorId ?? Guid.Empty, context.ActorUserId));
 
         return Task.FromResult(new OdooBackfillResult
         {
-            Mode = request.Mode,
+            Mode = OdooBackfillModes.ToWire(request.Mode),
             DryRun = request.DryRun,
             Models = [],
             TotalRecordsScanned = 20,
