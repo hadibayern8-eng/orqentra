@@ -9,7 +9,15 @@ public sealed record ConnectorLastError(
 
 public sealed class ConnectorHealth
 {
-    // Maintained by orqentra-ingest at runtime; defaulted here for newly registered connectors.
+    // OWNERSHIP IS FIELD-LEVEL, AND orqentra-ingest OWNS NONE OF IT. An earlier rule assigned these
+    // columns to orqentra-ingest; that service has no PostgreSQL data layer at all, and structurally
+    // cannot observe what these fields describe — it never sees an authentication refusal, and a clean
+    // zero-event sync is indistinguishable from a total auth failure from where it stands.
+    //
+    // orqentra-api connector EXECUTION owns health_status (healthy/degraded/failed), last_error,
+    // last_error_occurred_at, consecutive_failures and last_successful_sync_at, through
+    // IConnectorHealthWriter and nothing else. The CONTROL PLANE owns health_status = "disabled".
+    // Defaulted here for newly registered connectors.
     [JsonPropertyName("health_status")]
     public string HealthStatus { get; set; } = "healthy";
 
@@ -21,7 +29,11 @@ public sealed class ConnectorHealth
 
     /// <summary>
     /// Count of events actually stored in ClickHouse today for this connector.
-    /// Computed on-the-fly from ClickHouse on every List request — not persisted.
+    ///
+    /// CLICKHOUSE IS AUTHORITATIVE, AT READ TIME. Computed on-the-fly on every List request, because
+    /// the only truthful answer to "how many events were stored" is the count of stored events. The
+    /// connectors.events_ingested_today column added by V017 is VESTIGIAL: nothing increments it and
+    /// nothing reads it, and a persisted counter would only be able to disagree with the store.
     /// </summary>
     [JsonPropertyName("events_ingested_today")]
     public int EventsIngestedToday { get; set; }
@@ -45,6 +57,17 @@ public sealed class ConnectorHealth
     [JsonPropertyName("last_event_ingested_at")]
     public DateTimeOffset? LastEventIngestedAt { get; set; }
 
+    /// <summary>
+    /// Consecutive SOURCE-REACHABILITY failures. Degraded at
+    /// <see cref="ConnectorHealthThresholds.DegradedAt"/>, failed at
+    /// <see cref="ConnectorHealthThresholds.FailedAt"/>; a successful reachability observation resets
+    /// it to zero.
+    ///
+    /// It counts reachability only. A deterministic configuration fault — a valid credential_ref whose
+    /// expected secret is absent — sets the status to failed immediately and leaves this alone, because
+    /// a missing credential is not a connectivity streak and three more attempts could not learn
+    /// anything about it.
+    /// </summary>
     [JsonPropertyName("consecutive_failures")]
     public int ConsecutiveFailures { get; set; }
 }

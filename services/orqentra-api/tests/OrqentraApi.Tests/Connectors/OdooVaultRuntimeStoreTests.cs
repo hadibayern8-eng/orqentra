@@ -80,6 +80,7 @@ public sealed class OdooVaultRuntimeStoreTests
             d5.Resolver,
             D5TestWiring.Hints(d5.Configuration),
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
+            repo,
             NullLogger<OdooConnectorService>.Instance);
 
         return new Harness(svc, repo, vault, store, history, ingest, cfg);
@@ -319,11 +320,28 @@ public sealed class OdooVaultRuntimeStoreTests
         };
         var svc = RebuildServiceWithVault(h, brokenVault);
 
+        var before = (await h.Service.GetConnectorAsync(OrgId))!.Health;
+        var statusBefore = before.HealthStatus;
+        var failuresBefore = before.ConsecutiveFailures;
+
         var act = async () => await svc.TestConnectionAsync(OrgId);
 
         await act.Should().ThrowAsync<VaultSecretStoreException>(
             "a Vault outage must fail closed — never silently fall back to the legacy store or mock mode");
         h.Ingest.RequestCount.Should().Be(0);
+
+        // A PLATFORM OUTAGE IS NOT A CONNECTOR FAULT, AND MUST NOT BE RECORDED AS ONE.
+        //
+        // Vault being unreachable says nothing about this connector: its credential reference is valid
+        // and its source was never dialled. Blaming the connector would turn ONE infrastructure
+        // incident into a fleet of false connector failures — every connector red, none of them broken,
+        // and the real cause invisible on the dashboard. The exception propagates to a 503 instead,
+        // which is the layer that actually failed.
+        var after = (await h.Service.GetConnectorAsync(OrgId))!.Health;
+        after.HealthStatus.Should().Be(statusBefore, "no health status change for a Vault outage");
+        after.ConsecutiveFailures.Should().Be(failuresBefore,
+            "the SOURCE-reachability streak must not advance when no source was contacted");
+        after.LastError.Should().BeNull("no connector last_error may blame a platform outage");
     }
 
     // ── C4: invalid credential reference fails BEFORE any Vault call (§8D) ────
@@ -426,6 +444,7 @@ public sealed class OdooVaultRuntimeStoreTests
             httpFactory, h.Config, h.History, orchestrator, new InMemoryEventRepository(),
             d5.Resolver, D5TestWiring.Hints(d5.Configuration),
             D5TestWiring.Tester(h.Repo, store, odooFactory, d5.Configuration),
+            h.Repo,
             NullLogger<OdooConnectorService>.Instance);
     }
 }

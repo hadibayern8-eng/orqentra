@@ -33,10 +33,10 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 /// newer epoch has not been tested and must not inherit the result. There is no retry loop, no
 /// "read latest and try again", and no second CAS on any path.
 ///
-/// NOT LIVE IN THIS SLICE. Nothing in production resolves this orchestrator: the Odoo adapter still
-/// routes test-connection through <c>IOdooConnectorService.TestConnectionAsync</c>. It is registered
-/// so composition and lifetimes are proven now, and exercised only by tests. HTTP behaviour is
-/// unchanged.
+/// LIVE. <c>OdooConnectorAdapter.TestConnectionCoreAsync</c> resolves this orchestrator, so the
+/// generic connector-id test-connection route runs through it in production. The Odoo-specific
+/// sole-instance route still reaches <c>IOdooConnectorService.TestConnectionAsync</c>, and both
+/// converge on the same <c>OdooConnectionTester</c>.
 /// </summary>
 public interface IConnectorTestConnectionOrchestrator<TConfiguration>
     where TConfiguration : class

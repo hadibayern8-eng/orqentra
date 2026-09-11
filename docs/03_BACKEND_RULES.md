@@ -154,6 +154,24 @@ are already true of the unmigrated Odoo path as well.
 
 **Why start-time admission is not a weaker rule.** A verification compare-and-set exists because `verified_configuration_revision` is itself what unblocks all future execution: a claim written after the epoch moved would unblock work nobody proved. A sync that runs to completion under a configuration that has since changed has published events genuinely fetched under the configuration that was approved, and the connector is already ineligible for the NEXT operation. Re-reading mid-run to build a fence would reintroduce the two-row-version hazard the eligibility foundation exists to remove.
 
+### Connector health persistence
+
+| Rule | Detail |
+|------|--------|
+| Connector execution persists health ONLY through `IConnectorHealthWriter` | Four distinct observations — source reachable, source unreachable, configuration fault, clean sync completed. Never a `MarkHealthy`/`MarkFailed` pair, which would push "which columns does a failure touch" back onto every caller. |
+| A health write is COLUMN-SCOPED | It names only `health_status`, `last_error`, `last_error_occurred_at`, `consecutive_failures` and `last_successful_sync_at`. A statement that cannot name `ues_mapping` cannot revert it. |
+| Connector execution never uses `IConnectorRepository.UpdateAsync` | That whole-row statement names twenty-two columns and rewrites them from a `ConnectorRecord` read before the operation's slow external work, so it reverts anything that changed meanwhile. It belongs to the CONTROL PLANE (Manage edit, enable/disable), which genuinely performs whole-record writes. |
+| No `ConnectorRecord` crosses the health boundary | A record parameter is the read-modify-write shape itself; a record return would make a health write a source of configuration facts. Tenant and connector arrive as identifiers from an already-trusted execution context. |
+| Counters are incremented in SQL, never in C# | `consecutive_failures = consecutive_failures + 1` with the threshold evaluated in the SAME `UPDATE`. A read-then-write counter loses concurrent increments and passes every single-threaded test. |
+| `updated_at` is DESCRIPTIVE | The `set_updated_at` trigger moves it on every write, health included. Nothing compares it and no ETag derives from it; configuration concurrency is `configuration_revision`. |
+| A health write that matches no row is NOT-APPLIED, not an error | It cannot tell missing from cross-tenant from disabled, and must not add a read to try: tenant access was decided upstream and lifecycle is the control plane's. |
+
+**Health is OBSERVABILITY, never AUTHORITY.** No eligibility, verification, tenancy or source-identity
+decision reads `health_status` or `consecutive_failures`, and no health statement touches a revision
+or the pending marker. Coupling them would make a transient network blip render a correctly
+configured connector ineligible, and would let an operator "fix" eligibility by pressing Test until a
+counter reset. Both directions are enforced structurally.
+
 ### Request provenance on execution contexts
 
 | Rule | Detail |

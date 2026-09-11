@@ -20,6 +20,7 @@ public sealed class OdooConnectorService(
     IOdooExecutionConfigurationResolver resolver,
     IOdooRuntimeHintStore               runtimeHints,
     OdooConnectionTester                connectionTester,
+    IConnectorHealthWriter              health,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -153,7 +154,7 @@ public sealed class OdooConnectorService(
         // success is an Odoo compatibility affordance and must never look like evidence that a real
         // instance answered.
         return await connectionTester.RunAsync(
-            connector, organizationId, resolution.Configuration!, ct);
+            connector.ConnectorId, organizationId, resolution.Configuration!, ct);
     }
 
     public async Task<OdooSyncResult> SyncNowAsync(
@@ -270,7 +271,11 @@ public sealed class OdooConnectorService(
             logger.LogError(
                 "Odoo sync aborted — credential missing connector_id={ConnectorId} org={OrgId} run_id={RunId}",
                 connectorId, organizationId, syncRunId);
-            await UpdateHealthAsync(connector, organizationId, "failed", ct, MissingCredentialMessage);
+            // A CONFIGURATION FAULT. Failed immediately, because a connector whose expected secret is
+            // absent is definitively unusable — but the source reachability streak is untouched,
+            // because nothing was dialled and a missing credential is not a flaky network.
+            await health.RecordConfigurationFaultAsync(
+                organizationId, connectorId, MissingCredentialMessage, ct);
             await historyRepository.FinishRunAsync(
                 syncRunId, organizationId, "failed", 0, 0, 0, 0, MissingCredentialMessage, ct);
             return new OdooSyncResult(
@@ -303,13 +308,23 @@ public sealed class OdooConnectorService(
             logger.LogError(
                 "Odoo API resolution failed connector_id={ConnectorId}: {Error}",
                 connectorId, resolveError);
-            await UpdateHealthAsync(connector, organizationId, "failed", ct, resolveError);
+            // THE SOURCE DID NOT ANSWER. This feeds the reachability streak, so one refused sync
+            // leaves the connector healthy and it degrades only once the failures persist.
+            await health.RecordSourceUnreachableAsync(
+                organizationId, connectorId, resolveError, ct);
             await historyRepository.FinishRunAsync(
                 syncRunId, organizationId, "failed", 0, 0, 0, 0, resolveError, ct);
             return new OdooSyncResult(
                 SyncRunId: syncRunId, EventsDispatched: 0, SyncMode: syncMode,
                 Status: "failed", CompletedAt: DateTimeOffset.UtcNow, Error: resolveError);
         }
+
+        // THE SOURCE ANSWERED AND AUTHENTICATED. Recorded here, before the model loop, because that
+        // is the moment it became true: reachability is a property of the connection, not of how many
+        // records happened to have changed upstream. It resets the streak and clears the current
+        // error; it deliberately does NOT advance last_successful_sync_at, which belongs to a
+        // completed cycle.
+        await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
 
         var connTz    = config.GetValueOrDefault("connector_timezone");
         var connDtFmt = config.GetValueOrDefault("date_format");
@@ -351,26 +366,25 @@ public sealed class OdooConnectorService(
             }
         }
 
-        if (outcome.TotalDispatched > 0)
-        {
-            connector.Health.HealthStatus         = "healthy";
-            connector.Health.LastSuccessfulSyncAt = DateTimeOffset.UtcNow;
-            connector.Health.ConsecutiveFailures  = 0;
-            // EventsIngestedToday is NOT incremented here — it is computed on-the-fly
-            // from ClickHouse (actual stored events) in ConnectorsController.List().
-        }
-
-        // A real sync that completed without failures resolves any currently recorded error, even
-        // when it dispatched nothing: "no upstream records changed" is a healthy outcome, not a
-        // reason to keep showing the previous failure. Historical failures stay in odoo_sync_runs.
+        // ── A CLEAN CYCLE OWNS last_successful_sync_at, AND EVENT VOLUME DOES NOT ─────────────
+        // Reached the source, ran the model loop, ended with no failed records. That is a clean sync
+        // even when zero upstream records changed, every fetched record was a duplicate and zero
+        // events were dispatched — "nothing changed upstream" is the ordinary healthy state of a
+        // working connector, and making the timestamp depend on dispatch volume showed a healthy
+        // connector as stale on every quiet day.
+        //
+        // Status and the failure streak are NOT touched here: the reachability observation above
+        // already recorded that the source answered, and repeating it would be two writes claiming
+        // one fact. TotalFailed > 0 records NO connector health at all — a record that failed to
+        // reach ingest is a downstream problem, and blaming the source for it would be wrong. Those
+        // failures are in odoo_sync_runs, where sync history belongs.
+        //
+        // events_ingested_today is deliberately absent: it is computed on-the-fly from ClickHouse in
+        // ConnectorsController.List(), and the persisted column is vestigial.
         if (outcome.TotalFailed == 0)
         {
-            connector.Health.HealthStatus = "healthy";
-            connector.Health.LastError    = null;
+            await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
         }
-
-        connector.UpdatedAt = DateTimeOffset.UtcNow;
-        await repository.UpdateAsync(connector, ct);
 
         var multiStatus = outcome.TotalFailed == 0 ? "success"
                         : outcome.TotalDispatched > 0 ? "partial_success"
@@ -457,14 +471,17 @@ public sealed class OdooConnectorService(
 
         if (dispatched > 0)
         {
-            connector.Health.HealthStatus         = "healthy";
-            connector.Health.LastSuccessfulSyncAt = DateTimeOffset.UtcNow;
-            connector.Health.ConsecutiveFailures  = 0;
+            // A mock dispatch is NOT evidence that a source answered, so this records only the
+            // completed cycle — never reachability, and never a cleared failure streak. (This path is
+            // currently unreachable: syncMode is the literal "real". It is cut over anyway so no
+            // whole-row health write survives anywhere in connector execution.)
+            await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
             // EventsIngestedToday is NOT incremented here — computed from ClickHouse in List().
         }
-        connector.UpdatedAt = DateTimeOffset.UtcNow;
-        await repository.UpdateAsync(connector, ct);
 
+        // The whole-row UpdateAsync that stood here existed ONLY to persist the health fields set
+        // just above. With health written by (organization, connector) it would now rewrite twenty-two
+        // columns to move updated_at, which is exactly the lost-update mechanism this slice removes.
         var status = failedDispatch == 0 ? "success"
                    : dispatched > 0     ? "partial_success"
                    : "failed";
@@ -722,13 +739,6 @@ public sealed class OdooConnectorService(
 
     private string IngestBaseUrl() =>
         configuration["Odoo:IngestUrl"] ?? "http://localhost:3001";
-
-    private async Task UpdateHealthAsync(
-        ConnectorRecord connector, string orgId, string status,
-        CancellationToken ct, string? errorMessage = null)
-    {
-        await OdooConnectorHealth.ApplyAsync(repository, connector, status, ct, errorMessage);
-    }
 
     // ── Idempotency ───────────────────────────────────────────────────────────
 

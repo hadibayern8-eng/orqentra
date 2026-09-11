@@ -21,7 +21,7 @@ namespace OrqentraApi.Connectors;
 /// the UPDATE below name their columns explicitly and none of them names a configuration column.
 /// </summary>
 public sealed class PostgresConnectorRepository(IConfiguration config)
-    : IConnectorRepository, IConnectorConfigurationRepository
+    : IConnectorRepository, IConnectorConfigurationRepository, IConnectorHealthWriter
 {
     private static readonly JsonSerializerOptions JsonOpts = new();
 
@@ -1043,5 +1043,155 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         // the schema version. Reported as a conflict because the caller's view of the connector is
         // out of date in exactly the same way.
         return ConnectorConfigurationWriteOutcome.Conflict(observed);
+    }
+// -- Runtime health (IConnectorHealthWriter) --------------------------------
+    //
+    // FIVE COLUMNS, NAMED EXPLICITLY, AND NEVER A SIXTH. Each statement below writes only from
+    // {health_status, last_error, last_error_occurred_at, consecutive_failures,
+    // last_successful_sync_at}. None of them reads a ConnectorRecord, so none of them can carry a
+    // stale in-memory ues_mapping, credential_ref, enabled flag or configuration column back into
+    // the row the way the whole-row UpdateAsync above does. That is the entire reason this region
+    // exists beside UpdateAsync rather than inside it.
+    //
+    // updated_at MOVES, AND IS PURELY DESCRIPTIVE. V007's set_updated_at trigger stamps it on every
+    // UPDATE, so a health observation advances it. It is NOT a concurrency token: nothing compares
+    // it, no ETag is derived from it, and configuration concurrency is decided by
+    // configuration_revision, which no statement here touches.
+    //
+    // THE PREDICATE IS TENANT-SAFE AND LIFECYCLE-SAFE, AND NOTHING ELSE. (id, organization_id)
+    // together, plus "not disabled" so the control plane keeps ownership of that status.
+    // Deliberately NO source_system clause and NO revision clause: health is not verification, and
+    // making a reporting write depend on a verified epoch would couple the two.
+
+    /// <summary>
+    /// A reachability success resolves everything a source failure can record. It does NOT advance
+    /// last_successful_sync_at: that column means a sync cycle completed, and a test connection must
+    /// not be able to claim it.
+    /// </summary>
+    public Task<bool> RecordSourceReachableAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+        => ExecuteHealthWriteAsync(organizationId, connectorId, @"
+            UPDATE connectors
+               SET health_status          = 'healthy',
+                   last_error             = NULL,
+                   last_error_occurred_at = NULL,
+                   consecutive_failures   = 0
+             WHERE id              = @id
+               AND organization_id = @org_id
+               AND health_status  <> 'disabled'", bind: null, ct: ct);
+
+    /// <summary>
+    /// THE INCREMENT AND THE THRESHOLD ARE ONE STATEMENT, AND THAT IS THE SAFETY PROPERTY.
+    ///
+    /// Every reference to consecutive_failures on the right-hand side of a SET list sees the row as
+    /// it was BEFORE this statement, so "consecutive_failures + 1" inside the CASE is the same value
+    /// assigned to the column - one expression, evaluated once, against one row version.
+    ///
+    /// NO INCREMENT CAN BE LOST. Under READ COMMITTED a second concurrent UPDATE of the same row
+    /// blocks on the first one's row lock, then re-checks its WHERE against the committed new
+    /// version and re-evaluates its SET expressions against it - so two concurrent failures from 0
+    /// land on 2, not 1. A C# read, add, write would read 0 twice and store 1. No retry loop is
+    /// needed because nothing here retries.
+    ///
+    /// The re-check cannot silently drop the second write: the only statuses this statement can
+    /// produce are healthy, degraded and failed, and none of them fails the "not disabled" clause.
+    /// </summary>
+    public Task<bool> RecordSourceUnreachableAsync(
+        string organizationId, Guid connectorId, string errorMessage,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(errorMessage);
+
+        return ExecuteHealthWriteAsync(organizationId, connectorId, @"
+            UPDATE connectors
+               SET consecutive_failures   = consecutive_failures + 1,
+                   last_error             = @error,
+                   last_error_occurred_at = NOW(),
+                   health_status = CASE
+                       WHEN health_status = 'failed'                 THEN 'failed'
+                       WHEN consecutive_failures + 1 >= @failed_at   THEN 'failed'
+                       WHEN consecutive_failures + 1 >= @degraded_at THEN 'degraded'
+                       ELSE 'healthy'
+                   END
+             WHERE id              = @id
+               AND organization_id = @org_id
+               AND health_status  <> 'disabled'",
+            bind: cmd =>
+            {
+                cmd.Parameters.AddWithValue("@error", NpgsqlDbType.Text, errorMessage);
+                cmd.Parameters.AddWithValue(
+                    "@failed_at", NpgsqlDbType.Integer, ConnectorHealthThresholds.FailedAt);
+                cmd.Parameters.AddWithValue(
+                    "@degraded_at", NpgsqlDbType.Integer, ConnectorHealthThresholds.DegradedAt);
+            },
+            ct: ct);
+    }
+
+    /// <summary>
+    /// Failed immediately, and the failure STREAK is deliberately left alone - it counts source
+    /// reachability, and a connector with an absent secret never reached a source.
+    /// </summary>
+    public Task<bool> RecordConfigurationFaultAsync(
+        string organizationId, Guid connectorId, string errorMessage,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(errorMessage);
+
+        return ExecuteHealthWriteAsync(organizationId, connectorId, @"
+            UPDATE connectors
+               SET health_status          = 'failed',
+                   last_error             = @error,
+                   last_error_occurred_at = NOW()
+             WHERE id              = @id
+               AND organization_id = @org_id
+               AND health_status  <> 'disabled'",
+            bind: cmd => cmd.Parameters.AddWithValue("@error", NpgsqlDbType.Text, errorMessage),
+            ct: ct);
+    }
+
+    /// <summary>
+    /// ONE COLUMN. A clean cycle is what this records, so it asserts nothing about status and
+    /// nothing about the failure streak - the reachability observation earlier in the same run
+    /// already did.
+    /// </summary>
+    public Task<bool> RecordSuccessfulSyncAsync(
+        string organizationId, Guid connectorId, CancellationToken ct = default)
+        => ExecuteHealthWriteAsync(organizationId, connectorId, @"
+            UPDATE connectors
+               SET last_successful_sync_at = NOW()
+             WHERE id              = @id
+               AND organization_id = @org_id
+               AND health_status  <> 'disabled'", bind: null, ct: ct);
+
+    /// <summary>
+    /// The one execution shape all four share: tenant context on the same physical connection as the
+    /// statement, then exactly one UPDATE.
+    ///
+    /// AFFECTED ROWS, NOT RETURNING. RETURNING could not distinguish "missing" from "another
+    /// tenant's" from "disabled" anyway - a statement matching zero rows returns zero rows - so it
+    /// would buy nothing and would want SELECT on a path that only writes. Zero affected rows is the
+    /// complete answer this layer needs: the observation was not applied.
+    ///
+    /// An unparseable organization string is not-applied rather than a throw, matching FindAsync: a
+    /// caller learns nothing about whether any connector exists.
+    /// </summary>
+    private async Task<bool> ExecuteHealthWriteAsync(
+        string organizationId, Guid connectorId, string sql,
+        Action<NpgsqlCommand>? bind, CancellationToken ct)
+    {
+        if (!Guid.TryParse(organizationId, out var orgGuid))
+            return false;
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        using var cmd = conn.CreateCommand();
+
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+        bind?.Invoke(cmd);
+
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 }

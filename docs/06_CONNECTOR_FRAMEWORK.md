@@ -62,15 +62,91 @@ See `/contracts/connector-contract.schema.json` for the full JSON Schema.
 
 ---
 
-## Runtime Health Fields (maintained by orqentra-ingest)
+## Runtime Health Fields
 
-| Field | Description |
-|-------|-------------|
-| `last_successful_sync_at` | Timestamp of last clean sync cycle |
-| `last_error` | Last error message and timestamp |
-| `health_status` | `healthy` / `degraded` / `failed` / `disabled` |
-| `events_ingested_today` | Counter reset at midnight UTC |
-| `consecutive_failures` | Triggers `degraded` at 3, `failed` at 10 |
+**Runtime health fields — FIELD-LEVEL OWNERSHIP:**
+
+| Field | Owner | Meaning |
+|-------|-------|---------|
+| `health_status` = `healthy` / `degraded` / `failed` | **`orqentra-api` connector execution** | Whether the SOURCE answered, and how persistently it has not |
+| `health_status` = `disabled` | **`orqentra-api` control plane** | A lifecycle decision. Execution health observations never overwrite it |
+| `last_error` | `orqentra-api` connector execution | The CURRENT unresolved problem, not a log. Cleared by a successful source-reachability observation; history lives in `odoo_sync_runs` and the audit trail |
+| `last_error_occurred_at` | `orqentra-api` connector execution | Companion timestamp for `last_error` |
+| `consecutive_failures` | `orqentra-api` connector execution | Consecutive SOURCE-REACHABILITY failures. `degraded` at 3, `failed` at 10 |
+| `last_successful_sync_at` | `orqentra-api` connector execution | Timestamp of the last CLEAN sync cycle |
+| `events_ingested_today` | **ClickHouse, at read time** | Counted from stored events on every List request. The `connectors.events_ingested_today` column added by V017 is VESTIGIAL — nothing increments it and nothing reads it |
+| — | **`orqentra-ingest`** | **No persisted `connectors` health column.** See below |
+
+**Why the previous rule assigning runtime health to `orqentra-ingest` was invalid.** It was never
+implemented and could not be. `orqentra-ingest` has no PostgreSQL data layer at all — no `pg`, no
+ORM, and its connector-status code is a log-only placeholder that names a `last_seen_at` column no
+migration ever created. More fundamentally, it is the wrong vantage point: ingest sees events
+arriving, so it never observes an authentication refusal, and a clean sync with no upstream changes
+is indistinguishable from a total credential failure from where it stands. Health describes whether
+a SOURCE answered, which only the code that dialled the source knows.
+
+**Health status transition rules:**
+
+| Observation | `health_status` | `consecutive_failures` | `last_error` | `last_successful_sync_at` |
+|-------------|-----------------|------------------------|--------------|---------------------------|
+| Source reachable / authenticated | `healthy` | reset to 0 | cleared | unchanged |
+| Source unreachable / auth refused | 1–2 → `healthy`, 3–9 → `degraded`, 10+ → `failed`; an already-`failed` connector stays `failed` | +1, atomically in PostgreSQL | set | unchanged |
+| Deterministic configuration fault (valid `credential_ref`, expected secret absent) | `failed` immediately | **unchanged** | set | unchanged |
+| Clean sync cycle completed | unchanged | unchanged | unchanged | advanced |
+| Blocked by state, overlap skip, cancellation, Vault outage, downstream ingest failure | unchanged | unchanged | unchanged | unchanged |
+
+A deterministic configuration fault is `failed` at once WITHOUT feeding the connectivity streak:
+`consecutive_failures` means "the source keeps refusing us", and a connector whose secret is absent
+never contacted a source. Three retries cannot learn anything new about a missing credential, so
+waiting for the threshold would hide a definitively unusable connector behind a healthy badge.
+
+A CLEAN sync — reached the source, ran the model loop, no failed records — advances
+`last_successful_sync_at` even when zero records changed, every record was a duplicate, and zero
+events were dispatched. The timestamp must never depend on event volume: "nothing changed upstream"
+is the ordinary healthy state of a working connector.
+
+**Health is OBSERVABILITY ONLY.** It is never an input to authentication, authorization, connector
+eligibility, configuration verification, source identity or scheduler admission, and no verification
+outcome changes it. `updated_at` moves when health is written (the V007 trigger) and is DESCRIPTIVE:
+it is not a concurrency token, and configuration concurrency is decided by `configuration_revision`,
+which no health write touches.
+
+### The health persistence port
+
+Connector execution persists health through ONE narrow capability, `IConnectorHealthWriter`, with
+four deliberately distinct observations:
+
+| Method | Records |
+|--------|---------|
+| `RecordSourceReachableAsync` | The source answered and authenticated |
+| `RecordSourceUnreachableAsync` | The source could not be reached or refused authentication |
+| `RecordConfigurationFaultAsync` | A deterministic configuration/credential fault |
+| `RecordSuccessfulSyncAsync` | A clean sync cycle completed |
+
+No `ConnectorRecord` crosses that boundary, in either direction, and each statement names only health
+columns.
+
+**Why a narrow port rather than the connector repository.** Health used to be persisted by mutating
+an in-memory `ConnectorRecord` and calling `IConnectorRepository.UpdateAsync`, whose statement names
+twenty-two columns. Every health observation therefore rewrote `ues_mapping`, `credential_ref`,
+`enabled`, `retry_policy` and the rest from a record read at some earlier moment, silently reverting
+anything that changed in between. Two concrete defects followed: a runtime hint patched by
+`TryPatchGenericRuntimeHintAsync` was ERASED by the health write a few lines later in the same
+operation, and a concurrent Manage edit was reverted by whichever connector run finished next.
+
+Neither was a bug in the health RULES, so no amount of care at the call sites would have fixed it —
+which is why the correction is a port and not a more careful caller. "Remember not to use
+`UpdateAsync` for health" is a convention, and a convention cannot be enforced by a compiler.
+
+The failure counter is incremented INSIDE PostgreSQL, with the threshold evaluated in the same
+statement, so two concurrent failures for one connector cannot lose an increment. A read-then-write
+counter in C# would read the same value twice and store one increment, and would pass every
+single-threaded test written for it.
+
+A health write whose predicate matches no row reports "not applied" and is never an operation
+failure. It cannot distinguish a missing connector from another tenant's from a disabled one — a
+statement matching zero rows returns zero rows — and does not need to: tenant existence and access
+were decided upstream, and lifecycle belongs to the control plane.
 
 ---
 
@@ -2667,3 +2743,136 @@ invented for a refused run.
 
 **No migration. No SQL change. No RLS or grant change. No public contract change. No frontend
 change.** V037 remains head; V038 does not exist.
+
+---
+
+## Connector Health Persistence Correction — COMPLETE
+
+Descriptive workstream name only; no numbered phase is invented. A PREREQUISITE slice: it corrects how
+connector health is persisted and does **not** migrate sync onto the generic operational orchestrator.
+
+**WHAT WAS WRONG WAS THE MECHANISM, NOT THE RULES.** Health was persisted by mutating an in-memory
+`ConnectorRecord` and calling `IConnectorRepository.UpdateAsync`, whose statement names twenty-two
+columns. Three defects followed, two of them already shipping:
+
+- **S-1 — a runtime hint was erased by the health write that followed it.** `OdooConnectionTester` and
+  the sync path both patch a detected dialect with a surgical `jsonb_set`, then wrote health a few
+  lines later from a record read BEFORE that patch — so the whole-row rewrite carried a stale
+  `ues_mapping` back over it. The hint's SQL is careful precisely to avoid this, and routing health
+  through the whole-row update defeated it from outside. **No existing test caught it**: the
+  runtime-hint suite proves the patch is surgical in isolation and never drives an operation that
+  writes health afterwards, which is exactly the property the following write destroyed.
+- **S-2 — the documented threshold model was entirely unimplemented.** Nothing incremented
+  `consecutive_failures`, and the literal `degraded` appeared nowhere in connector health — only in the
+  unrelated platform health subsystem. One failure wrote `failed` directly.
+- **S-3 — a concurrent Manage edit was reverted** by whichever connector run finished next, silently.
+
+### Health authority is now FIELD-LEVEL
+
+See the ownership table under *Runtime Health Fields* above. In short: `orqentra-api` connector
+execution owns the source/runtime fields; the control plane owns `disabled`; ClickHouse is
+authoritative at read time for `events_ingested_today`; **`orqentra-ingest` owns no persisted
+`connectors` health column**. The previous rule assigning runtime health to `orqentra-ingest` was
+corrected deliberately: it was never implemented and could not be — that service has no PostgreSQL
+data layer and its connector-status code was a log-only placeholder naming a `last_seen_at` column
+that exists in no migration — and it is the wrong vantage point, because it sees events ARRIVING, so
+it never observes an authentication refusal and a clean zero-event sync is indistinguishable from a
+total credential failure from where it stands.
+
+### What changed
+
+- **`IConnectorHealthWriter`** at `Connectors/` — source-neutral, deliberately NOT under `Odoo/`, with
+  four distinct observations and **no `ConnectorRecord` in either direction**. Implemented as a third
+  contract on `PostgresConnectorRepository`, so one instance still means one connection and one RLS
+  context per request while the CAPABILITY stays narrow.
+- **Four column-scoped `UPDATE`s** naming only `health_status`, `last_error`,
+  `last_error_occurred_at`, `consecutive_failures` and `last_successful_sync_at`. The failure
+  increment and the threshold are ONE statement, so two concurrent failures cannot lose an increment.
+  Predicate is `(id, organization_id)` plus `health_status <> 'disabled'` — no revision clause and no
+  `source_system` clause, because health is not verification.
+- **All four statements route through one helper**, `ExecuteHealthWriteAsync`, which normalises the
+  affected-row answer — the shared-helper requirement in `docs/09_TESTING_RULES.md`. No `RETURNING`:
+  it could not distinguish missing from cross-tenant from disabled anyway, since a statement matching
+  zero rows returns zero rows.
+- **`OdooConnectionTester` lost its `IConnectorRepository` entirely.** `RunAsync` now takes a
+  `Guid connectorId`, and the exact-instance connector read is GONE — it existed only to obtain a
+  record for the health write to mutate. What it incidentally provided is already provided upstream:
+  eligibility reports a missing or cross-tenant connector as not-found before any tester runs, and the
+  orchestrator compares the tester's `SourceSystem` against the ownership row's persisted value
+  ordinally.
+- **`OdooConnectorHealth.ApplyAsync` is deleted**, with zero references anywhere. Leaving it beside
+  the narrow writer would have left the defect one call away.
+- **A semantic correction to `last_successful_sync_at`:** it previously advanced only when
+  `TotalDispatched > 0`, so a clean sync with no upstream changes looked stale. It now advances on any
+  clean cycle — reached the source, ran the model loop, `TotalFailed == 0` — and never depends on
+  event volume. A test connection never advances it.
+
+### What deliberately did NOT change
+
+Sync still gates itself through `IOdooExecutionConfigurationResolver.ResolveOperationalAsync`. There
+is **no `OdooSyncExecutor`**, no generic operational cutover for sync, no scheduler change, no trigger
+or overlap-lock redesign, and no backfill change. **The redundant operational `ConnectorRecord` read
+on the sync path still exists** and is the next slice's business.
+
+**Read counts on the sync path today, stated precisely** — this slice changed none of them:
+
+| Path | Reads |
+|------|-------|
+| Generic HTTP `POST /v1/connectors/{id}/sync` | **3** — controller `GetByIdAsync`, then `OdooConnectorService`'s exact `ConnectorRecord` read, then `ResolveOperationalAsync` → `GetOwnershipRowAsync` |
+| Shared `SyncNowAsync` service path alone | **2** — one `ConnectorRecord` read plus one ownership row read |
+| Legacy sole-instance HTTP route | **3** relevant accesses — `ListByOrgAsync` for sole-instance resolution, the `ConnectorRecord` read, the ownership row read |
+| Target AFTER the sync cutover | **2** — the controller-boundary read plus the generic eligibility ownership read |
+
+### Evidence
+
+- Full `orqentra-api` suite with the RLS environment ACTIVE: **2194 passed / 0 failed / 38 skipped**.
+  The 38 are the pre-existing real-Vault suites on their own environment variable (29 `Secrets`,
+  9 `Migration`) — **zero RLS skips**.
+- **REAL-POSTGRESQL GATE — GREEN. `ConnectorHealthWriterRlsTests` 13 passed / 0 failed / 0 SKIPPED**
+  against the disposable `orqentra_rls_test` database as the actual restricted `orqentra_api` role,
+  proved from the database's own answer: `session_user = current_user = orqentra_api`,
+  `rolsuper = false`, `rolbypassrls = false`. Covered: the threshold walk 1→11 with the reset;
+  configuration fault failing at once without feeding the streak and never being downgraded; two
+  CONCURRENT failures landing on 2; a runtime hint surviving all four health writes; the tester's real
+  live ordering (auto-detect → hint → health) keeping both; a Manage-owned `polling_interval_sec`
+  surviving every health write; a clean cycle advancing only the timestamp; a disabled connector
+  absorbing every observation; sibling and cross-tenant isolation; `updated_at` moving while the
+  configuration epoch does not.
+- `TestConnectionVerificationLiveRlsTests` rerun because test connection changed internally:
+  **10 / 0 / 0**. Tenancy real-RLS: **168 / 0 / 0**. `orqentra-ingest` jest **54 / 54** with
+  `tsc --noEmit` clean.
+- **Non-vacuity, every probe compiled and every revert SHA-256 byte-identical.** Injecting
+  `ues_mapping` into the reachability statement failed exactly the three hint/Manage-survival tests;
+  removing accumulation failed four including the concurrency test; moving the degraded boundary to 4
+  failed three; dropping the disabled guard failed exactly the disabled test; reviving an in-memory
+  health mutation plus a whole-row update in sync failed exactly the two new structural guards;
+  re-smuggling `IConnectorRepository` into the tester failed exactly the two tester-purity guards;
+  making the tester blame the connector for a Vault outage failed exactly the Vault-outage test.
+- **ONE PROBE WAS VACUOUS AND IS RECORDED AS SUCH.** Deleting `AND organization_id = @org_id` from a
+  health statement failed NOTHING, because RLS refuses the cross-tenant row first. That is the correct
+  platform outcome, but it means the behavioural test proves RLS rather than the predicate. The
+  explicit predicate is defence in depth, required even under RLS, and its presence in all four
+  statements is proven separately and structurally; the cross-tenant test now also asserts the row's
+  invisibility under the other tenant's context, with a positive control, so the load-bearing layer is
+  visible rather than inferred.
+
+### Classification, fixed
+
+| Condition | Health effect |
+|-----------|---------------|
+| Source authenticated | reachable — streak reset, status healthy, error cleared |
+| Source refused / client resolution failed | unreachable — streak +1, status by threshold |
+| Valid `credential_ref`, expected secret absent | configuration fault — `failed` at once, streak untouched |
+| Clean sync cycle | `last_successful_sync_at` advanced, nothing else |
+| Vault infrastructure unavailable | **none** — the exception propagates; blaming the connector would turn one platform outage into a fleet of false connector failures |
+| Eligibility blocked, recovery/pending, overlap skip, cancellation, downstream ingest failure, ClickHouse query failure | **none** |
+
+**No migration. No grant. No RLS policy change. No route, response-shape, error-code, OpenAPI or
+frontend change** — the frontend already renders all four status values. `docs/05_API_SPEC.md` and
+`contracts/` have zero diff. V037 remains head; V038 does not exist.
+
+**Status after this slice:** Operational Foundation DONE (`e1eadb2`); Odoo Discovery Cutover DONE
+(`ce6e9b5`); **Connector Health Persistence Correction COMPLETE**; **Sync / Scheduler cutover is the
+NEXT REQUIRED slice and is NOT STARTED**; Backfill NOT STARTED; Generic Execution-Eligibility
+Abstraction remains IN PROGRESS; a second connector is framework-ready but deferred by sequencing;
+Item 10 remains IN PROGRESS.

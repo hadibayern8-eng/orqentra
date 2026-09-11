@@ -16,13 +16,20 @@ namespace OrqentraApi.Connectors.Odoo;
 /// thing in the same way. Two copies that agree today is the duplication pattern this programme
 /// keeps removing, and an ownership transition is the worst place for a divergence to hide.
 ///
-/// NO ELIGIBILITY, NO VERIFICATION. It receives an already-approved
+/// NO ELIGIBILITY, NO VERIFICATION, AND NO CONNECTOR READ. It receives an already-approved
 /// <see cref="OdooRuntimeConfiguration"/> and holds no configuration repository, so it cannot
 /// re-open the eligibility decision and cannot reach <c>TryMarkConfigurationVerifiedAsync</c>.
 /// Runtime-hint persistence arrives as the narrow <see cref="IOdooRuntimeHintStore"/> capability
-/// precisely so the verification CAS is not sitting on the same interface. Health is written here
+/// precisely so the verification CAS is not sitting on the same interface, and health persistence
+/// arrives as the equally narrow <see cref="IConnectorHealthWriter"/>. Health is written here
 /// because health is a SOURCE fact — whether Odoo answered — and it stays deliberately independent
 /// of whether any epoch was later certified.
+///
+/// IT NO LONGER LOADS THE CONNECTOR ROW. It used to, for one reason only: the old health write
+/// mutated a <c>ConnectorRecord</c> and saved the whole row back, so it needed a record to mutate.
+/// That mechanism ERASED the runtime hint this same method had just patched, because the record it
+/// rewrote predated the patch. With health persisted by (organization, connector) there is nothing
+/// left to read, so the read is gone rather than left behind as a redundant round trip.
 ///
 /// <c>Success == true</c> MEANS ODOO AUTHENTICATED. The local-development mock-success branch for an
 /// unconfigured connector stays OUTSIDE this type, above it in the live service, exactly where it is
@@ -30,7 +37,7 @@ namespace OrqentraApi.Connectors.Odoo;
 /// a future connector must not inherit Odoo's compatibility affordance.
 /// </summary>
 public sealed class OdooConnectionTester(
-    IConnectorRepository repository,
+    IConnectorHealthWriter health,
     ISecretStore secretStore,
     IOdooApiClientFactory apiClientFactory,
     IOdooRuntimeHintStore runtimeHints,
@@ -45,14 +52,15 @@ public sealed class OdooConnectionTester(
     public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
     /// <summary>
-    /// The generic contract. Loads the addressed connector record for health persistence only — by
-    /// EXACT (connector id, organization), never by sole-instance inference — and adapts the Odoo
-    /// result onto the source-neutral shape.
+    /// The generic contract. Adapts the Odoo result onto the source-neutral shape, and reads nothing.
     ///
-    /// This record read is NOT a second ownership read: it carries no configuration document, no
-    /// revision and no pending marker, and it takes part in no eligibility or verification decision.
-    /// The epoch that may be certified was captured by the orchestrator before this method was
-    /// called, and nothing read here can change it.
+    /// WHAT THE REMOVED READ USED TO PROVIDE IS ALREADY PROVIDED UPSTREAM. The orchestrator resolved
+    /// eligibility from ONE ownership row read before calling this, and then compared this tester's
+    /// <see cref="SourceSystem"/> against that row's PERSISTED source system, ordinally, before handing
+    /// over the configuration — one read and one check, not a second read. A non-existent or
+    /// cross-tenant connector never gets this far: eligibility reports it not-found and no tester runs.
+    /// Re-reading the row here would add a second row version to a flow whose single-version discipline
+    /// is the point, and would prove nothing the gate has not already proven.
     /// </summary>
     public async Task<ConnectorConnectionTestResult> TestAsync(
         ConnectorExecutionContext context,
@@ -70,10 +78,7 @@ public sealed class OdooConnectionTester(
                 nameof(context));
         }
 
-        var connector = await OdooConnectorInstance.RequireAsync(
-            repository, context.OrganizationId, connectorId, ct);
-
-        var result = await RunAsync(connector, context.OrganizationId, configuration, ct);
+        var result = await RunAsync(connectorId, context.OrganizationId, configuration, ct);
 
         return result.Success
             ? ConnectorConnectionTestResult.Success(result.Message, result.OdooVersion)
@@ -81,17 +86,19 @@ public sealed class OdooConnectionTester(
     }
 
     /// <summary>
-    /// The Odoo-typed test, called by the live service and by first legacy activation. Behaviour is
-    /// exactly what those paths performed before the extraction: secret presence, secret retrieval,
-    /// auto-detect or explicit mode, hint patch, health, and the same messages.
+    /// The Odoo-typed test, called by the live service and by first legacy activation.
+    ///
+    /// IT TAKES A CONNECTOR ID, NOT A RECORD. The record used to be required only so the health
+    /// write had something to mutate; health is now addressed by (organization, connector), and an
+    /// id is the whole of what remains needed. Passing the record would keep a configuration-bearing
+    /// object on a path that must not consult one.
     /// </summary>
     public async Task<OdooTestResult> RunAsync(
-        ConnectorRecord connector,
+        Guid connectorId,
         string organizationId,
         OdooRuntimeConfiguration configuration,
         CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(connector);
         ArgumentNullException.ThrowIfNull(configuration);
 
         var reference = configuration.CredentialReference;
@@ -99,12 +106,17 @@ public sealed class OdooConnectionTester(
 
         // A configured connector whose required secret is absent is a hard credential failure. It
         // must never be reported as a successful mock connection.
+        //
+        // A CONFIGURATION FAULT, NOT A REACHABILITY FAILURE. Nothing was dialled, so the source
+        // reachability streak is untouched — but the connector is definitively unusable, so it is
+        // marked failed immediately rather than after three retries that could not learn anything.
         if (!hasKey)
         {
             logger.LogError(
                 "Odoo test connection aborted — credential missing connector_id={ConnectorId} org={OrgId}",
-                connector.ConnectorId, organizationId);
-            await UpdateHealthAsync(connector, organizationId, "failed", ct, MissingCredentialMessage);
+                connectorId, organizationId);
+            await health.RecordConfigurationFaultAsync(
+                organizationId, connectorId, MissingCredentialMessage, ct);
             return new OdooTestResult(
                 Success:   false,
                 Message:   MissingCredentialMessage,
@@ -116,15 +128,15 @@ public sealed class OdooConnectionTester(
 
         return configuration.ApiMode == OdooApiMode.Auto
             ? await TestWithAutoDetectAsync(
-                connector, organizationId, configuration, configuration.Url, configuration.Database,
+                connectorId, organizationId, configuration, configuration.Url, configuration.Database,
                 configuration.Username, apiKey, ct)
             : await TestWithExplicitModeAsync(
-                connector, organizationId, configuration, configuration.Url, configuration.Database,
+                connectorId, organizationId, configuration, configuration.Url, configuration.Database,
                 configuration.Username, apiKey, configuration.ApiMode, ct);
     }
 
     private async Task<OdooTestResult> TestWithAutoDetectAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
+        Guid connectorId, string organizationId, OdooRuntimeConfiguration runtime,
         string url, string db, string username, string apiKey,
         CancellationToken ct)
     {
@@ -133,9 +145,13 @@ public sealed class OdooConnectionTester(
 
         if (xmlAuth.Success)
         {
+            // HINT FIRST, THEN HEALTH — AND THE HINT NOW SURVIVES IT. Both writes are
+            // column-scoped: the hint patches one ues_mapping key, health writes health columns.
+            // Neither statement can see or rewrite the other's columns, so the order is a
+            // preference rather than a hazard. It used to be the hazard.
             await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
+                connectorId, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
+            await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
             return new OdooTestResult(
                 Success:  true,
                 Message:  BuildSuccessMessage(OdooApiMode.XmlRpc, xmlAuth.OdooVersion),
@@ -151,8 +167,8 @@ public sealed class OdooConnectionTester(
         if (j2Auth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
+                connectorId, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
+            await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
             return new OdooTestResult(
                 Success:  true,
                 Message:  BuildSuccessMessage(OdooApiMode.Json2, j2Auth.OdooVersion),
@@ -162,15 +178,18 @@ public sealed class OdooConnectionTester(
                 OdooVersion: j2Auth.OdooVersion);
         }
 
+        // BOTH DIALECTS REFUSED — a source reachability failure, so it feeds the streak and the
+        // status follows the threshold rather than jumping straight to failed. One refused test does
+        // not make a connector broken; ten do.
         var errorMsg = BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error);
-        await UpdateHealthAsync(connector, organizationId, "failed", ct, errorMsg);
+        await health.RecordSourceUnreachableAsync(organizationId, connectorId, errorMsg, ct);
         return new OdooTestResult(
             Success: false, Message: errorMsg,
             CheckedAt: DateTimeOffset.UtcNow, MockMode: false);
     }
 
     private async Task<OdooTestResult> TestWithExplicitModeAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
+        Guid connectorId, string organizationId, OdooRuntimeConfiguration runtime,
         string url, string db, string username, string apiKey,
         string apiMode, CancellationToken ct)
     {
@@ -180,8 +199,8 @@ public sealed class OdooConnectionTester(
         if (auth.Success)
         {
             await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, apiMode, auth.OdooVersion, ct);
-            await UpdateHealthAsync(connector, organizationId, "healthy", ct);
+                connectorId, organizationId, runtime, apiMode, auth.OdooVersion, ct);
+            await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
             return new OdooTestResult(
                 Success:  true,
                 Message:  BuildSuccessMessage(apiMode, auth.OdooVersion),
@@ -192,7 +211,7 @@ public sealed class OdooConnectionTester(
         }
 
         var err = auth.Error ?? "Connection failed";
-        await UpdateHealthAsync(connector, organizationId, "failed", ct, err);
+        await health.RecordSourceUnreachableAsync(organizationId, connectorId, err, ct);
         return new OdooTestResult(
             Success: false, Message: err,
             CheckedAt: DateTimeOffset.UtcNow, MockMode: false);
@@ -200,16 +219,10 @@ public sealed class OdooConnectionTester(
 
     /// <summary>Delegates to the ONE copy of the hint rules, shared with the sync path.</summary>
     private Task SaveDetectedApiModeAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
+        Guid connectorId, string organizationId, OdooRuntimeConfiguration runtime,
         string apiMode, string? odooVersion, CancellationToken ct)
         => runtimeHints.SaveDetectedAsync(
-            organizationId, connector.ConnectorId, runtime, apiMode, odooVersion, ct);
-
-    /// <summary>Delegates to the ONE copy of the health write, shared with the sync path.</summary>
-    private Task UpdateHealthAsync(
-        ConnectorRecord connector, string orgId, string status,
-        CancellationToken ct, string? errorMessage = null)
-        => OdooConnectorHealth.ApplyAsync(repository, connector, status, ct, errorMessage);
+            organizationId, connectorId, runtime, apiMode, odooVersion, ct);
 
     private static string BuildSuccessMessage(string apiMode, string? version)
     {

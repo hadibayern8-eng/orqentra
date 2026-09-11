@@ -1793,15 +1793,52 @@ Every connector — regardless of source system — must implement the standard 
 | `organization_id` | Tenant that owns this connector instance |
 | `enabled` | Boolean — can be disabled without deleting credentials |
 
-**Runtime health fields (maintained by `orqentra-ingest`):**
+**Runtime health fields — FIELD-LEVEL OWNERSHIP:**
 
-| Field | Description |
-|-------|-------------|
-| `last_successful_sync_at` | Timestamp of last clean sync cycle |
-| `last_error` | Last error message and timestamp |
-| `health_status` | `healthy`, `degraded`, `failed`, `disabled` |
-| `events_ingested_today` | Running counter reset at midnight UTC |
-| `consecutive_failures` | Triggers `degraded` at 3, `failed` at 10 |
+| Field | Owner | Meaning |
+|-------|-------|---------|
+| `health_status` = `healthy` / `degraded` / `failed` | **`orqentra-api` connector execution** | Whether the SOURCE answered, and how persistently it has not |
+| `health_status` = `disabled` | **`orqentra-api` control plane** | A lifecycle decision. Execution health observations never overwrite it |
+| `last_error` | `orqentra-api` connector execution | The CURRENT unresolved problem, not a log. Cleared by a successful source-reachability observation; history lives in `odoo_sync_runs` and the audit trail |
+| `last_error_occurred_at` | `orqentra-api` connector execution | Companion timestamp for `last_error` |
+| `consecutive_failures` | `orqentra-api` connector execution | Consecutive SOURCE-REACHABILITY failures. `degraded` at 3, `failed` at 10 |
+| `last_successful_sync_at` | `orqentra-api` connector execution | Timestamp of the last CLEAN sync cycle |
+| `events_ingested_today` | **ClickHouse, at read time** | Counted from stored events on every List request. The `connectors.events_ingested_today` column added by V017 is VESTIGIAL — nothing increments it and nothing reads it |
+| — | **`orqentra-ingest`** | **No persisted `connectors` health column.** See below |
+
+**Why the previous rule assigning runtime health to `orqentra-ingest` was invalid.** It was never
+implemented and could not be. `orqentra-ingest` has no PostgreSQL data layer at all — no `pg`, no
+ORM, and its connector-status code is a log-only placeholder that names a `last_seen_at` column no
+migration ever created. More fundamentally, it is the wrong vantage point: ingest sees events
+arriving, so it never observes an authentication refusal, and a clean sync with no upstream changes
+is indistinguishable from a total credential failure from where it stands. Health describes whether
+a SOURCE answered, which only the code that dialled the source knows.
+
+**Health status transition rules:**
+
+| Observation | `health_status` | `consecutive_failures` | `last_error` | `last_successful_sync_at` |
+|-------------|-----------------|------------------------|--------------|---------------------------|
+| Source reachable / authenticated | `healthy` | reset to 0 | cleared | unchanged |
+| Source unreachable / auth refused | 1–2 → `healthy`, 3–9 → `degraded`, 10+ → `failed`; an already-`failed` connector stays `failed` | +1, atomically in PostgreSQL | set | unchanged |
+| Deterministic configuration fault (valid `credential_ref`, expected secret absent) | `failed` immediately | **unchanged** | set | unchanged |
+| Clean sync cycle completed | unchanged | unchanged | unchanged | advanced |
+| Blocked by state, overlap skip, cancellation, Vault outage, downstream ingest failure | unchanged | unchanged | unchanged | unchanged |
+
+A deterministic configuration fault is `failed` at once WITHOUT feeding the connectivity streak:
+`consecutive_failures` means "the source keeps refusing us", and a connector whose secret is absent
+never contacted a source. Three retries cannot learn anything new about a missing credential, so
+waiting for the threshold would hide a definitively unusable connector behind a healthy badge.
+
+A CLEAN sync — reached the source, ran the model loop, no failed records — advances
+`last_successful_sync_at` even when zero records changed, every record was a duplicate, and zero
+events were dispatched. The timestamp must never depend on event volume: "nothing changed upstream"
+is the ordinary healthy state of a working connector.
+
+**Health is OBSERVABILITY ONLY.** It is never an input to authentication, authorization, connector
+eligibility, configuration verification, source identity or scheduler admission, and no verification
+outcome changes it. `updated_at` moves when health is written (the V007 trigger) and is DESCRIPTIVE:
+it is not a concurrency token, and configuration concurrency is decided by `configuration_revision`,
+which no health write touches.
 
 **Invariant rules:**
 

@@ -139,14 +139,23 @@ public static class OrqentraApiServiceRegistration
         // In production this is PostgresConnectorRepository.
         // Tests override this binding with InMemoryConnectorRepository via WebApplicationFactory.
         //
-        // PostgresConnectorRepository implements TWO interfaces, so it is registered as a concrete scoped
-        // service FIRST and both interfaces then resolve to that same instance. Registering the two
-        // interfaces independently would build two separate repositories per request — each with its own
-        // connection and its own RLS context — which is not what "scoped" is supposed to mean here.
+        // PostgresConnectorRepository implements THREE interfaces, so it is registered as a concrete
+        // scoped service FIRST and all three then resolve to that same instance. Registering them
+        // independently would build separate repositories per request — each with its own connection and
+        // its own RLS context — which is not what "scoped" is supposed to mean here.
+        //
+        // IConnectorHealthWriter is a SEPARATE CONTRACT over the same implementation, not a convenience
+        // split. Connector execution receives only the writer, so the four narrow health statements are
+        // all it can reach — it cannot fall back to the whole-row UpdateAsync that used to erase runtime
+        // hints and revert concurrent Manage edits. Sharing the implementation is what keeps one
+        // connection and one RLS context per request; keeping the CONTRACTS apart is what keeps the
+        // capability narrow.
         services.AddScoped<PostgresConnectorRepository>();
         services.AddScoped<IConnectorRepository>(
             sp => sp.GetRequiredService<PostgresConnectorRepository>());
         services.AddScoped<IConnectorConfigurationRepository>(
+            sp => sp.GetRequiredService<PostgresConnectorRepository>());
+        services.AddScoped<IConnectorHealthWriter>(
             sp => sp.GetRequiredService<PostgresConnectorRepository>());
         services.AddScoped<IConnectorService, ConnectorService>();
 

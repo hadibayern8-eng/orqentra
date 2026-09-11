@@ -87,10 +87,19 @@ export class EventsService {
       },
     });
 
-    // Connector status update placeholder.
-    // When orqentra-ingest is wired to PostgreSQL, this will update
-    // connectors.last_seen_at and connectors.health_status in the connector registry.
-    this.updateConnectorStatusPlaceholder(
+    // Connector last-seen TRACE. Log-only, and deliberately staying that way.
+    //
+    // THIS SERVICE OWNS NO connectors HEALTH COLUMN. An earlier rule assigned runtime connector
+    // health to orqentra-ingest; that was corrected because it is the wrong vantage point. Ingest
+    // sees events ARRIVING, so it never observes an authentication refusal, and a clean sync with no
+    // upstream changes is indistinguishable from a total credential failure from here. Health
+    // describes whether a SOURCE answered, which only the code that dialled the source knows, so
+    // orqentra-api connector execution owns it via IConnectorHealthWriter.
+    //
+    // The column this once named, connectors.last_seen_at, exists in no migration. Do not add a
+    // PostgreSQL data layer here to write it — see docs/06_CONNECTOR_FRAMEWORK.md for the
+    // field-level ownership table.
+    this.traceConnectorLastSeen(
       dto.connector_id,
       dto.organization_id,
       now,
@@ -99,14 +108,14 @@ export class EventsService {
     return { event_id: eventId, source_idempotency_key: sourceIdempotencyKey };
   }
 
-  private updateConnectorStatusPlaceholder(
+  private traceConnectorLastSeen(
     connectorId: string,
     organizationId: string,
     lastSeen: Date,
   ): void {
     this.logger.debug(
       JSON.stringify({
-        msg: 'Connector status update placeholder (no DB write yet)',
+        msg: 'Connector last-seen trace (log only; ingest persists no connector health)',
         connector_id: connectorId,
         organization_id: organizationId,
         last_seen: lastSeen.toISOString(),

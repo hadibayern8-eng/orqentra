@@ -1197,6 +1197,7 @@ public sealed class OdooConnectorServiceTests
             d5.Resolver,
             D5TestWiring.Hints(d5.Configuration),
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
+            repo,
             NullLogger<OdooConnectorService>.Instance);
 
         await SeedOdooConnectorAsync(repo, OrgId);
@@ -1263,6 +1264,7 @@ public sealed class OdooConnectorServiceTests
             d5.Resolver,
             D5TestWiring.Hints(d5.Configuration),
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
+            repo,
             NullLogger<OdooConnectorService>.Instance);
 
         // Seed a connector matching the eventRepo's connector_id so the count query is correct.

@@ -421,6 +421,13 @@ public sealed class ConnectorExecutionFoundationStructureTests
                      {
                          typeof(IConnectorConfigurationRepository), // carries the verification CAS
                          typeof(IOdooExecutionConfigurationResolver),
+                         // ADDED WITH THE HEALTH CORRECTION. The connector repository carries the
+                         // whole-row UpdateAsync that erased runtime hints and reverted concurrent
+                         // Manage edits when it was used for health, plus every connector-discovery
+                         // read. A tester that cannot inject it cannot reach either — health arrives
+                         // as the narrow IConnectorHealthWriter instead, which names only health
+                         // columns and takes no record.
+                         typeof(IConnectorRepository),
                      })
             {
                 if (dependencies.Any(d => forbidden.IsAssignableFrom(d)))
@@ -479,24 +486,31 @@ public sealed class ConnectorExecutionFoundationStructureTests
     }
 
     /// <summary>
-    /// THE ONE CONNECTOR READ A TESTER STILL PERFORMS — AN INVENTORY, AND AN OPEN QUESTION.
+    /// NO TESTER READS A CONNECTOR ROW AT ALL — THE EXCEPTION IS GONE, NOT RELAXED.
     ///
-    /// <c>OdooConnectionTester.TestAsync</c> loads the connector record because Odoo's health write
-    /// mutates that record and saves it, and no repository primitive exists to write health by
-    /// (organization, connector) without first reading. The lookup is exact-instance
-    /// (<c>OdooConnectorInstance.RequireAsync</c> → <c>FindAsync(connectorId, organizationId)</c>),
-    /// both arguments come from the trusted execution context, and it enumerates nothing — but it IS
-    /// a read, and a tester ideally performs none.
+    /// This guard used to record an inventory of ONE: <c>OdooConnectionTester</c> loaded the connector
+    /// record because the old health write mutated a <c>ConnectorRecord</c> and saved the whole row
+    /// back, so it needed a record to mutate. Its own text named the way out — "a health-write
+    /// primitive that takes no record" — and <see cref="IConnectorHealthWriter"/> is that primitive.
+    /// With health addressed by (organization, connector) the read had no remaining purpose and was
+    /// removed rather than left behind as a redundant round trip.
     ///
-    /// It is pinned here rather than quietly omitted from the purity guard above, so the exception is
-    /// visible in review and cannot silently grow. Removing it needs either a health-write primitive
-    /// that takes no record, or the record threaded down from a caller that already has one — both
-    /// beyond a boundary-verification change.
+    /// WHAT REPLACED IT IS STRONGER THAN THE READ WAS. The read's incidental benefits were a
+    /// not-found check and a source_system assertion, and the orchestrator already performs both
+    /// BEFORE any tester runs: eligibility resolves from ONE ownership row and reports a missing or
+    /// cross-tenant connector as not-found, and the tester's <c>SourceSystem</c> is compared ordinally
+    /// against that row's PERSISTED value. Re-reading here would have added a second row version to a
+    /// flow whose single-version discipline is the whole design.
+    ///
+    /// Asserted as an EMPTY set over a NON-EMPTY tester inventory, so it cannot pass vacuously: any
+    /// tester reacquiring a connector row — by exact id or by enumeration — fails here.
     /// </summary>
     [Fact]
-    public void TheOnlyConnectorReadInAnyTester_IsTheExactInstanceLookupForOdooHealth()
+    public void NoConnectionTester_ReadsAConnectorRowAtAll()
     {
         var root = RepoRoot();
+        ConnectionTesters().Should().NotBeEmpty("an empty inventory would make this vacuous");
+
         var readers = new List<string>();
 
         foreach (var tester in ConnectionTesters())
@@ -509,15 +523,23 @@ public sealed class ConnectorExecutionFoundationStructureTests
             file.Should().NotBeNull("{0} must have a source file to inspect", tester.Name);
 
             var source = StripComments(File.ReadAllText(file!));
-            if (source.Contains("OdooConnectorInstance.RequireAsync", StringComparison.Ordinal))
-                readers.Add(tester.Name);
+            foreach (var read in new[]
+                     {
+                         "OdooConnectorInstance.RequireAsync",
+                         "IConnectorRepository",
+                         "FindAsync",
+                     })
+            {
+                if (source.Contains(read, StringComparison.Ordinal))
+                    readers.Add($"{tester.Name} reads a connector row via {read}");
+            }
         }
 
-        readers.Should().BeEquivalentTo(
-            ["OdooConnectionTester"],
-            "exactly one tester performs an exact-instance connector read, and only to obtain the " +
-            "record Odoo's health write mutates. A new name here is a tester discovering connectors " +
-            "for itself, which is what the eligibility gate exists to prevent");
+        readers.Should().BeEmpty(
+            "a tester performs a network test against a configuration it was GIVEN. Reacquiring the " +
+            "row would add a second row version the eligibility gate deliberately avoids, and a " +
+            "tester that can look a connector up is a tester that can act on one the gate never " +
+            "approved. Health persistence takes an id, not a record: " + string.Join(", ", readers));
     }
 
     /// <summary>

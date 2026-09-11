@@ -124,9 +124,25 @@ Neither application service connects as the schema owner.
 | `event_type_definitions` | JSONB | Declared event types and defaults |
 | `ues_mapping` | JSONB | Source field → UES mapping |
 | `enabled` | BOOLEAN | |
-| `health_status` | TEXT | `healthy`, `degraded`, `failed`, `disabled` |
-| `last_successful_sync_at` | TIMESTAMPTZ NULL | |
-| `last_error` | TEXT NULL | |
+| `health_status` | TEXT | `healthy`, `degraded`, `failed`, `disabled`. Written ONLY by `IConnectorHealthWriter` (execution: healthy/degraded/failed) and by the control plane's enable/disable (`disabled`) |
+| `last_successful_sync_at` | TIMESTAMPTZ NULL | Last CLEAN sync cycle. Independent of event volume |
+| `last_error` | TEXT NULL | The CURRENT unresolved problem, cleared on a successful source-reachability observation |
+| `last_error_occurred_at` | TIMESTAMPTZ NULL | Companion timestamp for `last_error` |
+| `consecutive_failures` | INTEGER | Consecutive SOURCE-REACHABILITY failures. Incremented ATOMICALLY in SQL, never by a C# read-modify-write. `degraded` at 3, `failed` at 10 |
+| `events_ingested_today` | INTEGER | **VESTIGIAL.** Nothing increments it and nothing reads it; the API counts stored events from ClickHouse at read time |
+| `updated_at` | TIMESTAMPTZ | Moved by the `set_updated_at` trigger on every UPDATE, health writes included. **DESCRIPTIVE, never a concurrency token** — configuration concurrency is `configuration_revision` |
+
+**Health writes are column-scoped.** Each of the four health statements writes only from
+{`health_status`, `last_error`, `last_error_occurred_at`, `consecutive_failures`,
+`last_successful_sync_at`}, with a `(id, organization_id)` predicate plus `health_status <> 'disabled'`
+and deliberately NO revision or `source_system` clause — health is not verification. A whole-row
+`UPDATE` for health would revert whatever changed since the record was read, which is exactly how it
+used to erase runtime hints and concurrent Manage edits. Health persistence requires no privilege
+beyond the existing table-level `UPDATE` on `connectors`.
+
+*(V017's inline comment says `last_error` and `last_error_occurred_at` are "updated by
+orqentra-ingest at runtime". That claim is superseded by the field-level ownership above. Applied
+migrations are never edited, so it is corrected here rather than in the migration.)*
 
 ### entity_canonical
 

@@ -41,16 +41,21 @@ public static class D5TestWiring
             configuration, Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooRuntimeHintStore>.Instance);
 
     /// <summary>
-    /// The real connection tester. It now holds the secret check, the Vault read, auto-detect and
-    /// explicit mode, the hint patch and the health write — so the Odoo service tests still exercise
-    /// exactly that code, through one shared copy rather than a stub.
+    /// The real connection tester. It holds the secret check, the Vault read, auto-detect and explicit
+    /// mode, the hint patch and the health write — so the Odoo service tests still exercise exactly
+    /// that code, through one shared copy rather than a stub.
+    ///
+    /// It takes the HEALTH WRITER, not a repository: the tester no longer reads the connector row at
+    /// all. In production that writer and the repository are one PostgreSQL instance, and here they
+    /// are one InMemoryConnectorRepository, so a health write still lands on the same row a hint patch
+    /// touched — which is the interaction these tests need to be able to observe.
     /// </summary>
     public static OdooConnectionTester Tester(
-        IConnectorRepository repository,
+        IConnectorHealthWriter health,
         OrqentraApi.Secrets.ISecretStore secretStore,
         IOdooApiClientFactory apiClientFactory,
         IConnectorConfigurationRepository configuration)
-        => new(repository, secretStore, apiClientFactory, Hints(configuration),
+        => new(health, secretStore, apiClientFactory, Hints(configuration),
                Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectionTester>.Instance);
 
     /// <summary>
@@ -106,6 +111,7 @@ public static class D5TestWiring
             history, orchestrator, new InMemoryEventRepository(),
             resolver, Hints(configRepo),
             Tester(repository, secretStore, apiClientFactory, configRepo),
+            repository,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
     }
 }
