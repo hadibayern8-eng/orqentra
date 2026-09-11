@@ -32,8 +32,6 @@ namespace OrqentraApi.Connectors.Odoo;
 /// produced, and no second read is performed to recover it: the run already says so.
 /// </summary>
 public sealed class OdooDiscoveryService(
-    IOdooConnectorService connectorService,
-    IOdooDiscoveryRepository discoveryRepo,
     IConnectorOperationOrchestrator<
         OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot> discovery)
     : IOdooDiscoveryService
@@ -81,24 +79,7 @@ public sealed class OdooDiscoveryService(
         return run.Result!;
     }
 
-    // ── Persisted reads ───────────────────────────────────────────────────────
-    // These serve the legacy sole-instance GET routes only: the generic connector-id read path goes
-    // ConnectorReadController -> OdooDiscoveryReadProvider -> repository and never enters this
-    // service. Left exactly as they were — this slice cuts over EXECUTION.
-
-    public async Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-    {
-        var connector = await connectorService.GetConnectorAsync(organizationId, connectorId, ct);
-        if (connector is null) return null;
-        return await discoveryRepo.GetLatestSnapshotAsync(
-            organizationId, connector.ConnectorId, ct);
-    }
-
-    public async Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-    {
-        var snap = await GetLatestSnapshotAsync(organizationId, connectorId, ct);
-        return snap?.SyncPlan;
-    }
+    // The persisted READS (GetLatestSnapshotAsync, GetSyncPlanAsync) served only the source-wide GET
+    // routes and retired with them in C+1. With them went this service's connector-service and
+    // discovery-repository dependencies: the facade now holds the orchestrator and nothing else.
 }

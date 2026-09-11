@@ -226,7 +226,8 @@ public sealed class OdooMissingCredentialTests
 
         var result = await h.Service.SyncNowAsync(OrgId);
 
-        var runs = await h.History.GetRecentRunsAsync(OrgId, (await h.Service.GetConnectorAsync(OrgId))!.ConnectorId, 20);
+        var runs = await h.History.GetHistoryPageAsync(
+            OrgId, (await h.Service.GetConnectorAsync(OrgId))!.ConnectorId, 20, null, null);
         runs.Should().Contain(r => r.SyncRunId == result.SyncRunId && r.Status == "failed",
             "sync history must record the credential failure, not a successful mock run");
     }
@@ -405,7 +406,7 @@ public sealed class OdooMissingCredentialTests
         var connector = (await h.Service.GetConnectorAsync(OrgId))!;
         connector.Health.LastError.Should().BeNull("current error is resolved");
 
-        var runs = await h.History.GetRecentRunsAsync(OrgId, connector.ConnectorId, 20);
+        var runs = await h.History.GetHistoryPageAsync(OrgId, connector.ConnectorId, 20, null, null);
         runs.Should().Contain(r => r.SyncRunId == failed.SyncRunId && r.Status == "failed",
             "the historical failure must remain in sync-run history");
         runs.Should().Contain(r => r.Status == "success",
@@ -421,7 +422,7 @@ public sealed class OdooMissingCredentialTests
         await ConfigureThenRemoveSecretAsync(h);
 
         var discovery = D5TestWiring.BuildDiscoveryService(
-            h.Service, new NoOpDiscoveryRepository(), h.Store, h.OdooFactory,
+            new NoOpDiscoveryRepository(), h.Store, h.OdooFactory,
             D5TestWiring.BuildResolver(h.Repo, h.Config).Configuration, h.Config);
 
         var snapshot = await discovery.RunDiscoveryAsync(h.Service, OrgId);

@@ -27,13 +27,25 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 internal static class LegacySoleInstanceTestExtensions
 {
+    /// <summary>
+    /// The tenant's sole Odoo connector, or null when it owns none. Resolved through the one
+    /// surviving legacy resolver; the tolerant "null when none" production variant retired with the
+    /// source-wide reads (C+1), so the tolerance lives here, visible only to tests.
+    /// </summary>
     public static async Task<ConnectorRecord?> GetConnectorAsync(
         this IOdooConnectorService service, string organizationId, CancellationToken ct = default)
     {
-        var id = await service.TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return id is { } connectorId
-            ? await service.GetConnectorAsync(organizationId, connectorId, ct)
-            : null;
+        Guid connectorId;
+        try
+        {
+            connectorId = await service.RequireSoleConnectorIdAsync(organizationId, ct);
+        }
+        catch (KeyNotFoundException)
+        {
+            return null;
+        }
+
+        return await service.GetConnectorAsync(organizationId, connectorId, ct);
     }
 
     // ConfigureAsync wrapper REMOVED in D5-B — the underlying member is retired.
@@ -63,14 +75,8 @@ internal static class LegacySoleInstanceTestExtensions
 
     // GetConfigAsync wrapper REMOVED in D5-B — the underlying member is retired.
 
-    public static async Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        this IOdooConnectorService service, string organizationId, CancellationToken ct = default)
-    {
-        var id = await service.TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return id is { } connectorId
-            ? await service.GetSyncHistoryAsync(organizationId, connectorId, ct)
-            : [];
-    }
+    // GetSyncHistoryAsync wrapper REMOVED in C+1 — the underlying member is retired. Tests observe
+    // recorded runs through IOdooSyncHistoryRepository.GetHistoryPageAsync instead.
 
     // ── Discovery and backfill ────────────────────────────────────────────────
     // These services have no sole-instance resolver of their own — deliberately, since only the
@@ -86,25 +92,8 @@ internal static class LegacySoleInstanceTestExtensions
                 await connectors.RequireSoleConnectorIdAsync(organizationId, ct)),
             ct);
 
-    public static async Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        this IOdooDiscoveryService discovery, IOdooConnectorService connectors,
-        string organizationId, CancellationToken ct = default)
-    {
-        var id = await connectors.TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return id is { } connectorId
-            ? await discovery.GetLatestSnapshotAsync(organizationId, connectorId, ct)
-            : null;
-    }
-
-    public static async Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        this IOdooDiscoveryService discovery, IOdooConnectorService connectors,
-        string organizationId, CancellationToken ct = default)
-    {
-        var id = await connectors.TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return id is { } connectorId
-            ? await discovery.GetSyncPlanAsync(organizationId, connectorId, ct)
-            : null;
-    }
+    // GetLatestSnapshotAsync and GetSyncPlanAsync wrappers REMOVED in C+1 — the underlying
+    // discovery-service reads are retired. Persisted snapshots are read from the repository.
 
     /// <summary>
     /// The sole-instance Backfill shim. It now builds the same trusted context shape a production caller

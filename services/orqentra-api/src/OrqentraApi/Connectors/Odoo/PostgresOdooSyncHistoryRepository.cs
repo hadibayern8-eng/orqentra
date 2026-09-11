@@ -178,40 +178,7 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task<IReadOnlyList<OdooSyncRun>> GetRecentRunsAsync(
-        string organizationId, Guid connectorId, int limit,
-        CancellationToken ct = default)
-    {
-        if (!Guid.TryParse(organizationId, out var orgGuid))
-            return [];
-
-        using var conn = CreateConnection();
-        await conn.OpenAsync(ct);
-        await SetOrgContextAsync(conn, orgGuid, ct);
-
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            SELECT sync_run_id, connector_id, organization_id, mode, trigger,
-                   started_at, finished_at, status,
-                   records_fetched, events_dispatched, duplicates_skipped,
-                   failed_records, error_message
-            FROM odoo_sync_runs
-            WHERE organization_id = @org_id AND connector_id = @connector_id
-            ORDER BY started_at DESC
-            LIMIT @limit";
-        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
-        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        cmd.Parameters.AddWithValue("@limit",        limit);
-
-        var runs = new List<OdooSyncRun>();
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            runs.Add(MapRun(reader));
-        }
-
-        return runs;
-    }
+    // GetRecentRunsAsync is RETIRED (C+1) — see IOdooSyncHistoryRepository.
 
     /// <summary>
     /// Cursor keyset page backing the generic connector-ID history route. See the interface doc for

@@ -22,23 +22,10 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
 
     private HttpClient AnonClient() => factory.CreateClient();
 
-    // ── GET /v1/connectors/odoo ───────────────────────────────────────────────
-
-    [Fact]
-    public async Task Get_Returns404_WhenNoOdooConnector()
-    {
-        // InMemoryOdooConnectorService returns null by default.
-        var resp = await Client().GetAsync(
-            "/v1/connectors/odoo");
-        resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
-    }
-
-    [Fact]
-    public async Task Get_Returns401_WhenUnauthenticated()
-    {
-        var resp = await AnonClient().GetAsync("/v1/connectors/odoo");
-        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-    }
+    // ── GET /v1/connectors/odoo — DELETED (C+1) ───────────────────────────────
+    // Get_Returns404_WhenNoOdooConnector and Get_Returns401_WhenUnauthenticated retired with the
+    // route. Its final behaviour — 404 to an authenticated caller, 401 to an anonymous one — is
+    // pinned in OdooLegacyReadRetirementTests.
 
     // ── POST /v1/connectors/odoo/configure ────────────────────────────────────
 
@@ -248,33 +235,11 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
         resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
-    // ── GET /v1/connectors/odoo/sync-history ──────────────────────────────────
-
-    [Fact]
-    public async Task SyncHistory_Returns200()
-    {
-        var resp = await Client().GetAsync(
-            "/v1/connectors/odoo/sync-history");
-        resp.StatusCode.Should().Be(HttpStatusCode.OK);
-    }
-
-    [Fact]
-    public async Task SyncHistory_Returns401_WhenUnauthenticated()
-    {
-        var resp = await AnonClient().GetAsync("/v1/connectors/odoo/sync-history");
-        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-    }
-
-    [Fact]
-    public async Task SyncHistory_ResponseContainsDataArray()
-    {
-        var resp = await Client().GetAsync(
-            "/v1/connectors/odoo/sync-history");
-        var body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        doc.RootElement.TryGetProperty("data", out var data).Should().BeTrue();
-        data.ValueKind.Should().Be(JsonValueKind.Array);
-    }
+    // ── GET /v1/connectors/odoo/sync-history — TOMBSTONED (C+1) ───────────────
+    // SyncHistory_Returns200 and SyncHistory_ResponseContainsDataArray asserted live data from a
+    // route that now answers 410 ENDPOINT_RETIRED; its anonymous 401 is still asserted. All three
+    // properties, and the tombstone's inertness, are pinned in OdooLegacyReadRetirementTests. The
+    // live history read is GET /v1/connectors/{connectorId}/sync-history (ConnectorReadControllerTests).
 
     // ── Credential safety ─────────────────────────────────────────────────────
 
@@ -287,9 +252,11 @@ public sealed class OdooEndpointTests(ApiWebApplicationFactory factory)
             "/v1/connectors/odoo/configure",
             configureBody);
 
-        // Verify GET also does not expose the key.
+        // Verify the connector READ does not expose the key either. This used to read the source-wide
+        // GET /v1/connectors/odoo, deleted in C+1; the connector list returns the same
+        // ConnectorResponse shape for every connector the tenant owns.
         var resp = await Client().GetAsync(
-            "/v1/connectors/odoo");
+            "/v1/connectors");
         var content = await resp.Content.ReadAsStringAsync();
         content.Should().NotContain("sensitive-api-key-abc");
         content.Should().NotContain("credential_ref");

@@ -96,21 +96,8 @@ export interface OdooSyncResult {
   warnings?: string[] | null;
 }
 
-export interface OdooSyncRun {
-  sync_run_id: string;
-  connector_id: string;
-  organization_id: string;
-  mode: string;
-  trigger: string;
-  started_at: string;
-  finished_at: string | null;
-  status: string;
-  records_fetched: number;
-  events_dispatched: number;
-  duplicates_skipped: number;
-  failed_records: number;
-  error_message: string | null;
-}
+// OdooSyncRun was REMOVED in C+1 with the source-wide sync-history route it typed. History is read by
+// connector id; its type is ConnectorSyncRun in types/connectorRead.ts.
 
 export type OdooConnectorState =
   | 'idle'
@@ -174,51 +161,6 @@ export interface OdooBackfillResult {
 }
 
 // ── Odoo discovery types ──────────────────────────────────────────────────────
-
-export interface OdooDiscoveryModelResult {
-  model: string;
-  available: boolean;
-  accessible: boolean;
-  sync_enabled_recommended: boolean;
-  sync_type: string;
-  priority: 'core' | 'optional' | 'context';
-  required_fields_available: boolean;
-  available_fields: string[];
-  missing_fields: string[];
-  warnings: string[];
-  access_error: string | null;
-}
-
-export interface OdooDiscoveryDomain {
-  domain: string;
-  status: 'available' | 'partial' | 'unavailable';
-  priority: string;
-  models: OdooDiscoveryModelResult[];
-}
-
-export interface OdooSyncPlan {
-  organization_id: string;
-  connector_id: string;
-  odoo_version: string | null;
-  api_mode: string | null;
-  timezone: string | null;
-  date_format: string | null;
-  modules_detected: string[];
-  domains: OdooDiscoveryDomain[];
-  recommended_next_syncs: string[];
-}
-
-export interface OdooDiscoverySnapshot {
-  snapshot_id: string;
-  organization_id: string;
-  connector_id: string;
-  odoo_version: string | null;
-  api_mode: string | null;
-  timezone: string | null;
-  date_format: string | null;
-  modules: string[];
-  sync_plan: OdooSyncPlan;
-  status: 'success' | 'partial' | 'failed' | 'pending';
-  error: string | null;
-  discovered_at: string;
-}
+// OdooDiscoverySnapshot, OdooSyncPlan, OdooDiscoveryDomain and OdooDiscoveryModelResult were REMOVED
+// in C+1 with the source-wide discovery and sync-plan routes they typed. Discovery is read by
+// connector id: see ConnectorDiscoverySnapshot and OdooDiscoveryDetail in types/connectorRead.ts.

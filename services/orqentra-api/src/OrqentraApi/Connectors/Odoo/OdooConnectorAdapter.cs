@@ -15,9 +15,10 @@ namespace OrqentraApi.Connectors.Odoo;
 ///   - OdooConnectorService, OdooDiscoveryService and OdooBackfillService keep their current
 ///     responsibilities. None of them was widened to satisfy one large interface; this adapter
 ///     composes the three instead, which is why it takes all three as dependencies.
-///   - The Odoo-specific routes under /v1/connectors/odoo/* still call those services DIRECTLY and
-///     still return the rich Odoo DTOs (per-model breakdowns, api_mode detection, mock_mode, sync
-///     plans). They do not go through this adapter, so their responses are byte-for-byte unchanged.
+///   - The Odoo-specific execution routes under /v1/connectors/odoo/* still call those services
+///     DIRECTLY and still return the rich Odoo DTOs (per-model breakdowns, api_mode detection,
+///     mock_mode). They do not go through this adapter. The source-wide READS there were retired
+///     in C+1 and call nothing.
 ///   - Odoo detail with no generic meaning is not invented into the generic contract. Where it
 ///     matters operationally (mock mode, discovery errors) it surfaces through the generic
 ///     Warnings/Message diagnostics that already exist for exactly that purpose.

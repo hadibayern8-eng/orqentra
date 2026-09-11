@@ -262,11 +262,12 @@ public sealed class ConnectorAuthorizationGuardTests
     [InlineData("ConnectorReadController", "SyncHistory", "ConnectorRead")]
     [InlineData("ConnectorReadController", "Discovery", "ConnectorRead")]
     [InlineData("OdooDiscoveryDetailController", "OdooDiscoveryDetail", "ConnectorRead")]
+    // The three surviving source-wide GETs are tombstones — config (D5-B), sync-history and
+    // discovery (C+1) — and each still resolves to ConnectorRead. "Get" (the connector record) and
+    // "GetSyncPlan" were DELETED in the C+1 read retirement, so they have no policy to resolve.
     [InlineData("OdooConnectorController", "GetConfig", "ConnectorRead")]
-    [InlineData("OdooConnectorController", "Get", "ConnectorRead")]
     [InlineData("OdooConnectorController", "SyncHistory", "ConnectorRead")]
     [InlineData("OdooConnectorController", "GetDiscovery", "ConnectorRead")]
-    [InlineData("OdooConnectorController", "GetSyncPlan", "ConnectorRead")]
     // ── ConnectorOperate ──
     [InlineData("ConnectorsController", "Test", "ConnectorOperate")]
     [InlineData("ConnectorExecutionController", "TestConnection", "ConnectorOperate")]
@@ -344,8 +345,10 @@ public sealed class ConnectorAuthorizationGuardTests
         // 27 through D3D, plus the three D4 generic configuration routes, plus C+1-C1's
         // ConnectorReadController.SyncHistory, plus C+1-C2's ConnectorReadController.Discovery and
         // OdooDiscoveryDetailController.OdooDiscoveryDetail (all ConnectorRead, inherited from
-        // their class-level attribute).
-        total.Should().Be(35,
+        // their class-level attribute) = 35; minus the two source-wide reads DELETED in the C+1
+        // read retirement, OdooConnectorController.Get and OdooConnectorController.GetSyncPlan = 33.
+        // (sync-history and discovery became tombstones, not deletions, so they still count.)
+        total.Should().Be(33,
             "adding or removing a connector action must force a deliberate policy decision here");
     }
 

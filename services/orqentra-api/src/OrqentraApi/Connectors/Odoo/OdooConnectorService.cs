@@ -85,28 +85,22 @@ public sealed class OdooConnectorService(
         => OdooConnectorInstance.RequireAsync(repository, organizationId, connectorId, ct);
 
     // ── Legacy compatibility: sole-instance resolution ────────────────────────
-    // These exist ONLY for the id-less /v1/connectors/odoo/* routes. They are deliberately named
-    // so a caller cannot fall into sole-instance behaviour by omitting an argument.
+    // Exists ONLY for the four id-less /v1/connectors/odoo/* execution POSTs. Deliberately named so
+    // a caller cannot fall into sole-instance behaviour by omitting an argument. The tolerant
+    // "null when none" variant retired with the source-wide reads that needed it (C+1).
 
-    public async Task<Guid?> TryResolveSoleConnectorIdAsync(
+    public async Task<Guid> RequireSoleConnectorIdAsync(
         string organizationId, CancellationToken ct = default)
     {
         var candidates = await OdooConnectorInstance.FindAllAsync(repository, organizationId, ct);
         return candidates.Count switch
         {
-            0 => null,
+            0 => throw new KeyNotFoundException(
+                $"No Odoo connector registered for organization {organizationId}"),
             1 => candidates[0].ConnectorId,
             _ => throw new AmbiguousConnectorInstanceException(
                 organizationId, candidates.Select(c => c.ConnectorId).ToList()),
         };
-    }
-
-    public async Task<Guid> RequireSoleConnectorIdAsync(
-        string organizationId, CancellationToken ct = default)
-    {
-        var sole = await TryResolveSoleConnectorIdAsync(organizationId, ct);
-        return sole ?? throw new KeyNotFoundException(
-            $"No Odoo connector registered for organization {organizationId}");
     }
 
     // ConfigureAsync is RETIRED — see IOdooConnectorService for why it is deleted rather than
@@ -249,13 +243,7 @@ public sealed class OdooConnectorService(
         return run.Result!;
     }
 
-    public async Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-    {
-        var connector = await GetConnectorAsync(organizationId, connectorId, ct);
-        return await historyRepository.GetRecentRunsAsync(
-            organizationId, connector.ConnectorId, 20, ct);
-    }
+    // GetSyncHistoryAsync is RETIRED (C+1) — see IOdooConnectorService.
 
     // GetConfigAsync is RETIRED — see IOdooConnectorService.
 

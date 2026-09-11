@@ -207,14 +207,6 @@ public sealed class ConnectorRequestProvenanceTests
                 },
             });
         }
-
-        public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-            string organizationId, Guid connectorId, CancellationToken ct = default)
-            => Task.FromResult<OdooDiscoverySnapshot?>(null);
-
-        public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-            string organizationId, Guid connectorId, CancellationToken ct = default)
-            => Task.FromResult<OdooSyncPlanResponse?>(null);
     }
 
     /// <summary>

@@ -48,11 +48,14 @@ public sealed class ConnectorRoleMatrixTests
         { "GET",  $"/v1/connectors/{Absent}/sync-history" },
         { "GET",  $"/v1/connectors/{Absent}/discovery" },
         { "GET",  $"/v1/connectors/{Absent}/odoo/discovery-detail" },
+        // The three source-wide GETs that still EXIST are all tombstones now — config (D5-B),
+        // sync-history and discovery (C+1) — and each is still ConnectorRead-protected, so every
+        // approved role must still get PAST authorization (to the 410). The connector-record route and
+        // sync-plan were DELETED in C+1; they are no longer read routes at all, and their anonymous
+        // 401 is pinned by AnonymousTenantAccessTests and OdooLegacyReadRetirementTests instead.
         { "GET",  "/v1/connectors/odoo/config" },
-        { "GET",  "/v1/connectors/odoo" },
         { "GET",  "/v1/connectors/odoo/sync-history" },
         { "GET",  "/v1/connectors/odoo/discovery" },
-        { "GET",  "/v1/connectors/odoo/sync-plan" },
     };
 
     /// <summary>Operate routes — 7, 11, 12, 13, 18, 19, 22. analyst and employee lose these.</summary>

@@ -322,10 +322,25 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             {
                 services.Remove(descriptor);
             }
+
+            // LAST, so it wins over every swap above.
+            TestOverrides?.Invoke(services);
         });
 
         return base.CreateHost(builder);
     }
+
+    /// <summary>
+    /// Service replacements applied AFTER every swap this factory makes in <see cref="CreateHost"/>.
+    ///
+    /// WHY THIS EXISTS. <c>WithWebHostBuilder(b =&gt; b.ConfigureTestServices(...))</c> cannot replace
+    /// a service this factory also swaps: <see cref="CreateHost"/> registers its swaps AFTER those
+    /// callbacks run, so they silently win and the test's replacement never takes effect. A test
+    /// that must stand in for one of them — a tripwire that proves a route calls NOTHING, say —
+    /// sets this on a fresh factory instead. Found when exactly such a tripwire turned out to be
+    /// inert, which made its "zero calls" assertion vacuous until its own anti-vacuity check caught it.
+    /// </summary>
+    public Action<IServiceCollection>? TestOverrides { get; init; }
 }
 
 /// <summary>

@@ -194,6 +194,16 @@ sync history, and a connector waiting for an operator is not an unhealthy connec
 Mapping it onto the skipped result would turn a deletion race — and every cross-tenant id — into HTTP
 200 with a failure body, silently replacing a security-relevant 404.
 
+### Retiring a compatibility route
+
+| Rule | Detail |
+|------|--------|
+| A retired route is an inert authenticated tombstone, or it is deleted | **Tombstone** (410) when a client can plausibly still call it — it had a live caller recently, so a cached bundle or an open tab may. **Delete** when no client ever called it: a tombstone would inform nobody. Never a third, "deprecated but still working" state. |
+| Authorization still runs first | A tombstone keeps its controller's policy and is never `[AllowAnonymous]`: 401 anonymous, 403 wrong role, then 410. A deleted route relies on the fallback authorization policy, so it still answers 401 anonymous and 404 authenticated — a retirement must never become an anonymous oracle for which routes exist. |
+| A tombstone is inert and constant | It may parse the caller's claims and log; nothing else. No connector lookup, no sole-instance resolution, no service, repository, Vault or network access, no audit row. Its answer is identical across every tenant state, so neither its status, its body nor its timing can disclose connector existence or count. Enforced structurally: the action is synchronous and delegates to one helper that references none of those. |
+| No obsolete behaviour survives behind it | Service and repository members that served only the retired route are deleted from the contract AND the implementation — not kept for test convenience. Test observations move to the live read that replaced them. |
+| One reusable error code | Retired routes answer `ENDPOINT_RETIRED` (410), with a message naming the replacement using literal placeholders — never a real id. No per-route retirement codes. The pre-existing `ODOO_LEGACY_CONFIGURATION_RETIRED` is registered and left unchanged. |
+
 ### Connector health persistence
 
 | Rule | Detail |

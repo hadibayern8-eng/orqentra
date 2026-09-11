@@ -42,6 +42,7 @@ Standard machine-readable error codes used across all Orqentra API responses and
 | `CONNECTOR_TEST_FAILED` | 422 | test_connection check returned unreachable or auth failure |
 | `UNSUPPORTED_CONNECTOR_SOURCE` | 409 | Connector's persisted source_system has no registered adapter |
 | `CONNECTOR_OPERATION_NOT_SUPPORTED` | 422 | Adapter exists but does not support the requested operation |
+| `ODOO_LEGACY_CONFIGURATION_RETIRED` | 410 | Retired legacy Odoo configuration route (`GET /v1/connectors/odoo/config`, `POST /v1/connectors/odoo/configure`); configuration moved to `PUT /v1/connectors/{connectorId}/configuration`. Reads and writes nothing. |
 | `INGEST_SCHEMA_INVALID` | 400 | Inbound event fails schema validation |
 | `INGEST_DUPLICATE` | 200 | Event accepted but already processed (idempotent — returns 200, not error) |
 
@@ -95,3 +96,4 @@ Standard machine-readable error codes used across all Orqentra API responses and
 | `INTERNAL_ERROR` | 500 | Unexpected internal error — request_id should be provided for investigation |
 | `SERVICE_UNAVAILABLE` | 503 | Dependency unavailable (ClickHouse, Kafka, etc.) |
 | `IDEMPOTENCY_KEY_CONFLICT` | 409 | Idempotency-Key used in a previous request with different body |
+| `ENDPOINT_RETIRED` | 410 | Authenticated endpoint intentionally retired; the message names the documented replacement where one exists. Returned only after authentication and authorization succeed, and identically regardless of tenant data. |

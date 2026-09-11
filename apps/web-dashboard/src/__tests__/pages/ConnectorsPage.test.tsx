@@ -77,7 +77,6 @@ vi.mock('@/services/connectorsApi', () => ({
   configureOdooConnector: vi.fn(),
   getOdooConfig:          vi.fn().mockResolvedValue(null),
   getOdooDiscoveryDetail: vi.fn().mockResolvedValue(null),
-  getOdooSyncPlan:        vi.fn().mockResolvedValue(null),
 }));
 
 // C+1-D: the two source-wide reads moved to the connector-id-addressed generic read client.

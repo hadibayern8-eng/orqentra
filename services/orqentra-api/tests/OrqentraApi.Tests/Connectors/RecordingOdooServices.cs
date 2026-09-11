@@ -68,10 +68,6 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
             $"Connector {connectorId} not found"));
     }
 
-    public Task<Guid?> TryResolveSoleConnectorIdAsync(
-        string organizationId, CancellationToken ct = default)
-        => Task.FromResult(Connector?.ConnectorId);
-
     public Task<Guid> RequireSoleConnectorIdAsync(
         string organizationId, CancellationToken ct = default)
         => Task.FromResult(Connector?.ConnectorId ?? throw new KeyNotFoundException(
@@ -110,10 +106,6 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
     public Task<OdooConfigResponse?> GetConfigAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
         => Task.FromResult<OdooConfigResponse?>(null);
-
-    public Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<OdooSyncRun>>([]);
 }
 
 public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
@@ -130,14 +122,6 @@ public sealed class RecordingOdooDiscoveryService : IOdooDiscoveryService
         RunDiscoveryCalls.Add((context.OrganizationId, context.ConnectorId ?? Guid.Empty));
         return Task.FromResult(MakeSnapshot(context.OrganizationId));
     }
-
-    public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<OdooDiscoverySnapshot?>(MakeSnapshot(organizationId));
-
-    public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<OdooSyncPlanResponse?>(MakeSnapshot(organizationId).SyncPlan);
 
     // Two models across one domain: one recommended for sync, one not — so the generic projection's
     // counts and grouping are both observable.

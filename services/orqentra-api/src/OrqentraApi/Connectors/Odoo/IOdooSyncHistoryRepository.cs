@@ -53,10 +53,9 @@ public interface IOdooSyncHistoryRepository
         string organizationId, string idempotencyKey,
         CancellationToken ct = default);
 
-    /// <summary>Returns the most-recent sync runs for an org's connector, newest first.</summary>
-    Task<IReadOnlyList<OdooSyncRun>> GetRecentRunsAsync(
-        string organizationId, Guid connectorId, int limit,
-        CancellationToken ct = default);
+    // GetRecentRunsAsync WAS HERE AND IS RETIRED (C+1). A bare LIMIT with no cursor, its only
+    // production caller was the source-wide sync-history read, now a 410 tombstone. Every history
+    // read goes through GetHistoryPageAsync below.
 
     /// <summary>
     /// Returns up to <paramref name="fetchLimit"/> sync runs for this org's connector, ordered
@@ -64,8 +63,7 @@ public interface IOdooSyncHistoryRepository
     /// route (GET /v1/connectors/{connectorId}/sync-history) uses. When a cursor position is
     /// supplied, only rows strictly after it in that ordering are returned. Callers fetch
     /// fetchLimit = requestedLimit + 1 so has_more can be computed from the data itself, without a
-    /// COUNT query. Unlike <see cref="GetRecentRunsAsync"/> above (a bare LIMIT, no cursor), this
-    /// backs cursor pagination and is unrelated to that method's fixed cap.
+    /// COUNT query.
     /// </summary>
     Task<IReadOnlyList<OdooSyncRun>> GetHistoryPageAsync(
         string organizationId, Guid connectorId, int fetchLimit,

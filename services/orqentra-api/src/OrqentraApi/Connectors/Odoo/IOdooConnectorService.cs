@@ -10,11 +10,11 @@ namespace OrqentraApi.Connectors.Odoo;
 ///   INSTANCE-SAFE CORE      every operation takes a REQUIRED <c>Guid connectorId</c>. This is what
 ///                           the adapter, the scheduler, and any future generic route must use.
 ///
-///   LEGACY COMPATIBILITY    <see cref="TryResolveSoleConnectorIdAsync"/> /
-///                           <see cref="RequireSoleConnectorIdAsync"/>, for the existing
-///                           /v1/connectors/odoo/* routes that carry no connector id. They resolve
-///                           the organization's SOLE Odoo connector and then call a core method
-///                           with a concrete id.
+///   LEGACY COMPATIBILITY    <see cref="RequireSoleConnectorIdAsync"/>, for the four legacy
+///                           /v1/connectors/odoo/* execution POSTs that carry no connector id. It
+///                           resolves the organization's SOLE Odoo connector; the caller then calls
+///                           a core method with that concrete id. The source-wide READS that also
+///                           needed it were retired in C+1 and resolve nothing.
 ///
 /// WHY connectorId IS NOT NULLABLE HERE
 /// A nullable id would be behaviourally safe today — null resolves the sole instance — but it is a
@@ -91,27 +91,25 @@ public interface IOdooConnectorService
     // authoritative one — two representations of the same thing, disagreeing. That is the second
     // source of truth this phase exists to remove.
 
-    /// <summary>Up to 20 most recent sync runs for THIS instance.</summary>
-    Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default);
+    // GetSyncHistoryAsync WAS HERE AND IS RETIRED (C+1).
+    //
+    // Its only caller was GET /v1/connectors/odoo/sync-history, now a 410 tombstone. History is read
+    // through GET /v1/connectors/{connectorId}/sync-history and OdooConnectorHistoryProvider, which
+    // pages the history repository directly. Deleted rather than left unused, so nothing can re-wire
+    // a sole-instance history read to it.
 
     // ── LEGACY COMPATIBILITY — sole-instance resolution, for id-less routes only ───────────────
 
-    /// <summary>
-    /// LEGACY ONLY. The organization's sole Odoo connector id, or null when it owns none.
-    /// Throws <see cref="AmbiguousConnectorInstanceException"/> when it owns several — an arbitrary
-    /// pick is never made.
-    ///
-    /// For id-less routes whose current behaviour tolerates "no connector" (returning an empty list
-    /// or a NOT_CONFIGURED body). The adapter, the scheduler and generic routes must NOT call this.
-    /// </summary>
-    Task<Guid?> TryResolveSoleConnectorIdAsync(
-        string organizationId, CancellationToken ct = default);
+    // TryResolveSoleConnectorIdAsync WAS HERE AND IS RETIRED (C+1). It served the id-less routes
+    // that tolerated "no connector" — the connector record, sync-history, discovery and sync-plan
+    // reads — and every one of them is now deleted or an inert tombstone. What remains below is the
+    // single sanctioned escape hatch the four legacy execution POSTs still need.
 
     /// <summary>
-    /// LEGACY ONLY. As <see cref="TryResolveSoleConnectorIdAsync"/>, but throws
-    /// KeyNotFoundException when the organization owns no Odoo connector — for id-less routes whose
-    /// current behaviour is 404 in that case.
+    /// LEGACY ONLY. The organization's sole Odoo connector id. Throws KeyNotFoundException when it
+    /// owns none (→ 404) and <see cref="AmbiguousConnectorInstanceException"/> when it owns several —
+    /// an arbitrary pick is never made. The adapter, the scheduler and generic routes must NOT call
+    /// this.
     /// </summary>
     Task<Guid> RequireSoleConnectorIdAsync(
         string organizationId, CancellationToken ct = default);

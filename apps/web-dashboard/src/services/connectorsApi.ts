@@ -1,4 +1,4 @@
-import type { Connector, OdooSyncPlan } from '@/types/connector';
+import type { Connector } from '@/types/connector';
 import type { OdooDiscoveryDetail } from '@/types/connectorRead';
 import { apiFetch, apiGet } from '@/auth/apiClient';
 
@@ -39,7 +39,7 @@ export async function fetchConnectors(): Promise<Connector[]> {
 //
 // getSyncHistoryOdoo and getOdooDiscovery were REMOVED in C+1-D.
 //
-// They read /v1/connectors/odoo/sync-history and /v1/connectors/odoo/discovery, which resolve the
+// They read /v1/connectors/odoo/sync-history and /v1/connectors/odoo/discovery, which resolved the
 // connector by SOURCE SYSTEM. Unlike the execution routes retired in D5-B2, an ambiguous read could
 // not run an operation against the wrong instance — but it did show ONE instance's history and
 // discovery under ANOTHER instance's name, and with two Odoo connectors in a tenant both adapter
@@ -49,8 +49,10 @@ export async function fetchConnectors(): Promise<Connector[]> {
 //   GET /v1/connectors/{connectorId}/discovery           services/connectorReadApi.ts
 //   GET /v1/connectors/{connectorId}/odoo/discovery-detail   below — Odoo-specific, so it stays here
 //
-// The two backend routes remain LIVE and unchanged; C+1-D only removes the frontend callers.
-// Retirement is C+1-E's separately approved decision.
+// Both backend routes were then RETIRED in C+1: each now answers an authenticated 410
+// ENDPOINT_RETIRED. getOdooSyncPlan was REMOVED in the same retirement, together with its route
+// (GET /v1/connectors/odoo/sync-plan, deleted) and its legacy-only types. No component ever called
+// it. Do not reintroduce any of the three as a fallback: the source-wide routes no longer answer.
 
 /**
  * ODOO-SPECIFIC discovery detail for exactly this connector instance.
@@ -73,21 +75,5 @@ export async function getOdooDiscoveryDetail(
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Get Odoo discovery detail failed: ${res.status}`);
   const json = (await res.json()) as { data: OdooDiscoveryDetail };
-  return json.data;
-}
-
-/**
- * Returns null when no sync plan exists yet.
- *
- * PRODUCTION-DEAD since C+1-D: no component calls this. It is deliberately CARRIED, not deleted —
- * its route, its legacy DTOs and the three backend test suites that pin the route by literal path
- * retire together in C+1-E, and splitting that across two subphases would leave C+1-E reading a
- * partial diff. Do not reintroduce it as a fallback for either cut-over read.
- */
-export async function getOdooSyncPlan(): Promise<OdooSyncPlan | null> {
-  const res = await apiFetch('/v1/connectors/odoo/sync-plan');
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Get sync plan failed: ${res.status}`);
-  const json = (await res.json()) as { data: OdooSyncPlan };
   return json.data;
 }

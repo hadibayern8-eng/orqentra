@@ -5,6 +5,11 @@ namespace OrqentraApi.Connectors.Odoo;
 /// <summary>
 /// Discovers what models, fields, and modules are available on a tenant's Odoo instance.
 /// Builds a tenant-specific sync plan based on what was discovered.
+///
+/// EXECUTION ONLY. The two persisted READS this contract used to carry — the latest snapshot and
+/// its sync plan — served only the source-wide GET routes retired in C+1. Persisted discovery is
+/// read through GET /v1/connectors/{connectorId}/discovery (OdooDiscoveryReadProvider) and the
+/// Odoo detail route, both of which read IOdooDiscoveryRepository for the exact instance named.
 /// </summary>
 public interface IOdooDiscoveryService
 {
@@ -27,17 +32,5 @@ public interface IOdooDiscoveryService
     Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
         ConnectorExecutionContext context, CancellationToken ct = default);
 
-    /// <summary>
-    /// Returns the most recent persisted discovery snapshot for the tenant, or null if
-    /// discovery has never been run.
-    /// </summary>
-    Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default);
-
-    /// <summary>
-    /// Returns the sync plan derived from the latest discovery snapshot, or null if no
-    /// snapshot exists.
-    /// </summary>
-    Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default);
+    // GetLatestSnapshotAsync and GetSyncPlanAsync WERE HERE AND ARE RETIRED (C+1) — see the type note.
 }

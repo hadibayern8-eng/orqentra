@@ -666,14 +666,6 @@ public sealed class OdooBackfillCutoverTests
         public Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
             ConnectorExecutionContext context, CancellationToken ct = default)
             => throw new NotSupportedException("backfill never runs discovery");
-
-        public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-            string organizationId, Guid connectorId, CancellationToken ct = default)
-            => Task.FromResult<OdooDiscoverySnapshot?>(null);
-
-        public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-            string organizationId, Guid connectorId, CancellationToken ct = default)
-            => Task.FromResult<OdooSyncPlanResponse?>(null);
     }
 
     /// <summary>Counts snapshot reads — the frozen plan must read exactly once, before the audit.</summary>

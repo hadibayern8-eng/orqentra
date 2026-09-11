@@ -16,14 +16,6 @@ public sealed class InMemoryOdooDiscoveryService : IOdooDiscoveryService
         ConnectorExecutionContext context, CancellationToken ct = default)
         => Task.FromResult(MakeSnapshot(context.OrganizationId));
 
-    public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<OdooDiscoverySnapshot?>(MakeSnapshot(organizationId));
-
-    public Task<OdooSyncPlanResponse?> GetSyncPlanAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<OdooSyncPlanResponse?>(MakeSnapshot(organizationId).SyncPlan);
-
     private static OdooDiscoverySnapshot MakeSnapshot(string orgId) =>
         new()
         {

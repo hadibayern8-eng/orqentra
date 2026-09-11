@@ -2,7 +2,6 @@ using Microsoft.AspNetCore.Authorization;
 using OrqentraApi.Auth;
 using Microsoft.AspNetCore.Mvc;
 using OrqentraApi.Common;
-using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 
@@ -25,6 +24,10 @@ namespace OrqentraApi.Controllers;
 ///
 /// The services underneath all accept an explicit connectorId; these routes simply have none to
 /// pass. Instance-addressed execution routes are Phase C2 — they are deliberately NOT added here.
+///
+/// THE SOURCE-WIDE READS ARE RETIRED (C+1). sync-history and discovery are inert, authenticated
+/// 410 tombstones that resolve nothing; the connector-record read and sync-plan are deleted. The
+/// sole-instance rule above now applies only to the four execution POSTs.
 /// </summary>
 [ApiController]
 [Route("v1/connectors/odoo")]
@@ -53,19 +56,11 @@ public sealed class OdooConnectorController(
     [HttpGet("config")]
     public IActionResult GetConfig() => RetiredLegacyConfigurationRoute("GET /v1/connectors/odoo/config");
 
-    /// <summary>Returns the Odoo connector record for the organization.</summary>
-    [HttpGet]
-    public async Task<IActionResult> Get()
-    {
-        var orgId = RequireOrgId();
-        var connectorId = await ResolveSoleInstanceAsync(orgId);
-        var connector = connectorId is { } id ? await odooService.GetConnectorAsync(orgId, id) : null;
-        if (connector is null)
-            return NotFound(ResponseHelper.Error(HttpContext,
-                new ApiError("NOT_FOUND", "No Odoo connector registered for this organization")));
-
-        return Ok(ResponseHelper.Ok(ConnectorResponse.From(connector), HttpContext));
-    }
+    // GET /v1/connectors/odoo (the sole instance's connector record) was DELETED in C+1. Its
+    // replacement, GET /v1/connectors/{connectorId}, returns the identical ConnectorResponse for the
+    // instance the caller names. No frontend file ever called it, so there is no stale client for a
+    // tombstone to inform: a deleted route answers 404 to an authenticated caller, and the fallback
+    // authorization policy still answers 401 to an anonymous one.
 
     /// <summary>
     /// Configures Odoo connection credentials.
@@ -114,6 +109,41 @@ public sealed class OdooConnectorController(
                 "ODOO_LEGACY_CONFIGURATION_RETIRED",
                 "Odoo configuration has moved to PUT /v1/connectors/{connectorId}/configuration. " +
                 "This endpoint no longer reads or writes anything.")));
+    }
+
+    /// <summary>
+    /// The retired-READ tombstone (C+1). Inert after authorization, and CONSTANT: the same 410 for a
+    /// tenant with no Odoo connector, one, or several.
+    ///
+    /// AUTHORIZATION STILL RUNS FIRST. The class-level ConnectorRead policy is evaluated before this
+    /// method is reached, so an anonymous caller gets 401 and a caller holding no organization role
+    /// gets 403 — retirement must not become a disclosure of which routes exist.
+    ///
+    /// THE ORGANIZATION CLAIM IS STILL REQUIRED, AND ONLY PARSED. The live routes this replaces
+    /// failed a token without a usable org claim as 401 before doing anything else, and so does
+    /// this: retirement changes what a valid caller receives, not what an invalid one receives.
+    /// Parsing a claim is not a lookup — nothing reads the database after it.
+    ///
+    /// NO CONNECTOR LOOKUP, AND NO SOLE-INSTANCE RESOLUTION. The answer is the same whether the tenant
+    /// owns zero, one or many Odoo connectors, so it cannot disclose which — by status, by body or by
+    /// response time. Re-adding a lookup to "enrich" the telemetry would undo exactly that.
+    ///
+    /// TELEMETRY, NOT AUDIT — the D5-B reasoning: a retired read mutates nothing, and one audit_log
+    /// row per 410 would let a looping stale tab append without bound. The log names the route and
+    /// the middleware request id only; the caller's tenant is already on every log line through the
+    /// enricher, so nothing tenant- or source-specific is added here.
+    /// </summary>
+    private IActionResult RetiredLegacyReadRoute(string route, string message)
+    {
+        _ = RequireOrgId();
+
+        logger.LogWarning(
+            "Retired legacy Odoo read route called route={Route} request_id={RequestId}",
+            route,
+            HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string);
+
+        return StatusCode(StatusCodes.Status410Gone, ResponseHelper.Error(HttpContext,
+            new ApiError("ENDPOINT_RETIRED", message)));
     }
 
     /// <summary>
@@ -169,35 +199,33 @@ public sealed class OdooConnectorController(
     }
 
     /// <summary>
-    /// Returns the most recent Odoo sync run history for the organization (up to 20 runs).
+    /// RETIRED (C+1). Was: the most recent sync runs of the organization's SOLE Odoo connector.
+    ///
+    /// Replaced by GET /v1/connectors/{connectorId}/sync-history, which names the instance and pages
+    /// honestly. A TOMBSTONE rather than a deletion because the dashboard called this route until the
+    /// C+1-D frontend cutover, so a cached bundle or an open tab can still reach it — and a named 410
+    /// tells that caller, and the operator reading the log, that the route is gone on purpose.
     /// </summary>
     [HttpGet("sync-history")]
-    public async Task<IActionResult> SyncHistory()
-    {
-        var orgId = RequireOrgId();
-        var connectorId = await ResolveSoleInstanceAsync(orgId);
-        var runs = connectorId is { } id
-            ? await odooService.GetSyncHistoryAsync(orgId, id)
-            : Array.Empty<OdooSyncRun>();
-        return Ok(ResponseHelper.Ok(runs, HttpContext));
-    }
+    public IActionResult SyncHistory() => RetiredLegacyReadRoute(
+        "GET /v1/connectors/odoo/sync-history",
+        "GET /v1/connectors/odoo/sync-history has been retired. "
+        + "Use GET /v1/connectors/{connectorId}/sync-history.");
 
     /// <summary>
-    /// Returns the latest persisted Odoo discovery snapshot for the organization.
-    /// Returns 404 when discovery has never been run.
+    /// RETIRED (C+1). Was: the latest persisted discovery snapshot of the organization's SOLE Odoo
+    /// connector. Tombstoned for the same reason as sync-history.
+    ///
+    /// Replaced by GET /v1/connectors/{connectorId}/discovery, plus the Odoo-specific detail at
+    /// GET /v1/connectors/{connectorId}/odoo/discovery-detail. Discovery EXECUTION on this controller —
+    /// POST discovery/run — is a different route and is not retired here.
     /// </summary>
     [HttpGet("discovery")]
-    public async Task<IActionResult> GetDiscovery()
-    {
-        var orgId = RequireOrgId();
-        var soleId = await ResolveSoleInstanceAsync(orgId);
-        var snapshot = soleId is { } sid ? await discoveryService.GetLatestSnapshotAsync(orgId, sid) : null;
-        if (snapshot is null)
-            return NotFound(ResponseHelper.Error(HttpContext,
-                new ApiError("NOT_FOUND", "No discovery snapshot found — run discovery first")));
-
-        return Ok(ResponseHelper.Ok(snapshot, HttpContext));
-    }
+    public IActionResult GetDiscovery() => RetiredLegacyReadRoute(
+        "GET /v1/connectors/odoo/discovery",
+        "GET /v1/connectors/odoo/discovery has been retired. "
+        + "Use GET /v1/connectors/{connectorId}/discovery and, for Odoo-specific detail, "
+        + "GET /v1/connectors/{connectorId}/odoo/discovery-detail.");
 
     /// <summary>
     /// Runs Odoo discovery now, persists the snapshot, and returns the result.
@@ -233,22 +261,10 @@ public sealed class OdooConnectorController(
         return Ok(ResponseHelper.Ok(snapshot, HttpContext));
     }
 
-    /// <summary>
-    /// Returns the sync plan derived from the latest discovery snapshot.
-    /// Returns 404 when discovery has never been run.
-    /// </summary>
-    [HttpGet("sync-plan")]
-    public async Task<IActionResult> GetSyncPlan()
-    {
-        var orgId = RequireOrgId();
-        var planId = await ResolveSoleInstanceAsync(orgId);
-        var plan = planId is { } pid ? await discoveryService.GetSyncPlanAsync(orgId, pid) : null;
-        if (plan is null)
-            return NotFound(ResponseHelper.Error(HttpContext,
-                new ApiError("NOT_FOUND", "No sync plan available — run discovery first")));
-
-        return Ok(ResponseHelper.Ok(plan, HttpContext));
-    }
+    // GET /v1/connectors/odoo/sync-plan was DELETED in C+1. Nothing in the dashboard ever rendered it
+    // — its only client helper was never imported — and the plan's content already reaches the live
+    // UI through the generic discovery entities. There is no stale caller to inform, so it is gone
+    // rather than tombstoned.
 
     /// <summary>
     /// Runs a backfill / rebuild-events operation for the Odoo connector.
@@ -322,28 +338,6 @@ public sealed class OdooConnectorController(
     // See TenantOrganizationResolver.
     private string RequireOrgId() => HttpContext.RequireOrganizationId();
 
-    // ── LEGACY SOLE-INSTANCE RESOLUTION ───────────────────────────────────────
-    // These two helpers are the ONLY sanctioned way to reach sole-instance behaviour, and they
-    // exist only because these particular routes carry no connector id. Every service call above
-    // passes a CONCRETE Guid; none of them is nullable. That is deliberate — a future generic
-    // route, the adapter, or the scheduler cannot slip into "the organization's Odoo connector" by
-    // omitting an argument, because there is no argument to omit.
-    //
-    // Both raise AmbiguousConnectorInstanceException (→ 409 AMBIGUOUS_CONNECTOR_INSTANCE) when the
-    // organization owns several Odoo connectors. Neither ever picks one.
-
-    /// <summary>
-    /// Sole Odoo connector id, or null when the organization owns none — for routes whose current
-    /// behaviour tolerates absence (NOT_CONFIGURED, an empty history list, a 404 body they build
-    /// themselves).
-    /// </summary>
-    private Task<Guid?> ResolveSoleInstanceAsync(string organizationId)
-        => odooService.TryResolveSoleConnectorIdAsync(organizationId, HttpContext.RequestAborted);
-
-    /// <summary>
-    /// Sole Odoo connector id, throwing KeyNotFoundException (→ 404) when the organization owns
-    /// none — for routes that already 404 in that case.
-    /// </summary>
     /// <summary>
     /// The legacy backfill DTO carries dates as text. Unparseable text becomes null — the same
     /// tolerance the previous <c>TryParseDate</c> applied, so a malformed date still means "no bound"
@@ -355,6 +349,20 @@ public sealed class OdooConnectorController(
         return DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
     }
 
+    // ── LEGACY SOLE-INSTANCE RESOLUTION ───────────────────────────────────────
+    // The ONLY sanctioned way to reach sole-instance behaviour, and it exists only because the four
+    // execution POSTs above carry no connector id. Every service call passes a CONCRETE Guid; none
+    // is nullable, so a future generic route, the adapter, or the scheduler cannot slip into "the
+    // organization's Odoo connector" by omitting an argument.
+    //
+    // It raises AmbiguousConnectorInstanceException (→ 409 AMBIGUOUS_CONNECTOR_INSTANCE) when the
+    // organization owns several Odoo connectors, and never picks one. The retired READS no longer
+    // reach it at all: a tombstone has nothing to resolve.
+
+    /// <summary>
+    /// Sole Odoo connector id, throwing KeyNotFoundException (→ 404) when the organization owns
+    /// none — for routes that already 404 in that case.
+    /// </summary>
     private Task<Guid> RequireSoleInstanceAsync(string organizationId)
         => odooService.RequireSoleConnectorIdAsync(organizationId, HttpContext.RequestAborted);
 }

@@ -24,7 +24,8 @@
 /**
  * One synchronization run, source-independent.
  *
- * Field-for-field identical to the legacy `OdooSyncRun` in types/connector.ts — the backend's own
+ * Field-for-field identical to the legacy `OdooSyncRun` the retired source-wide route returned (its
+ * frontend type was removed with that route in C+1) — the backend's own
  * ConnectorSyncRun doc comment records that every field there was already adapter-independent, so
  * nothing was renamed when the generic contract was introduced. That is why the cutover needs no
  * mapping layer: the same 13 fields arrive under the same wire names from the new route.

@@ -2,7 +2,6 @@ using System.Net;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrqentraApi.Connectors;
@@ -232,16 +231,25 @@ public sealed class ConnectorCapabilitiesEndpointTests(ApiWebApplicationFactory 
     {
         // An ISecretStore that throws on ANY member. If the capabilities path made a single call,
         // this test fails loudly instead of quietly passing.
-        using var strictFactory = factory.WithWebHostBuilder(builder =>
-            builder.ConfigureTestServices(services =>
+        //
+        // INSTALLED THROUGH TestOverrides, NOT WithWebHostBuilder. This test used
+        // WithWebHostBuilder(b => b.ConfigureTestServices(...)), but ApiWebApplicationFactory swaps
+        // ISecretStore itself AFTER that callback — so the throwing store was never installed and a
+        // credential read on the capabilities path went unnoticed (proven by probe before this fix).
+        using var strictFactory = new ApiWebApplicationFactory
+        {
+            TestOverrides = services =>
             {
                 services.RemoveAll<ISecretStore>();
                 services.AddSingleton<ISecretStore, ThrowingSecretStore>();
-            }));
+            },
+        };
+        strictFactory.Services.GetRequiredService<ISecretStore>().Should().BeOfType<ThrowingSecretStore>(
+            "the throwing store must be the one this host resolves, or the test proves nothing");
 
-        // WithWebHostBuilder builds a SEPARATE host with its own singleton repository, so the
-        // fixture must be seeded into THAT host — seeding the parent factory would leave this
-        // request looking up a connector that does not exist there and passing for the wrong reason.
+        // A separate host has its own singleton repository, so the fixture must be seeded into THAT
+        // host — seeding the shared fixture would leave this request looking up a connector that does
+        // not exist there and passing for the wrong reason.
         var connector = new ConnectorRecord
         {
             ConnectorId = Guid.NewGuid(),
@@ -274,13 +282,15 @@ public sealed class ConnectorCapabilitiesEndpointTests(ApiWebApplicationFactory 
 
         var backfillsBefore = factory.BackfillService.Calls.Count;
         var syncRunsBefore =
-            (await factory.SyncHistoryRepository.GetRecentRunsAsync(OrgA, connector.ConnectorId, 50)).Count;
+            (await factory.SyncHistoryRepository.GetHistoryPageAsync(
+                OrgA, connector.ConnectorId, 50, null, null)).Count;
 
         await client.GetAsync($"/v1/connectors/{connector.ConnectorId}/capabilities");
 
         // Metadata-only: no sync run recorded, no backfill invoked, no event dispatched.
         factory.BackfillService.Calls.Count.Should().Be(backfillsBefore);
-        (await factory.SyncHistoryRepository.GetRecentRunsAsync(OrgA, connector.ConnectorId, 50)).Count
+        (await factory.SyncHistoryRepository.GetHistoryPageAsync(
+                OrgA, connector.ConnectorId, 50, null, null)).Count
             .Should().Be(syncRunsBefore);
     }
 

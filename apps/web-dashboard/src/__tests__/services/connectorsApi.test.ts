@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import {
   fetchConnectors,
   getOdooDiscoveryDetail,
-  getOdooSyncPlan,
 } from '@/services/connectorsApi';
 import { setAccessToken, clearAccessToken } from '@/auth/accessTokenStore';
 import { resetRefreshCoordinatorForTests } from '@/auth/apiClient';
@@ -52,14 +51,14 @@ describe('connectorsApi', () => {
 
     await fetchConnectors();
     await getOdooDiscoveryDetail(CONNECTOR_A);
-    await getOdooSyncPlan();
 
-    // 3, not 8: the four execution helpers moved to connectorExecutionApi in the D5-B2 correction,
-    // and the two source-wide READ helpers (getSyncHistoryOdoo, getOdooDiscovery) were removed in
-    // C+1-D for the same class of reason — they could not name WHICH Odoo connector they meant.
-    // Their replacements are asserted in connectorReadApi.test.ts.
+    // 2, not 8: the four execution helpers moved to connectorExecutionApi in the D5-B2 correction,
+    // the two source-wide READ helpers (getSyncHistoryOdoo, getOdooDiscovery) were removed in C+1-D
+    // for the same class of reason — they could not name WHICH Odoo connector they meant — and the
+    // never-called getOdooSyncPlan was removed with its route in the C+1 retirement. The read
+    // replacements are asserted in connectorReadApi.test.ts.
     const urls = spy.mock.calls.map((c) => c[0] as string);
-    expect(urls).toHaveLength(3);
+    expect(urls).toHaveLength(2);
     for (const url of urls) {
       expect(url).not.toContain('organization_id');
     }
@@ -102,12 +101,9 @@ describe('connectorsApi', () => {
     await expect(fetchConnectors()).rejects.toThrow('500');
   });
 
-  it.each([
-    ['getOdooDiscoveryDetail', () => getOdooDiscoveryDetail(CONNECTOR_A)],
-    ['getOdooSyncPlan', () => getOdooSyncPlan()],
-  ])('%s returns null on 404 rather than throwing', async (_name, fn) => {
+  it('getOdooDiscoveryDetail returns null on 404 rather than throwing', async () => {
     stubFetch({ ok: false, status: 404 });
-    await expect(fn()).resolves.toBeNull();
+    await expect(getOdooDiscoveryDetail(CONNECTOR_A)).resolves.toBeNull();
   });
 
   // ── Odoo discovery detail (C+1-D) ──────────────────────────────────────────
@@ -187,8 +183,8 @@ describe('connectorsApi', () => {
     // that resolve the connector by SOURCE SYSTEM, so with two Odoo connectors in one tenant they
     // returned the same data for both adapter rows. Their ABSENCE is the property.
     //
-    // The BACKEND routes remain live and unchanged — C+1-D removes callers only. Retiring them is
-    // C+1-E's separately approved decision.
+    // The backend routes were then RETIRED in C+1 (each now answers an authenticated 410), so a
+    // helper surviving here would be a live path to a tombstone.
     const api = await import('@/services/connectorsApi');
 
     expect(Object.keys(api)).not.toContain('getSyncHistoryOdoo');
@@ -211,9 +207,12 @@ describe('connectorsApi', () => {
     expect(productionSource).not.toContain("/v1/connectors/odoo/discovery'");
     expect(productionSource).not.toContain('/v1/connectors/odoo/discovery`');
 
-    // getOdooSyncPlan is deliberately STILL HERE: production-dead, zero callers, but carried to
-    // C+1-E so its route, its legacy DTOs and the three backend suites that pin it retire together.
-    expect(Object.keys(api)).toContain('getOdooSyncPlan');
+    expect(productionSource).not.toContain('/v1/connectors/odoo/sync-plan');
+
+    // getOdooSyncPlan was carried, production-dead, until the C+1 retirement so that its route, its
+    // legacy DTOs and the backend suites pinning that route could retire together. They have: the
+    // route is deleted, and the helper's ABSENCE is now the property.
+    expect(Object.keys(api)).not.toContain('getOdooSyncPlan');
   });
 
   // ── C+1-E: the source-wide legacy READ boundary, frozen ────────────────────
@@ -226,9 +225,9 @@ describe('connectorsApi', () => {
    * where such a regression would appear, because that is where all three legacy reads lived until
    * C+1-D. This walks every production file instead.
    *
-   * C+1-E RETIRES NOTHING. The three backend routes remain live; this only freezes the caller
-   * reality the cutover established, so the eventual — separately approved — retirement diff is
-   * explicit rather than a silent disappearance.
+   * C+1-E froze the caller reality the cutover established; the C+1 retirement then acted on it —
+   * sync-history and discovery are backend tombstones and sync-plan is deleted. These assertions
+   * keep all three routes, and the removed helpers, out of production for good.
    */
   describe('source-wide legacy reads have zero production callers', () => {
     /** Production frontend sources: everything under src/ except the test tree. */
@@ -271,6 +270,7 @@ describe('connectorsApi', () => {
     it.each([
       ['/v1/connectors/odoo/sync-history'],
       ['/v1/connectors/odoo/discovery'],
+      ['/v1/connectors/odoo/sync-plan'],
     ])('no production file issues a request to %s', (route) => {
       const offenders = productionSources()
         .filter(s => s.code.includes(route))
@@ -279,32 +279,33 @@ describe('connectorsApi', () => {
       expect(offenders).toEqual([]);
     });
 
-    it('the sync-plan route string exists ONLY inside its retained compatibility helper', () => {
-      // Deliberately different from the two above: this route is NOT caller-free by absence — the
-      // dead helper still contains it. The property is that nothing ELSE does.
-      const offenders = productionSources()
-        .filter(s => s.code.includes('/v1/connectors/odoo/sync-plan'))
-        .map(s => s.file);
-
-      expect(offenders).toEqual([path.join('services', 'connectorsApi.ts')]);
-    });
-
-    it('getOdooSyncPlan is defined but called by nothing in production', () => {
+    it('no production file defines or calls getOdooSyncPlan', () => {
+      // Until the C+1 retirement this was the one exception above — its own dead definition held
+      // the sync-plan route string. Both are gone now, so the exception is gone too.
       const mentions = productionSources()
         .filter(s => s.code.includes('getOdooSyncPlan'))
         .map(s => s.file);
 
-      // Its own definition, and nowhere else. An import or a call site anywhere would add a file.
-      expect(mentions).toEqual([path.join('services', 'connectorsApi.ts')]);
+      expect(mentions).toEqual([]);
+    });
 
-      // And within that file it must be a definition, never a self-call.
-      const own = productionSources().find(s => s.file === path.join('services', 'connectorsApi.ts'))!;
-      expect(own.code.match(/getOdooSyncPlan/g)).toHaveLength(1);
+    it('the live exact-id reads remain the production callers', () => {
+      // The other half of the retirement: removing the source-wide reads is only safe while the
+      // connector-id reads that replaced them are still what the dashboard calls.
+      const readApi = productionSources().find(
+        s => s.file === path.join('services', 'connectorReadApi.ts'))!;
+      expect(readApi).toBeDefined();
+      expect(readApi.code).toContain('/sync-history');
+      expect(readApi.code).toContain('/discovery');
+
+      const odooApi = productionSources().find(
+        s => s.file === path.join('services', 'connectorsApi.ts'))!;
+      expect(odooApi.code).toContain('/odoo/discovery-detail');
     });
 
     it('no production file imports the deleted source-wide read helpers', () => {
       const offenders = productionSources()
-        .filter(s => /getSyncHistoryOdoo|getOdooDiscovery\b/.test(s.code))
+        .filter(s => /getSyncHistoryOdoo|getOdooDiscovery\b|getOdooSyncPlan/.test(s.code))
         .map(s => s.file);
 
       expect(offenders).toEqual([]);

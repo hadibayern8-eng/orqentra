@@ -87,8 +87,9 @@ public sealed class OdooDiscoveryDomain
 }
 
 /// <summary>
-/// Full sync plan for a tenant's Odoo connector.
-/// Returned by GET /v1/connectors/odoo/sync-plan and included in the discovery snapshot.
+/// Full sync plan for a tenant's Odoo connector, carried inside the discovery snapshot. Persisted
+/// with the snapshot and projected onto the generic discovery entities; the route that once
+/// returned it on its own (GET /v1/connectors/odoo/sync-plan) was deleted in C+1.
 /// </summary>
 public sealed class OdooSyncPlanResponse
 {
@@ -122,7 +123,8 @@ public sealed class OdooSyncPlanResponse
 
 /// <summary>
 /// A persisted discovery snapshot for a tenant's Odoo connector.
-/// Returned by GET /v1/connectors/odoo/discovery and POST /v1/connectors/odoo/discovery/run.
+/// Returned by POST /v1/connectors/odoo/discovery/run. The source-wide READ of it
+/// (GET /v1/connectors/odoo/discovery) is a 410 tombstone since C+1.
 /// </summary>
 public sealed class OdooDiscoverySnapshot
 {

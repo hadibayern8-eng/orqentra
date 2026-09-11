@@ -240,29 +240,77 @@ public sealed class ConnectorContractSafetyTests
     /// lookup there puts a database read back on a path whose entire contract is that it performs
     /// no work, and it would let the response time of a retired route disclose whether a connector
     /// exists — an existence oracle on a route that is supposed to be inert.
+    ///
+    /// C+1 added the second helper, for the retired READS. Both are held to the same list, and the
+    /// list forbids ANY asynchronous work outright: a tombstone that awaits something is doing
+    /// something, whatever it happens to be called.
     /// </summary>
-    [Fact]
-    public void TheRetiredLegacyRoutes_ResolveNoConnector()
+    [Theory]
+    [InlineData("RetiredLegacyConfigurationRoute(string route)")]
+    [InlineData("RetiredLegacyReadRoute(string route, string message)")]
+    public void TheRetiredLegacyRoutes_ResolveNoConnector(string helperSignature)
     {
-        var source = File.ReadAllText(Path.Combine(
-            RepoRoot(), "src/OrqentraApi/Controllers/OdooConnectorController.cs"));
+        var source = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers/OdooConnectorController.cs")));
 
-        var start = source.IndexOf("RetiredLegacyConfigurationRoute(string route)", StringComparison.Ordinal);
-        start.Should().BeGreaterThan(0, "the tombstone helper must exist");
+        var start = source.IndexOf(helperSignature, StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0, "the tombstone helper {0} must exist", helperSignature);
         var body = source[start..(source.IndexOf("\n    }", start, StringComparison.Ordinal))];
 
-        foreach (var forbidden in new[]
-                 {
-                     "ResolveSoleInstanceAsync", "RequireSoleInstanceAsync",
-                     "TryResolveSoleConnectorIdAsync", "RequireSoleConnectorIdAsync",
-                     "GetConnectorAsync", "odooService",
-                 })
+        foreach (var forbidden in TombstoneForbiddenReferences)
         {
             body.Should().NotContain(forbidden,
-                $"the tombstone must not call {forbidden}: it answers 410 without touching the " +
-                "database, and there is no connector id for it to log");
+                $"the tombstone must not reference {forbidden}: it answers 410 without touching the " +
+                "database, Vault or the network, and there is no connector id for it to log");
         }
     }
+
+    /// <summary>
+    /// THE TWO RETIRED READS ARE ONE-LINE, SYNCHRONOUS DELEGATIONS TO THE READ TOMBSTONE.
+    ///
+    /// The helper guard above proves the helper is inert; this proves the ACTIONS cannot do work
+    /// around it. Synchronous is the strong half: an action returning a plain IActionResult cannot
+    /// await a service, a repository, Vault or the network at all, so a regression that restores
+    /// "look the connector up first" must change the signature — which fails here — rather than
+    /// slip a call in beside the tombstone.
+    /// </summary>
+    [Theory]
+    [InlineData(nameof(OdooConnectorController.SyncHistory), "sync-history")]
+    [InlineData(nameof(OdooConnectorController.GetDiscovery), "discovery")]
+    public void TheRetiredReadActions_AreSynchronousDelegationsToTheTombstone(string action, string template)
+    {
+        var method = typeof(OdooConnectorController).GetMethod(
+            action, BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+        method.Should().NotBeNull("{0} must stay registered — as a tombstone", action);
+
+        Verb(method!).Should().Be("GET");
+        Template(method!).Should().Be(template);
+        method!.ReturnType.Should().Be(typeof(Microsoft.AspNetCore.Mvc.IActionResult),
+            "a synchronous action cannot await anything, so it cannot look anything up");
+        method.GetParameters().Should().BeEmpty("a tombstone binds nothing from the request");
+
+        var source = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers/OdooConnectorController.cs")));
+        var start = source.IndexOf($"public IActionResult {action}() => RetiredLegacyReadRoute(",
+            StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0,
+            "{0} must be exactly an expression-bodied delegation to RetiredLegacyReadRoute", action);
+
+        var expression = source[start..source.IndexOf(';', start)];
+        foreach (var forbidden in TombstoneForbiddenReferences)
+            expression.Should().NotContain(forbidden, "{0} delegates to the tombstone and nothing else", action);
+    }
+
+    /// <summary>What no tombstone may reference: lookup, services, repositories, Vault, network, async.</summary>
+    private static readonly string[] TombstoneForbiddenReferences =
+    [
+        "ResolveSoleInstanceAsync", "RequireSoleInstanceAsync",
+        "TryResolveSoleConnectorIdAsync", "RequireSoleConnectorIdAsync",
+        "GetConnectorAsync", "GetSyncHistoryAsync", "GetLatestSnapshotAsync", "GetSyncPlanAsync",
+        "odooService", "discoveryService", "backfillService",
+        "Repository", "SecretStore", "HttpClient",
+        "RequestServices", "GetService", "await", "Async(",
+    ];
 
     [Fact]
     public void OnlyKnownControllersConsumeTheResolver()
@@ -326,20 +374,12 @@ public sealed class ConnectorContractSafetyTests
         source.Should().NotContain("OdooSourceSystem");
     }
 
-    // ── Phase C+1-E: the source-wide legacy READ boundary ─────────────────────
+    // ── Phase C+1: the source-wide legacy READ boundary, RETIRED ───────────────
     //
-    // C+1-D moved every production frontend read onto connector-ID routes, leaving the three
-    // source-wide GETs live with ZERO callers. C+1-E FREEZES THAT REALITY. It retires nothing:
-    // the guards below prove the boundary cannot move without a deliberate test edit, which is
-    // what makes the eventual — separately approved — retirement diff reviewable.
-    //
-    // NOTE WHAT IS *NOT* ASSERTED HERE. The three GETs still resolve a sole instance, and that is
-    // correct today: they have not been retired. Asserting they do no database work would be
-    // asserting a retirement that has not been approved.
-
-    /// <summary>The three source-wide reads C+1 owns. Not retired — caller-free and frozen.</summary>
-    private static readonly string[] C1LegacyReadActions =
-        ["SyncHistory", "GetDiscovery", "GetSyncPlan"];
+    // C+1-D moved every production frontend read onto connector-ID routes and C+1-E froze that
+    // caller-free reality. The C+1 retirement then acted on it: sync-history and discovery are
+    // inert, authenticated 410 tombstones; the connector-record read and sync-plan are deleted. The
+    // guards below pin that FINAL state, so a read cannot quietly come back to life.
 
     /// <summary>
     /// THE SOURCE-WIDE ODOO ROUTE INVENTORY, PINNED EXACTLY.
@@ -347,7 +387,8 @@ public sealed class ConnectorContractSafetyTests
     /// One assertion carries several properties that would otherwise need separate, drift-prone
     /// tests:
     ///
-    ///   - the C+1 legacy-READ set is exactly sync-history, discovery and sync-plan;
+    ///   - the only source-wide GETs left are the three tombstones — config (D5-B), sync-history and
+    ///     discovery (C+1) — and the deleted connector-record and sync-plan reads stay absent;
     ///   - the four operational POSTs survive with their exact policies, so a broad edit of this
     ///     controller during a read cleanup cannot retire an execution route by accident;
     ///   - the already-retired D5-B configuration tombstones stay classified as their own thing;
@@ -367,17 +408,16 @@ public sealed class ConnectorContractSafetyTests
 
         actual.Should().BeEquivalentTo(new[]
         {
-            // Reads owned by C+1. STILL LIVE — C+1-E guards them, it does not retire them.
+            // C+1 read TOMBSTONES (410 ENDPOINT_RETIRED). Still ConnectorRead-protected.
             $"GET sync-history [{ConnectorAuthorization.ReadPolicyName}] -> SyncHistory",
             $"GET discovery [{ConnectorAuthorization.ReadPolicyName}] -> GetDiscovery",
-            $"GET sync-plan [{ConnectorAuthorization.ReadPolicyName}] -> GetSyncPlan",
 
-            // Reads NOT claimed by C+1: the connector record, and the D5-B configuration tombstone.
-            $"GET  [{ConnectorAuthorization.ReadPolicyName}] -> Get",
+            // D5-B configuration tombstones (410 ODOO_LEGACY_CONFIGURATION_RETIRED), unchanged.
             $"GET config [{ConnectorAuthorization.ReadPolicyName}] -> GetConfig",
-
-            // D5-B configuration tombstone (already retired, 410).
             $"POST configure [{ConnectorAuthorization.ManagePolicyName}] -> Configure",
+
+            // DELETED in C+1, and deliberately absent from this list: the connector-record read
+            // (GET, empty template) and GET sync-plan.
 
             // Operational POSTs — explicitly OUT of C+1 and preserved unchanged.
             $"POST test-connection [{ConnectorAuthorization.OperatePolicyName}] -> TestConnection",
@@ -468,25 +508,123 @@ public sealed class ConnectorContractSafetyTests
     }
 
     /// <summary>
-    /// The C+1 legacy-read set is exactly three actions, and each is still present and live.
+    /// THE SOURCE-WIDE READS ARE EXACTLY THREE TOMBSTONES, AND THE DELETED READS ARE GONE.
     ///
-    /// If a later phase retires one, THIS test is where the change must be recorded — which is the
-    /// point: retirement should be a visible edit here, not a silent disappearance.
+    /// Every surviving source-wide GET is synchronous — a tombstone — so none can reach the
+    /// database. The connector-record read and sync-plan are absent by action AND by route template,
+    /// so neither can be restored under a new method name without failing here.
     /// </summary>
     [Fact]
-    public void TheC1LegacyReadSet_IsExactlyThreeStillLiveActions()
+    public void TheSourceWideReads_AreExactlyThreeTombstones_AndTheDeletedReadsAreGone()
     {
-        var reads = SourceWideOdooActions()
-            .Where(a => Verb(a) == "GET")
+        var gets = SourceWideOdooActions().Where(a => Verb(a) == "GET").ToList();
+
+        gets.ToDictionary(Template, a => a.Name, StringComparer.Ordinal)
+            .Should().BeEquivalentTo(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["config"]       = nameof(OdooConnectorController.GetConfig),
+                ["sync-history"] = nameof(OdooConnectorController.SyncHistory),
+                ["discovery"]    = nameof(OdooConnectorController.GetDiscovery),
+            });
+
+        gets.Should().OnlyContain(
+            a => a.ReturnType == typeof(Microsoft.AspNetCore.Mvc.IActionResult),
+            "every surviving source-wide read is a synchronous tombstone; an async one could look " +
+            "a connector up");
+
+        const BindingFlags all =
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        typeof(OdooConnectorController).GetMethod("Get", all).Should().BeNull(
+            "GET /v1/connectors/odoo was deleted; GET /v1/connectors/{id} replaces it");
+        typeof(OdooConnectorController).GetMethod("GetSyncPlan", all).Should().BeNull(
+            "GET /v1/connectors/odoo/sync-plan was deleted");
+        typeof(OdooConnectorController).GetMethod("ResolveSoleInstanceAsync", all).Should().BeNull(
+            "the tolerant sole-instance helper served only the retired reads");
+
+        var code = StripComments(File.ReadAllText(Path.Combine(
+            RepoRoot(), "src/OrqentraApi/Controllers/OdooConnectorController.cs")));
+        code.Should().NotContain("\"sync-plan\"", "no route may be registered at sync-plan");
+        code.Should().NotContain("[HttpGet]", "no route may be registered at the bare connector-record path");
+    }
+
+    /// <summary>
+    /// RETIREMENT MUST NEVER OPEN AN ANONYMOUS SURFACE.
+    ///
+    /// Authorization is what makes a tombstone answer 401 before 410. The controller keeps its
+    /// ConnectorRead default, and nothing on it — the controller or any action — is AllowAnonymous.
+    /// </summary>
+    [Fact]
+    public void TheLegacyOdooController_HasNoAnonymousSurface_AndStaysConnectorReadProtected()
+    {
+        typeof(OdooConnectorController)
+            .GetCustomAttributes<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>(true)
+            .Select(a => a.Policy)
+            .Should().Contain(ConnectorAuthorization.ReadPolicyName);
+
+        typeof(OdooConnectorController)
+            .GetCustomAttributes<Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute>(true)
+            .Should().BeEmpty();
+
+        SourceWideOdooActions()
+            .Where(a => a.GetCustomAttributes<Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute>(true).Any())
             .Select(a => a.Name)
-            .ToList();
+            .Should().BeEmpty("a retired route must still authenticate its caller first");
+    }
 
-        reads.Should().Contain(C1LegacyReadActions,
-            "the three source-wide reads C+1 owns must still exist — C+1-E guards them, it does " +
-            "not retire them");
+    /// <summary>
+    /// THE RETIRED READ MEMBERS ARE GONE FROM THE CONTRACTS AND THEIR IMPLEMENTATIONS.
+    ///
+    /// Leaving a dead member on a contract is what lets a future caller wire itself to it; removing
+    /// it from the interface but not the implementation would leave it one cast away. Both halves
+    /// are asserted, by reflection, so comments and formatting cannot affect the result.
+    /// </summary>
+    [Fact]
+    public void TheRetiredReadMembers_AreGoneFromTheServiceAndRepositoryContracts()
+    {
+        static IEnumerable<string> Members(Type t) => t
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(m => !m.IsSpecialName)
+            .Select(m => m.Name);
 
-        C1LegacyReadActions.Should().NotContain(nameof(OdooConnectorController.Get));
-        C1LegacyReadActions.Should().NotContain(nameof(OdooConnectorController.GetConfig));
+        Members(typeof(IOdooConnectorService)).Should()
+            .NotContain(["GetSyncHistoryAsync", "TryResolveSoleConnectorIdAsync"]);
+        Members(typeof(OdooConnectorService)).Should()
+            .NotContain(["GetSyncHistoryAsync", "TryResolveSoleConnectorIdAsync"]);
+
+        Members(typeof(IOdooDiscoveryService)).Should().BeEquivalentTo(
+            [nameof(IOdooDiscoveryService.RunDiscoveryAsync)],
+            "discovery's service contract is execution only; persisted discovery is read by id");
+        Members(typeof(OdooDiscoveryService)).Should()
+            .NotContain(["GetLatestSnapshotAsync", "GetSyncPlanAsync"]);
+        typeof(OdooDiscoveryService).GetConstructors().Should().ContainSingle()
+            .Which.GetParameters().Select(p => p.ParameterType).Should().ContainSingle(
+                "the discovery facade holds the operational orchestrator and nothing else");
+
+        Members(typeof(IOdooSyncHistoryRepository)).Should()
+            .NotContain("GetRecentRunsAsync")
+            .And.Contain(nameof(IOdooSyncHistoryRepository.GetHistoryPageAsync));
+        Members(typeof(PostgresOdooSyncHistoryRepository)).Should().NotContain("GetRecentRunsAsync");
+    }
+
+    /// <summary>
+    /// THE EXACT-ID REPLACEMENTS REMAIN — the other half of every retirement above. A read may only
+    /// be retired while the route that replaces it is registered, GET, ConnectorRead, and addressed
+    /// by the connector id the caller names.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(ConnectorReadController), "SyncHistory", "{connectorId:guid}/sync-history")]
+    [InlineData(typeof(ConnectorReadController), "Discovery", "{connectorId:guid}/discovery")]
+    [InlineData(typeof(OdooDiscoveryDetailController), "OdooDiscoveryDetail", "{connectorId:guid}/odoo/discovery-detail")]
+    [InlineData(typeof(ConnectorsController), "GetById", "{id:guid}")]
+    public void TheExactIdReplacements_RemainRegisteredReads(Type controller, string action, string template)
+    {
+        var method = controller.GetMethod(
+            action, BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+
+        method.Should().NotBeNull("{0}.{1} replaces a retired source-wide read", controller.Name, action);
+        Verb(method!).Should().Be("GET");
+        Template(method!).Should().Be(template);
+        PolicyOf(method!).Should().Be(ConnectorAuthorization.ReadPolicyName);
     }
 
     /// <summary>Method names by which a caller reaches "the organization's sole Odoo connector".</summary>

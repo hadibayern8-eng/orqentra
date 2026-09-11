@@ -246,7 +246,7 @@ public sealed class OdooDiscoveryServiceTests
         // ONE resolver for the service and for discovery: in production they read the same row, so
         // a rig that gave them separate state could prove eligibility behaviour that cannot occur.
         var svc = D5TestWiring.BuildDiscoveryService(
-            connSvc, repo, store, odooFactory, d5.Configuration, cfg);
+            repo, store, odooFactory, d5.Configuration, cfg);
 
         return (svc, repo, connSvc);
     }

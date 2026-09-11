@@ -25,15 +25,17 @@ public sealed class InstanceSafeContractTests
         nameof(IOdooConnectorService.GetConnectorAsync),
         nameof(IOdooConnectorService.TestConnectionAsync),
         nameof(IOdooConnectorService.SyncNowAsync),
-        nameof(IOdooConnectorService.GetSyncHistoryAsync),
-        // ConfigureAsync and GetConfigAsync were RETIRED in D5-B. They are absent rather than
-        // excluded: configuration is no longer part of the Odoo execution contract at all.
+        // ConfigureAsync and GetConfigAsync were RETIRED in D5-B, and GetSyncHistoryAsync in C+1.
+        // They are absent rather than excluded: none is part of the Odoo execution contract at all.
     ];
 
-    /// <summary>The two sanctioned legacy escape hatches, by name. Nothing else may resolve a sole instance.</summary>
+    /// <summary>
+    /// The ONE sanctioned legacy escape hatch, by name. Nothing else may resolve a sole instance.
+    /// Its tolerant sibling, TryResolveSoleConnectorIdAsync, retired in C+1 with the source-wide
+    /// reads that needed it.
+    /// </summary>
     private static readonly string[] LegacyResolvers =
     [
-        nameof(IOdooConnectorService.TryResolveSoleConnectorIdAsync),
         nameof(IOdooConnectorService.RequireSoleConnectorIdAsync),
     ];
 
@@ -121,7 +123,6 @@ public sealed class InstanceSafeContractTests
         var (_, configuration) = D5TestWiring.BuildResolver(repo, cfg);
 
         var discovery = D5TestWiring.BuildDiscoveryService(
-            new RecordingOdooConnectorService(),
             new InMemoryOdooDiscoveryRepository(),
             new InMemorySecretStore(),
             new NoOpDiscoveryApiClientFactory(),
@@ -220,8 +221,8 @@ public sealed class InstanceSafeContractTests
             .Select(m => m.Name)
             .ToList();
 
-        // Exactly the two sanctioned ones, and both say "Sole" out loud in their names so a caller
-        // cannot reach sole-instance behaviour without visibly asking for it.
+        // Exactly the sanctioned one, which says "Sole" out loud in its name so a caller cannot reach
+        // sole-instance behaviour without visibly asking for it.
         soleResolvers.Should().BeEquivalentTo(LegacyResolvers);
     }
 

@@ -131,6 +131,16 @@ public sealed class OdooConnectorServiceTests
         return (svc, repo, store, history);
     }
 
+    /// <summary>
+    /// The sync runs recorded for the tenant's sole Odoo connector, newest first — observed through
+    /// the history repository's own page read now that the service-level history read is retired
+    /// (C+1). Same scope as before: this tenant, this connector, the first 20.
+    /// </summary>
+    private static async Task<IReadOnlyList<OdooSyncRun>> RecordedRunsAsync(
+        OdooConnectorService svc, InMemoryOdooSyncHistoryRepository history, string orgId)
+        => await history.GetHistoryPageAsync(
+            orgId, await svc.RequireSoleConnectorIdAsync(orgId), 20, null, null);
+
     private static async Task<Guid> SeedOdooConnectorAsync(
         InMemoryConnectorRepository repo, string orgId)
     {
@@ -762,14 +772,14 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_DefaultTrigger_IsManual()
     {
-        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId);
 
-        var runs = await svc.GetSyncHistoryAsync(OrgId);
+        var runs = await RecordedRunsAsync(svc, history, OrgId);
         runs.Should().HaveCount(1);
         runs[0].Trigger.Should().Be("manual");
     }
@@ -777,14 +787,14 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_ExplicitScheduledTrigger_IsRecorded()
     {
-        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
-        var runs = await svc.GetSyncHistoryAsync(OrgId);
+        var runs = await RecordedRunsAsync(svc, history, OrgId);
         runs[0].Trigger.Should().Be("scheduled");
     }
 
@@ -807,14 +817,14 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task SyncNow_BlockedByState_RecordsNoSyncRun()
     {
-        var (svc, repo, store, _) = BuildService();
+        var (svc, repo, store, history) = BuildService();
         await SeedOdooConnectorAsync(repo, OrgId);   // state 7: no legacy snapshot, no generic config
 
         var result = await svc.SyncNowAsync(OrgId);
 
         result.SyncMode.Should().Be("blocked");
         result.BlockedReason.Should().Be(OdooBlockedReason.Unconfigured);
-        (await svc.GetSyncHistoryAsync(OrgId)).Should().BeEmpty(
+        (await RecordedRunsAsync(svc, history, OrgId)).Should().BeEmpty(
             "a connector waiting for an operator must not fill sync history on every tick");
     }
 
@@ -823,14 +833,14 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetSyncHistory_ReturnsRunsAfterSync()
     {
-        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         await svc.SyncNowAsync(OrgId);
 
-        var runs = await svc.GetSyncHistoryAsync(OrgId);
+        var runs = await RecordedRunsAsync(svc, history, OrgId);
         runs.Should().HaveCount(1);
         runs[0].Mode.Should().Be("real");
         runs[0].Status.Should().Be("success");
@@ -840,10 +850,10 @@ public sealed class OdooConnectorServiceTests
     [Fact]
     public async Task GetSyncHistory_ReturnsEmpty_WhenNoSyncsRun()
     {
-        var (svc, repo, store, _) = BuildServiceWithOdooOrders();
+        var (svc, repo, store, history) = BuildServiceWithOdooOrders();
         await SeedOdooConnectorAsync(repo, OrgId);
 
-        var runs = await svc.GetSyncHistoryAsync(OrgId);
+        var runs = await RecordedRunsAsync(svc, history, OrgId);
         runs.Should().BeEmpty();
     }
 

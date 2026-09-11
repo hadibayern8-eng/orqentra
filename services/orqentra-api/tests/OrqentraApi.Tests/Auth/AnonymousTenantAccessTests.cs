@@ -42,10 +42,16 @@ public sealed class AnonymousTenantAccessTests(ApiWebApplicationFactory factory)
                      "/v1/organizations/me",
                      "/v1/events",
                      "/v1/events/recent",
+                     // Three source-wide TOMBSTONES (config D5-B; sync-history, discovery C+1): still
+                     // authorized first, so an anonymous caller gets 401, never the 410.
                      "/v1/connectors/odoo/config",
-                     "/v1/connectors/odoo",
                      "/v1/connectors/odoo/sync-history",
                      "/v1/connectors/odoo/discovery",
+                     // Two source-wide reads DELETED in C+1 — kept here DELIBERATELY. No endpoint
+                     // matches them any more, and they still answer 401 only because the fallback
+                     // authorization policy covers unmatched requests. This pins that a deletion
+                     // never becomes an anonymous route-existence oracle.
+                     "/v1/connectors/odoo",
                      "/v1/connectors/odoo/sync-plan",
                  })
         {

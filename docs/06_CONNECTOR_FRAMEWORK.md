@@ -1187,6 +1187,8 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
   **Their connector-ID-addressed replacement is now an ACCEPTED design — see
   "Phase C+1" below. They remain LIVE until implementation, frontend cutover and a separately
   approved retirement all complete.
+  **[SUPERSEDED — all three steps are now done: sync-history and discovery are 410 tombstones and
+  sync-plan is deleted. See "C+1 Source-Wide Read Retirement" at the end of this document.]**
 - Connector list shows a stale `version` value and a truncated sync-run count.
 - `GlobalSearch.test.tsx` hangs a Vitest worker and is excluded from suite runs.
 - 13 pre-existing TypeScript errors across 5 files.
@@ -1571,6 +1573,8 @@ eventual retirement is a visible, reviewable diff rather than a silent disappear
   new or changed one here. The existing real-RLS suite stays green inside the full API run.
 
 **FUTURE RETIREMENT — RECOMMENDATION ONLY, NOT IMPLEMENTED, REQUIRES SEPARATE APPROVAL.**
+**[SUPERSEDED — approved and implemented as recommended, plus the deletion of
+`GET /v1/connectors/odoo`. See "C+1 Source-Wide Read Retirement" at the end of this document.]**
 Recorded so the analysis is not lost, and binding on nothing:
 
 | Route | Recommendation | Why it differs |
@@ -3284,3 +3288,178 @@ is framework-ready but deferred by sequencing; Item 10 remains IN PROGRESS.
 | Scheduler cross-tenant enumeration | DEFERRED — the fence stays shut |
 | `configuration_revision` on sync runs and discovery snapshots | DEFERRED — needs V038+ |
 | Legacy sole-instance route retirement | Separate, separately approved decision |
+
+## C+1 Source-Wide Read Retirement — COMPLETE
+
+Descriptive name only; no numbered phase is invented. This is the final C+1 step: the frontend
+exact-id cutover (C+1-D) and the caller freeze (C+1-E) were already done, and this slice retires the
+source-wide Odoo READ routes they left caller-free. With it, **C+1 is DONE**.
+
+### Final route disposition
+
+| Route | Disposition | Replacement |
+|---|---|---|
+| `GET /v1/connectors/odoo/sync-history` | **authenticated 410 `ENDPOINT_RETIRED` tombstone** | `GET /v1/connectors/{connectorId}/sync-history` |
+| `GET /v1/connectors/odoo/discovery` | **authenticated 410 `ENDPOINT_RETIRED` tombstone** | `GET /v1/connectors/{connectorId}/discovery` + `GET /v1/connectors/{connectorId}/odoo/discovery-detail` |
+| `GET /v1/connectors/odoo` | **deleted** — router 404 | `GET /v1/connectors/{connectorId}` (identical `ConnectorResponse`) |
+| `GET /v1/connectors/odoo/sync-plan` | **deleted** — router 404 | none needed; the UI consumes the generic discovery entities |
+| `GET /v1/connectors/odoo/config` | D5-B tombstone, **unchanged** | `GET /v1/connectors/{connectorId}/configuration` |
+
+**Why tombstone two and delete two.** sync-history and discovery had live dashboard callers until
+`ba06d83`, so a cached bundle or an open tab can still call them — a named 410 tells that caller, and
+the operator reading the log, that the route is gone on purpose. The connector-record read never had
+a frontend caller at all, and sync-plan's only client helper was never imported by any component, so
+a tombstone would inform nobody. Git history was checked for both, not assumed. `GET /v1/connectors/odoo`
+was outside C+1's original frozen trio; its inclusion is the approved decision D-1.
+
+The four source-wide execution POSTs (`test-connection`, `sync-now`, `discovery/run`, `backfill`) are
+**untouched** and remain the only callers of sole-instance resolution.
+
+### What a caller receives
+
+| Caller | Tombstone | Deleted route |
+|---|---|---|
+| Anonymous | 401 | 401 — from the FALLBACK authorization policy, since no endpoint matches |
+| Authenticated, no organization role | 403 (ConnectorRead) | 404 |
+| Role but no usable `org` claim | 401 `UNAUTHORIZED` — the same answer a live legacy route gives, compared in-test | 404 |
+| Valid organization member | **410 `ENDPOINT_RETIRED`**, standard envelope, `data: null`, `meta.request_id` | 404 (router, no envelope) |
+
+**A tombstone is inert and constant.** After authorization it parses the org claim (a claim parse,
+not a lookup), logs the route and the middleware request id, and answers. No connector lookup, no
+sole-instance resolution, no service, repository, Vault or network access, no audit row. It answers
+identically for a tenant with zero, one or several Odoo connectors — so no 404, no `[]`, and no
+`AMBIGUOUS_CONNECTOR_INSTANCE` from a read any more — and its message names the replacement with a
+literal `{connectorId}` placeholder, never a real id, source or organization.
+
+### What was removed, and what deliberately was not
+
+- `OdooConnectorController`: `Get` and `GetSyncPlan` deleted; `SyncHistory` and `GetDiscovery` are
+  synchronous one-line delegations to `RetiredLegacyReadRoute`; the tolerant `ResolveSoleInstanceAsync`
+  helper is gone. The constructor is unchanged — the POSTs still need all three services.
+- `IOdooConnectorService.GetSyncHistoryAsync` — deleted from contract and implementation.
+- `IOdooConnectorService.TryResolveSoleConnectorIdAsync` — its last production caller was the retired
+  reads; deleted from the contract and inlined into `RequireSoleConnectorIdAsync`, now the single
+  sanctioned legacy resolver.
+- `IOdooDiscoveryService.GetLatestSnapshotAsync` / `GetSyncPlanAsync` — deleted. The contract is now
+  execution only, and `OdooDiscoveryService` holds the operational orchestrator and nothing else.
+- `IOdooSyncHistoryRepository.GetRecentRunsAsync` — its only production caller was the retired
+  sync-history read. Deleted from the contract, the PostgreSQL implementation and the in-memory double;
+  test observations moved to `GetHistoryPageAsync`, the read the generic history route uses. No
+  assertion was dropped.
+- Frontend: `getOdooSyncPlan` and the now-unreferenced legacy types (`OdooSyncRun`, `OdooSyncPlan`,
+  `OdooDiscoverySnapshot`, `OdooDiscoveryDomain`, `OdooDiscoveryModelResult`) — deleted, with their
+  tests and page mocks. No fallback was added.
+- **Kept:** `OdooSyncPlanResponse`, `OdooDiscoverySnapshot` and `OdooSyncRun` on the backend (used by
+  persistence, the discovery executor, the projection and the generic history provider),
+  `GetConnectorAsync` (adapter and adoption) and `RequireSoleConnectorIdAsync` (the four POSTs).
+
+### Error contract
+
+`contracts/error-codes.md` gains one reusable code, `ENDPOINT_RETIRED` (410), and registers the
+already-live `ODOO_LEGACY_CONFIGURATION_RETIRED` (410), closing a pre-existing drift where runtime
+emitted a code the contract did not list. The configuration tombstone's behaviour is unchanged. No
+per-route codes were created.
+
+### Guards
+
+- Route inventory re-pinned: the only source-wide GETs are `config`, `sync-history` and `discovery`,
+  all synchronous; `Get`, `GetSyncPlan`, `ResolveSoleInstanceAsync`, a bare `[HttpGet]` and a
+  `"sync-plan"` template are all asserted absent.
+- Both tombstone helpers are held to one forbidden-reference list — lookup, the three Odoo services,
+  repositories, secret store, `HttpClient`, `RequestServices`, `GetService`, `await`, `Async(` — and
+  each retired action must be exactly an expression-bodied delegation to the read tombstone.
+- No `[AllowAnonymous]` anywhere on the controller, which keeps its ConnectorRead default.
+- Reflection: the retired members are absent from `IOdooConnectorService`, `OdooConnectorService`,
+  `IOdooDiscoveryService` (exactly `RunDiscoveryAsync`), `OdooDiscoveryService` (one constructor
+  dependency), `IOdooSyncHistoryRepository` and `PostgresOdooSyncHistoryRepository`.
+- The exact-id replacements are pinned as registered ConnectorRead GETs: generic sync-history,
+  generic discovery, Odoo discovery-detail, and `GET /v1/connectors/{id}`.
+- Frontend: zero production files contain any of the three source-wide read paths or
+  `getOdooSyncPlan`, and the live exact-id reads remain the production callers.
+
+### A test-infrastructure defect found on the way
+
+`ApiWebApplicationFactory.CreateHost` registers its own service swaps AFTER any
+`WithWebHostBuilder(...).ConfigureTestServices` callback, so a test cannot replace a service that
+factory also swaps — the replacement is silently discarded. The new tripwire tests hit exactly this:
+their "zero calls" assertions passed vacuously until the suite's own anti-vacuity test (a still-live
+POST in the same host must answer 409 `AMBIGUOUS_CONNECTOR_INSTANCE`) failed with 200. Fixed with an
+init-only `TestOverrides` hook that runs after every swap; the retirement suite uses it and the live
+POST now proves the tripwire is the service the controller really receives.
+
+**Every override on the shared factory was then inventoried, and two pre-existing tests were proven
+vacuous and repaired.** Only two tests replaced a factory-swapped service through `WithWebHostBuilder`,
+both `ISecretStore`: `ConnectorExecutionEndpointTests.RejectedRequests_ExecuteNothing_AndReadNoCredential`
+and `ConnectorCapabilitiesEndpointTests.CapabilitiesRequest_NeverTouchesTheSecretStore`. Probes showed
+each host resolved `InMemorySecretStore`, not the test's throwing store, and that both tests stayed
+green with a real `ISecretStore.HasSecretAsync` read added to the very path they guard. Both now install
+their strict store through `TestOverrides` and assert the resolved instance. The execution test was
+vacuous a second way: its store threw `InvalidOperationException`, which `GlobalExceptionFilter` maps
+to 409 — exactly the status its orphan-connector leg expects — so it now records every call (asserted
+empty) and throws an exception the filter does not map. With the store genuinely installed both tests
+still pass, so neither path reads a credential: no production defect. Every other override is on a
+type the factory leaves alone, on its own `WebApplicationFactory<Program>`, or configuration only.
+
+`ApiWebApplicationFactoryOverrideTests` pins the rule by resolving marker instances from the real host:
+`TestOverrides` beats the factory's singleton and scoped swaps, is the final statement of its swap
+callback, runs once per host, defaults to null and never leaks; a `WithWebHostBuilder` replacement of a
+factory-swapped type is discarded, and of any other type takes effect. This ordering is now a
+load-bearing test-infrastructure invariant.
+
+### Evidence
+
+- **Retirement suite `OdooLegacyReadRetirementTests` — 18 / 0 / 0.** Tombstones: 410
+  `ENDPOINT_RETIRED` with the exact fixed message, `data: null` and the caller's own
+  `X-Request-ID` echoed as `meta.request_id`; no connector id, `source_system` or organization in the
+  message; 401 anonymous; 403 with no organization role; 401 `UNAUTHORIZED` for a missing org claim,
+  compared against a still-live legacy POST in the same host. Constancy: hosts whose Odoo services are
+  tripwires answering as a tenant with zero, one or several connectors all get the identical 410 with
+  zero service calls, and in those same hosts the live `sync-now` POST answers 404 and 409
+  `AMBIGUOUS_CONNECTOR_INSTANCE`; each host is also asserted, by reference, to resolve the tripwire as
+  all three Odoo services. Deleted routes: 404 authenticated, 401 anonymous.
+- **Harness: `ApiWebApplicationFactoryOverrideTests` 7 / 0 / 0; `ConnectorExecutionEndpointTests`
+  29 / 0 / 0 (full class); `ConnectorCapabilitiesEndpointTests` 12 / 0 / 0.**
+- **Focused backend set — 662 / 0 / 1.** Retirement, harness, route guards, authorization matrix and
+  guard, anonymous access, instance-safe contract, service tests with re-pointed history
+  observations, generic history/discovery/detail reads, legacy execution POSTs and the
+  discovery/sync/backfill suites. The one skip is a real-RLS harness test that runs only with the RLS
+  environment, and it ran green in the full gate below.
+- **Full `orqentra-api` with the RLS environment ACTIVE — 2351 total: 2313 passed / 0 failed / 38
+  skipped**, with all 207 Tenancy real-RLS tests passing inside it; the 38 are the four pre-existing
+  real-Vault suites on their own environment variable, with zero RLS skips. An earlier full run failed
+  3 tests in `ConnectorAuthorizationGuardTests`, which still pinned the two deleted actions and a
+  surface count of 35 — that guard now records the retirement (33 actions).
+- **Frontend.** TypeScript: exactly the documented 9-error baseline, none in a file this slice
+  touched. Vitest aggregate (known-hanging `GlobalSearch.test.tsx` excluded; its 21 tests stay
+  unexecuted): **37 files / 612 tests passed, exit 0**.
+- **Non-vacuity: nine probes, every one compiled, every revert SHA-256 byte-identical.**
+  Harness: (7) moving the `TestOverrides` hook to the start of the factory's swap callback failed all
+  nine dependent tests — the factory suite, both repaired endpoint tests and the C+1 tripwire tests;
+  (8) a real `ISecretStore` read on the rejected execution path and (9) on the capabilities path each
+  fail the repaired test (500 `SecretStoreTouchedException`, and 409 instead of 200) — and both had
+  PASSED against the pre-repair tests, which is the vacuity proof. C+1:
+  (1) the read tombstone resolving a sole instance failed the helper guard and both constancy tests;
+  (2) a tombstone action reading the Odoo service failed the delegation guard among nine failures
+  (the probe also displaced the route attribute, which the inventory guards caught as well);
+  (3) `GET sync-plan` reintroduced and (4) the root connector-record `GET` reintroduced each failed the
+  route inventory and the absence guard; (5, frontend) a production call to
+  `/v1/connectors/odoo/sync-history` kept `tsc` at its baseline and failed both frontend guards;
+  (6) `GetRecentRunsAsync` reintroduced on the contract and the PostgreSQL class failed the contract
+  guard.
+
+**No live-RLS suite was added, deliberately.** A tombstone performs no database work and a deleted
+route performs none either, so there is no tenant-scoped query for a real-PostgreSQL proof to
+exercise — `docs/09_TESTING_RULES.md` attaches that requirement to privilege-sensitive SQL, and this
+slice adds none and removes one read path. The existing real-RLS suites, including the ones proving
+the generic replacements, run inside the full API gate with the RLS environment active.
+
+**No migration. No SQL schema, RLS policy, grant or infra change.** `contracts/openapi.yaml` is
+unchanged: none of the retired routes was ever listed there. V037 remains head; V038 does not exist.
+
+**Status after this slice:** generic history/discovery architecture DONE; frontend exact-id cutover
+DONE; source-wide read retirement DONE — **C+1 is DONE**. Item 10 remains IN PROGRESS: the second connector, scheduler identity and its fence,
+the data-driven mapping engine, and a decision on the unassigned `retry_policy`/`rate_limit_policy`/
+`event_type_definitions` consumption are still open, as is the separate decision on the four legacy
+execution POSTs. **Recommended next workstream: the second connector** — both of its roadmap
+prerequisites (generic exact-id reads/history and generic execution-eligibility) are now met. Not
+started.

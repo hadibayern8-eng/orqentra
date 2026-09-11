@@ -137,17 +137,8 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
     }
 
     // ── History ───────────────────────────────────────────────────────────────
-
-    public Task<IReadOnlyList<OdooSyncRun>> GetRecentRunsAsync(
-        string organizationId, Guid connectorId, int limit, CancellationToken ct = default)
-    {
-        var result = _runs.Values
-            .Where(r => r.OrganizationId == organizationId && r.ConnectorId == connectorId)
-            .OrderByDescending(r => r.StartedAt)
-            .Take(limit)
-            .ToList();
-        return Task.FromResult<IReadOnlyList<OdooSyncRun>>(result);
-    }
+    // GetRecentRunsAsync retired with the production contract member (C+1). Tests observe history
+    // through GetHistoryPageAsync, the same read the generic history route uses.
 
     /// <summary>
     /// In-memory mirror of PostgresOdooSyncHistoryRepository's keyset page: same

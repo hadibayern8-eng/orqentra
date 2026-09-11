@@ -3,7 +3,6 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrqentraApi.Connectors;
@@ -338,11 +337,27 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
     {
         // An ISecretStore that throws on every member: if any rejected path reached credentials,
         // the response would be a 500 instead of the expected rejection.
-        using var strict = factory.WithWebHostBuilder(b => b.ConfigureTestServices(services =>
+        //
+        // INSTALLED THROUGH TestOverrides, NOT WithWebHostBuilder. This test used
+        // factory.WithWebHostBuilder(b => b.ConfigureTestServices(...)), but ApiWebApplicationFactory
+        // swaps ISecretStore itself AFTER that callback — so the throwing store was never installed
+        // and a credential read on a rejected path went unnoticed (proven by probe before this fix).
+        //
+        // AND IT RECORDS EVERY CALL, asserted empty at the end. A status assertion alone was not
+        // enough even once installed: the store used to throw InvalidOperationException, which
+        // GlobalExceptionFilter maps to 409 — the very status the orphan-connector leg expects — so a
+        // credential read there still looked like a correct rejection (also proven by probe).
+        var secrets = new ThrowingSecretStore();
+        using var strict = new ApiWebApplicationFactory
         {
-            services.RemoveAll<ISecretStore>();
-            services.AddSingleton<ISecretStore, ThrowingSecretStore>();
-        }));
+            TestOverrides = services =>
+            {
+                services.RemoveAll<ISecretStore>();
+                services.AddSingleton<ISecretStore>(secrets);
+            },
+        };
+        strict.Services.GetRequiredService<ISecretStore>().Should().BeSameAs(secrets,
+            "the throwing store must be the one this host resolves, or the test proves nothing");
 
         var repo = strict.Services.GetRequiredService<IConnectorRepository>();
         var otherTenant = new ConnectorRecord
@@ -376,6 +391,9 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
             (await clientA.PostAsync($"/v1/connectors/{orphan.ConnectorId}/{operation}", null))
                 .StatusCode.Should().Be(HttpStatusCode.Conflict, "no adapter, rejected before execution");
         }
+
+        secrets.Calls.Should().BeEmpty(
+            "no rejected request may reach the credential store, whatever status it answered with");
     }
 
     [Fact]
@@ -416,10 +434,16 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
 
     private sealed class ThrowingSecretStore : ISecretStore
     {
-        private static InvalidOperationException Boom(
+        /// <summary>Every attempted call, recorded BEFORE throwing, so no HTTP mapping can hide one.</summary>
+        public List<string> Calls { get; } = [];
+
+        private SecretStoreTouchedException Boom(
             [System.Runtime.CompilerServices.CallerMemberName] string member = "")
-            => new($"ISecretStore.{member} must not be called for a request that is rejected " +
-                   "before execution.");
+        {
+            lock (Calls) Calls.Add(member);
+            return new($"ISecretStore.{member} must not be called for a request that is rejected " +
+                       "before execution.");
+        }
 
         public Task StoreSecretAsync(CredentialReference r, string k, string v, CancellationToken ct = default) => throw Boom();
         public Task<string?> GetSecretAsync(CredentialReference r, string k, CancellationToken ct = default) => throw Boom();
@@ -427,4 +451,11 @@ public sealed class ConnectorExecutionEndpointTests(ApiWebApplicationFactory fac
         public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(CredentialReference r, CancellationToken ct = default) => throw Boom();
         public Task<bool> HasSecretAsync(CredentialReference r, string k, CancellationToken ct = default) => throw Boom();
     }
+
+    /// <summary>
+    /// Deliberately NOT InvalidOperationException, which GlobalExceptionFilter maps to 409 — the status
+    /// the orphan-connector leg expects. An exception the filter does not map answers 500, so a
+    /// credential read is visible in the status as well as in <see cref="ThrowingSecretStore.Calls"/>.
+    /// </summary>
+    private sealed class SecretStoreTouchedException(string message) : Exception(message);
 }

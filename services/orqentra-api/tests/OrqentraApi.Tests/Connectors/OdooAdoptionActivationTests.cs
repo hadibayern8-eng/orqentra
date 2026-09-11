@@ -692,14 +692,6 @@ public sealed class OdooAdoptionActivationTests
             CancellationToken ct = default)
             => throw new NotSupportedException("activation never syncs");
 
-        public Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-            string organizationId, Guid connectorId, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<OdooSyncRun>>([]);
-
-        public Task<Guid?> TryResolveSoleConnectorIdAsync(
-            string organizationId, CancellationToken ct = default)
-            => Task.FromResult<Guid?>(null);
-
         public Task<Guid> RequireSoleConnectorIdAsync(
             string organizationId, CancellationToken ct = default)
             => throw new KeyNotFoundException();

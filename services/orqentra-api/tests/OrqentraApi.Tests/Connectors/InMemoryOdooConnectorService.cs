@@ -71,10 +71,6 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
     // keep behaving exactly as they did.
     private static readonly Guid StubConnectorId = new("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
 
-    public Task<Guid?> TryResolveSoleConnectorIdAsync(
-        string organizationId, CancellationToken ct = default)
-        => Task.FromResult<Guid?>(_connector?.ConnectorId ?? StubConnectorId);
-
     public Task<Guid> RequireSoleConnectorIdAsync(
         string organizationId, CancellationToken ct = default)
         => Task.FromResult(_connector?.ConnectorId ?? StubConnectorId);
@@ -108,10 +104,6 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
                 ApiMode:              OdooApiMode.Auto,
                 DetectedApiMode:      null,
                 DetectedOdooVersion:  null) : null);
-
-    public Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
-        string organizationId, Guid connectorId, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<OdooSyncRun>>([]);
 
     // ── helpers ───────────────────────────────────────────────────────────────
 

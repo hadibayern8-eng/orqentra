@@ -148,6 +148,41 @@ No route, request or response shape changed, and no error code was added.
 
 ---
 
+## Retired Source-Wide Odoo Reads
+
+The Odoo reads that addressed a connector by SOURCE SYSTEM — resolving "the organization's sole Odoo
+connector" rather than a connector the caller names — are retired. Every live use has an exact
+connector-id replacement.
+
+| Route | Status | Use instead |
+|---|---|---|
+| `GET /v1/connectors/odoo/sync-history` | **410 `ENDPOINT_RETIRED`** | `GET /v1/connectors/{connectorId}/sync-history` |
+| `GET /v1/connectors/odoo/discovery` | **410 `ENDPOINT_RETIRED`** | `GET /v1/connectors/{connectorId}/discovery`, and for Odoo-specific detail `GET /v1/connectors/{connectorId}/odoo/discovery-detail` |
+| `GET /v1/connectors/odoo` | **Removed** — router 404 | `GET /v1/connectors/{connectorId}` (identical connector response) |
+| `GET /v1/connectors/odoo/sync-plan` | **Removed** — router 404 | No direct replacement; the dashboard consumes the generic discovery entities |
+| `GET /v1/connectors/odoo/config` | 410 `ODOO_LEGACY_CONFIGURATION_RETIRED` (unchanged since its D5-B retirement) | `GET /v1/connectors/{connectorId}/configuration` |
+
+**Authentication still applies to every one of them.**
+
+| Caller | Retired (410) route | Removed route |
+|---|---|---|
+| Anonymous | 401 | 401 (the fallback authorization policy covers unmatched requests) |
+| Authenticated, no organization role | 403 | 404 |
+| Token without a usable organization claim | 401 `UNAUTHORIZED` | 404 |
+| Valid organization member | **410 `ENDPOINT_RETIRED`** | 404 |
+
+**A 410 here is constant and inert.** It performs no connector lookup and no database, Vault or
+network access, and it answers identically whether the organization owns zero, one or several Odoo
+connectors — so it discloses nothing about connector existence, count or source. It uses the
+standard envelope (`data: null`, `meta.request_id`) and its message names the replacement with a
+literal `{connectorId}` placeholder, never a real id. A removed route's 404 is the router's own
+response, not a documented envelope.
+
+The four source-wide execution routes — `POST /v1/connectors/odoo/test-connection`, `sync-now`,
+`discovery/run` and `backfill` — are **not** affected by this retirement.
+
+---
+
 ## Role Permission Matrix
 
 | Endpoint Group | Admin | Executive | Manager | Analyst | Employee |

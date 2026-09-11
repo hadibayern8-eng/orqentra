@@ -86,7 +86,6 @@ public static class D5TestWiring
     /// refused — which is precisely what these tests exist to rule out.
     /// </summary>
     public static OdooDiscoveryService BuildDiscoveryService(
-        IOdooConnectorService connectorService,
         IOdooDiscoveryRepository discoveryRepo,
         OrqentraApi.Secrets.ISecretStore secretStore,
         IOdooApiClientFactory apiClientFactory,
@@ -104,7 +103,9 @@ public static class D5TestWiring
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
                 eligibility, executor);
 
-        return new OdooDiscoveryService(connectorService, discoveryRepo, orchestrator);
+        // The facade holds the orchestrator and nothing else since C+1 retired its persisted reads;
+        // discoveryRepo is still needed here, by the EXECUTOR, which persists the snapshot.
+        return new OdooDiscoveryService(orchestrator);
     }
 
     /// <summary>

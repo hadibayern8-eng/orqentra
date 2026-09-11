@@ -214,8 +214,7 @@ public sealed class OdooDiscoveryCutoverTests
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
                 eligibility, executor);
 
-        var service = new OdooDiscoveryService(
-            new RecordingOdooConnectorService(), snapshots, orchestrator);
+        var service = new OdooDiscoveryService(orchestrator);
 
         return new Rig
         {
@@ -493,8 +492,7 @@ public sealed class OdooDiscoveryCutoverTests
         var orchestrator = new ConnectorOperationOrchestrator<
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
                 eligibility, foreign);
-        var service = new OdooDiscoveryService(
-            new RecordingOdooConnectorService(), new InMemoryOdooDiscoveryRepository(), orchestrator);
+        var service = new OdooDiscoveryService(orchestrator);
 
         var act = async () => await service.RunDiscoveryAsync(rig.Context());
 
@@ -532,7 +530,6 @@ public sealed class OdooDiscoveryCutoverTests
         var eligibility = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
             rig.Configuration, D5TestWiring.Providers, cfg, new OdooRuntimeConfigurationBuilder());
         var service = new OdooDiscoveryService(
-            new RecordingOdooConnectorService(), new InMemoryOdooDiscoveryRepository(),
             new ConnectorOperationOrchestrator<
                 OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
                     eligibility, capturing));

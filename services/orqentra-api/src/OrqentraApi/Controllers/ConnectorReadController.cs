@@ -47,9 +47,9 @@ namespace OrqentraApi.Controllers;
 /// latest PERSISTED discovery snapshot — it never runs discovery. That stays
 /// <c>POST /v1/connectors/{connectorId}/discovery</c> on <see cref="ConnectorExecutionController"/>,
 /// unchanged; the two coexist on the same path because HTTP method and controller both differ.
-/// Neither read here replaces <c>GET /v1/connectors/odoo/sync-history</c> or
-/// <c>GET /v1/connectors/odoo/discovery</c>, which remain live, unchanged, and sole-instance
-/// addressed until the frontend cutover (C+1-D) and a separately approved retirement.
+/// These two reads REPLACED <c>GET /v1/connectors/odoo/sync-history</c> and
+/// <c>GET /v1/connectors/odoo/discovery</c>. The frontend moved onto them in C+1-D, and the
+/// source-wide routes were retired in C+1 as inert, authenticated 410 tombstones.
 ///
 /// The Odoo-specific discovery-DETAIL route (<c>GET /v1/connectors/{connectorId}/odoo/discovery-detail</c>)
 /// deliberately does NOT live here — see <see cref="OdooDiscoveryDetailController"/>. That route is
