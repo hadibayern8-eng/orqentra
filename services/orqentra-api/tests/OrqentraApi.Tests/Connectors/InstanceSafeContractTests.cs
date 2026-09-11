@@ -47,7 +47,19 @@ public sealed class InstanceSafeContractTests
             var method = typeof(IOdooConnectorService).GetMethod(name);
             method.Should().NotBeNull($"{name} must exist");
 
-            var connectorIdParam = method!.GetParameters()
+            // A method that takes the trusted ConnectorExecutionContext is instance-addressed THROUGH
+            // that context and is covered by the stronger behavioural proof below — the same exemption
+            // the discovery cutover established, now reached by SyncNowAsync. The context's ConnectorId
+            // is nullable by design, because a non-HTTP caller may legitimately not have one, so the
+            // guarantee that matters is that an operational entry point REFUSES a context without one.
+            // A signature cannot express that; a test can.
+            if (method!.GetParameters()
+                    .Any(p => p.ParameterType == typeof(ConnectorExecutionContext)))
+            {
+                continue;
+            }
+
+            var connectorIdParam = method.GetParameters()
                 .SingleOrDefault(p => p.Name is "connectorId");
 
             connectorIdParam.Should().NotBeNull(
@@ -125,6 +137,50 @@ public sealed class InstanceSafeContractTests
         await act.Should().ThrowAsync<ArgumentException>(
             "an organization may own several Odoo connector instances, so the instance must never " +
             "be inferred from the organization alone");
+
+        // ── AND THE SAME FOR SYNC, WHICH IS NOW CONTEXT-ADDRESSED TOO ─────────
+        // Proven through the REAL funnel over the REAL generic orchestrator and the REAL executor, so
+        // the refusal is the production refusal rather than a facade check a bypass could skip. The
+        // secret store and client factory below throw if reached, which makes "it refused before any
+        // side effect" part of the assertion rather than a claim about it.
+        var sync = new OdooConnectorService(
+            repo,
+            new UnreachableHttpClientFactory(),
+            cfg,
+            new InMemoryOdooSyncHistoryRepository(),
+            D5TestWiring.BuildResolver(repo, cfg).Resolver,
+            D5TestWiring.Tester(repo, new InMemorySecretStore(),
+                new NoOpDiscoveryApiClientFactory(), configuration),
+            repo,
+            D5TestWiring.BuildSyncOrchestrator(
+                configuration, cfg,
+                new InMemorySecretStore(),
+                new NoOpDiscoveryApiClientFactory(),
+                new InMemoryOdooSyncHistoryRepository(),
+                new OdooModelSyncOrchestrator(
+                    new InMemoryOdooSyncHistoryRepository(),
+                    new InMemoryOdooDiscoveryRepository(),
+                    new UnreachableHttpClientFactory(), cfg,
+                    Microsoft.Extensions.Logging.Abstractions
+                        .NullLogger<OdooModelSyncOrchestrator>.Instance),
+                new OrqentraApi.Tests.Events.InMemoryEventRepository(),
+                repo),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
+
+        var syncAct = async () => await sync.SyncNowAsync(
+            withoutInstance, new ConnectorSyncRequest());
+
+        await syncAct.Should().ThrowAsync<ArgumentException>(
+            "sync must refuse a context that names no instance rather than inferring a sole one — " +
+            "for an organization owning two Odoo connectors, inference means operating the wrong one");
+    }
+
+    /// <summary>Reached only if something tried to dispatch; nothing here may.</summary>
+    private sealed class UnreachableHttpClientFactory : IHttpClientFactory
+    {
+        public System.Net.Http.HttpClient CreateClient(string name)
+            => throw new InvalidOperationException(
+                "no ingest dispatch may occur for a context that names no instance");
     }
 
     private sealed class NoOpDiscoveryApiClientFactory : IOdooApiClientFactory
@@ -190,9 +246,19 @@ public sealed class InstanceSafeContractTests
 
         schedulerSource.Should().NotContain("SoleConnectorId",
             "the scheduler already knows exactly which connector it is processing");
-        schedulerSource.Should().Contain("SyncNowAsync(\n                connector.OrganizationId, connectorId,",
-            "the scheduler must pass the connector id it enumerated — passing only the organization " +
-            "is the defect that made one instance sync twice while another never synced");
+
+        // THE IDENTITY NOW TRAVELS ON THE CONTEXT, so the assertion is about how that context is
+        // BUILT rather than about a positional argument. It must be built from the id the scheduler
+        // enumerated — passing only the organization is the defect that made one instance sync twice
+        // while another never synced, and the logs still named the loop's connector.
+        schedulerSource.Should().Contain("ConnectorExecutionContext.ForOrganization(",
+            "the scheduler builds a trusted context for the instance it enumerated");
+        schedulerSource.Should().Contain("connector.OrganizationId,\n                connectorId,",
+            "that context must carry the ENUMERATED connector id, not just the organization");
+        schedulerSource.Should().Contain("actorUserId: null",
+            "no user asked for a scheduled run, and inventing an actor would falsify attribution");
+        schedulerSource.Should().Contain("provenance: ConnectorRequestProvenance.System",
+            "scheduled execution is genuinely non-HTTP; System is the truthful value");
     }
 
     [Fact]

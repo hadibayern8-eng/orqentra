@@ -12,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Events;
@@ -214,6 +215,20 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<OdooModelSyncOrchestrator>();
             services.RemoveAll<IOdooConnectorService>();
             services.AddScoped<IOdooConnectorService, InMemoryOdooConnectorService>();
+
+            // AND THE SYNC EXECUTOR THAT NEEDS IT. After the sync cutover the production
+            // OdooSyncExecutor takes OdooModelSyncOrchestrator, so removing the orchestrator above
+            // while leaving the executor registered makes ValidateOnBuild fail for EVERY request in
+            // this host — which is exactly how this was caught: unrelated membership, invitation and
+            // auth endpoint tests all failed at host construction, not at anything they assert.
+            //
+            // Removing it is correct rather than a workaround: this factory replaces
+            // IOdooConnectorService with an in-memory double, so nothing in this host reaches the
+            // generic sync chain at all. Tests that DO exercise the real chain build their own host —
+            // see SyncCutoverLiveRlsTests — precisely because a shared factory that fakes the service
+            // could never prove the executor.
+            services.RemoveAll<IConnectorOperationExecutor<
+                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>();
 
             // Swap out OdooBackfillService with the in-memory test double.
             services.RemoveAll<IOdooBackfillService>();

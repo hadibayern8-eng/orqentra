@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
@@ -90,6 +91,38 @@ public static class D5TestWiring
     }
 
     /// <summary>
+    /// Composes the Odoo SYNC chain the way DI composes it after the sync cutover: the REAL generic
+    /// eligibility service over the SAME configuration repository, the REAL generic operational
+    /// orchestrator, and the REAL <see cref="OdooSyncExecutor"/>.
+    ///
+    /// Nothing on the admission path is stubbed. A rig that faked the orchestrator or the gate would
+    /// let a test prove sync behaviour for a connector state the platform would have refused — which
+    /// is precisely what these tests exist to rule out.
+    /// </summary>
+    public static IConnectorOperationOrchestrator<
+        OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> BuildSyncOrchestrator(
+        IConnectorConfigurationRepository configuration,
+        IConfiguration appConfiguration,
+        OrqentraApi.Secrets.ISecretStore secretStore,
+        IOdooApiClientFactory apiClientFactory,
+        IOdooSyncHistoryRepository history,
+        OdooModelSyncOrchestrator modelSync,
+        OrqentraApi.Events.IEventRepository events,
+        IConnectorHealthWriter health)
+    {
+        var eligibility = new ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>(
+            configuration, Providers, appConfiguration, new OdooRuntimeConfigurationBuilder());
+
+        var executor = new OdooSyncExecutor(
+            secretStore, apiClientFactory, history, modelSync, events,
+            Hints(configuration), health, appConfiguration,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooSyncExecutor>.Instance);
+
+        return new ConnectorOperationOrchestrator<
+            OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>(eligibility, executor);
+    }
+
+    /// <summary>
     /// Builds the Odoo service with its D5 dependencies wired to ONE configuration repository.
     ///
     /// The single instance matters: the resolver reads the columns and the detection writer patches
@@ -106,12 +139,15 @@ public static class D5TestWiring
         OdooModelSyncOrchestrator orchestrator)
     {
         var (resolver, configRepo) = BuildResolver(repository, configuration);
+        var events = new InMemoryEventRepository();
+
         return new OdooConnectorService(
-            repository, secretStore, apiClientFactory, httpClientFactory, configuration,
-            history, orchestrator, new InMemoryEventRepository(),
-            resolver, Hints(configRepo),
+            repository, httpClientFactory, configuration, history, resolver,
             Tester(repository, secretStore, apiClientFactory, configRepo),
             repository,
+            BuildSyncOrchestrator(
+                configRepo, configuration, secretStore, apiClientFactory,
+                history, orchestrator, events, repository),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooConnectorService>.Instance);
     }
 }

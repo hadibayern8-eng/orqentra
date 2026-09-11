@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Models;
@@ -75,12 +76,12 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var odooFactory = new VaultRuntimeOdooApiClientFactory();
         var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history,
-            orchestrator, new InMemoryEventRepository(),
-            d5.Resolver,
-            D5TestWiring.Hints(d5.Configuration),
+            repo, httpFactory, cfg, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
+            D5TestWiring.BuildSyncOrchestrator(
+                d5.Configuration, cfg, store, odooFactory, history, orchestrator,
+                new InMemoryEventRepository(), repo),
             NullLogger<OdooConnectorService>.Instance);
 
         return new Harness(svc, repo, vault, store, history, ingest, cfg);
@@ -272,8 +273,8 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var readsBefore = h.Vault.ReadCallCount;
 
-        // The scheduler drives exactly this call (trigger: "scheduled").
-        var result = await h.Service.SyncNowAsync(OrgId, trigger: "scheduled");
+        // The scheduler drives exactly this call (trigger: ConnectorSyncTrigger.Scheduled).
+        var result = await h.Service.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
         h.Vault.ReadCallCount.Should().BeGreaterThan(readsBefore,
             "the scheduled path must resolve its credential through the Vault-backed store");
@@ -294,7 +295,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var emptyVault = new FakeVaultClient();
         var svc = RebuildServiceWithVault(h, emptyVault);
 
-        var result = await svc.SyncNowAsync(OrgId, trigger: "scheduled");
+        var result = await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
         result.Status.Should().Be("failed");
         result.EventsDispatched.Should().Be(0);
@@ -420,7 +421,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         // The scheduler invokes exactly this call and catches per-connector exceptions, so the
         // scheduler loop survives; what matters here is that nothing is fabricated.
-        var act = async () => await svc.SyncNowAsync(OrgId, trigger: "scheduled");
+        var act = async () => await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
         await act.Should().ThrowAsync<VaultSecretStoreException>();
         h.Ingest.RequestCount.Should().Be(0,
@@ -440,11 +441,12 @@ public sealed class OdooVaultRuntimeStoreTests
         var store = new VaultSecretStore(vault);
         var odooFactory = new VaultRuntimeOdooApiClientFactory();
         return new OdooConnectorService(
-            h.Repo, store, odooFactory,
-            httpFactory, h.Config, h.History, orchestrator, new InMemoryEventRepository(),
-            d5.Resolver, D5TestWiring.Hints(d5.Configuration),
+            h.Repo, httpFactory, h.Config, h.History, d5.Resolver,
             D5TestWiring.Tester(h.Repo, store, odooFactory, d5.Configuration),
             h.Repo,
+            D5TestWiring.BuildSyncOrchestrator(
+                d5.Configuration, h.Config, store, odooFactory, h.History, orchestrator,
+                new InMemoryEventRepository(), h.Repo),
             NullLogger<OdooConnectorService>.Instance);
     }
 }

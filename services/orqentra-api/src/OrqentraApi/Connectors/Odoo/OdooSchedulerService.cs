@@ -1,19 +1,41 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
-using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework;
 
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
 /// Background service that polls enabled Odoo connectors on a fixed interval.
-/// Uses trigger="scheduled" so sync history distinguishes automated runs from manual ones.
 ///
-/// Overlap prevention: each connector has a slot in _activeSyncs. If the previous
-/// run for a connector is still in progress when the next tick fires, that tick is skipped.
+/// IT RESOLVES IDENTITY AND NOTHING ELSE. Its whole job is to decide WHICH connectors to sync and
+/// then call the shared funnel. It holds no secret store, no credential resolver, no eligibility
+/// service, no execution resolver and no executor — so there is no path here that can read a
+/// credential, decide a connector is runnable, or execute one.
 ///
-/// Mock polling: when a connector has no API key, the sync falls back to mock data.
-/// Mock polling only runs when Odoo:EnableMockPolling = true (off by default).
-/// Production should never generate mock events automatically.
+/// THE PRE-EXECUTION VAULT CHECK IS GONE (B-3). It used to resolve a credential reference and call
+/// <c>HasSecretAsync</c> for every enumerated connector on every tick, BEFORE anything had decided
+/// the connector was eligible. That inverted the ordering the platform enforces everywhere else: a
+/// connector blocked by a pending secret mutation, an unverified epoch or an unsupported schema had
+/// its secret read anyway, once per tick, forever. Vault is now reached only AFTER the generic gate
+/// admits the run and the overlap lock is held.
+///
+/// It also decided policy it had no business deciding. "No API key and mock polling disabled" meant
+/// SKIP, which duplicated — and could disagree with — the eligibility gate's own CredentialInvalid
+/// answer, and the mock branch it guarded has been unreachable dead code all along.
+///
+/// SCHEDULED EXECUTION IS GENUINELY NON-HTTP, so it records
+/// <see cref="ConnectorRequestProvenance.System"/> and a null actor. That is the truthful value: there
+/// is no request to describe. No <c>IHttpContextAccessor</c>, no <c>HttpContext</c>, no invented
+/// request metadata.
+///
+/// ENUMERATION REMAINS FENCED. <c>ListAllEnabledBySourceSystemAsync</c> throws
+/// <see cref="NotSupportedException"/> because cross-tenant enumeration still has no scheduler
+/// identity, and <c>Odoo:PollingEnabled</c> is off by default. This slice corrects execution BELOW
+/// enumeration; it does not open the fence.
+///
+/// Overlap prevention is two-layered and deliberately so: <see cref="ActiveSyncs"/> suppresses
+/// duplicate ticks within this service, and the executor's own process-wide lock is what actually
+/// serialises a scheduled run against a concurrent HTTP one.
 /// </summary>
 public sealed class OdooSchedulerService(
     IServiceScopeFactory scopeFactory,
@@ -34,9 +56,10 @@ public sealed class OdooSchedulerService(
         }
 
         var interval = TimeSpan.FromMinutes(opts.PollingIntervalMinutes);
-        logger.LogInformation(
-            "Odoo scheduler started — interval={Interval} mock_polling={MockPolling}",
-            interval, opts.EnableMockPolling);
+        // EnableMockPolling is deliberately NOT reported: the scheduler no longer consults it, and the
+        // mock path it used to gate is unreachable dead code. Advertising a mode that cannot occur
+        // would be the log describing work the service does not do.
+        logger.LogInformation("Odoo scheduler started — interval={Interval}", interval);
 
         // Brief startup delay so the API is fully initialized before first tick.
         await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
@@ -96,44 +119,47 @@ public sealed class OdooSchedulerService(
         try
         {
             using var scope = scopeFactory.CreateScope();
-            var secretStore   = scope.ServiceProvider.GetRequiredService<ISecretStore>();
-            var configuration = scope.ServiceProvider.GetRequiredService<IConfiguration>();
-            var reference     = CredentialReferenceResolver.TryResolve(
-                connector, configuration, connector.OrganizationId);
-            var hasKey = reference is not null
-                && await secretStore.HasSecretAsync(reference, "api_key", ct);
-
-            if (!hasKey && !options.Value.EnableMockPolling)
-            {
-                logger.LogDebug(
-                    "Odoo scheduler: connector_id={ConnectorId} has no API key and " +
-                    "EnableMockPolling=false — skipping",
-                    connectorId);
-                return;
-            }
-
             var svc = scope.ServiceProvider.GetRequiredService<IOdooConnectorService>();
 
-            logger.LogInformation(
-                "Odoo scheduler: syncing connector_id={ConnectorId} org={OrgId} mode={Mode}",
-                connectorId, connector.OrganizationId, hasKey ? "real" : "mock");
+            // THE TRUTHFUL NON-HTTP CONTEXT. No actor, because no user asked for this; System
+            // provenance, because there is no request to describe. connectorId is passed EXPLICITLY:
+            // this call previously discarded the instance the scheduler had already selected and
+            // keyed its overlap guard on, so for an organization owning two Odoo connectors both
+            // loop iterations re-resolved to whichever row came back first — one instance synced
+            // twice, the other never, while the log lines still reported the loop's connector id.
+            var context = ConnectorExecutionContext.ForOrganization(
+                connector.OrganizationId,
+                connectorId,
+                actorUserId: null,
+                provenance: ConnectorRequestProvenance.System);
 
-            // connectorId is passed EXPLICITLY. This line previously called
-            // SyncNowAsync(organizationId, "scheduled") and threw the instance away, even though
-            // the scheduler had already selected it, keyed its overlap guard on it, and checked
-            // THAT instance's credential. For an organization owning two Odoo connectors the
-            // result was that both loop iterations re-resolved to whichever row came back first:
-            // one instance synced twice, the other never synced at all — while the log lines below
-            // still reported the connector id from the loop, so the logs actively described work
-            // that had not happened.
+            logger.LogInformation(
+                "Odoo scheduler: syncing connector_id={ConnectorId} org={OrgId}",
+                connectorId, connector.OrganizationId);
+
+            // Scheduled is minted HERE and is the only trigger this service can produce. Eligibility,
+            // the overlap lock and Vault all happen below this call, in that order.
             var result = await svc.SyncNowAsync(
-                connector.OrganizationId, connectorId, "scheduled", ct);
+                context,
+                new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled },
+                ct);
 
             logger.LogInformation(
                 "Odoo scheduler: connector_id={ConnectorId} status={Status} " +
                 "dispatched={Dispatched} skipped={Skipped} failed={Failed}",
                 connectorId, result.Status,
                 result.EventsDispatched, result.DuplicatesSkipped, result.FailedRecords);
+        }
+        catch (KeyNotFoundException)
+        {
+            // THE CONNECTOR DISAPPEARED between enumeration and execution. Deliberately NOT logged as
+            // an ordinary eligibility block: a deleted connector is a different fact from a connector
+            // waiting for an operator, and collapsing the two would hide a deletion race inside the
+            // routine "skipped" noise of every tick.
+            logger.LogWarning(
+                "Odoo scheduler: connector_id={ConnectorId} org={OrgId} disappeared between "
+                + "enumeration and execution — nothing was run for it",
+                connectorId, connector.OrganizationId);
         }
         catch (Exception ex)
         {

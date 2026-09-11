@@ -270,18 +270,29 @@ public static class OrqentraApiServiceRegistration
             typeof(IConnectorOperationOrchestrator<,,>),
             typeof(ConnectorOperationOrchestrator<,,>));
 
-        // THE FIRST PRODUCTION OPERATION EXECUTOR. Discovery is live on the generic operational
-        // orchestrator; sync and backfill still gate themselves through
-        // IOdooExecutionConfigurationResolver.ResolveOperationalAsync and are separate slices.
+        // THE PRODUCTION OPERATION EXECUTORS. Discovery and sync are both live on the generic
+        // operational orchestrator. BACKFILL IS NOT: it still gates itself through
+        // IOdooExecutionConfigurationResolver.ResolveOperationalAsync and is the next slice — and is
+        // now that method's ONLY remaining operational caller.
         //
-        // Registering the concrete type here NAMES it; it does not consume it. Only
+        // Registering a concrete type here NAMES it; it does not consume it. Only
         // ConnectorOperationOrchestrator<,,> may invoke an executor, and a structural guard keeps
-        // that inventory closed — a source service holding one could build a configuration itself
-        // and execute an unadmitted connector.
+        // that inventory closed — a source service, adapter, controller or the scheduler holding one
+        // could build a configuration itself and execute an unadmitted connector.
         services.AddScoped<
             IConnectorOperationExecutor<
                 OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>,
             OdooDiscoveryExecutor>();
+
+        // SCOPED, like every other executor, even though its overlap lock is static. The lock must
+        // span every request and every scheduler tick in this process, which only a static can do; the
+        // executor itself must stay scoped because it holds a scoped secret store, history repository
+        // and health writer. A singleton executor would capture all three for the application's
+        // lifetime — the captive-dependency defect the composition gate exists to catch.
+        services.AddScoped<
+            IConnectorOperationExecutor<
+                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>,
+            OdooSyncExecutor>();
 
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable

@@ -287,23 +287,35 @@ public sealed class OdooExecutionEligibilityTests
     [Fact]
     public void NoOdooExecutionService_TakesTheConfigurationRepositoryForItsOwnReads()
     {
+        // THE EXECUTORS ARE SWEPT TOO. They are where source execution actually lives now, so a
+        // sweep that only covered the facades would stop proving anything the moment work moved.
         foreach (var type in new[]
                  {
                      typeof(OdooDiscoveryService),
                      typeof(OdooBackfillService),
                      typeof(OdooConnectorService),
+                     typeof(OdooDiscoveryExecutor),
+                     typeof(OdooSyncExecutor),
                  })
         {
             type.GetConstructors().Single().GetParameters()
                 .Select(p => p.ParameterType)
                 .Should().NotContain(typeof(IConnectorConfigurationRepository),
-                    $"{type.Name} must go through the resolver, not read columns for itself, and " +
+                    $"{type.Name} must go through the gate, not read columns for itself, and " +
                     "must not hold the interface that carries the verification compare-and-set");
         }
 
-        // Anti-vacuity: the hint capability it takes instead really is the narrow one.
-        typeof(OdooConnectorService).GetConstructors().Single().GetParameters()
+        // Anti-vacuity: the narrow hint capability really is taken — by the SYNC EXECUTOR now, which is
+        // where the detection that produces a hint happens. It moved off OdooConnectorService with the
+        // rest of sync execution, and the service is correspondingly narrower rather than the guard
+        // being weaker.
+        typeof(OdooSyncExecutor).GetConstructors().Single().GetParameters()
             .Select(p => p.ParameterType)
             .Should().Contain(typeof(IOdooRuntimeHintStore));
+
+        typeof(OdooConnectorService).GetConstructors().Single().GetParameters()
+            .Select(p => p.ParameterType)
+            .Should().NotContain(typeof(IOdooRuntimeHintStore),
+                "the service no longer detects anything, so it no longer needs to record a detection");
     }
 }

@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
 
@@ -53,11 +54,16 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
         return Task.FromResult(result);
     }
 
-    // Tracks every call to SyncNowAsync for assertion in scheduler tests.
-    public List<(string OrgId, string Trigger)> SyncCalls { get; } = new();
+    // Tracks every call to SyncNowAsync for assertion in scheduler tests. The trigger is the CLOSED
+    // enum now, so a test asserting "the scheduler minted Scheduled" is checking a value no caller
+    // could have spelled differently.
+    public List<(string OrgId, ConnectorSyncTrigger Trigger)> SyncCalls { get; } = new();
 
     /// <summary>connectorId supplied per SyncNowAsync call, index-aligned with SyncCalls.</summary>
     public List<Guid> SyncConnectorIds { get; } = new();
+
+    /// <summary>The FULL context each call carried, so attribution loss is observable.</summary>
+    public List<ConnectorExecutionContext> SyncContexts { get; } = new();
 
     // A connector ROW is modelled as always present — in production it is created by
     // POST /v1/connectors before Odoo configure ever runs. Whether it has been CONFIGURED is a
@@ -74,11 +80,12 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
         => Task.FromResult(_connector?.ConnectorId ?? StubConnectorId);
 
     public Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, Guid connectorId,
-        string trigger = "manual", CancellationToken ct = default)
+        ConnectorExecutionContext context, ConnectorSyncRequest request,
+        CancellationToken ct = default)
     {
-        SyncCalls.Add((organizationId, trigger));
-        SyncConnectorIds.Add(connectorId);
+        SyncContexts.Add(context);
+        SyncCalls.Add((context.OrganizationId, request.Trigger));
+        SyncConnectorIds.Add(context.ConnectorId ?? Guid.Empty);
         var result = new OdooSyncResult(
             SyncRunId:         StubRunId,
             EventsDispatched:  3,

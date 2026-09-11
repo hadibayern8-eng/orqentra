@@ -114,6 +114,13 @@ public sealed class InMemoryConnectorRepository : IConnectorRepository, IConnect
     /// is not-applied, and a DISABLED connector is a no-op whose runtime health fields are left
     /// exactly as they were.
     /// </summary>
+    /// <summary>
+    /// How many health observations were APPLIED. Health mutates a record in place, so a test asserting
+    /// "no health was written" cannot see that by comparing field values — a no-op and an absent call
+    /// look identical. This makes the absence measurable.
+    /// </summary>
+    public int HealthWriteCount { get; private set; }
+
     private Task<bool> MutateHealthAsync(
         string organizationId, Guid connectorId, Action<ConnectorHealth> mutate)
     {
@@ -129,6 +136,7 @@ public sealed class InMemoryConnectorRepository : IConnectorRepository, IConnect
 
             mutate(record.Health);
             record.UpdatedAt = DateTimeOffset.UtcNow;
+            HealthWriteCount++;
             return Task.FromResult(true);
         }
     }

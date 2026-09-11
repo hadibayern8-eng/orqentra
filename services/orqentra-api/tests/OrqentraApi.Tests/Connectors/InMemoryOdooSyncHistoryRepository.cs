@@ -20,6 +20,18 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
     // Guards _claimedKeys for thread-safe concurrent claim operations.
     private readonly SemaphoreSlim _claimGate = new(1, 1);
 
+    /// <summary>
+    /// Every run row that was STARTED, in start order. A sync that the eligibility gate refused, or that
+    /// lost the overlap lock, must leave this empty — which is a property no result object can express,
+    /// because both return a skipped result that looks the same from outside.
+    /// </summary>
+    public IReadOnlyList<OdooSyncRun> StartedRuns =>
+        _runs.Values.OrderBy(r => r.StartedAt).ToList();
+
+    /// <summary>Runs that reached a terminal status. A `running` row is absent here by design.</summary>
+    public IReadOnlyList<OdooSyncRun> FinishedRuns =>
+        _runs.Values.Where(r => r.FinishedAt is not null).OrderBy(r => r.StartedAt).ToList();
+
     // ── Run lifecycle ─────────────────────────────────────────────────────────
 
     public Task<Guid> StartRunAsync(

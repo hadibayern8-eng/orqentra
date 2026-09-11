@@ -43,11 +43,23 @@ internal static class LegacySoleInstanceTestExtensions
         => await service.TestConnectionAsync(
             organizationId, await service.RequireSoleConnectorIdAsync(organizationId, ct), ct);
 
+    /// <summary>
+    /// The sole-instance Sync shim. It now builds the same trusted context shape a production caller
+    /// builds — resolved instance, closed trigger — so a test exercising "the tenant's only connector"
+    /// still goes through the typed funnel rather than a signature that no longer exists.
+    ///
+    /// Provenance is deliberately System here: this helper stands in for a NON-HTTP caller. The tests
+    /// that assert HTTP provenance drive the real controller instead.
+    /// </summary>
     public static async Task<OdooSyncResult> SyncNowAsync(
         this IOdooConnectorService service, string organizationId,
-        string trigger = "manual", CancellationToken ct = default)
+        ConnectorSyncTrigger trigger = ConnectorSyncTrigger.Manual, CancellationToken ct = default)
         => await service.SyncNowAsync(
-            organizationId, await service.RequireSoleConnectorIdAsync(organizationId, ct), trigger, ct);
+            ConnectorExecutionContext.ForOrganization(
+                organizationId,
+                await service.RequireSoleConnectorIdAsync(organizationId, ct)),
+            new ConnectorSyncRequest { Trigger = trigger },
+            ct);
 
     // GetConfigAsync wrapper REMOVED in D5-B — the underlying member is retired.
 

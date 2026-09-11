@@ -154,6 +154,44 @@ are already true of the unmigrated Odoo path as well.
 
 **Why start-time admission is not a weaker rule.** A verification compare-and-set exists because `verified_configuration_revision` is itself what unblocks all future execution: a claim written after the epoch moved would unblock work nobody proved. A sync that runs to completion under a configuration that has since changed has published events genuinely fetched under the configuration that was approved, and the connector is already ineligible for the NEXT operation. Re-reading mid-run to build a fence would reintroduce the two-row-version hazard the eligibility foundation exists to remove.
 
+### Operational execution migration state
+
+| Operation | Admission | Notes |
+|-----------|-----------|-------|
+| Discovery | **MIGRATED** — generic operational orchestrator | `OdooDiscoveryExecutor` |
+| Sync | **MIGRATED** — generic operational orchestrator | `OdooSyncExecutor` |
+| Scheduler execution BELOW enumeration | **MIGRATED** — through the shared Sync funnel | Holds no orchestrator, no executor, no eligibility service, no resolver and no secret store |
+| Scheduler ENUMERATION | **STILL FENCED / DEFERRED** | `ListAllEnabledBySourceSystemAsync` throws `NotSupportedException`; cross-tenant enumeration has no scheduler identity, and `Odoo:PollingEnabled` is off by default |
+| Backfill | **NOT MIGRATED** | The LAST caller of `IOdooExecutionConfigurationResolver.ResolveOperationalAsync` |
+
+**The trigger of an operational run is a CLOSED type, never a string.** `ConnectorSyncTrigger` is
+minted by the server at each entry point — Manual on both HTTP routes, Scheduled only by the poller —
+and converted to its persisted history label at the persistence boundary, inside the executor, by an
+exhaustive switch. No route reads a trigger from a body, query or header. The previous
+`string trigger = "manual"` parameter let any caller persist any text into the column sync history
+uses to distinguish automated runs from user-initiated ones.
+
+**Vault is reached only AFTER admission and after the overlap lock is held.** The scheduler used to
+resolve a credential reference and check secret presence for every enumerated connector on every tick,
+before anything had decided the connector was eligible — so a connector blocked by a pending secret
+mutation, an unverified epoch or an unsupported schema had its secret read anyway, on a timer,
+forever. The ordering is now: eligibility → executor → overlap lock → Vault.
+
+**The per-connector overlap lock belongs to the executor, and there is exactly one.** It is a `static`
+dictionary keyed on connector id on a `scoped` executor: static because the guard must span every
+request and every scheduler tick in the process, scoped because a singleton would capture a scoped
+secret store, history repository and health writer for the application's lifetime. Cross-instance
+correctness is not this lock's job — that belongs to the atomic per-record claim.
+
+**A refused operational run writes nothing.** Blocked by state, or losing the overlap race, means
+Vault 0, network 0, sync-history 0, health 0, ingest 0. A history row per refused tick would bury real
+sync history, and a connector waiting for an operator is not an unhealthy connector.
+
+**NotFound is never an ordinary block.** A missing or cross-tenant connector is rethrown as
+`KeyNotFoundException` → HTTP 404, recovered from the gate's own ownership read with no second read.
+Mapping it onto the skipped result would turn a deletion race — and every cross-tenant id — into HTTP
+200 with a failure body, silently replacing a security-relevant 404.
+
 ### Connector health persistence
 
 | Rule | Detail |

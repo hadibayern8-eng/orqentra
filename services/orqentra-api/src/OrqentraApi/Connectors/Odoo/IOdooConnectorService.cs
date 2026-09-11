@@ -67,12 +67,22 @@ public interface IOdooConnectorService
         OdooExecutionResolution resolution, CancellationToken ct = default);
 
     /// <summary>
-    /// Syncs THIS instance, using its credentials, its sync state and its idempotency scope.
-    /// trigger: "manual" (user-initiated) or "scheduled" (background poller).
+    /// Syncs the instance named on the trusted context, using its credentials, its sync state and its
+    /// idempotency scope.
+    ///
+    /// THE CONTEXT ARRIVES WHOLE. Organization, connector, actor and request provenance all travel on
+    /// one trusted value built at the boundary that actually knows them, so no caller reconstructs a
+    /// thinner one and none of the attribution is lost between the route and the audit trail.
+    ///
+    /// THE TRIGGER IS A CLOSED ENUM. It was a <c>string trigger = "manual"</c> default, which meant a
+    /// caller could pass any text and sync history could record any value — including a manual run
+    /// that claimed to be the scheduler. <see cref="ConnectorSyncTrigger"/> is server-minted at each
+    /// entry point and converted to its persisted label at the persistence boundary.
     /// </summary>
     Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, Guid connectorId,
-        string trigger = "manual", CancellationToken ct = default);
+        OrqentraApi.Connectors.Framework.ConnectorExecutionContext context,
+        OrqentraApi.Connectors.Framework.ConnectorSyncRequest request,
+        CancellationToken ct = default);
 
     // GetConfigAsync WAS HERE AND IS RETIRED (D5-B).
     //

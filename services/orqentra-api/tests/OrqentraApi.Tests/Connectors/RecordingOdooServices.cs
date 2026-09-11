@@ -26,7 +26,10 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
 
     public List<(string OrgId, Guid ConnectorId)> TestConnectionCalls { get; } = [];
     public List<(string OrgId, Guid ConnectorId)> GetConnectorCalls { get; } = [];
-    public List<(string OrgId, Guid ConnectorId, string Trigger)> SyncCalls { get; } = [];
+    public List<(string OrgId, Guid ConnectorId, ConnectorSyncTrigger Trigger)> SyncCalls { get; } = [];
+
+    /// <summary>The FULL context each Sync call carried, so attribution loss is observable.</summary>
+    public List<ConnectorExecutionContext> SyncContexts { get; } = [];
 
     // Convenience views kept so existing assertions stay readable.
     public List<string> TestConnectionOrgs => TestConnectionCalls.Select(c => c.OrgId).ToList();
@@ -82,10 +85,11 @@ public sealed class RecordingOdooConnectorService : IOdooConnectorService
     }
 
     public Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, Guid connectorId,
-        string trigger = "manual", CancellationToken ct = default)
+        ConnectorExecutionContext context, ConnectorSyncRequest request,
+        CancellationToken ct = default)
     {
-        SyncCalls.Add((organizationId, connectorId, trigger));
+        SyncContexts.Add(context);
+        SyncCalls.Add((context.OrganizationId, context.ConnectorId ?? Guid.Empty, request.Trigger));
         return Task.FromResult(new OdooSyncResult(
             SyncRunId: new Guid("bb000000-0000-0000-0000-000000000001"),
             EventsDispatched: 7,

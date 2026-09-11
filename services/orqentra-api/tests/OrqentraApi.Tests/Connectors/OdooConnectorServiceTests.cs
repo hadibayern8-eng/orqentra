@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using System.Net;
 using System.Text;
 using FluentAssertions;
@@ -781,7 +782,7 @@ public sealed class OdooConnectorServiceTests
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
-        await svc.SyncNowAsync(OrgId, trigger: "scheduled");
+        await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
         var runs = await svc.GetSyncHistoryAsync(OrgId);
         runs[0].Trigger.Should().Be("scheduled");
@@ -1006,8 +1007,8 @@ public sealed class OdooConnectorServiceTests
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Fire two syncs as genuinely concurrent tasks on thread-pool threads.
-        var task1 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
-        var task2 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
+        var task1 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Manual));
+        var task2 = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Manual));
         var results = await Task.WhenAll(task1, task2);
 
         var totalDispatched = results.Sum(r => r.EventsDispatched);
@@ -1046,13 +1047,13 @@ public sealed class OdooConnectorServiceTests
             { Url = "https://odoo.example.com", Database = "db", Username = "admin", ApiKey = "key" });
 
         // Start first sync — it will block at the first ingest POST.
-        var sync1Task = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: "manual"));
+        var sync1Task = Task.Run(async () => await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Manual));
 
         // Give sync1 time to acquire the lock and reach the blocking ingest call.
         await Task.Delay(50);
 
         // Start second sync while first is still running.
-        var sync2Result = await svc.SyncNowAsync(OrgId, trigger: "manual");
+        var sync2Result = await svc.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Manual);
         sync2Result.Status.Should().Be("skipped",
             "second sync must be rejected while first holds the connector lock");
 
@@ -1192,12 +1193,12 @@ public sealed class OdooConnectorServiceTests
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            eventRepo,
-            d5.Resolver,
-            D5TestWiring.Hints(d5.Configuration),
+            repo, httpFactory, cfg, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
+            D5TestWiring.BuildSyncOrchestrator(
+                d5.Configuration, cfg, store, odooFactory, history, orchestrator,
+                eventRepo, repo),
             NullLogger<OdooConnectorService>.Instance);
 
         await SeedOdooConnectorAsync(repo, OrgId);
@@ -1259,12 +1260,12 @@ public sealed class OdooConnectorServiceTests
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
-            repo, store, odooFactory, httpFactory, cfg, history, orchestrator,
-            eventRepo,
-            d5.Resolver,
-            D5TestWiring.Hints(d5.Configuration),
+            repo, httpFactory, cfg, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
+            D5TestWiring.BuildSyncOrchestrator(
+                d5.Configuration, cfg, store, odooFactory, history, orchestrator,
+                eventRepo, repo),
             NullLogger<OdooConnectorService>.Instance);
 
         // Seed a connector matching the eventRepo's connector_id so the count query is correct.

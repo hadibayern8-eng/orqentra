@@ -2876,3 +2876,204 @@ frontend change** — the frontend already renders all four status values. `docs
 NEXT REQUIRED slice and is NOT STARTED**; Backfill NOT STARTED; Generic Execution-Eligibility
 Abstraction remains IN PROGRESS; a second connector is framework-ready but deferred by sequencing;
 Item 10 remains IN PROGRESS.
+
+---
+
+## Odoo Sync + Scheduler Cutover — COMPLETE
+
+Descriptive workstream name only; no numbered phase is invented.
+
+**SYNC IS THE SECOND LIVE OPERATIONAL CONSUMER** of the generic orchestrator, and `OdooSyncExecutor`
+is the **second production `IConnectorOperationExecutor<,,>`** — the first one that WRITES: sync
+history, a runtime hint, dedup state and connector health. Backfill is untouched and is now the only
+remaining caller of `IOdooExecutionConfigurationResolver.ResolveOperationalAsync`.
+
+**Behaviour-preserving on the wire.** No route, response shape, status, blocked reason, error code,
+OpenAPI or frontend change. `docs/05_API_SPEC.md` and `contracts/` have zero diff.
+
+### The live call graph
+
+```
+POST /v1/connectors/{connectorId}/sync             [Authorize ConnectorOperate]
+  ConnectorExecutionController.ResolveAsync
+    GetByIdAsync(connectorId, org)                 READ 1  tenant boundary + adapter identity
+  ConnectorAdapterBase.SyncAsync
+    EnsureCapability(Sync)                         422 before any Core method
+      OdooConnectorAdapter.SyncCoreAsync           passes the EXACT context and request through
+        OdooConnectorService.SyncNowAsync          thin funnel
+          orchestrator.RunAsync(context, request, ct)
+            eligibility.ResolveOperationalAsync
+              GetOwnershipRowAsync                 READ 2  the ONE eligibility row version
+            ordinal source-identity check          executor vs PERSISTED source_system
+              OdooSyncExecutor.ExecuteAsync
+                overlap lock Wait(0)               skip costs nothing
+                Vault HasSecret / GetSecret
+                history StartRun
+                Odoo authenticate  -> runtime hint (revision-CAS-bound)
+                                   -> health: source reachable
+                model sync / dedup / ingest
+                health: clean cycle
+                history FinishRun
+```
+
+### Read counts, 3 → 2
+
+| Path | Before | After |
+|------|--------|-------|
+| Complete generic HTTP sync | **3** — controller `GetByIdAsync`, service `FindAsync`, `ResolveOperationalAsync` → `GetOwnershipRowAsync` | **2** — controller `GetByIdAsync`, generic eligibility `GetOwnershipRowAsync` |
+| Shared `SyncNowAsync` service path alone | 2 | **1** — the gate's ownership read |
+| Legacy sole-instance route | 3 relevant accesses | **2** — `ListByOrgAsync` for sole-instance resolution, then the gate's ownership read |
+| Scheduled execution below enumeration | enumerated identity + `FindAsync` + ownership read | **enumerated identity + the gate's ownership read** |
+
+**WHY THE READ COULD GO, AND WHY IT COULD NOT GO EARLIER.** It had exactly two purposes. It supplied a
+`ConnectorRecord` for the old whole-row health write — which `IConnectorHealthWriter` replaced at
+`289e56f` — and it re-asserted `source_system` from a SECOND row version, which the generic gate now
+establishes from ONE: the builder's identity inside the eligibility service and the executor's inside
+the orchestrator, both compared ordinally against the same persisted value. The health correction was
+therefore a genuine prerequisite, not sequencing preference.
+
+### No ConnectorRecord crosses the boundary
+
+`OdooSyncExecutor` receives only a trusted `ConnectorExecutionContext`, an already-approved
+`OdooRuntimeConfiguration`, a closed `ConnectorSyncRequest` and a `CancellationToken`. Its nine
+dependencies are `ISecretStore`, `IOdooApiClientFactory`, `IOdooSyncHistoryRepository`,
+`OdooModelSyncOrchestrator`, `IEventRepository`, `IOdooRuntimeHintStore`, `IConnectorHealthWriter`,
+`IConfiguration` and its logger. It holds no configuration repository, no connector repository, no
+eligibility service, no runtime-configuration builder and no execution resolver — so it cannot re-open
+the decision, cannot perform a second ownership read, and has nothing to run an unadmitted connector
+with. Admitting a record would carry `ues_mapping`, including the frozen legacy snapshot, into source
+execution.
+
+`IHttpClientFactory` is deliberately NOT a dependency: `OdooModelSyncOrchestrator` already owns ingest
+dispatch. The dead mock path that used one stays in `OdooConnectorService` (see below).
+
+### The trusted context, preserved on all three entry points
+
+| Entry point | Context |
+|-------------|---------|
+| Generic HTTP | The controller's EXACT instance is passed through — organization, connector, actor, middleware request id and normalised socket peer. Proven by reference identity, not field equality. |
+| Legacy sole-instance HTTP | Built here from the validated tenant, the exact resolved instance, the subject claim and `HttpContext.GetConnectorRequestProvenance()` — the SAME shared helper the generic routes use. |
+| Scheduler | `ForOrganization(org, enumeratedConnectorId, actorUserId: null, provenance: System)`. Genuinely non-HTTP, so `System` is the truthful value. No `IHttpContextAccessor`, no `HttpContext`, no invented request metadata. |
+
+The adapter previously reduced the controller's context to `(organizationId, connectorId)` and
+stringified the trigger, discarding the actor and the request's own provenance on the way into
+execution. Provenance remains DESCRIPTIVE and is never an eligibility input.
+
+### Semantics preserved exactly
+
+| Condition | Outcome |
+|-----------|---------|
+| Blocked by state | `sync_mode: blocked`, `status: skipped`, existing `blocked_reason`; executor 0, Vault 0, network 0, history 0, health 0, ingest 0 |
+| Missing / cross-tenant connector | `KeyNotFoundException` → 404, no second read |
+| Overlap | `status: skipped`, `sync_mode: real`, existing in-progress message; Vault 0, history 0, health 0 |
+| Valid reference, secret absent | configuration fault → health `failed` immediately, streak untouched, failed run row |
+| Vault outage | exception propagates → 503; NO connector health blame |
+| Source auth refused | source unreachable → streak +1 by threshold, failed run row |
+| Clean cycle (`TotalFailed == 0`) | success run row, `last_successful_sync_at` advanced even with zero changes |
+| Partial model failures | existing `partial_success` / `failed` mapping |
+| Ingest failure alone | existing counts; NOT treated as source-unreachable |
+
+Health semantics, thresholds, sticky `disabled` and `events_ingested_today` authority are FROZEN at
+`289e56f` and are used here, not reinterpreted.
+
+### Runtime hint and start-time admission
+
+The hint stays revision-CAS-bound: a dialect detected for revision N is DISCARDED rather than stamped
+onto N+1, because revision N may have pointed at an entirely different endpoint. Discarding is a normal
+outcome and never fails the sync. Sync remains START-TIME admission — if the configuration moves during
+a run, the run continues on the approved epoch, because events already produced are real observations
+that a later edit cannot unmake; the NEXT operation sees N+1 and is refused if nobody verified it.
+There is no post-execution eligibility reread and no verification-style compare-and-set.
+
+### Scheduler
+
+B-3 is implemented: the pre-eligibility credential resolution and `HasSecretAsync` check are gone,
+along with the "no API key and mock polling off means skip" policy it fed — which duplicated, and could
+disagree with, the gate's own `CredentialInvalid` verdict. The scheduler now resolves identity and calls
+the shared funnel, and nothing else. A connector that disappears between enumeration and execution is
+logged as DISAPPEARED rather than as an ordinary eligibility block, so a deletion race is not hidden in
+the routine skipped noise of every tick.
+
+**Enumeration remains fenced.** `ListAllEnabledBySourceSystemAsync` still throws
+`NotSupportedException`, `Odoo:PollingEnabled` is still off by default, and no grant, role, policy or
+BYPASSRLS change was made. This slice corrects execution BELOW enumeration only.
+
+### Deliberate debt, recorded
+
+- **The dead mock-sync path stays in `OdooConnectorService`, unreachable and unmigrated.** `syncMode`
+  was the literal `"real"` at every call site, so `RunMockSyncAsync` never ran even before the cutover;
+  its only caller was the branch that moved. It is NOT migrated into the executor — a second connector
+  must not inherit a path that fabricates events into the real Kafka → ClickHouse pipeline — and NOT
+  deleted, because reviving or removing broken behaviour is a separate decision from moving working
+  behaviour. It is the only remaining reason the service injects `IHttpClientFactory`.
+- Cancellation may still leave a `running` history row. Unchanged by this slice, recorded as debt.
+- `reset_sync_state` gating, `configuration_revision` columns on `odoo_sync_runs`, and the
+  `Enabled`-in-eligibility question all remain open.
+
+### Evidence
+
+- **REAL-POSTGRESQL GATE — GREEN. `SyncCutoverLiveRlsTests` 17 passed / 0 failed / 0 SKIPPED** against
+  the disposable `orqentra_rls_test` database as the actual restricted `orqentra_api` role, proved from
+  the database's own answer: `session_user = current_user = orqentra_api`, `rolsuper = false`,
+  `rolbypassrls = false`. Covers: GenericActive running and persisting a real run row, real health and a
+  `manual` trigger; every blocked state returning 200 `skipped` with Vault 0, network 0, ingest 0, run
+  rows 0 and health unchanged; an unusable credential reference refused before Vault; both
+  source-managed fallbacks running through the generic gate against the legacy URL; a sibling connector
+  untouched in history, health and hint; a cross-tenant id 404 with nothing written for either tenant; a
+  deleted connector 404 rather than a skipped run; the runtime-hint stale race N→N+1 refused while the
+  run still completes; a detected hint surviving the later health writes; a clean zero-change sync
+  advancing `last_successful_sync_at`; the SCHEDULED path through the production service persisting
+  `"scheduled"`; and the enumeration fence still throwing.
+- A dedicated live factory, with `TheHost_ResolvesTheProductionSyncChain` asserting the production
+  orchestrator, executor, eligibility service, `PostgresConnectorRepository` under all three of its
+  contracts, `OdooConnectorService`, `PostgresOdooSyncHistoryRepository` and `OdooRuntimeHintStore`
+  POSITIVELY. The shared `ApiWebApplicationFactory` cannot prove any of this: it substitutes
+  `InMemoryOdooConnectorService` and removes both `OdooModelSyncOrchestrator` and the sync executor
+  registration. Faked seams are stated honestly: credential store, Odoo client, ingest HTTP and the
+  ClickHouse-backed `IEventRepository`.
+- `OdooSyncCutoverTests` 17 / 0 / 0, including two DETERMINISTIC overlap proofs — a sync held inside the
+  executor while another contends — showing the loser spends no Vault call, writes no run row and
+  records no health, and that HTTP and scheduled execution contend on the SAME lock.
+- Focused suite 376 / 0 / 0, stable over five consecutive runs. Full `orqentra-api` suite with the RLS
+  environment ACTIVE **2232 passed / 0 failed / 38 skipped**, twice; the 38 are the pre-existing
+  real-Vault suites on their own environment variable, and there are ZERO RLS skips.
+- **Non-vacuity: eight probes, every one compiled, every revert SHA-256 byte-identical.** Smuggling the
+  configuration repository into the executor failed 2 guards; smuggling the connector repository failed
+  1; letting the service hold an executor failed 3; reintroducing `ResolveOperationalAsync` on the sync
+  path failed 2; restoring a scheduler secret-store dependency failed 1; corrupting the Scheduled
+  trigger label failed 3 including the real-PG scheduled test; rebuilding a thinner context in the
+  adapter failed the reference-identity test.
+- **TWO PROBES FAILED HONESTLY AND ARE RECORDED.** One did not compile — an optional parameter inserted
+  mid-list broke every call site, so the run was INVALID and was redone with the parameter last. One
+  PASSED, which means it proved nothing: it computed an unused local instead of actually passing a
+  string, and was replaced by corrupting the real label mapping. A third passing probe exposed a GENUINE
+  GAP — nothing forbade an executor from taking `IConnectorRepository` — which is now guarded and
+  re-probed as failing.
+- **A real defect surfaced in a TEST DOUBLE and was fixed there, not in production.**
+  `LegacyBackedConfigurationRepository` mutated a plain `Dictionary` from concurrent readers and could
+  corrupt it. Eligibility has always run before the overlap lock, so concurrent syncs have always read
+  ownership concurrently; the Vault round trip this slice removed from the pre-lock path had been
+  accidentally serialising them enough to hide it. The double is now a `ConcurrentDictionary`. No
+  production behaviour was changed and no test was weakened for it.
+
+**No migration. No SQL schema, RLS policy, grant or infra change. No public contract change.** V037
+remains head; V038 does not exist.
+
+**Status after this slice:** Generic Test-Connection Verification CAS DONE (`2fc1433`); Operational
+Execution Foundation DONE (`e1eadb2`); Discovery cutover DONE (`ce6e9b5`); Connector Health Persistence
+Correction DONE (`289e56f`); **Odoo Sync + Scheduler Cutover COMPLETE**; **BACKFILL CUTOVER is the NEXT
+REQUIRED slice and is NOT STARTED**; Generic Execution-Eligibility Abstraction remains **IN PROGRESS** —
+it does not become DONE until backfill is migrated and the old operational resolver can be retired; a
+second connector is framework-ready but deferred by sequencing; Item 10 remains IN PROGRESS.
+
+### Named debt carried forward
+
+| Debt | State |
+|------|-------|
+| Cancellation can leave a `running` sync-run row | Unchanged by this slice; no cleanup attempted |
+| Mock sync path (`RunMockSyncAsync`) | UNREACHABLE dead code, deliberately neither migrated nor deleted |
+| Scheduler cross-tenant enumeration | DEFERRED — needs a dedicated scheduler identity; the fence stays shut |
+| `ConnectorRecord.Enabled` is not part of operational eligibility | DEFERRED — still open, and the sticky-`disabled` health rule does NOT address it |
+| `configuration_revision` on `odoo_sync_runs` | DEFERRED — needs V038+ |
+| `configuration_revision` on `odoo_discovery_snapshots` | DEFERRED — needs V038+ |
+| `reset_sync_state` gating | APPROVED but NOT implemented |

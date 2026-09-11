@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,7 +26,7 @@ public sealed class OdooSchedulerServiceTests
     private static (OdooSchedulerService scheduler,
         InMemoryConnectorRepository repo,
         InMemoryOdooConnectorService odooSvc,
-        InMemorySecretStore secretStore)
+        CountingSchedulerSecretStore secretStore)
         BuildScheduler(
             bool pollingEnabled   = true,
             bool enableMockPolling = false,
@@ -33,7 +34,8 @@ public sealed class OdooSchedulerServiceTests
     {
         var repo        = new InMemoryConnectorRepository();
         var odooSvc     = new InMemoryOdooConnectorService();
-        var secretStore = new InMemorySecretStore();
+        // COUNTING, so "the scheduler touched Vault zero times" is an assertion and not an assumption.
+        var secretStore = new CountingSchedulerSecretStore();
 
         var services = new ServiceCollection();
         services.AddSingleton<IConnectorRepository>(repo);
@@ -122,7 +124,7 @@ public sealed class OdooSchedulerServiceTests
 
         await scheduler.TickAsync(CancellationToken.None);
 
-        odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == "scheduled");
+        odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == ConnectorSyncTrigger.Scheduled);
     }
 
     [Fact]
@@ -188,31 +190,88 @@ public sealed class OdooSchedulerServiceTests
         odooSvc.SyncCalls.Should().BeEmpty();
     }
 
-    // ── Mock polling guard ────────────────────────────────────────────────────
+    // ── B-3: no Vault work before eligibility ─────────────────────────────────
 
-    [Fact]
-    public async Task Scheduler_SkipsMockSync_WhenEnableMockPollingFalse_AndNoKey()
+    /// <summary>
+    /// THE SCHEDULER NO LONGER DECIDES CREDENTIAL POLICY, AND NO LONGER TOUCHES VAULT.
+    ///
+    /// It used to resolve a credential reference and call <c>HasSecretAsync</c> for EVERY enumerated
+    /// connector on EVERY tick, before anything had decided the connector was eligible — so a connector
+    /// blocked by a pending secret mutation, an unverified epoch or an unsupported schema had its secret
+    /// read anyway, forever, on a timer. It then applied its own policy on the answer: "no key and mock
+    /// polling off means skip", which duplicated and could disagree with the gate's own
+    /// CredentialInvalid verdict, and gated a mock branch that has been unreachable all along.
+    ///
+    /// Now it delegates unconditionally and the GATE decides. Vault is reached only after admission and
+    /// after the overlap lock is held, inside the executor.
+    ///
+    /// These two cases replace tests that asserted the old skip and the fictional mock run. Both are
+    /// written from the SAME rig with opposite EnableMockPolling values to show the flag no longer
+    /// changes anything the scheduler does.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scheduler_DelegatesRegardlessOfCredentialState_AndNeverTouchesVault(
+        bool enableMockPolling)
     {
-        var (scheduler, repo, odooSvc, secretStore) =
-            BuildScheduler(enableMockPolling: false);  // mock polling disabled
-        await SeedEnabledOdooConnectorAsync(repo);     // no API key in secretStore
+        var (scheduler, repo, odooSvc, secretStore) = BuildScheduler(enableMockPolling: enableMockPolling);
+        await SeedEnabledOdooConnectorAsync(repo);     // deliberately NO api_key in the store
 
         await scheduler.TickAsync(CancellationToken.None);
 
-        odooSvc.SyncCalls.Should().BeEmpty(
-            "connector has no API key and EnableMockPolling=false");
+        odooSvc.SyncCalls.Should().HaveCount(1,
+            "the scheduler delegates and lets the generic gate decide runnability — it no longer " +
+            "pre-judges a connector on whether a secret happens to be present");
+
+        secretStore.Calls.Should().Be(0,
+            "B-3: NO Vault work may happen before eligibility. Reading a secret for a connector " +
+            "nobody has admitted is the ordering inversion this removed");
     }
 
+    /// <summary>
+    /// EnableMockPolling is now inert in this service. Pinned so a future reader does not restore a
+    /// pre-check to "make the flag work again": the mock path it gated cannot run at all.
+    /// </summary>
     [Fact]
-    public async Task Scheduler_RunsMockSync_WhenEnableMockPollingTrue_AndNoKey()
+    public async Task EnableMockPolling_ChangesNothingTheSchedulerDoes()
     {
-        var (scheduler, repo, odooSvc, _) =
-            BuildScheduler(enableMockPolling: true);   // mock polling enabled
-        await SeedEnabledOdooConnectorAsync(repo);     // no API key
+        var (offScheduler, offRepo, offSvc, _) = BuildScheduler(enableMockPolling: false);
+        await SeedEnabledOdooConnectorAsync(offRepo);
+        await offScheduler.TickAsync(CancellationToken.None);
+
+        var (onScheduler, onRepo, onSvc, _) = BuildScheduler(enableMockPolling: true);
+        await SeedEnabledOdooConnectorAsync(onRepo);
+        await onScheduler.TickAsync(CancellationToken.None);
+
+        offSvc.SyncCalls.Count.Should().Be(onSvc.SyncCalls.Count);
+        offSvc.SyncCalls.Should().AllSatisfy(c =>
+            c.Trigger.Should().Be(ConnectorSyncTrigger.Scheduled));
+        onSvc.SyncCalls.Should().AllSatisfy(c =>
+            c.Trigger.Should().Be(ConnectorSyncTrigger.Scheduled));
+    }
+
+    /// <summary>
+    /// THE SCHEDULED CONTEXT, AS THE SERVICE ACTUALLY RECEIVES IT. A structural guard proves the
+    /// source text; this proves the value that arrives.
+    /// </summary>
+    [Fact]
+    public async Task Scheduler_SendsASystemContextWithNoActorAndTheEnumeratedConnector()
+    {
+        var (scheduler, repo, odooSvc, _) = BuildScheduler();
+        var connectorId = await SeedEnabledOdooConnectorAsync(repo);
 
         await scheduler.TickAsync(CancellationToken.None);
 
-        odooSvc.SyncCalls.Should().HaveCount(1);
+        var context = odooSvc.SyncContexts.Should().ContainSingle().Subject;
+        context.OrganizationId.Should().Be(OrgId);
+        context.ConnectorId.Should().Be(connectorId,
+            "the context must name the instance the scheduler enumerated");
+        context.ActorUserId.Should().BeNull("no user asked for a scheduled run");
+        context.Provenance.Should().Be(ConnectorRequestProvenance.System,
+            "scheduled execution is genuinely non-HTTP; inventing request metadata would be a lie");
+        context.Provenance.RequestId.Should().BeNull();
+        context.Provenance.IpAddress.Should().BeNull();
     }
 
     [Fact]
@@ -277,8 +336,55 @@ public sealed class OdooSchedulerServiceTests
         // Here we just verify InMemoryOdooConnectorService records the trigger correctly.
         var odooSvc = new InMemoryOdooConnectorService();
 
-        await odooSvc.SyncNowAsync("org-test");  // no trigger argument — defaults to "manual"
+        await odooSvc.SyncNowAsync("org-test");  // no trigger argument — defaults to Manual
 
-        odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == "manual");
+        odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == ConnectorSyncTrigger.Manual);
+    }
+}
+
+
+/// <summary>
+/// Counts every secret-store call so a test can assert the scheduler performs NONE. A plain
+/// InMemorySecretStore would let "the scheduler no longer touches Vault" pass vacuously.
+/// </summary>
+internal sealed class CountingSchedulerSecretStore : OrqentraApi.Secrets.ISecretStore
+{
+    public int Calls { get; private set; }
+
+    public Task<bool> HasSecretAsync(
+        OrqentraApi.Secrets.CredentialReference reference, string key, CancellationToken ct = default)
+    {
+        Calls++;
+        return Task.FromResult(false);
+    }
+
+    public Task<string?> GetSecretAsync(
+        OrqentraApi.Secrets.CredentialReference reference, string key, CancellationToken ct = default)
+    {
+        Calls++;
+        return Task.FromResult<string?>(null);
+    }
+
+    public Task StoreSecretAsync(
+        OrqentraApi.Secrets.CredentialReference reference, string key, string value,
+        CancellationToken ct = default)
+    {
+        Calls++;
+        return Task.CompletedTask;
+    }
+
+    public Task ApplySecretChangesAsync(
+        OrqentraApi.Secrets.CredentialReference reference,
+        IReadOnlyList<OrqentraApi.Secrets.SecretFieldChange> changes, CancellationToken ct = default)
+    {
+        Calls++;
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
+        OrqentraApi.Secrets.CredentialReference reference, CancellationToken ct = default)
+    {
+        Calls++;
+        return Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal));
     }
 }

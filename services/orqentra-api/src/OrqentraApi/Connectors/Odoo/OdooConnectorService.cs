@@ -2,25 +2,50 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
-using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
 
+/// <summary>
+/// The shared Odoo connector service: the ONE Sync funnel every entry point reaches, plus the legacy
+/// test-connection path and the sole-instance helpers the id-less routes need.
+///
+/// SYNC IS LIVE ON THE GENERIC OPERATIONAL ORCHESTRATOR. <see cref="SyncNowAsync"/> no longer
+/// resolves its own eligibility, holds no overlap lock, reads no credential, performs no source
+/// authentication, runs no model loop, writes no runtime hint and persists no health. It hands a
+/// trusted <see cref="ConnectorExecutionContext"/> and a CLOSED
+/// <see cref="ConnectorSyncRequest"/> to
+/// <see cref="IConnectorOperationOrchestrator{TConfiguration, TRequest, TResult}"/>, which performs
+/// the one ownership read, applies the generic operational invariant, proves the executor's source
+/// identity against the PERSISTED one, and only then reaches <see cref="OdooSyncExecutor"/> with an
+/// already-approved configuration.
+///
+/// IT NO LONGER READS THE CONNECTOR ROW TO SYNC. That read had exactly two reasons and both are
+/// gone: it supplied a <c>ConnectorRecord</c> for the old whole-row health write, which
+/// <see cref="IConnectorHealthWriter"/> replaced at 289e56f, and it re-asserted the source system
+/// from a SECOND row version, which the generic gate now establishes from ONE. Removing it takes the
+/// complete generic HTTP sync path from three connector reads to two.
+///
+/// IT STILL HOLDS <see cref="IOdooExecutionConfigurationResolver"/>, AND THAT IS CORRECT. Legacy
+/// test-connection calls <c>ResolveDesiredAsync</c>, which is a DIFFERENT question from operational
+/// eligibility: a connector whose configuration changed after activation is operationally blocked,
+/// and a test is precisely the way out of that state. Only the OPERATIONAL call is gone from here —
+/// <c>ResolveOperationalAsync</c> has no caller in this file, which a structural guard asserts by
+/// call token rather than by the presence of the resolver type.
+/// </summary>
 public sealed class OdooConnectorService(
     IConnectorRepository          repository,
-    ISecretStore                  secretStore,
-    IOdooApiClientFactory         apiClientFactory,
     IHttpClientFactory            httpClientFactory,
     IConfiguration                configuration,
     IOdooSyncHistoryRepository    historyRepository,
-    OdooModelSyncOrchestrator     orchestrator,
-    IEventRepository              eventRepository,
     IOdooExecutionConfigurationResolver resolver,
-    IOdooRuntimeHintStore               runtimeHints,
     OdooConnectionTester                connectionTester,
     IConnectorHealthWriter              health,
+    IConnectorOperationOrchestrator<
+        OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> sync,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -48,14 +73,10 @@ public sealed class OdooConnectorService(
         string WriteDate,
         DateTimeNormalizationResult? NormInfo = null);
 
-    // ── Per-connector in-process sync lock ────────────────────────────────────
-    // Prevents concurrent manual / scheduled syncs from the same process instance
-    // from dispatching duplicate events. The atomic DB claim (TryClaimSyncedRecordAsync)
-    // handles multi-instance correctness; the semaphore is the fast in-process guard.
-    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> _syncLocks = new();
-
-    private static SemaphoreSlim GetOrCreateSyncLock(Guid connectorId) =>
-        _syncLocks.GetOrAdd(connectorId, _ => new SemaphoreSlim(1, 1));
+    // THE OVERLAP LOCK MOVED TO OdooSyncExecutor AND MUST NOT BE DUPLICATED HERE. Two static
+    // dictionaries keyed on the same connector id would be two independent guards: a sync entering
+    // through one and a sync entering through the other would each believe it held exclusivity. There
+    // is exactly one, and it lives with the code that performs the work.
 
     // ── Public ────────────────────────────────────────────────────────────────
 
@@ -157,83 +178,75 @@ public sealed class OdooConnectorService(
             connector.ConnectorId, organizationId, resolution.Configuration!, ct);
     }
 
+    /// <summary>
+    /// THE ONE SYNC FUNNEL. The generic connector-id route, the legacy sole-instance route and the
+    /// background scheduler all arrive here, which is why the gate sits here rather than in any one
+    /// of them.
+    ///
+    /// THE CONTEXT IS PASSED THROUGH, NOT REBUILT. On the generic route it is the exact instance the
+    /// controller minted from the validated JWT, the route id, the subject claim and the request's
+    /// own provenance; the legacy route builds an equally complete one from the same shared helper;
+    /// the scheduler builds a truthful System one. Reconstructing a thinner context here would
+    /// discard attribution the platform already established. Provenance stays DESCRIPTIVE and is
+    /// never an eligibility input.
+    ///
+    /// THE TRIGGER IS A CLOSED ENUM, NOT A STRING. It arrives on the request and is converted to its
+    /// persisted history label inside the executor, at the persistence boundary. No HTTP route
+    /// accepts trigger text, so no caller can claim to be the scheduler.
+    /// </summary>
     public async Task<OdooSyncResult> SyncNowAsync(
-        string organizationId, Guid requestedConnectorId,
-        string trigger = "manual", CancellationToken ct = default)
+        ConnectorExecutionContext context,
+        ConnectorSyncRequest request,
+        CancellationToken ct = default)
     {
-        // requestedConnectorId = what the caller addressed; connectorId below = what was resolved.
-        var connector   = await GetConnectorAsync(organizationId, requestedConnectorId, ct);
-        var connectorId = connector.ConnectorId;
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(request);
 
-        // OPERATIONAL resolver. This is the binding D4 -> D5 eligibility gate, and it sits here
-        // rather than in a controller because three different entry points reach this method: the
-        // legacy route, the generic execution route through OdooConnectorAdapter, and
-        // OdooSchedulerService, which is not a route at all.
-        var resolution = await resolver.ResolveOperationalAsync(organizationId, connectorId, ct);
+        // Named for the caller's benefit only — the gate reads the connector id off the context
+        // itself and refuses a context without one rather than inferring a sole instance.
+        var connectorId = context.ConnectorId
+            ?? throw new ArgumentException(
+                "An Odoo sync requires an explicit ConnectorId on the execution context. An "
+                + "organization may own several Odoo connector instances, so the instance cannot be "
+                + "inferred from the organization alone.",
+                nameof(context));
 
-        if (!resolution.IsRunnable)
+        var run = await sync.RunAsync(context, request, ct);
+
+        // ── NOT FOUND: missing, or another tenant's. Deliberately the same answer ──
+        // The generic layer already established this from its own ownership read, so recovering the
+        // 404 costs no second read. Mapping it onto an ordinary blocked result would turn a deletion
+        // race — and every cross-tenant id — into HTTP 200 with a failure body, silently replacing a
+        // security-relevant 404. The message matches what the removed connector read produced,
+        // because a caller must not be able to tell the two implementations apart.
+        if (run.Eligibility == ConnectorExecutionEligibility.NotFound)
+            throw new KeyNotFoundException($"Connector {connectorId} not found");
+
+        // ── REFUSED BY STATE: the existing skipped result, unchanged ──────────────
+        // Blocked by STATE, and deliberately recorded NOWHERE but the log.
+        //
+        // No sync run is started: the scheduler ticks on a fixed interval, and a history row per tick
+        // would bury real sync history under identical entries for one connector awaiting an
+        // operator. Not a failure either: health is not verification, so an unverified connector must
+        // not accumulate consecutive_failures or a LastError while it waits. The executor is never
+        // reached, so Vault, the network, history, health and ingest are all untouched.
+        if (!run.Ran)
         {
-            // Blocked by STATE, and deliberately recorded NOWHERE but the log.
-            //
-            // No sync run is started: the scheduler ticks on a fixed interval, and a history row
-            // per tick would bury real sync history under identical entries for one connector
-            // awaiting an operator.
-            //
-            // Not a failure either: health is not verification, so an unverified connector must not
-            // accumulate consecutive_failures or a LastError while it waits.
             logger.LogInformation(
-                "Sync skipped — {Status} connector_id={ConnectorId} org={OrgId}",
-                resolution.Status, connectorId, organizationId);
-            // HEALTH IS DELIBERATELY UNTOUCHED. A connector waiting for an operator is not an
-            // unhealthy connector; marking it so would burn consecutive_failures and trip whatever
-            // later alerts on it, every time an admin saves a configuration and tests it tomorrow.
+                "Sync skipped — {Reason} connector_id={ConnectorId} org={OrgId}",
+                run.BlockedReason, connectorId, context.OrganizationId);
+
             return new OdooSyncResult(
                 SyncRunId:        Guid.NewGuid(),
                 EventsDispatched: 0,
                 SyncMode:         "blocked",
                 Status:           "skipped",
                 CompletedAt:      DateTimeOffset.UtcNow,
-                Error:            resolution.Reason ?? "Configuration is not eligible for execution.",
-                BlockedReason:    OdooBlockedReason.From(resolution.Status));
+                Error:            run.Reason ?? "Configuration is not eligible for execution.",
+                BlockedReason:    OdooBlockedReason.From(run.BlockedReason));
         }
 
-        var runtime   = resolution.Configuration!;
-        var config    = RuntimeAsLegacyMap(runtime);
-        var reference = runtime.CredentialReference;
-        var hasKey    = await secretStore.HasSecretAsync(reference, "api_key", ct);
-
-        // A configured connector whose secret is missing must FAIL. It must never silently degrade
-        // into a mock sync, because that would fabricate events into the real pipeline
-        // (Kafka -> ClickHouse). The run is still recorded as "real" so sync history shows a failed
-        // real sync rather than a successful mock one.
-        var credentialMissing = !hasKey;
-        var syncMode = "real";
-
-        // Fast in-process guard: if this connector is already syncing, return immediately.
-        // The atomic DB claim (TryClaimSyncedRecordAsync) handles cross-instance safety.
-        var syncLock = GetOrCreateSyncLock(connectorId);
-        if (!await syncLock.WaitAsync(TimeSpan.Zero, ct))
-        {
-            logger.LogInformation(
-                "Sync skipped — already in progress connector_id={ConnectorId} org={OrgId}",
-                connectorId, organizationId);
-            return new OdooSyncResult(
-                SyncRunId:        Guid.NewGuid(),
-                EventsDispatched: 0, SyncMode: syncMode,
-                Status:           "skipped", CompletedAt: DateTimeOffset.UtcNow,
-                Error:            "Sync already in progress for this connector");
-        }
-
-        try
-        {
-            return await RunSyncAsync(
-                connector, runtime, config, connectorId, organizationId, syncMode, trigger,
-                reference, credentialMissing, ct);
-        }
-        finally
-        {
-            syncLock.Release();
-        }
+        return run.Result!;
     }
 
     public async Task<IReadOnlyList<OdooSyncRun>> GetSyncHistoryAsync(
@@ -248,175 +261,6 @@ public sealed class OdooConnectorService(
 
     // ── Core sync logic ───────────────────────────────────────────────────────
 
-    private async Task<OdooSyncResult> RunSyncAsync(
-        ConnectorRecord connector,
-        OdooRuntimeConfiguration runtime,
-        Dictionary<string, string>? config,
-        Guid connectorId,
-        string organizationId,
-        string syncMode,
-        string trigger,
-        CredentialReference? reference,
-        bool credentialMissing,
-        CancellationToken ct)
-    {
-        var syncRunId = await historyRepository.StartRunAsync(
-            connectorId, organizationId, syncMode, trigger, ct);
-
-        // ── Configured connector whose credential is missing: fail closed ─────
-        // No Odoo call, no mock records, nothing dispatched to ingest. The run record is finished
-        // as "failed" so sync history reflects the credential failure instead of a mock success.
-        if (credentialMissing)
-        {
-            logger.LogError(
-                "Odoo sync aborted — credential missing connector_id={ConnectorId} org={OrgId} run_id={RunId}",
-                connectorId, organizationId, syncRunId);
-            // A CONFIGURATION FAULT. Failed immediately, because a connector whose expected secret is
-            // absent is definitively unusable — but the source reachability streak is untouched,
-            // because nothing was dialled and a missing credential is not a flaky network.
-            await health.RecordConfigurationFaultAsync(
-                organizationId, connectorId, MissingCredentialMessage, ct);
-            await historyRepository.FinishRunAsync(
-                syncRunId, organizationId, "failed", 0, 0, 0, 0, MissingCredentialMessage, ct);
-            return new OdooSyncResult(
-                SyncRunId:        syncRunId,
-                EventsDispatched: 0,
-                SyncMode:         syncMode,
-                Status:           "failed",
-                CompletedAt:      DateTimeOffset.UtcNow,
-                Error:            MissingCredentialMessage);
-        }
-
-        // ── Mock mode: dispatch stable test records, same idempotency design ──
-        if (syncMode == "mock")
-        {
-            return await RunMockSyncAsync(
-                connector, connectorId, organizationId, syncMode, syncRunId, ct);
-        }
-
-        // ── Real mode: discovery-driven multi-model sync ──────────────────────
-        var apiKey   = (await secretStore.GetSecretAsync(reference!, "api_key", ct))!;
-        var url      = config!["url"];
-        var db       = config["database"];
-        var username = config["username"];
-
-        var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
-            connector, organizationId, runtime, config, url, db, username, apiKey, ct);
-
-        if (resolveError is not null)
-        {
-            logger.LogError(
-                "Odoo API resolution failed connector_id={ConnectorId}: {Error}",
-                connectorId, resolveError);
-            // THE SOURCE DID NOT ANSWER. This feeds the reachability streak, so one refused sync
-            // leaves the connector healthy and it degrades only once the failures persist.
-            await health.RecordSourceUnreachableAsync(
-                organizationId, connectorId, resolveError, ct);
-            await historyRepository.FinishRunAsync(
-                syncRunId, organizationId, "failed", 0, 0, 0, 0, resolveError, ct);
-            return new OdooSyncResult(
-                SyncRunId: syncRunId, EventsDispatched: 0, SyncMode: syncMode,
-                Status: "failed", CompletedAt: DateTimeOffset.UtcNow, Error: resolveError);
-        }
-
-        // THE SOURCE ANSWERED AND AUTHENTICATED. Recorded here, before the model loop, because that
-        // is the moment it became true: reachability is a property of the connection, not of how many
-        // records happened to have changed upstream. It resets the streak and clears the current
-        // error; it deliberately does NOT advance last_successful_sync_at, which belongs to a
-        // completed cycle.
-        await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
-
-        var connTz    = config.GetValueOrDefault("connector_timezone");
-        var connDtFmt = config.GetValueOrDefault("date_format");
-        var ingestUrl = IngestBaseUrl();
-
-        var outcome = await orchestrator.RunAsync(
-            syncRunId, connectorId, organizationId,
-            client!, uid, apiKey, db,
-            connTz, connDtFmt,
-            ingestUrl, ct);
-
-        // Stale dispatch detection: if every record was skipped as a duplicate and nothing
-        // was dispatched, check whether ClickHouse actually has any events. If not, the
-        // odoo_synced_records table is stale (prior run claimed records but pipeline dropped them).
-        var staleWarnings = new List<string>(outcome.Warnings ?? []);
-        if (outcome.TotalSkipped > 0 && outcome.TotalDispatched == 0 && outcome.TotalFailed == 0)
-        {
-            try
-            {
-                var chCount = await eventRepository.CountByConnectorAsync(
-                    organizationId, connectorId.ToString(), ct);
-                if (chCount == 0)
-                {
-                    staleWarnings.Add(
-                        $"{outcome.TotalSkipped} record(s) are marked as dispatched in sync history " +
-                        "but no events are stored in ClickHouse for this connector. " +
-                        "The pipeline may have dropped events from a prior run. " +
-                        "Use Rebuild Missing Events to recover.");
-                    logger.LogWarning(
-                        "Stale dispatch detected: connector={ConnectorId} org={OrgId} skipped={Skipped} ch_count=0",
-                        connectorId, organizationId, outcome.TotalSkipped);
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    "Stale dispatch check failed connector={ConnectorId}: {Error}",
-                    connectorId, ex.Message);
-            }
-        }
-
-        // ── A CLEAN CYCLE OWNS last_successful_sync_at, AND EVENT VOLUME DOES NOT ─────────────
-        // Reached the source, ran the model loop, ended with no failed records. That is a clean sync
-        // even when zero upstream records changed, every fetched record was a duplicate and zero
-        // events were dispatched — "nothing changed upstream" is the ordinary healthy state of a
-        // working connector, and making the timestamp depend on dispatch volume showed a healthy
-        // connector as stale on every quiet day.
-        //
-        // Status and the failure streak are NOT touched here: the reachability observation above
-        // already recorded that the source answered, and repeating it would be two writes claiming
-        // one fact. TotalFailed > 0 records NO connector health at all — a record that failed to
-        // reach ingest is a downstream problem, and blaming the source for it would be wrong. Those
-        // failures are in odoo_sync_runs, where sync history belongs.
-        //
-        // events_ingested_today is deliberately absent: it is computed on-the-fly from ClickHouse in
-        // ConnectorsController.List(), and the persisted column is vestigial.
-        if (outcome.TotalFailed == 0)
-        {
-            await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
-        }
-
-        var multiStatus = outcome.TotalFailed == 0 ? "success"
-                        : outcome.TotalDispatched > 0 ? "partial_success"
-                        : "failed";
-
-        logger.LogInformation(
-            "Odoo multi-model sync completed connector_id={ConnectorId} mode={Mode} " +
-            "run_id={RunId} models={Models} fetched={Fetched} dispatched={Dispatched} " +
-            "skipped={Skipped} failed={Failed} fallback={Fallback}",
-            connectorId, syncMode, syncRunId,
-            outcome.Models.Count, outcome.TotalFetched,
-            outcome.TotalDispatched, outcome.TotalSkipped, outcome.TotalFailed,
-            outcome.FallbackMode);
-
-        await historyRepository.FinishRunAsync(
-            syncRunId, organizationId, multiStatus,
-            outcome.TotalFetched, outcome.TotalDispatched,
-            outcome.TotalSkipped, outcome.TotalFailed, null, ct);
-
-        return new OdooSyncResult(
-            SyncRunId:         syncRunId,
-            EventsDispatched:  outcome.TotalDispatched,
-            SyncMode:          syncMode,
-            Status:            multiStatus,
-            CompletedAt:       DateTimeOffset.UtcNow,
-            RecordsFetched:    outcome.TotalFetched,
-            DuplicatesSkipped: outcome.TotalSkipped,
-            FailedRecords:     outcome.TotalFailed,
-            Models:            outcome.Models.Count > 0 ? outcome.Models : null,
-            SkippedModels:     outcome.SkippedModels.Count > 0 ? outcome.SkippedModels : null,
-            Warnings:          staleWarnings.Count > 0 ? staleWarnings : null);
-    }
 
     private async Task<OdooSyncResult> RunMockSyncAsync(
         ConnectorRecord connector, Guid connectorId, string organizationId,
@@ -499,52 +343,8 @@ public sealed class OdooConnectorService(
             FailedRecords:     failedDispatch);
     }
 
-    // ── Connection test helpers ───────────────────────────────────────────────
-
-    // ── Client resolution ─────────────────────────────────────────────────────
-
-    private async Task<(IOdooApiClient? Client, int Uid, string? Error)>
-        ResolveClientAndAuthAsync(
-            ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
-            Dictionary<string, string> config,
-            string url, string db, string username, string apiKey,
-            CancellationToken ct)
-    {
-        var apiMode      = config.GetValueOrDefault("api_mode")      ?? OdooApiMode.Auto;
-        var detectedMode = config.GetValueOrDefault("detected_api_mode");
-
-        var modeToUse = !string.IsNullOrEmpty(detectedMode) ? detectedMode
-            : apiMode != OdooApiMode.Auto ? apiMode
-            : null;
-
-        if (modeToUse is not null)
-        {
-            var client = apiClientFactory.Create(url, modeToUse);
-            var auth   = await client.AuthenticateAsync(db, username, apiKey, ct);
-            if (auth.Success) return (client, auth.Uid, null);
-            return (null, 0, auth.Error ?? "Authentication failed");
-        }
-
-        var xmlClient = apiClientFactory.Create(url, OdooApiMode.XmlRpc);
-        var xmlAuth   = await xmlClient.AuthenticateAsync(db, username, apiKey, ct);
-        if (xmlAuth.Success)
-        {
-            await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.XmlRpc, xmlAuth.OdooVersion, ct);
-            return (xmlClient, xmlAuth.Uid, null);
-        }
-
-        var j2Client = apiClientFactory.Create(url, OdooApiMode.Json2);
-        var j2Auth   = await j2Client.AuthenticateAsync(db, username, apiKey, ct);
-        if (j2Auth.Success)
-        {
-            await SaveDetectedApiModeAsync(
-                connector, organizationId, runtime, OdooApiMode.Json2, j2Auth.OdooVersion, ct);
-            return (j2Client, j2Auth.Uid, null);
-        }
-
-        return (null, 0, OdooConnectionTester.BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error));
-    }
+    // Sync's client resolution and its runtime-hint write moved to OdooSyncExecutor, together with
+    // the source authentication they performed. Nothing here reaches Odoo any more.
 
     // ── Mapping ───────────────────────────────────────────────────────────────
 
@@ -659,73 +459,7 @@ public sealed class OdooConnectorService(
 
     // ── Config helpers ────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Records the dialect that actually authenticated — into a RUNTIME HINT, never into
-    /// configuration.
-    ///
-    /// THIS METHOD USED TO WRITE ues_mapping["_odoo_config"], AND THAT IS THE POINT OF D5-B.
-    /// Retiring the configure route alone would not have retired the legacy writer: five execution
-    /// call sites reached this method, so an ordinary sync or test wrote the legacy snapshot. That
-    /// made "freeze _odoo_config" impossible, and worse, it could CREATE the key on a
-    /// never-legacy connector and flip it from UNCONFIGURED_GENERIC to LEGACY_MANAGED just by
-    /// being run.
-    ///
-    /// Detection is not configuration: it is produced by the system during an authenticated round
-    /// trip, not supplied by an operator, which is why the D1 schema deliberately excludes it.
-    ///
-    /// A refused patch is a NORMAL outcome — the revision moved, or a marker appeared — and must
-    /// never fail the connection that produced the hint. The hint is simply dropped and the next
-    /// run re-detects.
-    /// </summary>
-    private async Task SaveDetectedApiModeAsync(
-        ConnectorRecord connector, string organizationId, OdooRuntimeConfiguration runtime,
-        string apiMode, string? odooVersion, CancellationToken ct)
-    {
-        var hint = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [OdooRuntimeHintKeys.DetectedApiMode] = apiMode,
-        };
-        if (odooVersion is not null)
-            hint[OdooRuntimeHintKeys.DetectedOdooVersion] = odooVersion;
 
-        var stored = await runtimeHints.SaveDetectedAsync(
-            organizationId, connector.ConnectorId, runtime, apiMode, odooVersion, ct);
-
-        if (!stored)
-        {
-            logger.LogDebug(
-                "Odoo runtime hint discarded as stale connector_id={ConnectorId} scope={Scope} revision={Revision}",
-                connector.ConnectorId, runtime.Scope, runtime.ConfigurationRevision);
-        }
-    }
-
-    /// <summary>
-    /// A resolved runtime configuration in the flat shape the sync/discovery helpers still take.
-    ///
-    /// A TRANSLATION, not a store. It exists so the orchestrator and the client-resolution helpers
-    /// keep their current signatures while their INPUT stops being "whatever was in
-    /// ues_mapping". The legacy key names are used because those helpers read them; the rename
-    /// from connector_timezone to timezone happens once, in the resolver and in adoption.
-    /// </summary>
-    private static Dictionary<string, string> RuntimeAsLegacyMap(OdooRuntimeConfiguration runtime)
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [OdooExecutionConfigurationResolver.LegacyKeys.Url] = runtime.Url,
-            [OdooExecutionConfigurationResolver.LegacyKeys.Database] = runtime.Database,
-            [OdooExecutionConfigurationResolver.LegacyKeys.Username] = runtime.Username,
-            [OdooExecutionConfigurationResolver.LegacyKeys.ApiMode] = runtime.ApiMode,
-        };
-        if (runtime.Timezone is { } tz)
-            map[OdooExecutionConfigurationResolver.LegacyKeys.Timezone] = tz;
-        if (runtime.DateFormat is { } df)
-            map[OdooExecutionConfigurationResolver.LegacyKeys.DateFormat] = df;
-        if (runtime.DetectedApiMode is { } dm)
-            map[OdooExecutionConfigurationResolver.LegacyKeys.DetectedApiMode] = dm;
-        if (runtime.DetectedOdooVersion is { } dv)
-            map[OdooExecutionConfigurationResolver.LegacyKeys.DetectedOdooVersion] = dv;
-        return map;
-    }
 
     // RequireOdooConnectorAsync was removed in Phase C1. It took a NULLABLE connector id and fell
     // back to sole-instance resolution, which is exactly the path a future caller could slip into

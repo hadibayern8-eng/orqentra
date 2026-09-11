@@ -228,8 +228,15 @@ public sealed class OdooConnectorAdapter(
         ConnectorExecutionContext context, ConnectorSyncRequest request, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var trigger = request.Trigger == ConnectorSyncTrigger.Scheduled ? "scheduled" : "manual";
-        var result = await odooService.SyncNowAsync(context.OrganizationId, RequireConnectorId(context), trigger, ct);
+
+        // THE EXACT CONTEXT AND THE EXACT REQUEST, PASSED THROUGH. This previously reduced the
+        // controller's trusted context to (organizationId, connectorId) and stringified the trigger,
+        // discarding the actor and the request's own provenance on the way into execution — and
+        // turning a closed enum into text that sync history would persist verbatim. Both now travel
+        // whole. RequireConnectorId still runs, so an id-less context is refused here rather than
+        // being inferred downstream.
+        RequireConnectorId(context);
+        var result = await odooService.SyncNowAsync(context, request, ct);
 
         return new ConnectorSyncOutcome
         {

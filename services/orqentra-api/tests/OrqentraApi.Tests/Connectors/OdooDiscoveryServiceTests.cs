@@ -235,13 +235,12 @@ public sealed class OdooDiscoveryServiceTests
             NullLogger<OdooModelSyncOrchestrator>.Instance);
         var d5 = D5TestWiring.BuildResolver(connRepo, cfg);
         var connSvc = new OdooConnectorService(
-            connRepo, store, odooFactory,
-            httpFactory,
-            cfg, historyRepo, orchestrator,
-            new InMemoryEventRepository(),
-            d5.Resolver, D5TestWiring.Hints(d5.Configuration),
+            connRepo, httpFactory, cfg, historyRepo, d5.Resolver,
             D5TestWiring.Tester(connRepo, store, odooFactory, d5.Configuration),
             connRepo,
+            D5TestWiring.BuildSyncOrchestrator(
+                d5.Configuration, cfg, store, odooFactory, historyRepo, orchestrator,
+                new InMemoryEventRepository(), connRepo),
             NullLogger<OdooConnectorService>.Instance);
 
         // ONE resolver for the service and for discovery: in production they read the same row, so

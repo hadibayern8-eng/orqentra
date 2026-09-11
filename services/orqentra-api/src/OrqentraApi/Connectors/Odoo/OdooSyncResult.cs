@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.Execution;
 using System.Text.Json.Serialization;
 using OrqentraApi.Connectors.Odoo.Adapters;
 
@@ -55,6 +56,28 @@ public static class OdooBlockedReason
 
     /// <summary>A credential reference is present but unusable, or its secret is absent.</summary>
     public const string CredentialInvalid = "credential_invalid";
+
+    /// <summary>
+    /// Maps a GENERIC blocked reason onto the same stable Odoo wire value.
+    ///
+    /// The generic enum members correspond 1:1 to these five literals, which is why the sync cutover
+    /// changes no wire value: a connector blocked as NotVerified reported "not_verified" through the
+    /// old resolver and reports "not_verified" through the gate. Exhaustive rather than defaulted, so a
+    /// new generic reason is a compile-time decision instead of silently surfacing as "unconfigured".
+    ///
+    /// A null reason cannot occur on a blocked run — the orchestrator always supplies one — but it is
+    /// mapped rather than thrown, because a reporting projection must not be able to fail a sync that
+    /// already completed its decision.
+    /// </summary>
+    public static string From(ConnectorExecutionBlockedReason? reason) => reason switch
+    {
+        ConnectorExecutionBlockedReason.RecoveryRequired  => RecoveryRequired,
+        ConnectorExecutionBlockedReason.NotVerified       => NotVerified,
+        ConnectorExecutionBlockedReason.SchemaUnsupported => SchemaUnsupported,
+        ConnectorExecutionBlockedReason.CredentialInvalid => CredentialInvalid,
+        ConnectorExecutionBlockedReason.Unconfigured      => Unconfigured,
+        _                                                => Unconfigured,
+    };
 
     /// <summary>Maps a resolver outcome to its stable reason. One place, no scattered literals.</summary>
     public static string From(OdooExecutionResolutionStatus status) => status switch

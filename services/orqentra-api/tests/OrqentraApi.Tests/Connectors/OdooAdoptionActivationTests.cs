@@ -687,7 +687,8 @@ public sealed class OdooAdoptionActivationTests
             => Task.FromResult(NextResult);
 
         public Task<OdooSyncResult> SyncNowAsync(
-            string organizationId, Guid connectorId, string trigger = "manual",
+            OrqentraApi.Connectors.Framework.ConnectorExecutionContext context,
+            OrqentraApi.Connectors.Framework.ConnectorSyncRequest request,
             CancellationToken ct = default)
             => throw new NotSupportedException("activation never syncs");
 

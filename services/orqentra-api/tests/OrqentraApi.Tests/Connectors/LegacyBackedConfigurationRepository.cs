@@ -30,14 +30,24 @@ public sealed class LegacyBackedConfigurationRepository(InMemoryConnectorReposit
         public long? BaseVersion { get; set; }
     }
 
-    private readonly Dictionary<Guid, Columns> _columns = [];
+    /// <summary>
+    /// CONCURRENT, because concurrent readers really do reach it.
+    ///
+    /// This was a plain Dictionary, and <see cref="ColumnsFor"/> WRITES to it on a miss — so two
+    /// simultaneous <c>GetOwnershipRowAsync</c> calls could corrupt it, throwing
+    /// "Operations that change non-concurrent collections must have exclusive access".
+    ///
+    /// It surfaced when the sync cutover removed the Vault round trip that used to sit between the
+    /// eligibility read and the overlap lock: that call had been accidentally serialising the two
+    /// concurrent syncs in SyncNow_ConcurrentSyncs_SameConnector just enough to hide the race. The
+    /// defect was always here — eligibility has always run BEFORE the lock, so concurrent syncs have
+    /// always read ownership concurrently — and the production change only made it visible. Nothing in
+    /// production was fixed or weakened for this; the DOUBLE is now thread-safe, as a double standing in
+    /// for a real database always should have been.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Columns> _columns = new();
 
-    private Columns ColumnsFor(Guid id)
-    {
-        if (!_columns.TryGetValue(id, out var c))
-            _columns[id] = c = new Columns();
-        return c;
-    }
+    private Columns ColumnsFor(Guid id) => _columns.GetOrAdd(id, _ => new Columns());
 
     /// <summary>Directly seeds configuration columns, for tests that need a specific state.</summary>
     public void SetColumns(

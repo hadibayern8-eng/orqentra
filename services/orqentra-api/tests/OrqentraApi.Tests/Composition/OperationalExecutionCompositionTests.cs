@@ -206,13 +206,16 @@ public sealed class OperationalExecutionCompositionTests
             .ToList();
 
         executorRegistrations.Select(d => d.ImplementationType!.Name)
-            .Should().BeEquivalentTo(new[] { "OdooDiscoveryExecutor" },
-                "discovery is the only migrated operation; sync and backfill each register their " +
-                "own executor when they are cut over");
+            .Should().BeEquivalentTo(new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor" },
+                "discovery and sync are migrated; BACKFILL registers its own executor when it is " +
+                "cut over, and must update this ledger to do so");
 
         executorRegistrations.Should().OnlyContain(d => d.Lifetime == ServiceLifetime.Scoped,
             "an executor composes scoped source dependencies; a singleton would be the " +
-            "captive-dependency defect D3C-C shipped");
+            "captive-dependency defect D3C-C shipped. This holds for OdooSyncExecutor too, whose " +
+            "overlap lock is STATIC precisely so the executor itself need not be a singleton: a " +
+            "singleton would capture a scoped secret store, history repository and health writer " +
+            "for the application's lifetime");
 
         // Anti-vacuity: the orchestrator itself IS registered, so an empty executor set means
         // "nothing consumes it yet", not "the sweep looked at the wrong graph".

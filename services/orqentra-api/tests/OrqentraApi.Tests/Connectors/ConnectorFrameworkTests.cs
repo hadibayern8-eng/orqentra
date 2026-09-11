@@ -300,7 +300,11 @@ public sealed class ConnectorFrameworkTests
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId),
             new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled });
 
-        odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("scheduled");
+        // THE CLOSED ENUM REACHES THE SERVICE, NOT A STRING. The adapter used to convert
+        // Scheduled to the text "scheduled" before calling the service, which meant sync history's
+        // trigger column was ultimately fed by a string a caller could have spelled anything.
+        odoo.SyncCalls.Should().ContainSingle().Which.Trigger
+            .Should().Be(ConnectorSyncTrigger.Scheduled);
 
         outcome.Operation.Should().Be(ConnectorOperation.Sync);
         outcome.Status.Should().Be(ConnectorOperationStatus.Succeeded);
@@ -319,7 +323,8 @@ public sealed class ConnectorFrameworkTests
         await BuildAdapter(odoo).SyncAsync(
             ConnectorExecutionContext.ForOrganization(OrgA, connectorId: AdapterConnectorId), new ConnectorSyncRequest());
 
-        odoo.SyncCalls.Should().ContainSingle().Which.Trigger.Should().Be("manual");
+        odoo.SyncCalls.Should().ContainSingle().Which.Trigger
+            .Should().Be(ConnectorSyncTrigger.Manual);
     }
 
     [Theory]

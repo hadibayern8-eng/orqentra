@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using FluentAssertions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using Xunit;
@@ -53,13 +54,75 @@ public sealed class OperationalExecutionStructureTests
     /// iterate a non-empty set, so they are doing real work.
     /// </summary>
     [Fact]
-    public void TheOnlyProductionOperationExecutor_IsDiscovery()
+    public void TheProductionOperationExecutors_AreDiscoveryAndSync()
     {
         OperationExecutors().Select(t => t.Name).Should().BeEquivalentTo(
-            new[] { "OdooDiscoveryExecutor" },
-            "discovery is the only migrated operation. Sync and backfill still gate themselves " +
-            "through IOdooExecutionConfigurationResolver.ResolveOperationalAsync, and each cutover " +
-            "must update this inventory on purpose");
+            new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor" },
+            "discovery and sync are migrated. BACKFILL still gates itself through " +
+            "IOdooExecutionConfigurationResolver.ResolveOperationalAsync and is the next cutover, " +
+            "which must update this inventory on purpose rather than by accident");
+    }
+
+    /// <summary>
+    /// TWO EXECUTORS MAKE THE PURITY SWEEPS BELOW NON-VACUOUS FOR A SECOND TYPE.
+    ///
+    /// With one executor a sweep could pass because that single file happened to be clean. Sync is a
+    /// far larger surface than discovery — it reads a credential, authenticates, writes history, writes
+    /// a runtime hint and writes health — so it is the real test of whether the boundary holds for an
+    /// executor that genuinely does a lot.
+    /// </summary>
+    [Fact]
+    public void TheExecutorInventory_IsNotASingleton()
+    {
+        OperationExecutors().Should().HaveCountGreaterThan(1,
+            "the purity sweeps must iterate more than one implementation to be meaningful");
+    }
+
+    /// <summary>
+    /// NO CONNECTORRECORD CROSSES AN EXECUTOR'S BOUNDARY, IN ANY DIRECTION.
+    ///
+    /// Not a constructor rule but a SHAPE rule: neither a constructor parameter, nor
+    /// <c>ExecuteAsync</c>'s parameters, nor anything it returns may be a <c>ConnectorRecord</c>. The
+    /// executor is handed an already-approved configuration projection precisely so persistence state
+    /// stops travelling into source execution; a record parameter would re-open that door without
+    /// naming any forbidden interface.
+    /// </summary>
+    [Fact]
+    public void NoOperationExecutor_TouchesAConnectorRecordOnItsBoundary()
+    {
+        var executors = OperationExecutors().ToList();
+        executors.Should().NotBeEmpty("an empty inventory would make this vacuous");
+
+        var offenders = new List<string>();
+
+        foreach (var executor in executors)
+        {
+            foreach (var parameter in executor.GetConstructors().SelectMany(c => c.GetParameters()))
+            {
+                if (parameter.ParameterType == typeof(ConnectorRecord))
+                    offenders.Add($"{executor.Name} ctor takes ConnectorRecord");
+            }
+
+            foreach (var method in executor.GetMethods()
+                         .Where(m => m.Name == "ExecuteAsync"))
+            {
+                foreach (var parameter in method.GetParameters())
+                {
+                    if (parameter.ParameterType == typeof(ConnectorRecord))
+                        offenders.Add($"{executor.Name}.ExecuteAsync takes ConnectorRecord");
+                }
+
+                if (method.ReturnType.IsGenericType &&
+                    method.ReturnType.GetGenericArguments().Contains(typeof(ConnectorRecord)))
+                {
+                    offenders.Add($"{executor.Name}.ExecuteAsync returns ConnectorRecord");
+                }
+            }
+        }
+
+        offenders.Should().BeEmpty(
+            "an executor receives an APPROVED configuration projection, never the persistence row: " +
+            string.Join(", ", offenders));
     }
 
     /// <summary>
@@ -84,6 +147,15 @@ public sealed class OperationalExecutionStructureTests
                          typeof(IConnectorConfigurationRepository),
                          // the engine being retired; holding it is the bypass
                          typeof(IOdooExecutionConfigurationResolver),
+                         // ADDED BY THE SYNC CUTOVER, AND FOUND BY A PROBE THAT PASSED WHEN IT SHOULD
+                         // NOT HAVE. Nothing forbade an executor from taking the connector repository,
+                         // so smuggling one in broke no test. It is the second path into persistence
+                         // state the generic boundary exists to close: a ConnectorRecord carries
+                         // ues_mapping — including the frozen legacy snapshot — plus credential_ref and
+                         // every configuration column, and the repository additionally offers the
+                         // whole-row UpdateAsync that the health correction removed from execution and
+                         // the connector-discovery reads an executor must never perform.
+                         typeof(IConnectorRepository),
                      })
             {
                 if (dependencies.Any(d => forbidden.IsAssignableFrom(d)))
@@ -167,6 +239,7 @@ public sealed class OperationalExecutionStructureTests
         "IConnectorOperationExecutor.cs",     // the contract itself
         "ConnectorOperationOrchestrator.cs",  // the ONE permitted CONSUMER
         "OdooDiscoveryExecutor.cs",           // an implementation, declaring itself
+        "OdooSyncExecutor.cs",                // an implementation, declaring itself
         "OrqentraApiServiceRegistration.cs",  // composition root: NAMES the type, never invokes it
     ];
 
@@ -465,9 +538,11 @@ public sealed class OperationalExecutionStructureTests
             "ConnectorOperationOrchestrator.cs",   // contract + implementation
             "OrqentraApiServiceRegistration.cs",   // composition root
             "OdooDiscoveryService.cs",             // MIGRATED: the discovery cutover
+            "OdooConnectorService.cs",             // MIGRATED: the sync cutover
         },
-        "discovery is the only migrated operational consumer. Sync and backfill still gate " +
-        "themselves through IOdooExecutionConfigurationResolver.ResolveOperationalAsync");
+        "discovery and sync are migrated operational consumers. BACKFILL still gates itself " +
+        "through IOdooExecutionConfigurationResolver.ResolveOperationalAsync, and the scheduler " +
+        "holds NO orchestrator at all — it reaches sync only through the shared funnel");
     }
 
     /// <summary>
@@ -491,43 +566,92 @@ public sealed class OperationalExecutionStructureTests
     }
 
     /// <summary>
-    /// The unmigrated half of the ledger. The sync and backfill cutovers must each flip their own
-    /// row here deliberately — this test failing is how a half-finished cutover announces itself.
+    /// The unmigrated half of the ledger, now exactly ONE row. The backfill cutover must flip it
+    /// deliberately — this test failing is how a half-finished cutover announces itself.
     /// </summary>
-    [Theory]
-    [InlineData("OdooConnectorService.cs")]
-    [InlineData("OdooBackfillService.cs")]
-    public void SyncAndBackfill_StillGateThroughTheOldResolver(string fileName)
+    [Fact]
+    public void OnlyBackfill_StillGatesThroughTheOldResolver()
     {
-        var code = ProductionSource(fileName);
+        var code = ProductionSource("OdooBackfillService.cs");
 
         code.Should().Contain("IOdooExecutionConfigurationResolver",
-            "{0} must remain on the live resolver until its own cutover slice", fileName);
+            "backfill must remain on the live resolver until its own cutover slice");
         code.Should().NotContain("IConnectorOperationOrchestrator",
-            "{0} must not consume the new boundary yet", fileName);
+            "backfill must not consume the new boundary yet");
     }
 
     /// <summary>
-    /// The scheduler is untouched by this slice: it reaches sync through the shared SyncNowAsync
-    /// method and must never grow an execution path of its own.
+    /// SYNC IS MIGRATED, POSITIVELY ASSERTED — and the distinction this guard has to make is subtle.
+    ///
+    /// <c>OdooConnectorService</c> still HOLDS <c>IOdooExecutionConfigurationResolver</c>, and that is
+    /// correct: legacy test-connection calls <c>ResolveDesiredAsync</c>, which asks a different question
+    /// from operational eligibility. So "the file names the resolver type" cannot be the test — it would
+    /// report a migrated sync as unmigrated forever. What must be gone is the OPERATIONAL CALL, which
+    /// <see cref="TheOldOperationalResolver_HasExactlyOneRemainingCaller"/> asserts by call token.
     /// </summary>
     [Fact]
-    public void TheScheduler_HoldsNoOperationalExecutionDependency()
+    public void Sync_IsMigratedToTheOperationalOrchestrator()
+    {
+        var code = ProductionSource("OdooConnectorService.cs");
+
+        code.Should().Contain("IConnectorOperationOrchestrator",
+            "sync executes through the generic operational admission boundary");
+        code.Should().NotContain(".ResolveOperationalAsync(",
+            "sync must no longer own an operational eligibility decision of its own");
+        code.Should().Contain(".ResolveDesiredAsync(",
+            "legacy test-connection legitimately keeps the DESIRED resolver — a connector whose " +
+            "configuration changed after activation is operationally blocked, and a test is the way " +
+            "out of that state, so this dependency is not leftover sync wiring");
+        code.Should().NotContain("IConnectorOperationExecutor",
+            "the funnel invokes the ORCHESTRATOR; holding the executor would be the bypass");
+    }
+
+    /// <summary>
+    /// THE SCHEDULER RESOLVES IDENTITY AND CALLS THE SHARED FUNNEL. NOTHING ELSE.
+    ///
+    /// It must never grow an execution path of its own, and — since B-3 — it must not reach Vault
+    /// either. The pre-execution credential check it used to perform read a secret for every
+    /// enumerated connector on every tick BEFORE anything decided the connector was eligible, which
+    /// inverted the ordering the platform enforces everywhere else. Vault now happens only after the
+    /// generic gate admits the run and the overlap lock is held.
+    /// </summary>
+    [Fact]
+    public void TheScheduler_HoldsNoOperationalExecutionDependencyAndNoVaultAccess()
     {
         var code = ProductionSource("OdooSchedulerService.cs");
 
         code.Should().NotContain("IConnectorOperationOrchestrator");
         code.Should().NotContain("IConnectorOperationExecutor");
         code.Should().NotContain("IOdooExecutionConfigurationResolver");
+        code.Should().NotContain("IConnectorExecutionEligibilityService");
+
+        // B-3: no credential resolution, no secret store, no Vault call of any kind.
+        code.Should().NotContain("ISecretStore",
+            "a scheduler that can read a secret can read one for a connector nobody admitted");
+        code.Should().NotContain("CredentialReferenceResolver");
+        code.Should().NotContain("HasSecretAsync");
+        code.Should().NotContain("GetSecretAsync");
+
+        // And it mints the trigger rather than spelling one.
+        code.Should().Contain("ConnectorSyncTrigger.Scheduled",
+            "the scheduler is the ONLY producer of a Scheduled trigger");
+        code.Should().Contain("ConnectorRequestProvenance.System",
+            "scheduled execution is genuinely non-HTTP and must record that truthfully");
     }
 
     /// <summary>
-    /// The old engine's operational entry point, by exact production caller set. It is NOT deleted
-    /// in this slice — two callers remain — and the count shrinking is what proves the cutover
-    /// actually moved discovery off it.
+    /// The old engine's operational entry point, by exact production caller set. It is NOT deleted in
+    /// this slice — ONE caller remains — and the count shrinking from two to one is what proves the
+    /// sync cutover actually moved sync off it.
+    ///
+    /// MATCHING IS BY CALL TOKEN, NOT BY TYPE PRESENCE, AND THAT IS LOAD-BEARING HERE.
+    /// <c>OdooConnectorService</c> still holds the resolver for legacy test-connection's
+    /// <c>ResolveDesiredAsync</c>, so a guard that merely looked for the TYPE would have reported sync
+    /// as still-unmigrated and would have had to be weakened or deleted — exactly the wrong outcome
+    /// for the guard whose job is to prove the migration.
     /// </summary>
     [Fact]
-    public void TheOldOperationalResolver_HasExactlyTwoRemainingCallers()
+    public void TheOldOperationalResolver_HasExactlyOneRemainingCaller()
     {
         var root = Path.Combine(RepoRoot(), "src/OrqentraApi");
 
@@ -546,11 +670,11 @@ public sealed class OperationalExecutionStructureTests
 
         callers.Should().BeEquivalentTo(new[]
         {
-            "OdooConnectorService.cs",   // sync — not yet migrated
-            "OdooBackfillService.cs",    // backfill — not yet migrated
+            "OdooBackfillService.cs",    // backfill — the LAST unmigrated operational caller
         },
-        "discovery no longer calls the old operational resolver. ResolveOperationalAsync is NOT " +
-        "retired in this slice: it still serves sync and backfill");
+        "discovery and sync no longer call the old operational resolver. ResolveOperationalAsync is " +
+        "NOT retired in this slice: backfill still uses it, and retiring it is the backfill slice's " +
+        "responsibility");
     }
 
     private static string ProductionSource(string fileName)

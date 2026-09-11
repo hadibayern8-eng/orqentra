@@ -143,7 +143,28 @@ public sealed class OdooConnectorController(
     public async Task<IActionResult> SyncNow()
     {
         var orgId = RequireOrgId();
-        var result = await odooService.SyncNowAsync(orgId, await RequireSoleInstanceAsync(orgId));
+
+        // The legacy route carries no connector id, so the SOLE instance is resolved first and the
+        // trusted context is built entirely from values this controller already holds: the validated
+        // tenant, that exact resolved instance, the subject claim, and the request's own provenance —
+        // through the SAME helper the generic connector-id routes use, so one request cannot look
+        // different depending on which route it arrived through.
+        //
+        // THE TRIGGER IS MINTED HERE AND IS ALWAYS MANUAL. This route reads no trigger from the body,
+        // query or headers: "scheduled" is the background poller's to claim, and sync history uses it
+        // to distinguish automated runs from user-initiated ones.
+        var soleConnectorId = await RequireSoleInstanceAsync(orgId);
+        var context = ConnectorExecutionContext.ForOrganization(
+            orgId,
+            soleConnectorId,
+            HttpContext.User.FindFirst("sub")?.Value,
+            HttpContext.GetConnectorRequestProvenance());
+
+        var result = await odooService.SyncNowAsync(
+            context,
+            new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual },
+            HttpContext.RequestAborted);
+
         return Ok(ResponseHelper.Ok(result, HttpContext));
     }
 

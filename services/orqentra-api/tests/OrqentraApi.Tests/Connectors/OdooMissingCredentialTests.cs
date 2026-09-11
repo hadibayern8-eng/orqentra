@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Models;
@@ -299,8 +300,8 @@ public sealed class OdooMissingCredentialTests
         var h = BuildHarness();
         await ConfigureThenRemoveSecretAsync(h);
 
-        // The scheduler drives exactly this call (trigger: "scheduled").
-        var result = await h.Service.SyncNowAsync(OrgId, trigger: "scheduled");
+        // The scheduler drives exactly this call (trigger: ConnectorSyncTrigger.Scheduled).
+        var result = await h.Service.SyncNowAsync(OrgId, trigger: ConnectorSyncTrigger.Scheduled);
 
         result.Status.Should().Be("failed");
         result.EventsDispatched.Should().Be(0);
