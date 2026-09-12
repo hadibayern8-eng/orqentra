@@ -6,6 +6,7 @@ using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
@@ -79,9 +80,30 @@ internal static class BusinessCentralTestData
         new RecordingOdooBackfillService(),
         TestConnectionWiring.Unused());
 
+    /// <summary>
+    /// An orchestrator that is never invoked, for fixtures that only read the descriptor.
+    ///
+    /// It THROWS rather than returning a fabricated outcome: <c>ConnectorTestConnectionOutcome</c>'s
+    /// factories are internal to the production assembly on purpose, so no test can mint "this epoch
+    /// was tested". Adapter mapping is therefore proven through the REAL orchestrator.
+    /// </summary>
+    private sealed class UnusedOrchestrator
+        : IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>
+    {
+        public Task<ConnectorTestConnectionOutcome> TestAsync(
+            ConnectorExecutionContext context, CancellationToken ct = default)
+            => throw new NotSupportedException(
+                "This adapter fixture exists to read the descriptor and never runs a test connection.");
+    }
+
+    /// <summary>The real adapter. S2 gives it one dependency: the generic orchestrator.</summary>
+    public static BusinessCentralConnectorAdapter Adapter(
+        IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>? orchestrator = null)
+        => new(orchestrator ?? new UnusedOrchestrator());
+
     /// <summary>The REAL adapters, both of them, exactly as production registers them.</summary>
     public static IConnectorAdapterResolver Adapters()
-        => new ConnectorAdapterResolver([OdooAdapter(), new BusinessCentralConnectorAdapter()]);
+        => new ConnectorAdapterResolver([OdooAdapter(), Adapter()]);
 
     /// <summary>The REAL providers, both of them.</summary>
     public static ConnectorConfigurationProviderResolver Providers()

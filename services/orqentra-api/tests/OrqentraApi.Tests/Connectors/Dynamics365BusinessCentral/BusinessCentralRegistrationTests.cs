@@ -391,7 +391,7 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task Capabilities_ReportsTheDescriptor_WithAnEmptyCapabilityList()
+    public async Task Capabilities_ReportsTheDescriptor_WithExactlyTestConnection()
     {
         var client = factory.CreateClientForOrg(OrgA);
         var id = await RegisterViaApiAsync(client);
@@ -403,16 +403,23 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         var data = doc.RootElement.GetProperty("data");
         data.GetProperty("source_system").GetString().Should().Be(BusinessCentralSourceIdentity.SourceSystem);
         data.GetProperty("connector_type").GetString().Should().Be("erp");
-        data.GetProperty("capabilities").GetArrayLength().Should().Be(0,
-            "S1 implements no operation, so none may be advertised — polling and sync included");
+        data.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString())
+            .Should().ContainSingle(
+                "S2 implements exactly one operation; discovery, sync, incremental_sync, backfill, " +
+                "polling, webhook and grpc_streaming are still undeclared")
+            .Which.Should().Be("test_connection");
     }
 
+    /// <summary>
+    /// S2 implemented Test Connection, so <c>test-connection</c> is deliberately NOT in this list any
+    /// more — it is covered by the S2 tester, orchestration and real-RLS suites. Every OTHER operation
+    /// is still undeclared and must still be refused.
+    /// </summary>
     [Theory]
-    [InlineData("test-connection")]
     [InlineData("discovery")]
     [InlineData("sync")]
     [InlineData("backfill")]
-    public async Task EveryExecutionRoute_RefusesTheConnector_BecauseNoCapabilityIsDeclared(string route)
+    public async Task EveryUnimplementedExecutionRoute_RefusesTheConnector(string route)
     {
         var client = factory.CreateClientForOrg(OrgA);
         var id = await RegisterViaApiAsync(client);

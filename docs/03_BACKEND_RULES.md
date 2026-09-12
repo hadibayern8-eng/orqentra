@@ -84,6 +84,16 @@ Databases never talk to each other directly. Only services communicate with data
 - Never hardcode: service URLs, database connection strings, API keys, tenant IDs.
 - Kubernetes DNS for service discovery: `http://orqentra-iam.orqentra-prod.svc.cluster.local`.
 
+**Scope of the "never hardcode URLs" rule.** It governs INTERNAL Orqentra service locations, which
+differ per environment and are resolved by configuration and service discovery. It does **not** govern
+a security-pinned EXTERNAL vendor origin: where a SaaS vendor publishes one global endpoint and that
+endpoint is part of the source's security contract, the origin belongs in adapter code as a constant,
+and making it configurable would hand a tenant or an operator the ability to redirect the connector's
+credential to a host of their choosing. Business Central is the worked example — its configuration
+schema deliberately has no URL field of any kind, and `login.microsoftonline.com` /
+`api.businesscentral.dynamics.com` are constants in one file. See
+`docs/08_SECURITY_RULES.md` → "Connector outbound integrations".
+
 ---
 
 ## Logging Rules

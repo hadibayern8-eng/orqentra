@@ -329,11 +329,15 @@ public sealed class ConnectorExecutionFoundationStructureTests
                 "ConnectorTestConnectionOrchestrator.cs",
                 // composition root
                 "OrqentraApiServiceRegistration.cs",
-                // THE LIVE CONSUMER — ordinary Odoo test-connection, cut over deliberately
+                // THE LIVE CONSUMERS — ordinary test-connection, one adapter per connector.
+                // Odoo was cut over deliberately; Business Central S2 arrived already on the
+                // orchestrator, which is the point of owning verification generically.
                 "OdooConnectorAdapter.cs",
+                "BusinessCentralConnectorAdapter.cs",
             ],
-            "ordinary test-connection is the ONLY live consumer of the generic orchestrator; " +
-            "discovery, sync and backfill remain on the existing operational resolver");
+            "ordinary test-connection is the ONLY operation that consumes the generic orchestrator; " +
+            "discovery, sync and backfill remain elsewhere, and a THIRD adapter appearing here " +
+            "without review must fail this test");
     }
 
     /// <summary>

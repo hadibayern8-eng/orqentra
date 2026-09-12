@@ -3658,5 +3658,180 @@ infra change: **V037 remains head; V038 does not exist.**
 - Frontend untouched; no frontend gate was required.
 
 **Status:** Business Central S1 COMPLETE. Second connector IN PROGRESS. Item 10 IN PROGRESS.
-Next slice: S2 — OAuth / client security + Test Connection — NOT STARTED. The Business Central
-CONNECTOR itself is NOT done, and no vendor or live production enablement is claimed.
+Next slice: S2 — OAuth / client security + Test Connection — see the section below.
+
+---
+
+## Business Central S2 — COMPLETE
+
+S2 is the first Business Central slice that reads a real credential, contacts Microsoft, handles an
+OAuth token, writes source health and can certify a configuration epoch. It adds exactly ONE
+capability: `TestConnection`.
+
+### What was added
+
+- **`BusinessCentralEndpointPolicy`** — the only code that builds a Microsoft URL. Two origins, both
+  code constants: `https://login.microsoftonline.com` and `https://api.businesscentral.dynamics.com`.
+- **`BusinessCentralTokenClient`** — one OAuth 2.0 client-credentials form POST.
+- **`BusinessCentralApiClient`** — one company probe.
+- **`BusinessCentralOutboundGuardHandler`** (+ a token and an API policy) — the destination fence,
+  applied to EVERY request.
+- **`BusinessCentralConnectionTester`** — `IConnectorConnectionTester<BusinessCentralRuntimeConfiguration>`.
+- **`BusinessCentralSourceContracts`** — the redacting access-token struct, the source-result types, every
+  fixed operator message, and the bounded response reader.
+
+### Binding decisions as built
+
+| Decision | As built |
+|---|---|
+| Business Central prefix | `/v2.0/{environment_name}/api/v2.0/` — **no tenant segment**. Microsoft documents it as optional, its own service-to-service sample omits it, and two Learn pages disagree about whether tenant or environment comes first. `entra_tenant_id` remains mandatory for the token path. |
+| Retries | **ZERO.** No retry handler, no backoff, no sleep. 429 / 502 / 503 / 504 / 408 and timeouts each become a sanitized failed result. `retry_policy` and `rate_limit_policy` stay unconsumed. |
+| Outcome projection | A Business Central-LOCAL mapping from `ConnectorTestConnectionOutcome` to `ConnectorTestOutcome`. Odoo was not refactored and no generic projection was extracted; the duplication is recorded as low-priority debt, and a third connector is where extraction earns its place. |
+| Company probe | The DOCUMENTED companies COLLECTION, `?$filter=id eq {guid}&$top=1`, and success requires EXACTLY one row whose id equals the configured company. The filter is not trusted. No `salesOrders`, no `itemLedgerEntries`, no `$select` (Microsoft publishes no `companies?$select=` example). |
+
+### The three external acts, each at most once
+
+One Vault read → one token request → one company probe. `GetSecretAsync` is called ONCE: `null` is a
+deterministic missing-secret fault and a `VaultSecretStoreException` is an infrastructure failure, so
+Odoo's `HasSecretAsync`-then-`GetSecretAsync` pair — two round trips and a TOCTOU window for one
+decision — is deliberately not inherited.
+
+**No token cache of any kind.** Credentials are "never cached beyond the current request", and a token
+derived from one is the same material: no static field, no `IMemoryCache`, nothing in the runtime
+configuration. Two test connections make two token requests, asserted. `expires_in` is therefore not
+used for control flow, so S2 has no clock and no `TimeProvider`.
+
+### Client security
+
+| Control | As built |
+|---|---|
+| Destination policy | Per-REQUEST: scheme, host, port, userinfo, IP-literal, method and path. The client states its intent through an `HttpRequestOptions` key; a request that declares none is REFUSED, so forgetting fails closed. |
+| Redirects | `AllowAutoRedirect = false` on both primary handlers. Any 3xx becomes a sanitized failure and the `Location` is never dereferenced. |
+| Proxy | **No override.** Deployment proxy behaviour is untouched; the invariant that matters holds by construction, because the schema has no url, host or proxy field. |
+| TLS / certificates | Platform defaults. No custom validator, no pinning, no protocol list. |
+| Timeouts | ONE per-operation deadline covering send, headers AND every byte of the body: a `CancellationTokenSource` linked to the caller's token, cancelled after 10 s for the token exchange and 15 s for the company probe. `HttpClient.Timeout` is INFINITE on both named clients on purpose — under `ResponseHeadersRead` it would stop at the headers, and a second timer would only race the first to classify the same stall. The caller's own cancellation still outranks it and is never rewritten as a source timeout. |
+| Response size | Token 64 KiB, probe 128 KiB. A declared over-limit `Content-Length` is refused before reading, and the stream is read into limit+1 bytes so a chunked response that declares no length is caught by what actually arrives. Exactly the limit is accepted; one byte more is not. `MaxResponseContentBufferSize` is deliberately NOT set: it bounds only the buffering `HttpClient` performs under `ResponseContentRead`, so on this streamed path it would never see a byte. The reader is the size authority. |
+| Vendor error text | Classification uses the machine-readable `error` field and the HTTP status ONLY. `error_description`, `error_codes`, trace and correlation ids are never parsed, never surfaced and never logged — Microsoft documents that field as "never use this field to react to an error in your code", and disclaims the stability of the AADSTS numbers too. |
+
+### Health mapping
+
+| Condition | Health |
+|---|---|
+| `credential_ref` invalid, pending mutation, unconfigured, schema mismatch, cross-tenant | **none** — the tester never runs |
+| Vault outage | **none** — the exception propagates to 503 `SECRET_STORE_UNAVAILABLE` |
+| Caller cancellation | **none** |
+| `client_secret` absent | `RecordConfigurationFaultAsync` — failed at once, streak UNTOUCHED |
+| Entra refusal / throttle / 5xx / timeout / malformed | `RecordSourceUnreachableAsync` |
+| Business Central 401 or 403 | `RecordSourceUnreachableAsync`, with the actionable message: a valid token is still refused until the app registration is ENABLED in Business Central with permission sets |
+| Company or environment unresolved, 408/429/502/503/504, timeout | `RecordSourceUnreachableAsync` |
+| Token + company probe succeed | `RecordSourceReachableAsync` |
+
+`RecordSuccessfulSyncAsync` is never called and `last_successful_sync_at` never moves.
+
+### Health and verification ordering
+
+**Unchanged from the first connector, and structurally enforced.** The tester writes health; the generic
+orchestrator performs the compare-and-set afterwards. The tester holds no configuration repository and
+the orchestrator holds no health writer, so neither can be reordered by a connector author.
+
+A source success whose epoch went stale therefore still records reachability, because the source
+genuinely answered — that is a fact about the SOURCE, not a claim about the new epoch. The response
+separately reports `partially_succeeded` with a warning, and `verified_configuration_revision` is
+untouched. Suppressing a true observation because of an unrelated concurrent edit would make a working
+connector look unreachable.
+
+### Public contract
+
+No new error code, no Business Central-specific DTO or route. 200 + `succeeded` on a certified success;
+200 + `failed` for every source failure and every state refusal; 200 + `partially_succeeded` when the
+source answered but the verification was discarded; 503 `SECRET_STORE_UNAVAILABLE` for a Vault outage;
+404 before any adapter for a cross-tenant or missing connector; 409 for a source with no adapter.
+`Idempotency-Key` remains descriptive and unconsumed for this operation — nothing is cached and no
+token is reused because a key repeats.
+
+### Not in S2
+
+Discovery, Sync, IncrementalSync, Backfill, Polling, Webhook, GrpcStreaming, event mapping, a history
+provider, a scheduler, a raw-event dispatcher, V038, and any frontend change. Every other execution
+route still answers 422 `CONNECTOR_OPERATION_NOT_SUPPORTED`.
+
+### Evidence
+
+CI makes ZERO Microsoft calls. Every vendor response is scripted through a recording
+`HttpMessageHandler` installed BENEATH the production guard handler, so a guard test proves the
+forbidden request never reached the recorder — a call counter, not just a thrown exception.
+
+- **Focused Business Central — 318 / 0 / 0.** Identity, registration, configuration, eligibility,
+  multi-adapter isolation, the structural guards, and all of S2.
+- **Token client — 34 / 0 / 0**: the documented form POST and its four fields, a secret containing
+  reserved characters proven URL-encoded rather than corrupted, `Bearer`/`bearer`/`BEARER` all
+  accepted, seven unusable-response shapes refused, each OAuth `error` mapped to its fixed message,
+  429/500/502/503 as unavailable with ONE attempt, timeout, transport failure, all five redirect
+  statuses unfollowed, cancellation propagated, and the 64 KiB cap exact-limit-accepted /
+  one-byte-over-refused.
+- **API client and outbound guard — 61 / 0 / 0**: the documented companies collection with
+  `$filter`/`$top`, no business-document endpoint, exactly-the-configured-company required (empty,
+  different id and two rows all fail), 401/403 with the app-registration message, 404, 408/429/502/503/504
+  each ONE attempt, malformed shapes, the 128 KiB cap, redirects, cancellation — plus nine forbidden
+  token destinations and eleven forbidden API destinations, every one asserted to reach the recorder
+  zero times, with positive controls proving the approved request does pass.
+- **Full-response deadline and exact company query — 13 / 0 / 0**: a body that stalls after prompt
+  headers is ended by the connector's own deadline for both clients and by the tester, which records
+  `RecordSourceUnreachableAsync` exactly once; a caller cancelling during that stalled body propagates
+  and writes no health at all; a chunked response declaring no `Content-Length` is refused one byte
+  over the cap and accepted at exactly the cap, for 64 KiB and 128 KiB alike; and the outgoing probe
+  carries exactly one `$filter` (`id eq <canonical guid>`, unquoted Edm.Guid) and one `$top` (`1`), no
+  duplicate and no extra parameter, with the raw absolute URI pinned so framework encoding is proven
+  rather than assumed. The deadlines are injected through a production seam, so no test waits 10 or 15
+  real seconds, and each runs inside a five-second safety window that fails rather than hangs.
+- **Connection tester and orchestration — 25 / 0 / 0**: one secret read (zero `HasSecretAsync`
+  probes), one token, one probe; two independent tests make TWO token requests; a missing secret is a
+  configuration fault that dials nothing; a Vault outage writes no health and contacts Microsoft zero
+  times; cancellation writes no health; the captured-log assertion proves neither the fixture secret,
+  the fixture token, nor Microsoft's `error_description` reaches a log line.
+- **Generic Test Connection regression — 116 / 0 / 0.** **Registration and configuration — 475 passed /
+  18 skipped** (the pre-existing real-Vault suite on its own environment variable). **Factory-override
+  harness — 7 / 0 / 0.**
+- **S2 real-PostgreSQL / RLS — 4 / 0 / 0**, as the restricted `orqentra_api` login, over the production
+  adapter, orchestrator, eligibility gate, repository compare-and-set and audit writer: a success
+  certifies exactly the tested epoch and leaves the other tenant's connector untouched; a cross-tenant
+  test reads no credential and sends no request; a configuration that moves to epoch 2 mid-probe leaves
+  `verified_configuration_revision` NULL while health still records the genuine reachability; a pending
+  secret-mutation marker blocks before Vault and before Microsoft.
+- **Tenancy real-RLS — 213 / 0 / 0, zero RLS skips.**
+- **Full `orqentra-api` with the RLS environment ACTIVE — 2680 total: 2642 passed / 0 failed / 38
+  skipped**, with all 325 Business Central tests and all 213 Tenancy tests passing inside it. The 38
+  are the same four real-Vault suites as before S2 (9 + 18 + 5 + 6); the S1 baseline was 2530 / 2492 /
+  0 / 38, so S2 added 150 tests and no new skip.
+- **Non-vacuity: sixteen probes (P16–P30), every one compiled, failed its intended guard and reverted
+  SHA-256 byte-identical** — a guard that stops checking the host; `AllowAutoRedirect = true`; the token
+  written to a log; the tester probing before the secret exists; the pending-mutation fence removed; the
+  verification CAS losing its revision predicate; the eligibility service learning health vocabulary; a
+  static token cache; the orchestrator registration removed while the capability stays declared; a
+  cross-tenant row no longer reported not-found; `RecordSuccessfulSyncAsync` called by a test
+  connection; `error_description` copied into the public message; a company id other than the
+  configured one accepted; each client's vendor body read moved off the operation deadline so a
+  stalled body becomes unbounded — P29 on the API client, P29b on the token client, both caught by
+  the slow-stream tests inside their safety window rather than by a hang; and the company filter
+  quoting the GUID in the OData v2 `guid'…'` form (P30), caught by the exact outgoing-query
+  assertions.
+- **A real defect was found by pre-commit verification and corrected before commit:** both clients
+  stream with `ResponseHeadersRead`, under which `HttpClient.Timeout` stops at the response HEADERS and
+  `MaxResponseContentBufferSize` never sees a byte — so the original 10 s / 15 s client timeouts bounded
+  the headers only, and a vendor that answered promptly and then stalled the body was bounded by
+  nothing. The fix is Business Central-local: an injected `BusinessCentralHttpDeadlines`, one
+  `CancellationTokenSource` linked to the caller's token and cancelled after the client's deadline,
+  passed to `SendAsync` AND to every body read; `HttpClient.Timeout` set infinite so exactly one timer
+  classifies a stall; and `MaxResponseContentBufferSize` removed rather than left to imply a protection
+  it never provided. No generic HttpClient or framework code was changed.
+- **A missing guard was found by probe and closed:** P22 initially PASSED, which means it proved
+  nothing — no test prevented an admission or verification file from learning health vocabulary. A new
+  `NoAdmissionOrVerificationFile_ReadsHealth` guard now covers the eligibility service, the verification
+  candidate, the orchestrator and the approved facts, and P22 fails against it.
+- Frontend untouched; no frontend gate was required.
+
+**Status:** Business Central S2 COMPLETE. Business Central S1 COMPLETE. Second connector IN
+PROGRESS. Item 10 IN PROGRESS. Next slice: S3 — V038 / generic persistence — NOT STARTED, and it
+opens with a database design review and freeze against this repository before any migration is
+written. The Business Central CONNECTOR itself is NOT done, and no vendor or live production
+enablement is claimed.

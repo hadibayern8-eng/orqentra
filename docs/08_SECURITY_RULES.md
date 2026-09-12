@@ -228,6 +228,28 @@ IAM holds the RSA **private** key and is the sole issuer. The API receives the *
 - **Kong gateway** is the single entry point for all external traffic. Internal services are not exposed.
 - **VPC** with private subnets for all databases and internal services. Only the gateway and load balancers in public subnets.
 
+### Connector outbound integrations
+
+These rules bind every connector that calls an external source system. They were established by the
+Business Central OAuth slice, which was the first connector to contact a vendor from `orqentra-api`.
+
+| Rule | Detail |
+|------|--------|
+| Destination policy is enforced PER REQUEST | A message handler validates scheme, host, port, userinfo, method and path on every outgoing request — not once on a base address at startup. "We built the URL ourselves" stops being true the moment a redirect, a relative URI or a later code path exists. A violation is an internal fault, never a source failure. |
+| Redirects are not followed | `AllowAutoRedirect = false` on the primary handler, and any 3xx becomes a sanitized source failure. A `Location` header is never dereferenced and never logged whole. Enabling redirects for a connector requires its own review, because a redirect is the one mechanism that moves a request off an approved host after the code chose it. |
+| Tenant configuration must never reach the destination | A connector's configuration schema may hold no URL, host, base-URL or proxy field. An operator supplies IDENTIFIERS that can only become validated path segments, which makes an SSRF target unexpressible rather than merely validated. |
+| A fixed SaaS vendor origin may be a code constant | Where the vendor's identity IS the endpoint — a single documented global origin, with no national-cloud or on-premises variant in scope — pinning it in adapter code is the security control, not a hardcoding defect. This is distinct from internal service discovery; see `docs/03_BACKEND_RULES.md`. |
+| Credentials and tokens are never logged | Not the secret, not the access token, not the `Authorization` header, not the OAuth form body, not the raw token or source response, and not a vendor's human-readable error text. Safe structured fields are connector id, source system, operation, HTTP status, a sanitized failure class and elapsed time. |
+| Vendor responses are read under a byte cap | An external peer decides how much it sends, so a response body is bounded before it is materialised. A declared over-limit `Content-Length` is refused before reading, and the stream itself is capped. |
+| Certificate validation stays at platform defaults | No `ServerCertificateCustomValidationCallback`, no trust override, no pinning, and no explicit protocol downgrade. Pinning a protocol list is how TLS 1.3 gets excluded by accident. |
+| A vendor token is not cached | An access token derived from a Vault credential is the same material as the credential, so it lives for one operation only — no static field, no `IMemoryCache`, no distributed cache, and never in the runtime configuration or the database. |
+
+**This does NOT resolve the legacy Odoo SSRF debt.** Odoo's configuration still carries an
+operator-supplied instance URL, and `docs/06_CONNECTOR_FRAMEWORK.md` still records
+SSRF / private-host / DNS-rebinding validation on connector URLs as carried debt. The rules above
+constrain connectors whose destination is fixed by the vendor; they say nothing about a connector
+whose host is tenant input.
+
 ---
 
 ## Encryption

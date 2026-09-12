@@ -109,6 +109,38 @@ public sealed class ConnectorHealthStructureTests
     /// behind this port: a source refusal feeds the reachability streak, a missing credential does not,
     /// and a completed cycle is neither.
     /// </summary>
+    /// <summary>
+    /// HEALTH IS NEVER AN ADMISSION OR VERIFICATION INPUT — asserted over the four files that decide
+    /// both. The rule was stated in prose and enforced for the health WRITER's own columns, but nothing
+    /// prevented an admission file from learning the vocabulary; a probe that added
+    /// "consecutive_failures" to the eligibility service passed every test. This closes that.
+    /// </summary>
+    [Theory]
+    [InlineData("Framework/Execution/ConnectorExecutionEligibilityService.cs")]
+    [InlineData("Framework/Execution/ConnectorVerificationCandidate.cs")]
+    [InlineData("Framework/Execution/ConnectorTestConnectionOrchestrator.cs")]
+    [InlineData("Framework/Execution/ApprovedExecutionFacts.cs")]
+    public void NoAdmissionOrVerificationFile_ReadsHealth(string relativePath)
+    {
+        var file = Path.Combine(RepoRoot(), "src/OrqentraApi/Connectors", relativePath);
+        File.Exists(file).Should().BeTrue("{0} must exist to be inspected", relativePath);
+
+        // CODE only: these files explain in prose WHY health is not an input, and saying so is not doing so.
+        var code = StripComments(File.ReadAllText(file));
+
+        foreach (var forbidden in new[]
+                 {
+                     "health_status", "consecutive_failures", "last_error",
+                     "IConnectorHealthWriter", "HealthStatus", "ConsecutiveFailures",
+                 })
+        {
+            code.Should().NotContain(forbidden,
+                "{0} decides admission or verification and must not read health: coupling them would " +
+                "let a transient network blip make a correct configuration ineligible, and would let " +
+                "an operator 'fix' eligibility by pressing Test until a counter reset", relativePath);
+        }
+    }
+
     [Fact]
     public void TheHealthWriter_KeepsTheFourDistinctObservations()
     {

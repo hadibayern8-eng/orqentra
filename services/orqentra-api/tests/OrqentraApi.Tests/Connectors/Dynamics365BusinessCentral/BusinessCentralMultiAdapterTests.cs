@@ -56,7 +56,7 @@ public sealed class BusinessCentralMultiAdapterTests
     public void ADuplicateBusinessCentralAdapter_FailsLoudly()
     {
         var act = () => new ConnectorAdapterResolver(
-            [OdooAdapter(), new BusinessCentralConnectorAdapter(), new BusinessCentralConnectorAdapter()]);
+            [OdooAdapter(), Adapter(), Adapter()]);
 
         act.Should().Throw<ConnectorAdapterRegistrationException>()
             .WithMessage("*claim source system 'dynamics365_business_central'*");

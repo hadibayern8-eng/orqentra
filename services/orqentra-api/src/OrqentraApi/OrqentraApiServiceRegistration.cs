@@ -233,6 +233,73 @@ public static class OrqentraApiServiceRegistration
             IConnectorExecutionEligibilityService<BusinessCentralRuntimeConfiguration>,
             ConnectorExecutionEligibilityService<BusinessCentralRuntimeConfiguration>>();
 
+        // ── BUSINESS CENTRAL S2: OAuth + Test Connection ──────────────────────────────
+        //
+        // TWO NAMED CLIENTS, NOT ONE. Their destination policies differ in host, method and timeout,
+        // and a single client would make "which policy applies" a question rather than a fact. Each
+        // gets its own guard handler, which re-checks EVERY outgoing request — a base address checked
+        // once at startup says nothing about the request actually being sent.
+        //
+        // AllowAutoRedirect = false on both primary handlers: a redirect is the one mechanism that
+        // can move a request off an approved host after the code built the URL. Any 3xx is surfaced as
+        // a source failure and its Location is never dereferenced.
+        //
+        // NO proxy override. Disabling the platform proxy would break deployments that require one,
+        // and the invariant that matters holds by construction: the Business Central configuration
+        // schema has no url, host or proxy field, so tenant configuration cannot influence the
+        // destination at all. Certificate validation and protocol negotiation stay at platform
+        // defaults — no custom validator, no pinning, no downgrade.
+        services.AddTransient<BusinessCentralTokenGuardHandler>();
+        services.AddTransient<BusinessCentralApiGuardHandler>();
+
+        // THE PER-OPERATION DEADLINE IS THE SINGLE TIMER, AND IT IS NOT HttpClient.Timeout.
+        //
+        // Both clients stream with ResponseHeadersRead, under which HttpClient's timeout stops once the
+        // HEADERS arrive — a server that answers promptly and then stalls the body would be unbounded.
+        // Each client therefore links a CancellationTokenSource to the caller's token and cancels it
+        // after its own deadline, covering send, headers and every byte of the body. HttpClient.Timeout
+        // is set INFINITE so there is exactly one timer: two would race to classify the same stall.
+        //
+        // MaxResponseContentBufferSize is deliberately NOT set. It bounds only the buffering HttpClient
+        // does under ResponseContentRead, so on this streamed path it would never see a byte — setting
+        // it would imply a protection that does not apply. The size authority is the Content-Length
+        // precheck plus the explicit limit+1 streaming read in BusinessCentralResponseReader.
+        services.AddSingleton(BusinessCentralHttpDeadlines.Default);
+
+        services.AddHttpClient(BusinessCentralEndpointPolicy.TokenClientName, client =>
+            {
+                client.BaseAddress = new Uri(BusinessCentralEndpointPolicy.TokenOrigin);
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+            .AddHttpMessageHandler<BusinessCentralTokenGuardHandler>();
+
+        services.AddHttpClient(BusinessCentralEndpointPolicy.ApiClientName, client =>
+            {
+                client.BaseAddress = new Uri(BusinessCentralEndpointPolicy.ApiOrigin);
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+            .AddHttpMessageHandler<BusinessCentralApiGuardHandler>();
+
+        // Scoped and stateless, like every other connector service: nothing here holds a secret, a
+        // token, a tenant or a company beyond the operation that supplied them.
+        services.AddScoped<BusinessCentralTokenClient>();
+        services.AddScoped<BusinessCentralApiClient>();
+
+        // The tester is registered CONCRETE and then exposed under the generic contract, so the
+        // orchestrator composes the same instance the container resolved — the same shape Odoo uses.
+        services.AddScoped<BusinessCentralConnectionTester>();
+        services.AddScoped<IConnectorConnectionTester<BusinessCentralRuntimeConfiguration>>(
+            sp => sp.GetRequiredService<BusinessCentralConnectionTester>());
+
+        // LIVE: BusinessCentralConnectorAdapter.TestConnectionCoreAsync resolves this, so the generic
+        // connector-id test-connection route runs through the shared orchestrator — which owns the
+        // captured verification candidate, the one compare-and-set and the mandatory audit pair.
+        services.AddScoped<
+            IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>,
+            ConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>>();
+
         // GENERIC TEST-CONNECTION VERIFICATION — SLICE A. REGISTERED, STILL NOT CONSUMED.
         //
         // The orchestrator is the ONLY place ordinary runtime verification is written, and nothing in
