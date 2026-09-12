@@ -207,6 +207,41 @@ public sealed class ProductionCompositionTests
             "adapter — exact and ordinal, with no alias, trim or case-fold");
     }
 
+    /// <summary>
+    /// CONNECTOR #2 IN THE REAL GRAPH (Business Central S1).
+    ///
+    /// Both registries hold exactly two identities, the Business Central closed generic pair
+    /// resolves, and its adapter, provider and builder all name the SAME identity — resolved from the
+    /// production composition, so it is the actual registrations being compared.
+    /// </summary>
+    [Fact]
+    public void BusinessCentral_IsComposedAsASecondAdapter_UnderOneIdentity()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        var adapters = services.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>();
+        var providers = services.GetRequiredService<
+            OrqentraApi.Connectors.Framework.Configuration.IConnectorConfigurationProviderResolver>();
+
+        adapters.RegisteredIdentities.Should().Equal("dynamics365_business_central", "odoo");
+        providers.RegisteredIdentities.Should().Equal("dynamics365_business_central", "odoo");
+
+        const string identity = OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralSourceIdentity.SourceSystem;
+
+        var builder = services.GetRequiredService<IConnectorRuntimeConfigurationBuilder<
+            OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralRuntimeConfiguration>>();
+        services.GetRequiredService<IConnectorExecutionEligibilityService<
+            OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralRuntimeConfiguration>>()
+            .Should().NotBeNull();
+
+        builder.SourceSystem.Should().Be(identity);
+        adapters.Resolve(identity).Descriptor.SourceSystem.Should().Be(identity);
+        providers.Resolve(identity).SourceSystem.Should().Be(identity);
+        providers.Resolve(identity).Definition.SourceSystem.Should().Be(identity);
+    }
+
     // ── Fixture ───────────────────────────────────────────────────────────────
 
     private static ServiceProvider BuildProductionProvider()

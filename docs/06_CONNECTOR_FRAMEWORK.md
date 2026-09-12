@@ -248,6 +248,14 @@ wiring bug, not a source-system limitation, and is reported as such.
 
 Health is not capability-gated. Every connector has health.
 
+**Capabilities are EXECUTION truth; registration metadata is declared separately (Business Central
+S1).** `Polling` means scheduled/timer-driven execution exists — not that a connector's data is
+pulled. Which `transport_mode` and `auth_method` values describe a connector truthfully is declared by
+the descriptor's optional `SupportedTransportModes` / `SupportedAuthMethods` sets, which registration
+validates against. A pull-based adapter with no scheduler therefore registers `transport_mode =
+polling` while declaring neither `Polling` nor `Sync` until the slices implementing them ship. See
+"Registration consistency" below and the Business Central S1 section.
+
 ### Multi-tenant AND multi-connector — the three identities
 
 Orqentra is multi-tenant *and* multi-connector. One organization holds many connector INSTANCES at
@@ -337,6 +345,27 @@ stays at **V034**.
 mutation: re-pointing a configured connector at a different source system would leave its
 `credential_ref`, `ues_mapping` and accumulated `odoo_*` sync state describing a system it no longer
 talks to.
+
+### Registration consistency (Business Central S1)
+
+After the identity check, `ConnectorService` validates every client-supplied field that DESCRIBES the
+connector against the descriptor of the adapter that identity selects — generically, with no
+source-system branch:
+
+| Field | Rule | Path |
+|---|---|---|
+| `connector_type` | must equal `Descriptor.ConnectorType` exactly | registration (not updatable) |
+| `auth_method` | must be in `Descriptor.SupportedAuthMethods`; null set = unchecked | registration + supplied updates |
+| `transport_mode` | must be in `Descriptor.SupportedTransportModes`; null set = unchecked | registration + supplied updates |
+| `backfill_supported` | `true` requires the LIVE `Backfill` capability | registration + supplied updates |
+| `incremental_sync_supported` | `true` requires the LIVE `IncrementalSync` capability | registration + supplied updates |
+
+The update path judges supplied fields only, and checks `auth_method` / `transport_mode` against the
+shared contract vocabulary first — `UpdateConnectorRequest` cannot carry `[AllowedValues]`, so before
+this an unknown `transport_mode` reached the database CHECK as a 500 and an unknown `auth_method` was
+stored. Every refusal is `ValidationException` → 422 `VALIDATION_ERROR`, naming fields and accepted
+values, never the submitted value. Odoo leaves both registration sets null, so only a connector_type
+mismatch or a contract-invalid value changes its outcome.
 
 ### Adapter resolution
 
@@ -714,6 +743,8 @@ V035 has been applied to real development. **It is never edited again.** Any SQL
 - **No frontend integration.** The dashboard is not wired to these routes.
 - **No second connector.** `odoo` remains the only registered adapter, so "source-agnostic" is
   proven structurally (no branching, resolver-driven dispatch) rather than by a second adapter.
+  *(Phase C2-era statement, SUPERSEDED: Business Central S1 registers a second adapter — see the
+  final section.)*
 - **Legacy `/v1/connectors/odoo/*` routes remain** and are unchanged: sole-instance tenants keep
   working; multi-instance tenants get 409 `AMBIGUOUS_CONNECTOR_INSTANCE` and should use the generic
   routes above.
@@ -724,7 +755,8 @@ V035 has been applied to real development. **It is never edited again.** Any SQL
   configure route. Those are Phase C. `/v1/connectors/odoo/*` remains the only execution surface and
   is untouched.
 - **No generic frontend.** The dashboard's connector screens remain Odoo-specific.
-- **No second connector.** `odoo` is still the only registered adapter identity.
+- **No second connector.** `odoo` is still the only registered adapter identity. *(Phase B-era
+  statement, SUPERSEDED by Business Central S1 — see the final section.)*
 
 > **KNOWN GAP — the Odoo EXECUTION layer is still single-instance.**
 > `OdooConnectorService.GetConnectorAsync` and `OdooBackfillService.GetOdooConnectorAsync` both
@@ -776,7 +808,8 @@ documented above. Everything else below still stands.)
 - **No generic frontend.** The dashboard's connector screens remain Odoo-specific.
 - **No data-driven mapping.** `event_type_definitions` and `ues_mapping` remain metadata/contracts;
   Odoo mapping stays code-driven. There is no DSL or interpreter.
-- **No second connector.** The contract is proven against Odoo alone.
+- **No second connector.** The contract is proven against Odoo alone. *(Phase A-era statement,
+  SUPERSEDED by Business Central S1 — see the final section.)*
 - **No cursor/checkpoint and no sync time range.** Deliberately omitted: the only existing adapter
   dedups on `(record id, write_date)` rather than a cursor, and takes no time range on sync. Backfill
   does take a time range, because that is genuinely supported.
@@ -3461,5 +3494,169 @@ DONE; source-wide read retirement DONE — **C+1 is DONE**. Item 10 remains IN P
 the data-driven mapping engine, and a decision on the unassigned `retry_policy`/`rate_limit_policy`/
 `event_type_definitions` consumption are still open, as is the separate decision on the four legacy
 execution POSTs. **Recommended next workstream: the second connector** — both of its roadmap
-prerequisites (generic exact-id reads/history and generic execution-eligibility) are now met. Not
-started.
+prerequisites (generic exact-id reads/history and generic execution-eligibility) are now met. That
+workstream has since STARTED: S0 (decision, vendor verification, database design freeze) is approved
+and S1 (identity, generic registration consistency, configuration provider/builder, adapter
+registration) is COMPLETE — see the Business Central S1
+section at the end of this document, which supersedes the "not started" status this line used to carry.
+
+---
+
+## Business Central S1 — COMPLETE
+
+Connector #2 is **Microsoft Dynamics 365 Business Central** — the product, not the "Dynamics 365"
+family. S1 is identity, generic registration consistency, configuration and adapter registration
+only. **It implements no operation, performs no network I/O, reads no secret and adds no
+persistence.** OAuth, test-connection, discovery, sync, V038 and the frontend are later slices.
+
+### Identity and naming
+
+- **Canonical `source_system`: `dynamics365_business_central`.** One constant,
+  `BusinessCentralSourceIdentity.SourceSystem`, read by the descriptor, the configuration provider
+  and the builder; a structural test pins that the literal appears in exactly one production file.
+  Matching is exact and ordinal: `dynamics365`, `business_central`, `Dynamics365BusinessCentral`,
+  `dynamics_365_business_central`, `ms_dynamics`, case variants and whitespace variants are all
+  rejected at registration. No database CHECK, no migration.
+- **No `api_surface` field.** Finance, Supply Chain Management and Sales will receive their own
+  identities.
+- **Namespace `OrqentraApi.Connectors.Dynamics365BusinessCentral`, types `BusinessCentral…`.** No
+  production type is named merely `Dynamics365…`.
+
+### Configuration schema v1
+
+| Key | Type | Required | Secret | Mutable | Default | Rule |
+|---|---|---|---|---|---|---|
+| `entra_tenant_id` | String (36) | yes | no | **immutable** | — | canonical lowercase hyphenated GUID, never nil |
+| `client_id` | String (36) | yes | no | mutable | — | canonical GUID |
+| `environment_name` | String (1–29) | yes | no | **immutable** | — | `^[A-Za-z][A-Za-z0-9_-]{0,28}$` |
+| `company_id` | String (36) | yes | no | **immutable** | — | canonical GUID |
+| `sync_sales_orders` | Boolean | no | no | mutable | `true` | at least one stream enabled |
+| `sync_inventory_ledger_entries` | Boolean | no | no | mutable | `true` | at least one stream enabled |
+| `initial_lookback_days` | Integer (advanced) | no | no | mutable | `30` | 1–365 |
+| `client_secret` | String (≤1024) | Create | **yes** | set / retain | never | cannot be cleared |
+
+**No URL of any kind** — no `base_url`, `environment_url`, `tenant_url`, `token_url` or
+`webhook_url`, and no `Uri`-typed field. Every Microsoft host is a future code constant; operators
+supply identifiers that can only ever become validated path segments. Validation REJECTS rather than
+reformats. `client_id` is deliberately mutable: every configuration change bumps the revision and
+blocks execution until a verified test of that exact epoch, so a half-rotated client id and secret
+pair can never run.
+
+`BusinessCentralRuntimeConfiguration` carries organization, connector, tenant/client/company GUIDs,
+environment, both toggles, lookback, the `CredentialReference` and the configuration revision — **no
+secret, no token, no URL, no `ConnectorRecord`**, pinned structurally. The pure
+`BusinessCentralRuntimeConfigurationBuilder` re-validates every rule as defence in depth and refuses a
+source-managed fallback outright: Business Central never registered one.
+
+### Adapter descriptor, and the generic descriptor extension
+
+| Descriptor member | Business Central | Odoo |
+|---|---|---|
+| `SourceSystem` | `dynamics365_business_central` | `odoo` |
+| `ConnectorType` | `erp` | `erp` |
+| `Capabilities` | **`None`** | TestConnection, Discovery, Sync, IncrementalSync, Backfill, Polling |
+| `SupportedAuthMethods` (NEW, optional) | `{ oauth2 }` | `null` — unchecked, behaviour unchanged |
+| `SupportedTransportModes` (NEW, optional) | `{ polling }` | `null` — unchecked, behaviour unchanged |
+
+`Capabilities = None` is the truth in S1, so `ConnectorAdapterBase` refuses test-connection,
+discovery, sync and backfill with 422 `CONNECTOR_OPERATION_NOT_SUPPORTED` and the capabilities route
+reports an empty list. The two registration sets exist because the S0 shorthand "polling requires
+Sync" would have made a connector unregistrable until S5, or forced it to declare an unimplemented
+capability: **transport mode is registration truth; capabilities are rollout truth.**
+
+Health is the one adapter operation that is deliberately NOT capability-gated, and Business Central
+overrides no `*CoreAsync` method — so the ADAPTER's `GetHealthAsync` would throw for it as well. That
+changes nothing observable, because no production code calls it: `GET /v1/connectors/{id}/health` is
+served by `ConnectorService` from the connector row's own health columns, so a Business Central
+connector reports health exactly like any other. "Every connector has health" is a statement about
+the RECORD, not about the adapter.
+
+### Generic registration consistency (G-5)
+
+Enforced in `ConnectorService`, descriptor-driven, with no source-system branch: `connector_type`
+must equal the descriptor's; `auth_method` / `transport_mode` must be declared values (null set =
+unchecked); `backfill_supported` / `incremental_sync_supported` may be `true` only with the LIVE
+capability. The update path judges supplied fields only — contract vocabulary first (an unknown
+`transport_mode` is now 422 instead of a database 500, and an unknown `auth_method` is no longer
+stored silently), then the descriptor. See `docs/03_BACKEND_RULES.md` and `docs/05_API_SPEC.md`.
+
+**Odoo compatibility:** every existing Odoo fixture sends `erp` / `polling` / `api_key` with the
+booleans unset and still registers. The one fixture corrected is the test-only
+`StubWinCcAdapter`, whose descriptor says `industrial` but which was registered as `erp`; it now
+registers truthfully.
+
+### Immutable configuration fields — now ENFORCED, generically
+
+The `Immutable` flag existed since D1 but was never enforced. `ConnectorConfigurationService` now
+refuses, in UPDATE mode, any write whose effective value for an immutable non-secret field differs
+from the stored one — adding or removing it included — before the no-op check, the audit or any
+epoch. Secret fields are never compared. No Odoo field is immutable, so Odoo is unaffected.
+
+### Eligibility, composition and legacy isolation
+
+- `IConnectorRuntimeConfigurationBuilder<BusinessCentralRuntimeConfiguration>` and the generic
+  `ConnectorExecutionEligibilityService<BusinessCentralRuntimeConfiguration>` are registered with
+  ZERO consumers. A never-legacy connector occupies only `UnconfiguredGeneric`,
+  `GenericInitialUnverified`, `GenericActive`, `GenericUnverifiedUpdate` and `RecoveryRequired`.
+- Both registries hold exactly `dynamics365_business_central` and `odoo`; duplicate identities still
+  fail loudly; no production constructor injects a single adapter or provider.
+- Odoo sole-instance resolution filters on the ordinal `odoo` identity, so an organization with Odoo
+  A beside Business Central A and B still resolves exactly Odoo A — never
+  `AMBIGUOUS_CONNECTOR_INSTANCE`. Odoo adopt-legacy and activate-legacy refuse a Business Central
+  connector as `ODOO_ADOPTION_NOT_CANDIDATE`, before any audit, write or Odoo call. Neither
+  controller changed.
+
+### Not in S1
+
+OAuth / HTTP client, test connection, discovery, sync, V038 or any `connector_sync_*` table, event
+mapper, raw-event dispatcher, frontend, scheduler, webhooks, backfill, mapping engine, event-type
+runtime enforcement, retry/rate-policy consumption, list totals. No migration, no grant, no RLS or
+infra change: **V037 remains head; V038 does not exist.**
+
+### Evidence
+
+- **Focused Business Central S1 suite — 176 / 0 / 0**: identity and registration, the update path,
+  the provider schema through every validation layer, the configuration service (immutability,
+  `client_id` rotation, the secret contract, the generic probe provider, the Odoo regression),
+  eligibility states and builder defence through the real gate, multi-adapter and legacy isolation,
+  and the structural guards.
+- **Generic registration / update validation — 197 / 0 / 0. Configuration framework — 439 / 0 / 18**
+  (the 18 are the pre-existing real-Vault acceptance suite on its own environment variable).
+  **Multi-instance / Odoo legacy isolation — 98 / 0 / 0.**
+- **S1 real-PostgreSQL / RLS — 2 / 0 / 0**, as the direct `orqentra_api` login (session_user =
+  current_user = `orqentra_api`, not superuser, not BYPASSRLS). Organization X registers Odoo A,
+  Business Central A and B, and organization Y registers Business Central C, all through the
+  PRODUCTION registration service; each Business Central connector is configured through the
+  PRODUCTION configuration service; cross-tenant reads and writes answer NotFound with the victim
+  unchanged; the raw `configuration` column never contains the secret; an immutable change is refused
+  with the revision unchanged; a `client_id` rotation moves only its own connector.
+- **Tenancy real-RLS — 209 / 0 / 0.**
+- **Full `orqentra-api` with the RLS environment ACTIVE — 2530 total: 2492 passed / 0 failed / 38
+  skipped**, with 209 Tenancy tests and all 179 Business Central tests passing inside it. The 38 are
+  the four pre-existing real-Vault suites, exactly as before S1; zero RLS skips.
+- **Non-vacuity: fifteen probes, every one compiled, failed its intended guard and reverted SHA-256
+  byte-identical** — (1) case-insensitive adapter identity, (2) a `ClientSecret` property on the
+  runtime configuration, (3) an `ISecretStore` constructor on the builder, (4) a Business Central
+  branch in `ConnectorService`, (5) a mismatched `connector_type` accepted, (6) any `auth_method`
+  accepted, (7) any `transport_mode` accepted, (8) a declared-but-unimplemented capability, (9)
+  Business Central rows in Odoo sole-instance resolution, (10) immutability enforcement removed, (11)
+  the update-path vocabulary check removed, and from the pre-commit verification pass: (12) an
+  immutable field changed to a DIFFERENT value accepted (removals still caught) — 5 failures, (13) the
+  SAME immutable value rejected by reference equality — 8 failures, (14) an unrelated update
+  re-judging an UNTOUCHED legacy `auth_method`/`transport_mode` — 1 failure, (15) registration coupled
+  to the `Sync` capability instead of `SupportedTransportModes` — 20 failures.
+- **Pre-commit verification pass:** the complete source-of-truth set
+  was re-read against the working tree, and four tests were added rather than any production change —
+  an omitted required immutable field is refused as REQUIRED (immutability judges effective values, so
+  omission is not a licence), a default-backed immutable field may be omitted but not changed, a
+  refused immutable change leaves `verified_configuration_revision` and the pending marker untouched,
+  and a `client_id` rotation leaves the connector `NotVerified` operationally while remaining eligible
+  for the verification intent at the NEW epoch.
+- **A wiring gap was caught before any gate:** the Business Central configuration provider had not
+  been registered in production DI. The new production-composition test failed on it, and the
+  registration was added.
+- Frontend untouched; no frontend gate was required.
+
+**Status:** Business Central S1 COMPLETE. Second connector IN PROGRESS. Item 10 IN PROGRESS.
+Next slice: S2 — OAuth / client security + Test Connection — NOT STARTED. The Business Central
+CONNECTOR itself is NOT done, and no vendor or live production enablement is claimed.

@@ -197,8 +197,9 @@ public sealed class ConnectorExecutionFoundationStructureTests
                 "ConnectorExecutionEligibilityService.cs",
                 // the contract
                 "IConnectorRuntimeConfigurationBuilder.cs",
-                // the one source implementation
+                // the source implementations — one per registered closed generic pair
                 "OdooRuntimeConfigurationBuilder.cs",
+                "BusinessCentralRuntimeConfigurationBuilder.cs",
                 // composition root: where the closed generic pair is wired
                 "OrqentraApiServiceRegistration.cs",
             ],

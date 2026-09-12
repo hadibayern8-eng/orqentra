@@ -12,6 +12,22 @@ public sealed class ConnectorService(
     IConfiguration configuration,
     ILogger<ConnectorService> logger) : IConnectorService
 {
+    /// <summary>
+    /// The shared registration contract vocabulary for <c>auth_method</c>. Identical — pinned by a
+    /// test — to the [AllowedValues] on <see cref="RegisterConnectorRequest"/> and to the enum in
+    /// contracts/connector-contract.schema.json.
+    /// </summary>
+    public static IReadOnlyList<string> ContractAuthMethods { get; } =
+        ["oauth2", "api_key", "basic", "mtls", "saml"];
+
+    /// <summary>
+    /// The shared registration contract vocabulary for <c>transport_mode</c>. Identical — pinned by a
+    /// test — to the [AllowedValues] on <see cref="RegisterConnectorRequest"/> and to the database
+    /// CHECK on connectors.transport_mode.
+    /// </summary>
+    public static IReadOnlyList<string> ContractTransportModes { get; } =
+        ["polling", "webhook", "grpc_stream"];
+
     public async Task<ConnectorRecord> RegisterAsync(
         string organizationId, RegisterConnectorRequest req, CancellationToken ct = default)
     {
@@ -21,6 +37,20 @@ public sealed class ConnectorService(
         // the service — so validating here covers every ordinary application write, not just the
         // HTTP controller.
         AssertSupportedSourceSystem(req.SourceSystem);
+
+        // SECOND: consistency with the adapter that identity selects. Every client-supplied field
+        // that DESCRIBES the connector — its type, how it authenticates, how its data arrives, and the
+        // two capability booleans — must agree with the adapter's own declaration. Driven entirely by
+        // the descriptor: no source system is named here, so every connector gets exactly this rule.
+        var descriptor = DescriptorFor(req.SourceSystem)
+            ?? throw new InvalidOperationException(
+                "The adapter registry reported a source system as supported but resolved no adapter for it.");
+
+        AssertConsistentWithAdapter(
+            req.SourceSystem, descriptor,
+            req.ConnectorType, req.AuthMethod, req.TransportMode,
+            req.BackfillSupported, req.IncrementalSyncSupported);
+
         AssertNoReservedMetadataKeys(req.UesMapping);
         AssertCredentialRefNotSupplied(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
@@ -109,6 +139,29 @@ public sealed class ConnectorService(
                     "credential_ref is immutable after registration. It is derived from the " +
                     "connector's environment, organization and id, so it cannot be repointed; " +
                     "omit it, or send the connector's existing value unchanged.");
+        }
+
+        // SUPPLIED FIELDS ONLY. A value this request does not carry is not re-judged: a connector
+        // registered before these rules existed must stay editable for every OTHER field, and refusing
+        // an unrelated version edit because of a stored auth_method would turn a validation rule into a
+        // lock.
+        //
+        // The contract vocabulary comes FIRST and applies to every source. UpdateConnectorRequest
+        // cannot carry [AllowedValues] — the attribute rejects null, which is how a partial update says
+        // "unchanged" — so without this an unknown transport_mode reached the database CHECK and
+        // surfaced as a 500, and an unknown auth_method was stored silently.
+        AssertContractVocabulary(req.AuthMethod, req.TransportMode);
+
+        // Then the adapter's own declaration, when the persisted source still has one. A row whose
+        // source has no registered adapter has nothing to be consistent WITH; the capability and
+        // execution routes already report it as unsupported.
+        if (DescriptorFor(record.SourceSystem) is { } descriptor)
+        {
+            AssertConsistentWithAdapter(
+                record.SourceSystem, descriptor,
+                connectorType: null,   // not updatable: UpdateConnectorRequest has no connector_type
+                req.AuthMethod, req.TransportMode,
+                req.BackfillSupported, req.IncrementalSyncSupported);
         }
 
         if (req.TransportMode is not null || req.PollingIntervalSec is not null)
@@ -230,6 +283,96 @@ public sealed class ConnectorService(
             $"for that exact identity. Supported: {supported}. Matching is exact and " +
             "case-sensitive; values are never trimmed, lower-cased, or aliased.");
     }
+
+    /// <summary>The descriptor of the adapter registered for this EXACT identity, or null.</summary>
+    private ConnectorAdapterDescriptor? DescriptorFor(string sourceSystem)
+        => adapters.TryResolve(sourceSystem, out var adapter) && adapter is not null
+            ? adapter.Descriptor
+            : null;
+
+    /// <summary>
+    /// The shared contract vocabulary for the two update-path fields that have one. Null means the
+    /// field was not supplied, and is never judged.
+    ///
+    /// The messages name the field and the permitted values, never the submitted value: on the update
+    /// path these strings are unconstrained caller input.
+    /// </summary>
+    private static void AssertContractVocabulary(string? authMethod, string? transportMode)
+    {
+        if (authMethod is not null && !ContractAuthMethods.Contains(authMethod, StringComparer.Ordinal))
+            throw new ValidationException(
+                $"auth_method must be one of: {string.Join(", ", ContractAuthMethods)}.");
+
+        if (transportMode is not null && !ContractTransportModes.Contains(transportMode, StringComparer.Ordinal))
+            throw new ValidationException(
+                $"transport_mode must be one of: {string.Join(", ", ContractTransportModes)}.");
+    }
+
+    /// <summary>
+    /// THE REGISTRATION CONSISTENCY INVARIANT. Every argument that is non-null is checked against the
+    /// adapter's descriptor; null means "not supplied" and is not judged.
+    ///
+    /// Descriptor-driven and nothing else: this method never names a source system, so the rule a
+    /// second connector obeys is literally the rule the first one obeys. What each check means:
+    ///
+    ///   connector_type             must EQUAL the adapter's type (registration only; not updatable)
+    ///   auth_method                must be one the adapter declares (unchecked when it declares none)
+    ///   transport_mode             must be one the adapter declares (unchecked when it declares none)
+    ///   backfill_supported         true requires the LIVE Backfill capability
+    ///   incremental_sync_supported true requires the LIVE IncrementalSync capability
+    ///
+    /// The two booleans may under-claim (false/null is always accepted) but never over-claim: a
+    /// persisted "true" would be a promise about behaviour the adapter cannot deliver.
+    /// </summary>
+    private static void AssertConsistentWithAdapter(
+        string sourceSystem,
+        ConnectorAdapterDescriptor descriptor,
+        string? connectorType,
+        string? authMethod,
+        string? transportMode,
+        bool? backfillSupported,
+        bool? incrementalSyncSupported)
+    {
+        if (connectorType is not null
+            && !string.Equals(connectorType, descriptor.ConnectorType, StringComparison.Ordinal))
+        {
+            throw new ValidationException(
+                $"connector_type does not match the adapter registered for source_system " +
+                $"'{sourceSystem}': that adapter's connector_type is '{descriptor.ConnectorType}'. " +
+                "Matching is exact; the value is never normalized.");
+        }
+
+        if (authMethod is not null && !descriptor.AcceptsAuthMethod(authMethod))
+        {
+            throw new ValidationException(
+                $"auth_method is not supported by the adapter registered for source_system " +
+                $"'{sourceSystem}'. Supported: {Sorted(descriptor.SupportedAuthMethods)}.");
+        }
+
+        if (transportMode is not null && !descriptor.AcceptsTransportMode(transportMode))
+        {
+            throw new ValidationException(
+                $"transport_mode is not supported by the adapter registered for source_system " +
+                $"'{sourceSystem}'. Supported: {Sorted(descriptor.SupportedTransportModes)}.");
+        }
+
+        if (backfillSupported == true && !descriptor.Supports(ConnectorCapabilities.Backfill))
+        {
+            throw new ValidationException(
+                $"backfill_supported cannot be true: the adapter registered for source_system " +
+                $"'{sourceSystem}' does not implement backfill.");
+        }
+
+        if (incrementalSyncSupported == true && !descriptor.Supports(ConnectorCapabilities.IncrementalSync))
+        {
+            throw new ValidationException(
+                $"incremental_sync_supported cannot be true: the adapter registered for source_system " +
+                $"'{sourceSystem}' does not implement incremental sync.");
+        }
+    }
+
+    private static string Sorted(IReadOnlySet<string>? values)
+        => values is null ? "(any)" : string.Join(", ", values.Order(StringComparer.Ordinal));
 
     /// <summary>
     /// Rejects a client-supplied <c>ues_mapping</c> that contains a server-owned reserved entry.

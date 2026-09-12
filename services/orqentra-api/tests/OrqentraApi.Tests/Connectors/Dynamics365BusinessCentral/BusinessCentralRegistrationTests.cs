@@ -1,0 +1,439 @@
+using System.ComponentModel.DataAnnotations;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using FluentAssertions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Dynamics365BusinessCentral;
+using OrqentraApi.Connectors.Models;
+using static OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral.BusinessCentralTestData;
+
+namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
+
+/// <summary>
+/// Business Central S1 — canonical identity and the GENERIC registration consistency invariant (G-5).
+///
+/// Every rule under test here lives in ConnectorService and is driven by the adapter descriptor. None
+/// of them names a source system, which is exactly why the Odoo compatibility cases sit beside the
+/// Business Central ones: the same rule is being proven against two descriptors.
+/// </summary>
+public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory factory)
+    : IClassFixture<ApiWebApplicationFactory>
+{
+    private const string OrgA = ApiWebApplicationFactory.DefaultOrgId;
+
+    // ── Identity ──────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task TheExactIdentity_WithTruthfulS1Metadata_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var record = await svc.RegisterAsync(OrgA, Registration());
+
+        record.SourceSystem.Should().Be("dynamics365_business_central");
+        record.ConnectorType.Should().Be("erp");
+        record.AuthMethod.Should().Be("oauth2");
+        record.TransportMode.Should().Be("polling");
+        record.BackfillSupported.Should().BeFalse();
+        record.IncrementalSyncSupported.Should().BeFalse();
+        record.CredentialRef.Should().Be(CanonicalReference(OrgA, record.ConnectorId),
+            "the credential reference is derived per INSTANCE, never supplied and never shared");
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task UnsuppliedCapabilityBooleans_AreAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, Registration(backfill: null, incremental: null));
+
+        repo.Count.Should().Be(1, "under-claiming (null) is always acceptable; only over-claiming is refused");
+    }
+
+    [Theory]
+    [InlineData("dynamics365")]
+    [InlineData("business_central")]
+    [InlineData("Dynamics365BusinessCentral")]
+    [InlineData("dynamics_365_business_central")]
+    [InlineData("ms_dynamics")]
+    [InlineData("Dynamics365_Business_Central")]
+    [InlineData("DYNAMICS365_BUSINESS_CENTRAL")]
+    [InlineData(" dynamics365_business_central")]
+    [InlineData("dynamics365_business_central ")]
+    [InlineData("dynamics365_business_central\n")]
+    public async Task NonCanonicalIdentities_AreRejected_AndNothingIsPersisted(string sourceSystem)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var act = () => svc.RegisterAsync(OrgA, Registration(sourceSystem: sourceSystem));
+
+        (await act.Should().ThrowAsync<ValidationException>())
+            .Which.Message.Should().Contain("is not supported");
+        repo.Count.Should().Be(0, "a rejected identity must never be repaired into the canonical one");
+    }
+
+    [Fact]
+    public async Task TheRejection_NamesBothRegisteredIdentities()
+    {
+        var svc = RegistrationService(out _);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(sourceSystem: "ms_dynamics")));
+
+        ex.Message.Should().Contain("dynamics365_business_central").And.Contain("odoo");
+    }
+
+    // ── G-5: registration consistency against the descriptor ──────────────────
+
+    [Theory]
+    [InlineData("collaboration")]
+    [InlineData("it_infrastructure")]
+    [InlineData("industrial")]
+    public async Task AMismatchedConnectorType_IsRejected_AndNothingIsPersisted(string connectorType)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(connectorType: connectorType)));
+
+        ex.Message.Should().Contain("connector_type").And.Contain("'erp'");
+        repo.Count.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("api_key")]
+    [InlineData("basic")]
+    [InlineData("mtls")]
+    [InlineData("saml")]
+    public async Task AnUnsupportedAuthMethod_IsRejected(string authMethod)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(authMethod: authMethod)));
+
+        ex.Message.Should().Contain("auth_method").And.Contain("oauth2");
+        repo.Count.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("webhook")]
+    [InlineData("grpc_stream")]
+    public async Task AnUnsupportedTransportMode_IsRejected(string transportMode)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(transportMode: transportMode)));
+
+        ex.Message.Should().Contain("transport_mode").And.Contain("polling");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task OverclaimingBackfill_IsRejected()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(backfill: true)));
+
+        ex.Message.Should().Contain("backfill_supported");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task OverclaimingIncrementalSync_IsRejected()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(incremental: true)));
+
+        ex.Message.Should().Contain("incremental_sync_supported");
+        repo.Count.Should().Be(0,
+            "S1 implements no sync; persisting incremental_sync_supported=true would be a false promise");
+    }
+
+    // ── The same generic rule, applied to Odoo ────────────────────────────────
+
+    [Fact]
+    public async Task TheExistingOdooRegistration_IsStillAccepted_Unchanged()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
+
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_MayClaimBackfillAndIncrementalSync_BecauseItImplementsBoth()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, Registration(
+            sourceSystem: "odoo", authMethod: "api_key", backfill: true, incremental: true));
+
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_DeclaresNoRegistrationSets_SoItsAuthAndTransportStayUnchecked()
+    {
+        // NULL MEANS UNCHECKED. Odoo's descriptor leaves both sets null in S1, so the only values it
+        // refuses are ones outside the contract vocabulary — exactly the pre-S1 behaviour.
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, Registration(
+            sourceSystem: "odoo", authMethod: "basic", transportMode: "webhook"));
+
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_WithAMismatchedConnectorType_IsNowRefused_ByTheSameGenericRule()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA,
+            Registration(sourceSystem: "odoo", connectorType: "collaboration", authMethod: "api_key")));
+
+        repo.Count.Should().Be(0);
+    }
+
+    // ── Update path: supplied fields only ─────────────────────────────────────
+
+    private static async Task<(ConnectorService Svc, InMemoryConnectorRepository Repo, ConnectorRecord Bc)>
+        RegisteredBusinessCentralAsync()
+    {
+        var svc = RegistrationService(out var repo);
+        var bc = await svc.RegisterAsync(OrgA, Registration());
+        return (svc, repo, bc);
+    }
+
+    [Theory]
+    [InlineData("api_key")]
+    [InlineData("basic")]
+    public async Task UpdatingToAnUnsupportedAuthMethod_IsRejected_AndNothingChanges(string authMethod)
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { AuthMethod = authMethod, Version = "2" }));
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.AuthMethod.Should().Be("oauth2");
+        stored.Version.Should().Be("1", "a refused update writes nothing, including its other fields");
+    }
+
+    [Fact]
+    public async Task UpdatingAuthMethodToTheSupportedValue_Succeeds()
+    {
+        var (svc, _, bc) = await RegisteredBusinessCentralAsync();
+
+        var updated = await svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { AuthMethod = "oauth2" });
+
+        updated.AuthMethod.Should().Be("oauth2");
+    }
+
+    [Theory]
+    [InlineData("webhook")]
+    [InlineData("grpc_stream")]
+    public async Task UpdatingToAnUnsupportedTransportMode_IsRejected(string transportMode)
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { TransportMode = transportMode }));
+
+        (await repo.FindAsync(bc.ConnectorId, OrgA))!.TransportMode.Should().Be("polling");
+    }
+
+    [Fact]
+    public async Task UpdatingCapabilityBooleansToTrue_IsRejected_WhileFalseIsAccepted()
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { BackfillSupported = true }));
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { IncrementalSyncSupported = true }));
+
+        await svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { BackfillSupported = false, IncrementalSyncSupported = false });
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.BackfillSupported.Should().BeFalse();
+        stored.IncrementalSyncSupported.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("banana")]
+    [InlineData("POLLING")]
+    [InlineData("")]
+    public async Task AnUnknownTransportMode_IsRejectedByTheContractVocabulary_ForOdooToo(string transportMode)
+    {
+        var svc = RegistrationService(out var repo);
+        var odoo = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            odoo.ConnectorId, OrgA, new UpdateConnectorRequest { TransportMode = transportMode }));
+
+        ex.Message.Should().Contain("transport_mode must be one of");
+        (await repo.FindAsync(odoo.ConnectorId, OrgA))!.TransportMode.Should().Be("polling");
+    }
+
+    [Theory]
+    [InlineData("banana")]
+    [InlineData("OAuth2")]
+    [InlineData("")]
+    public async Task AnUnknownAuthMethod_IsRejectedByTheContractVocabulary_ForOdooToo(string authMethod)
+    {
+        var svc = RegistrationService(out var repo);
+        var odoo = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            odoo.ConnectorId, OrgA, new UpdateConnectorRequest { AuthMethod = authMethod }));
+
+        ex.Message.Should().Contain("auth_method must be one of");
+        (await repo.FindAsync(odoo.ConnectorId, OrgA))!.AuthMethod.Should().Be("api_key");
+    }
+
+    [Fact]
+    public async Task UntouchedLegacyValues_AreNotRejudged_OnAnUnrelatedUpdate()
+    {
+        // A row carrying metadata the new rules would refuse — seeded directly, as a row written
+        // before them would be. An update that does not SUPPLY those fields must still succeed.
+        var svc = RegistrationService(out var repo);
+        var legacy = Record(OrgA, Guid.NewGuid(), authMethod: "basic", transportMode: "webhook");
+        await repo.CreateAsync(legacy);
+
+        var updated = await svc.UpdateAsync(
+            legacy.ConnectorId, OrgA, new UpdateConnectorRequest { Version = "2" });
+
+        updated.Version.Should().Be("2");
+        updated.AuthMethod.Should().Be("basic", "an unsupplied field is never re-judged or rewritten");
+        updated.TransportMode.Should().Be("webhook");
+    }
+
+    [Fact]
+    public async Task ARowWhoseSourceHasNoAdapter_IsCheckedOnlyAgainstTheContract()
+    {
+        var svc = RegistrationService(out var repo);
+        var orphan = Record(OrgA, Guid.NewGuid(), sourceSystem: "retired_source", authMethod: "api_key");
+        await repo.CreateAsync(orphan);
+
+        (await svc.UpdateAsync(orphan.ConnectorId, OrgA, new UpdateConnectorRequest { AuthMethod = "oauth2" }))
+            .AuthMethod.Should().Be("oauth2");
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            orphan.ConnectorId, OrgA, new UpdateConnectorRequest { AuthMethod = "banana" }));
+    }
+
+    [Fact]
+    public async Task UpdateValidationMessages_NeverEchoTheSuppliedValue()
+    {
+        var (svc, _, bc) = await RegisteredBusinessCentralAsync();
+        const string injected = "zz-injected-transport-value";
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA, new UpdateConnectorRequest { TransportMode = injected }));
+
+        ex.Message.Should().NotContain(injected);
+    }
+
+    // ── Through the public API ────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Register_ViaApi_Returns201_ForTheTruthfulS1Payload()
+    {
+        var client = factory.CreateClientForOrg(OrgA);
+
+        var resp = await client.PostAsJsonAsync("/v1/connectors", Registration());
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("data").GetProperty("source_system").GetString()
+            .Should().Be(BusinessCentralSourceIdentity.SourceSystem);
+    }
+
+    [Theory]
+    [InlineData("ms_dynamics", "erp")]
+    [InlineData("dynamics365_business_central", "collaboration")]
+    public async Task Register_ViaApi_RejectsInconsistentMetadata_With422ValidationError(
+        string sourceSystem, string connectorType)
+    {
+        var client = factory.CreateClientForOrg(OrgA);
+
+        var resp = await client.PostAsJsonAsync("/v1/connectors",
+            Registration(sourceSystem: sourceSystem, connectorType: connectorType));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await FirstErrorCodeAsync(resp)).Should().Be("VALIDATION_ERROR");
+    }
+
+    [Fact]
+    public async Task Update_ViaApi_AnUnknownTransportMode_Is422_NotAServerError()
+    {
+        var client = factory.CreateClientForOrg(OrgA);
+        var id = await RegisterViaApiAsync(client);
+
+        var resp = await client.PutAsJsonAsync($"/v1/connectors/{id}", new { transport_mode = "banana" });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity,
+            "before S1 this reached the database CHECK and surfaced as a 500");
+        (await FirstErrorCodeAsync(resp)).Should().Be("VALIDATION_ERROR");
+    }
+
+    [Fact]
+    public async Task Capabilities_ReportsTheDescriptor_WithAnEmptyCapabilityList()
+    {
+        var client = factory.CreateClientForOrg(OrgA);
+        var id = await RegisterViaApiAsync(client);
+
+        var resp = await client.GetAsync($"/v1/connectors/{id}/capabilities");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var data = doc.RootElement.GetProperty("data");
+        data.GetProperty("source_system").GetString().Should().Be(BusinessCentralSourceIdentity.SourceSystem);
+        data.GetProperty("connector_type").GetString().Should().Be("erp");
+        data.GetProperty("capabilities").GetArrayLength().Should().Be(0,
+            "S1 implements no operation, so none may be advertised — polling and sync included");
+    }
+
+    [Theory]
+    [InlineData("test-connection")]
+    [InlineData("discovery")]
+    [InlineData("sync")]
+    [InlineData("backfill")]
+    public async Task EveryExecutionRoute_RefusesTheConnector_BecauseNoCapabilityIsDeclared(string route)
+    {
+        var client = factory.CreateClientForOrg(OrgA);
+        var id = await RegisterViaApiAsync(client);
+
+        var resp = await client.PostAsJsonAsync($"/v1/connectors/{id}/{route}", new { });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await FirstErrorCodeAsync(resp)).Should().Be("CONNECTOR_OPERATION_NOT_SUPPORTED");
+    }
+
+    private static async Task<Guid> RegisterViaApiAsync(HttpClient client)
+    {
+        var resp = await client.PostAsJsonAsync("/v1/connectors", Registration());
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return doc.RootElement.GetProperty("data").GetProperty("connector_id").GetGuid();
+    }
+
+    private static async Task<string?> FirstErrorCodeAsync(HttpResponseMessage resp)
+    {
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return doc.RootElement.GetProperty("errors")[0].GetProperty("code").GetString();
+    }
+}

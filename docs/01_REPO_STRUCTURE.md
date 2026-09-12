@@ -88,11 +88,21 @@ orqentra/
 | Type | Convention | Example |
 |------|-----------|---------|
 | Service directories | `orqentra-{name}` | `orqentra-api` |
-| Connector directories | source system name, lowercase | `dynamics365` |
+| Connector directories | source system or product-family name, lowercase | `dynamics365` |
 | Package directories | `shared-{name}` | `shared-types` |
 | Kafka topics | `orqentra.{stage}.{subtopic}` | `orqentra.raw.events.shared` |
 | Redis keys | `orqentra:{domain}:{org_id}:{key}` | `orqentra:health:org_abc123` |
 | PostgreSQL tables | `snake_case` | `entity_canonical` |
+
+**A `connectors/` directory name is not an adapter identity.** These directories are standalone
+connector packages (TypeScript), and several are named for a product FAMILY — `connectors/dynamics365`
+covers Microsoft Dynamics 365 and is a Build-Step-7 placeholder holding only a README. An adapter's
+identity is its exact `connectors.source_system` value, which is per PRODUCT and matched ordinally:
+the implemented Microsoft connector is **Business Central**, identity
+`dynamics365_business_central`, and it lives in-process in `orqentra-api`
+(`Connectors/Dynamics365BusinessCentral/`), not under `connectors/`. Directory name and source
+identity are therefore allowed to differ; `connectors.source_system` is the authority. See
+`docs/06_CONNECTOR_FRAMEWORK.md`.
 
 ---
 

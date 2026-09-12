@@ -100,7 +100,7 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
         var svc = BuildService(out var repo);
 
         var odoo = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
-        var wincc = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("wincc"));
+        var wincc = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("wincc", connectorType: "industrial"));
 
         repo.Count.Should().Be(2);
         odoo.ConnectorId.Should().NotBe(wincc.ConnectorId);
@@ -134,7 +134,7 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
         // Four instances, two of them sharing a source system. None of this may be rejected.
         for (var i = 0; i < 3; i++)
             await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
-        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("wincc"));
+        await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("wincc", connectorType: "industrial"));
 
         repo.Count.Should().Be(4);
 

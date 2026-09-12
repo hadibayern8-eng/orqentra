@@ -74,9 +74,13 @@ public sealed record ConnectorConfigurationField
     public bool Secret { get; init; }
 
     /// <summary>
-    /// Whether the value may change after the connector is first configured. D1 models the
-    /// intent only; nothing here compares against stored state, because D1 has no persistence.
-    /// Enforcement arrives with the configuration store.
+    /// Whether the value may change after the connector is first configured.
+    ///
+    /// ENFORCED by <c>ConnectorConfigurationService</c> on every UPDATE-mode write (revision above
+    /// 0): a write whose effective value for an immutable, non-secret field differs from the stored
+    /// one — including adding or removing it — is refused as a validation failure before any epoch
+    /// is spent. The first configuration (CREATE mode) sets it freely. Secret fields are never
+    /// compared, because their values are not in the document.
     /// </summary>
     public bool Immutable { get; init; }
 

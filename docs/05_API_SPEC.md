@@ -107,6 +107,35 @@ as before. No error code is defined for a discarded verification — it is not a
 
 ---
 
+## Connector Registration Validation
+
+`POST /v1/connectors` and `PUT /v1/connectors/{id}` answer **422 `VALIDATION_ERROR`** in the standard
+envelope when a connector's descriptive metadata disagrees with the adapter registered for its
+`source_system`. Nothing is persisted by a refused request.
+
+| Field | Rule |
+|---|---|
+| `source_system` | Must be an exact registered adapter identity — ordinal, never trimmed, case-folded or aliased. Registered today: `odoo`, `dynamics365_business_central`. |
+| `connector_type` | Must equal the adapter's own type. Registration only — it is not updatable. |
+| `auth_method` | Must be a value the adapter declares, when it declares any. Business Central declares `oauth2`. |
+| `transport_mode` | Must be a value the adapter declares, when it declares any. Business Central declares `polling` (its data is pulled; this does not mean a scheduler exists). |
+| `backfill_supported`, `incremental_sync_supported` | `true` only when the adapter implements that capability today. `false` or omitted is always accepted. |
+
+On `PUT`, only the fields the request supplies are judged, and `auth_method` / `transport_mode` must
+also belong to the shared contract vocabulary — an unknown value is 422, never a server error.
+Messages name the field and the accepted values, never the submitted value.
+
+`GET /v1/connectors/{id}/capabilities` reports only LIVE capabilities. A Business Central connector
+currently reports an empty list, and every execution route (`test-connection`, `discovery`, `sync`,
+`backfill`) answers **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`** for it.
+
+`PUT /v1/connectors/{id}/configuration` refuses a change to a field the connector's configuration
+schema declares **immutable** with **422 `CONFIGURATION_VALIDATION_ERROR`** naming that field, before
+any configuration epoch is spent. For Business Central these are `entra_tenant_id`,
+`environment_name` and `company_id`; a different value means a different connector.
+
+---
+
 ## Connector Backfill Semantics
 
 `POST /v1/connectors/{connectorId}/backfill` requires **ConnectorManage**, not ConnectorOperate: it

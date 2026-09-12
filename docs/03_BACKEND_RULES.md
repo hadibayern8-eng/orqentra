@@ -204,6 +204,18 @@ Mapping it onto the skipped result would turn a deletion race — and every cros
 | No obsolete behaviour survives behind it | Service and repository members that served only the retired route are deleted from the contract AND the implementation — not kept for test convenience. Test observations move to the live read that replaced them. |
 | One reusable error code | Retired routes answer `ENDPOINT_RETIRED` (410), with a message naming the replacement using literal placeholders — never a real id. No per-route retirement codes. The pre-existing `ODOO_LEGACY_CONFIGURATION_RETIRED` is registered and left unchanged. |
 
+### Connector registration consistency
+
+| Rule | Detail |
+|------|--------|
+| Registration metadata must agree with the adapter | `connector_type` must EQUAL the registered adapter descriptor's type; `auth_method` and `transport_mode` must be values the descriptor declares; `backfill_supported` / `incremental_sync_supported` may be `true` only when the adapter declares the LIVE `Backfill` / `IncrementalSync` capability. Enforced in `ConnectorService` before any row is written — a refused request persists nothing. |
+| Descriptor-driven, never source-driven | The rule reads `ConnectorAdapterDescriptor` and nothing else. Generic registration code must never branch on a `source_system` value; a structural test pins that `ConnectorService` names none. A second connector obeys literally the same rule as the first. |
+| Transport modes are not capabilities | `SupportedTransportModes` says how a connector's data ARRIVES (registration truth, fixed by what the source is). `Capabilities` says what the adapter can EXECUTE today (rollout truth, growing slice by slice). `transport_mode = polling` neither requires nor implies the `Polling` capability, which means scheduled execution exists. Never declare an unimplemented capability to get past registration. |
+| Null means unchecked | A descriptor that leaves `SupportedAuthMethods` / `SupportedTransportModes` null keeps the pre-existing behaviour for that field; only the shared contract vocabulary applies. Odoo uses this default, so its registration behaviour is unchanged. Sets are compared ORDINALLY whatever comparer they were built with. |
+| Update judges supplied fields only | `PUT /v1/connectors/{id}` validates only the fields the request carries: first against the shared contract vocabulary — so an unknown `transport_mode` is 422, never a database 500 — then against the descriptor. A stored value the request does not touch is never re-judged, so a row written before a rule existed stays editable. |
+| Capability booleans never over-claim | `false` / `null` is always accepted; `true` for an operation the adapter does not implement is refused. A new connector registers `false` until the slice that implements the capability ships. |
+| Validation messages name fields, not values | A registration or update refusal names the field and the accepted values. It never echoes the submitted value, which on the update path is unconstrained caller input. |
+
 ### Connector health persistence
 
 | Rule | Detail |

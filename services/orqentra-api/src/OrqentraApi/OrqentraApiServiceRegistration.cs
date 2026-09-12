@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authorization;
 using OrqentraApi.Auth;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Execution;
@@ -220,6 +221,18 @@ public static class OrqentraApiServiceRegistration
             IConnectorExecutionEligibilityService<OdooRuntimeConfiguration>,
             ConnectorExecutionEligibilityService<OdooRuntimeConfiguration>>();
 
+        // BUSINESS CENTRAL (connector #2, S1): the same closed generic pair, the same generic gate.
+        // No source-specific eligibility exists — the generic service enforces the fence, the latch,
+        // revision equality, schema matching and credential validity for Business Central exactly as
+        // it does for Odoo. Registered with ZERO consumers: S1 implements no operation, so nothing
+        // resolves this gate yet; registering it now proves composition, lifetimes and ValidateScopes.
+        services.AddScoped<
+            IConnectorRuntimeConfigurationBuilder<BusinessCentralRuntimeConfiguration>,
+            BusinessCentralRuntimeConfigurationBuilder>();
+        services.AddScoped<
+            IConnectorExecutionEligibilityService<BusinessCentralRuntimeConfiguration>,
+            ConnectorExecutionEligibilityService<BusinessCentralRuntimeConfiguration>>();
+
         // GENERIC TEST-CONNECTION VERIFICATION — SLICE A. REGISTERED, STILL NOT CONSUMED.
         //
         // The orchestrator is the ONLY place ordinary runtime verification is written, and nothing in
@@ -373,6 +386,10 @@ public static class OrqentraApiServiceRegistration
         // Registering a second IConnectorAdapter for a source system already claimed makes
         // ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
         services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
+        // Business Central (connector #2, S1). Declares NO capability yet, so every execution route
+        // refuses it through ConnectorAdapterBase; it exists so registration, the capabilities route
+        // and configuration can address the identity. No dependencies — it reaches nothing.
+        services.AddScoped<IConnectorAdapter, BusinessCentralConnectorAdapter>();
         services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
 
         // ── Generic connector read providers (Phase C+1) ──
@@ -393,6 +410,9 @@ public static class OrqentraApiServiceRegistration
         // fields simply has none registered, which is why there is no Configure capability flag.
         // Nothing here reads or writes configuration yet: persistence is D2, Vault routing D3.
         services.AddSingleton<IConnectorConfigurationProvider, OdooConfigurationProvider>();
+        // Business Central (connector #2, S1): schema v1. Singleton for the same reason as Odoo's —
+        // immutable metadata about a connector TYPE, identical for every tenant and instance.
+        services.AddSingleton<IConnectorConfigurationProvider, BusinessCentralConfigurationProvider>();
         services.AddSingleton<IConnectorConfigurationProviderResolver, ConnectorConfigurationProviderResolver>();
 
         // Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.

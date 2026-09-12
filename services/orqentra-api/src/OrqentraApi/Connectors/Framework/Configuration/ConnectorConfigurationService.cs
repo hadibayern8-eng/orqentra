@@ -564,6 +564,19 @@ public sealed class ConnectorConfigurationService(
                 revision: state.Revision);
         }
 
+        // IMMUTABLE FIELDS. An UPDATE may not change the effective value of a field its definition
+        // declares immutable — including adding or removing it. Checked against the stored document
+        // read above, and before the no-op check, the audit or any epoch: a refused change must cost
+        // nothing. The compare-and-set below still pins the revision, so the stored document compared
+        // here is the one the write would replace. CREATE (revision 0) sets these fields freely.
+        if (mode == ConnectorConfigurationValidationMode.Update)
+        {
+            var immutabilityErrors = ImmutableFieldChanges(provider.Definition, state.Configuration, effective);
+            if (immutabilityErrors.Count > 0)
+                return Failed(ConnectorConfigurationRequestStatus.ValidationFailed, immutabilityErrors,
+                    revision: state.Revision);
+        }
+
         var secretChanges = parsed.Secrets
             .Where(s => s.Action != ConnectorSecretAction.Retain)
             .ToList();
@@ -987,6 +1000,36 @@ public sealed class ConnectorConfigurationService(
 
         _ => null,
     };
+
+    /// <summary>
+    /// Every immutable, non-secret field whose EFFECTIVE value would change — absent-to-present and
+    /// present-to-absent included. Value equality over the typed representation, so a Boolean
+    /// <c>true</c> never equals the String "true". Messages name the key, never either value.
+    /// </summary>
+    private static List<ConnectorConfigurationError> ImmutableFieldChanges(
+        ConnectorConfigurationDefinition definition,
+        ConnectorConfigurationDocument stored,
+        ConnectorConfigurationDocument proposed)
+    {
+        var errors = new List<ConnectorConfigurationError>();
+
+        foreach (var field in definition.Fields)
+        {
+            if (!field.Immutable || field.Secret) continue;
+
+            stored.TryGetValue(field.Key, out var before);
+            proposed.TryGetValue(field.Key, out var after);
+
+            if (!Equals(before, after))
+            {
+                errors.Add(new ConnectorConfigurationError(field.Key,
+                    $"Configuration field '{field.Key}' is immutable: it cannot change once the " +
+                    "connector is configured. Register a new connector to use a different value."));
+            }
+        }
+
+        return errors;
+    }
 
     private static ConnectorConfigurationWriteResult Failed(
         ConnectorConfigurationRequestStatus status,

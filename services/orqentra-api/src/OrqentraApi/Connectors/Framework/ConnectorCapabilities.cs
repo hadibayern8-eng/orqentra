@@ -40,7 +40,12 @@ public enum ConnectorCapabilities
     /// <summary>Can re-derive or repair previously ingested history.</summary>
     Backfill = 1 << 4,
 
-    /// <summary>Supports scheduled/timer-driven execution (transport mode "polling").</summary>
+    /// <summary>
+    /// Supports scheduled/timer-driven execution. An EXECUTION capability, not a registration
+    /// transport: which transport_mode values an adapter accepts at registration is declared
+    /// separately, by <see cref="ConnectorAdapterDescriptor.SupportedTransportModes"/>. A pull-based
+    /// adapter with no scheduler accepts transport_mode "polling" without declaring this flag.
+    /// </summary>
     Polling = 1 << 5,
 
     /// <summary>Accepts inbound source-initiated delivery (transport mode "webhook").</summary>

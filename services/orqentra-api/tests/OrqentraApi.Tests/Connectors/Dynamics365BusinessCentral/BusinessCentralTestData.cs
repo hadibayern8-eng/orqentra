@@ -1,0 +1,199 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging.Abstractions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Dto;
+using OrqentraApi.Connectors.Dynamics365BusinessCentral;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Secrets;
+using Keys = OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralConfigurationProvider.Keys;
+
+namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
+
+/// <summary>
+/// Shared Business Central S1 fixtures. Every identifier is canonical and obviously fake, and the
+/// fixture secret is distinctive so a leak anywhere is trivially searchable.
+/// </summary>
+internal static class BusinessCentralTestData
+{
+    public const string TenantId = "0bc10000-0000-4000-8000-00000000e001";
+    public const string ClientId = "0bc10000-0000-4000-8000-00000000c001";
+    public const string RotatedClientId = "0bc10000-0000-4000-8000-00000000c002";
+    public const string CompanyId = "0bc10000-0000-4000-8000-00000000f001";
+    public const string OtherCompanyId = "0bc10000-0000-4000-8000-00000000f002";
+    public const string Environment = "production";
+
+    public const string ClientSecret = "bc-s1-fixture-secret-NOT-A-REAL-CREDENTIAL";
+
+    /// <summary>
+    /// The TRUTHFUL S1 registration. Both capability booleans are false because nothing is
+    /// implemented yet — persisting "true" would be a promise about behaviour the adapter cannot
+    /// deliver. polling_interval_sec is required by the existing polling rule and is inert: no
+    /// scheduler exists for this connector. retry_policy and rate_limit_policy are stored, never
+    /// consumed.
+    /// </summary>
+    public static RegisterConnectorRequest Registration(
+        string sourceSystem = BusinessCentralSourceIdentity.SourceSystem,
+        string connectorType = "erp",
+        string authMethod = "oauth2",
+        string transportMode = "polling",
+        bool? backfill = false,
+        bool? incremental = false) => new()
+    {
+        ConnectorType = connectorType,
+        SourceSystem = sourceSystem,
+        AuthMethod = authMethod,
+        TransportMode = transportMode,
+        PollingIntervalSec = 900,
+        EventTypeDefinitions =
+        [
+            new EventTypeDefinition
+            {
+                EventType = "sales_order_upserted",
+                DefaultCategory = "commercial",
+                DefaultSubcategory = "sales_order",
+                DefaultSeverity = "info",
+            },
+            new EventTypeDefinition
+            {
+                EventType = "inventory_ledger_entry_upserted",
+                DefaultCategory = "inventory",
+                DefaultSubcategory = "item_ledger_entry",
+                DefaultSeverity = "info",
+            },
+        ],
+        UesMapping = new(),
+        RetryPolicy = new RetryPolicy { MaxRetries = 0, BackoffStrategy = "exponential", DlqTopic = "" },
+        RateLimitPolicy = new RateLimitPolicy { MaxRequestsPerMinute = 60, BurstCeiling = 1 },
+        Version = "1",
+        BackfillSupported = backfill,
+        IncrementalSyncSupported = incremental,
+    };
+
+    public static OdooConnectorAdapter OdooAdapter() => new(
+        new RecordingOdooConnectorService(),
+        new RecordingOdooDiscoveryService(),
+        new RecordingOdooBackfillService(),
+        TestConnectionWiring.Unused());
+
+    /// <summary>The REAL adapters, both of them, exactly as production registers them.</summary>
+    public static IConnectorAdapterResolver Adapters()
+        => new ConnectorAdapterResolver([OdooAdapter(), new BusinessCentralConnectorAdapter()]);
+
+    /// <summary>The REAL providers, both of them.</summary>
+    public static ConnectorConfigurationProviderResolver Providers()
+        => new([new OdooConfigurationProvider(), new BusinessCentralConfigurationProvider()]);
+
+    public static ConnectorService RegistrationService(out InMemoryConnectorRepository repo)
+    {
+        repo = new InMemoryConnectorRepository();
+        return new ConnectorService(repo, Adapters(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(),
+            NullLogger<ConnectorService>.Instance);
+    }
+
+    /// <summary>What a valid CREATE sends: the four identifiers. Toggles and lookback take defaults.</summary>
+    public static Dictionary<string, object> CreateValues(
+        string environment = Environment, string companyId = CompanyId, string clientId = ClientId) => new()
+    {
+        [Keys.EntraTenantId] = TenantId,
+        [Keys.ClientId] = clientId,
+        [Keys.EnvironmentName] = environment,
+        [Keys.CompanyId] = companyId,
+    };
+
+    /// <summary>A STORED document: what the validator persists, every field present with its default.</summary>
+    public static Dictionary<string, object> StoredValues() => new()
+    {
+        [Keys.EntraTenantId] = TenantId,
+        [Keys.ClientId] = ClientId,
+        [Keys.EnvironmentName] = Environment,
+        [Keys.CompanyId] = CompanyId,
+        [Keys.SyncSalesOrders] = true,
+        [Keys.SyncInventoryLedgerEntries] = true,
+        [Keys.InitialLookbackDays] = 30L,
+    };
+
+    public static ConnectorConfigurationDocument StoredDocument() => Document(StoredValues());
+
+    public static ConnectorConfigurationDocument Document(IReadOnlyDictionary<string, object> values)
+        => ConnectorConfigurationDocument.Create(values.Select(kv =>
+            new KeyValuePair<string, ConnectorConfigurationValue>(kv.Key, Value(kv.Value))));
+
+    public static ConnectorConfigurationValue Value(object value) => value switch
+    {
+        string s => ConnectorConfigurationValue.FromString(s),
+        bool b => ConnectorConfigurationValue.FromBoolean(b),
+        int i => ConnectorConfigurationValue.FromInteger(i),
+        long l => ConnectorConfigurationValue.FromInteger(l),
+        _ => throw new ArgumentException($"Unsupported fixture value type {value.GetType().Name}."),
+    };
+
+    /// <summary>
+    /// A configuration PUT body in the wire shape. <paramref name="secretAction"/> null sends an
+    /// empty secrets array (omission means retain).
+    /// </summary>
+    public static JsonElement Body(
+        IReadOnlyDictionary<string, object> values,
+        string? secretAction = "set",
+        string secretValue = ClientSecret,
+        int schemaVersion = BusinessCentralConfigurationProvider.CurrentSchemaVersion)
+    {
+        var valuesNode = new JsonObject();
+        foreach (var (key, value) in values)
+        {
+            valuesNode[key] = value switch
+            {
+                string s => JsonValue.Create(s),
+                bool b => JsonValue.Create(b),
+                int i => JsonValue.Create(i),
+                long l => JsonValue.Create(l),
+                _ => throw new ArgumentException($"Unsupported fixture value type {value.GetType().Name}."),
+            };
+        }
+
+        var secrets = new JsonArray();
+        if (secretAction is not null)
+        {
+            var entry = new JsonObject { ["key"] = Keys.ClientSecret, ["action"] = secretAction };
+            if (secretAction == "set") entry["value"] = secretValue;
+            secrets.Add(entry);
+        }
+
+        var root = new JsonObject
+        {
+            ["schema_version"] = schemaVersion,
+            ["values"] = valuesNode,
+            ["secrets"] = secrets,
+        };
+
+        return JsonDocument.Parse(root.ToJsonString()).RootElement.Clone();
+    }
+
+    public static string CanonicalReference(string organizationId, Guid connectorId)
+        => CredentialReference.Create("development", Guid.Parse(organizationId), connectorId).ToString();
+
+    /// <summary>A connector record seeded DIRECTLY — bypassing registration, like a pre-existing row.</summary>
+    public static ConnectorRecord Record(
+        string organizationId,
+        Guid connectorId,
+        string sourceSystem = BusinessCentralSourceIdentity.SourceSystem,
+        string authMethod = "oauth2",
+        string transportMode = "polling") => new()
+    {
+        ConnectorId = connectorId,
+        OrganizationId = organizationId,
+        ConnectorType = "erp",
+        SourceSystem = sourceSystem,
+        AuthMethod = authMethod,
+        TransportMode = transportMode,
+        PollingIntervalSec = 900,
+        CredentialRef = CanonicalReference(organizationId, connectorId),
+        Version = "1",
+        Enabled = true,
+        CreatedAt = DateTimeOffset.UtcNow,
+        UpdatedAt = DateTimeOffset.UtcNow,
+    };
+}

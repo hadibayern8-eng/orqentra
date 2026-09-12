@@ -13,9 +13,15 @@ namespace OrqentraApi.Tests.Connectors;
 /// </summary>
 public static class ConnectorTestData
 {
-    public static RegisterConnectorRequest ValidPollingRequest(string sourceSystem = "odoo") => new()
+    /// <summary>
+    /// A valid polling registration. <paramref name="connectorType"/> exists because registration now
+    /// requires connector_type to EQUAL the adapter's own: a test adapter declaring another type
+    /// (the suite's industrial WinCC stub) must be registered truthfully rather than as "erp".
+    /// </summary>
+    public static RegisterConnectorRequest ValidPollingRequest(
+        string sourceSystem = "odoo", string connectorType = "erp") => new()
     {
-        ConnectorType = "erp",
+        ConnectorType = connectorType,
         SourceSystem  = sourceSystem,
         AuthMethod    = "api_key",
         TransportMode = "polling",

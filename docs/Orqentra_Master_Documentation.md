@@ -1331,7 +1331,7 @@ yet, and keying it by tenant would hand an attacker a fresh budget for every nam
 
 | Type | Category | Transport |
 |------|----------|---------|
-| `odoo`, `sap`, `ms_dynamics` | business_system | REST polling |
+| `odoo`, `sap`, `dynamics365_business_central` | business_system | REST polling |
 | `slack`, `jira`, `zoom`, `microsoft_teams` | business_system | Webhook + API |
 | `gmail`, `exchange` | business_system | IMAP/Graph API |
 | `siemens_s7`, `scada_generic` | industrial_system | gRPC Agent / MQTT |
