@@ -309,13 +309,12 @@ public sealed class BusinessCentralTestConnectionTests
 
     // ── Every other operation is still unsupported ───────────────────────────
 
+    /// <summary>Discovery became live in S4 and is covered by its own suites; sync and backfill are not.</summary>
     [Fact]
-    public async Task DiscoverySyncAndBackfill_RemainUnsupported()
+    public async Task SyncAndBackfill_RemainUnsupported()
     {
         var rig = Build();
 
-        await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
-            () => rig.Adapter.DiscoverAsync(Context()));
         await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
             () => rig.Adapter.SyncAsync(Context(), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual }));
         await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(

@@ -96,10 +96,30 @@ internal static class BusinessCentralTestData
                 "This adapter fixture exists to read the descriptor and never runs a test connection.");
     }
 
-    /// <summary>The real adapter. S2 gives it one dependency: the generic orchestrator.</summary>
+    /// <summary>
+    /// An operational orchestrator that is never invoked, for fixtures that do not exercise discovery.
+    /// It THROWS rather than returning a fabricated run: <c>ConnectorOperationalRun</c> can only be
+    /// minted by the framework, so discovery mapping is proven through the REAL orchestrator.
+    /// </summary>
+    private sealed class UnusedDiscoveryOrchestrator
+        : IConnectorOperationOrchestrator<
+            BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>
+    {
+        public Task<ConnectorOperationalRun<ConnectorDiscoveryOutcome>> RunAsync(
+            ConnectorExecutionContext context, BusinessCentralDiscoveryRequest request, CancellationToken ct = default)
+            => throw new NotSupportedException(
+                "This adapter fixture does not exercise discovery.");
+    }
+
+    /// <summary>
+    /// The real adapter. Its two dependencies are the generic orchestrators: test-connection (S2) and the
+    /// operational orchestrator closed over Business Central discovery (S4).
+    /// </summary>
     public static BusinessCentralConnectorAdapter Adapter(
-        IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>? orchestrator = null)
-        => new(orchestrator ?? new UnusedOrchestrator());
+        IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>? orchestrator = null,
+        IConnectorOperationOrchestrator<
+            BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>? discovery = null)
+        => new(orchestrator ?? new UnusedOrchestrator(), discovery ?? new UnusedDiscoveryOrchestrator());
 
     /// <summary>The REAL adapters, both of them, exactly as production registers them.</summary>
     public static IConnectorAdapterResolver Adapters()

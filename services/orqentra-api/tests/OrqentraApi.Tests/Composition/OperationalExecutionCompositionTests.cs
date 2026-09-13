@@ -207,9 +207,13 @@ public sealed class OperationalExecutionCompositionTests
 
         executorRegistrations.Select(d => d.ImplementationType!.Name)
             .Should().BeEquivalentTo(
-                new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor" },
-                "discovery and sync are migrated; BACKFILL registers its own executor when it is " +
-                "cut over, and must update this ledger to do so");
+                new[]
+                {
+                    "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor",
+                    "BusinessCentralDiscoveryExecutor",
+                },
+                "Odoo's three ordinary operations and Business Central discovery (S4) are the " +
+                "registered executors; any further executor must update this ledger to register");
 
         executorRegistrations.Should().OnlyContain(d => d.Lifetime == ServiceLifetime.Scoped,
             "an executor composes scoped source dependencies; a singleton would be the " +

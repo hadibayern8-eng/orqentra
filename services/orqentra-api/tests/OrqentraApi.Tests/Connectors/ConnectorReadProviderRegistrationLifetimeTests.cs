@@ -51,10 +51,10 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
     }
 
     [Fact]
-    public void OdooHistoryAndDiscoveryReadProviders_AreBothRegistered_Scoped()
+    public void TheHistoryAndDiscoveryReadProviders_AreExactlyTheApprovedSet_AllScoped()
     {
-        // C+1-C1 added the first concrete provider (Odoo history), scoped. C+1-C2 adds the second
-        // (Odoo discovery read), also scoped.
+        // C+1-C1 added the first concrete provider (Odoo history), scoped. C+1-C2 added the second (Odoo
+        // discovery read), also scoped. Business Central S4 adds the third: its discovery read.
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -77,11 +77,20 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
         historyProviderDescriptor.ImplementationType.Should().Be(
             typeof(OrqentraApi.Connectors.Odoo.OdooConnectorHistoryProvider));
 
-        var discoveryProviderDescriptor = services.Single(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider));
-        discoveryProviderDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped,
-            "the Odoo discovery-read provider delegates to a scoped repository, so it must never be singleton");
-        discoveryProviderDescriptor.ImplementationType.Should().Be(
-            typeof(OrqentraApi.Connectors.Odoo.OdooDiscoveryReadProvider));
+        var discoveryProviderDescriptors = services
+            .Where(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider))
+            .ToList();
+
+        discoveryProviderDescriptors.Select(d => d.ImplementationType).Should().BeEquivalentTo(
+            new[]
+            {
+                typeof(OrqentraApi.Connectors.Odoo.OdooDiscoveryReadProvider),
+                typeof(OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryReadProvider),
+            },
+            "one discovery-read provider per source system that supports discovery reads, never a duplicate");
+
+        discoveryProviderDescriptors.Should().OnlyContain(d => d.Lifetime == ServiceLifetime.Scoped,
+            "a discovery-read provider delegates to a scoped repository, so it must never be singleton");
     }
 }
 

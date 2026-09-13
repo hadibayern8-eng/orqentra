@@ -4140,4 +4140,206 @@ only the migration, the operator grant script and read-only verification.
 development is at **V038**, and any later correction is V039 or higher. Business Central S1 and S2
 COMPLETE. Second connector IN PROGRESS. Item 10 IN PROGRESS. The Business Central CONNECTOR itself is
 NOT done: it still declares only `TestConnection`, and the S3 tables have no production consumer.
-Next: **S4 — Business Central Discovery — NOT STARTED.**
+Next: **S4 — Business Central Discovery** — COMPLETE; see the S4 section below. The statements above
+about S3's dormant tables and Business Central's single capability describe S3 at its own commit; S4
+changes both for discovery only.
+
+---
+
+## Business Central S4 — Discovery — COMPLETE
+
+S4 makes discovery the second real Business Central operation: which of the two approved entities the
+configured application can read, learned with the least data the source can give, appended to the S3
+`connector_discovery_snapshots` table, and read back through the existing generic discovery route. No
+migration was added (**no V039**; V038 unchanged at its frozen SHA-256), no sync,
+backfill, polling, scheduler, mapper, history provider or claim/checkpoint consumer exists, and no
+frontend file changed. Business Central now declares exactly `TestConnection | Discovery`.
+
+### What was added
+
+- **`BusinessCentralDiscoveryExecutor`** — the one executor, closed over
+  `IConnectorOperationExecutor<BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest,
+  ConnectorDiscoveryOutcome>`. Dependencies: `ISecretStore`, the S2 token client, the S2 API client,
+  `IConnectorDiscoverySnapshotRepository`, a logger. **No** connector, configuration or health
+  repository, no gate, no builder.
+- **`BusinessCentralApiClient.ProbeEntityCollectionAsync`** — one entity-collection probe beside the
+  unchanged S2 `ProbeCompanyAsync`; **`BusinessCentralEndpointPolicy.EntityCollectionProbePath`** builds
+  its path from a closed entity enum.
+- **`BusinessCentralDiscoveryReadProvider`** — `IConnectorDiscoveryReadProvider`, depending only on the
+  snapshot repository.
+- **Adapter** — `DiscoverCoreAsync` delegates to the generic operational orchestrator, exactly as
+  test connection delegates to its orchestrator. The adapter holds no persistence.
+- **Registration** — the executor and the read provider, both scoped. The S3 discovery store now has a
+  production consumer; the sync store remains dormant.
+
+### Admission: the generic operational path, unchanged
+
+`POST /v1/connectors/{id}/discovery` → tenant-scoped connector lookup (another tenant's connector is
+404 before anything else) → adapter capability gate → `IConnectorOperationOrchestrator` →
+`ResolveOperationalAsync`: the fence, provider, configured document, schema version, verification
+latch **with revision equality**, no pending secret mutation, a usable credential reference, the runtime
+builder. Any refusal is a `failed` discovery carrying the gate's reason, with **no** Vault read,
+Microsoft call or snapshot. Admission is decided **once, at start**: the captured configuration carries
+its revision, and that revision is what the snapshot records even if the configuration changes while
+the discovery runs; the next run is then refused until the new epoch is verified.
+
+### Exactly five external acts, each at most once, in this order
+
+| # | Act | A failure here |
+|---|---|---|
+| 1 | One Vault read of the client secret | Missing → `failed` (missing secret); Vault unreachable → propagates (503) |
+| 2 | One Entra client-credentials token | `failed`, nothing else sent |
+| 3 | The S2 company probe, same token | Any failure is **global**: `failed`, zero entity probes |
+| 4 | `salesOrders` collection probe | 401/403/404 are entity facts; anything else is global |
+| 5 | `itemLedgerEntries` collection probe | same as 4 |
+
+The token is a local of the one call: two discoveries read the secret twice and request two tokens. No
+retry, no cache. The company probe only establishes the baseline — token, environment and company all
+work right now — before an entity refusal is read as a fact about that entity; it does **not** prove
+why an entity was refused, and nothing claims it does.
+
+### Minimal-data probe
+
+`GET /v2.0/{environment}/api/v2.0/companies({companyId})/{salesOrders|itemLedgerEntries}?$top=1&$select=id`
+— no `$expand`, `$filter`, `$orderby`, `$skip`, `$count` or business field. The S2 client rules apply
+unchanged: exact host, HTTPS, GET only, redirects disabled and a 3xx refused, one linked deadline over
+headers **and** body, the 128 KiB response cap, classification by status only. A 200 is accepted only
+as a JSON object whose `value` is an array of at most one row, and a row only as an object with a
+string GUID `id`; anything else is a response-contract failure. **Only the entity key and the HTTP
+status are logged**; no row, id or body is logged, returned or persisted.
+
+### Entity semantics (binding decisions C–F)
+
+| Probe answer | `available` | `accessible` | `recommended_for_sync` | `field_count` | `access_error` |
+|---|---|---|---|---|---|
+| 200, valid collection (**including empty**) | true | true | true | **1** | null |
+| 401 / 403 | true | false | false | 0 | fixed access-denied text |
+| 404 | false | false | false | 0 | fixed not-available text |
+
+`field_count = 1` means the probe's `$select=id` was accepted — it is never derived from rows,
+properties or metadata. The access-denied text is deliberately broad ("Business Central refused access
+to this entity. Check the app's Business Central permissions and access policies."): Microsoft documents
+several ways an authenticated application can be refused, so naming a permission set as the cause would
+be a guess presented as a fact. `recommended_for_sync` equals accessibility, and the configuration's
+sync toggles alter nothing. Groups are `sales` and `inventory`.
+
+### Outcome and persistence
+
+- **Both entities produced a fact** → `succeeded` (even when neither is accessible), message
+  "Discovered entity accessibility for the configured Business Central company.", `entities_discovered`
+  2, `entities_recommended_for_sync` = accessible count, **`source_version` null** (API v2.0 is not a
+  product version and no extra call manufactures one). Each inaccessible entity is also a top-level
+  warning `"{entity}: {access_error}"`, because the frozen `POST` entity shape has no `access_error`.
+- **Transient or protocol failure** — 408, 429, 5xx, any other unexpected status, a redirect, a
+  timeout, a transport error, an oversized or malformed body — on the company check or either entity →
+  `failed`, **no later probe, no snapshot**. A transient answer is never persisted as a durable
+  inaccessible entity.
+- **Append only on success, at the captured revision.** Caller cancellation after the probes persists
+  nothing. `AppendSuccessAsync(organizationId, connectorId, entities, sourceVersion: null,
+  configuration.ConfigurationRevision)` — one immutable row; a second success appends a second row.
+- **A database failure propagates** — not a source failure and not an entity fact; reporting success
+  without the durable snapshot would be untrue. It surfaces as **500 `INTERNAL_ERROR`** with the fixed
+  message.
+
+### Discovery writes no health (binding decision B)
+
+No `IConnectorHealthWriter` in the executor, the adapter or the read provider. A successful discovery
+does not advance `last_successful_sync_at`; a failed one does not record the source unreachable; a
+snapshot-store failure changes no health column. Test connection (and, later, sync) remain the
+operations that record reachability. Pinned structurally and measured on real PostgreSQL.
+
+### Generic read
+
+`GET /v1/connectors/{id}/discovery` is unchanged: tenant lookup (404) → adapter exists (409) → provider
+resolves (422) → provider. The Business Central provider returns the **latest** persisted row for the
+exact `(organization_id, connector_id)` on the context — never inferring a sole instance — projected as
+`status = success`, `error = null`, `discovered_at` and `entities` from the row. `configuration_revision`
+and `source_version` are persistence-only and not projected. No row → null → **404 `NOT_FOUND`**
+"No discovery snapshot found for this connector."
+
+### Recorded deviations
+
+- Two pre-existing stale comments outside S4 (`ConnectorTestConnectionOutcome.cs`,
+  `OdooRuntimeConfigurationBuilder.cs`) were left untouched.
+- The real-RLS suite overrides the Odoo test-connection orchestrator with an unused stub, because the
+  shared factory's Odoo wiring casts `IConnectorRepository` to the in-memory repository and this suite
+  maps it to PostgreSQL. No production wiring changed.
+- The database-failure cases simulate an Npgsql failure at the snapshot-store boundary (a wrapper around
+  the real PostgreSQL store); PostgreSQL itself was not made to fail.
+
+### Evidence
+
+Real-database suites ran as `orqentra_api` (`rolsuper = false`, `rolbypassrls = false`) against the
+disposable `orqentra_rls_test` (at V038). Real development was touched **read-only** only: still at
+V038, checksum `485440298`, no V039 row, zero discovery snapshot rows. No Microsoft endpoint was
+contacted by any test — every Business Central HTTP exchange is a local handler.
+
+- **Entity probe — 73 / 0 / 0**: the exact path and `$top=1&$select=id` query and nothing else; an empty
+  collection and one valid row are accessible; 401/403 → access denied and 404 → not available, each
+  with its fixed text; the broad access-denied text claims no single root cause; every other status,
+  a redirect (never followed), each out-of-contract body shape, oversized declared and length-less
+  bodies, transport failure, client timeout and a stalled body are failures, never facts; caller
+  cancellation propagates unclassified; no response content reaches a log line or a result message.
+- **Executor — 59 / 0 / 0**: one secret, one token, three GETs, one append, in the approved order with an
+  operation-local token; two discoveries read two secrets and request two tokens; the field-count and
+  accessibility mapping for every mix of entity facts, including both collections empty; sync toggles
+  change nothing; missing secret, Vault outage, token refusal and company failure (including an
+  oversized company answer) stop before any entity probe and persist nothing; a transient or protocol
+  failure on either entity persists nothing; append failure propagates; cancellation between probes,
+  after both probes and during a body read persists nothing; no vendor payload, secret, token or
+  returned id reaches the snapshot, the outcome or a log.
+- **Read provider — 7 / 0 / 0**: exact projection and frozen serialized fields; null → 404 path; exact
+  organization and connector; latest wins; no connector id refused.
+- **Orchestration — 15 / 0 / 0** (real orchestrator and eligibility service): success at the admitted
+  epoch with no health write; never verified, unverified update, pending secret mutation, unconfigured,
+  schema mismatch and unusable credential reference each a failed discovery before Vault, Microsoft or
+  persistence; another tenant's connector not found; a configuration change mid-run keeps the captured
+  revision and blocks the next run; Vault outage, store failure and cancellation propagate with no
+  snapshot and no health; sync and backfill unsupported.
+- **API — 10 / 0 / 0** (full HTTP pipeline): the frozen `POST` wire shape and the projected `GET`; `GET`
+  404 before any success; a second success is a second row; another tenant 404 on `POST` and `GET` before
+  Vault, Microsoft or the store; two Business Central connectors in one organization read only their own
+  snapshot; an unverified connector and a global source failure persist nothing; a store failure is 500
+  `INTERNAL_ERROR` with the fixed message and no health write; sync and backfill 422.
+- **Real-PostgreSQL discovery RLS — 9 / 0 / 0**, zero RLS skips (production HTTP stack, production
+  registration and configuration services, real snapshot repository): exactly one row for exactly that
+  connector and no health column change; another tenant 404 on `POST` with zero Vault, Microsoft and
+  rows, and 404 on `GET` before the provider reads the store; two connectors each read their own latest
+  row; a global failure appends nothing; a second success appends a second immutable row; the row records
+  the admitted revision when the configuration moves mid-run; the runtime role cannot `UPDATE` or
+  `DELETE` a snapshot; a store failure after source success is 500, appends nothing and writes no health.
+- **Pins deliberately updated for S4**: Business Central namespace type set, capability pins (structure,
+  registration HTTP, composition), adapter dependency pin, network-type file ledger, deadline call
+  counts, the "no discovery" guard (now a guard forbidding sync, backfill and any S5 surface), the
+  operational executor inventory and permitted references, the orchestrator consumer ledger, and the
+  discovery read-provider registration set (exactly Odoo and Business Central, all scoped).
+- **Business Central (all) — 500 / 0 / 0** (structure 27, registration 50, test connection 12).
+  **Tenancy real-RLS — 296 / 0 / 0, zero RLS skips** (claim concurrency 15, checkpoint + run 17,
+  persistence 26, catalog 16 — unchanged from S3). **Odoo namespace — 477 / 0 / 0**, Odoo discovery
+64 / 0 / 0 — identical to the S3 full run under the same class grouping (the S3 "551" above used a
+different grouping).
+  **Composition — 14 / 0 / 0. Migration guard + V038 freeze — 55 / 0 / 0.**
+- **Full `orqentra-api` with the RLS environment ACTIVE — 2989 total: 2951 passed / 0 failed / 38
+  skipped**, after a clean `--no-incremental` rebuild (0 errors; warnings only in pre-existing files S4
+  did not touch). The 38 are the same four env-gated real-Vault suites as S3 (`VaultHarness` 6,
+  `VaultFencingHarness` 5, `ConnectorConfigurationVaultAcceptance` 18, `ConnectorSecretMigration` 9);
+  S3 was 2809 / 2771 / 0 / 38, so S4 added 180 tests and no new skip.
+- **Non-vacuity: twenty-two probes (P1–P22), every one detected**, each compiled, failed its intended
+  tests, and was restored SHA-256 byte-identical; afterwards all 240 production `.cs` files hashed
+  identically to the pre-probe state. P1 discovery admitted by desired-for-verification instead of
+  operational eligibility; P2 the pending-secret-mutation fence removed from both the gate and the
+  eligibility predicate; P3 revision equality dropped; P4 a second token per entity; P5 `$select` widened
+  to business fields; P6 an empty 200 classified inaccessible; P7 an entity refusal made global; P8 a
+  5xx classified as access denied; P9 an append before a global failure; P10 the execution controller
+  given a fixed organization instead of the JWT's; P11 the snapshot store read before the tenant check on
+  `GET`; P12 the append at revision + 1; P13 a health writer recording the source unreachable on a store
+  failure; P14 a health writer advancing `last_successful_sync_at`; P15 a snapshot repository on the
+  adapter; P16 a persistence-only field projected into `error`; P17 `Polling` advertised; P18 a raw row
+  logged; P19 the company probe removed; P20 `field_count` 0 for an accessible entity; P21 the old
+  permission-set-cause message; P22 the company probe kept but its failure ignored.
+
+**Status:** Business Central S4 — Discovery COMPLETE. Business Central S1, S2 and S3 COMPLETE. Business
+Central declares exactly `TestConnection` and `Discovery`. **V038 APPLIED TO REAL DEVELOPMENT and
+FROZEN**, unchanged; real development is at **V038**; no V039. Second connector IN PROGRESS. Item 10 IN
+PROGRESS. The Business Central CONNECTOR itself is NOT done: no sync, backfill or scheduled execution
+exists. Next: **S5 — Business Central Sync — NOT STARTED.**

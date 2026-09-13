@@ -52,6 +52,67 @@ public readonly record struct BusinessCentralTokenResult(
 }
 
 /// <summary>
+/// THE CLOSED SET OF BUSINESS CENTRAL ENTITIES DISCOVERY MAY PROBE — the two S0-approved v1 streams.
+///
+/// An enum, not a string, so an entity segment can never arrive from a request, a database column, the
+/// connector configuration or a persisted snapshot: the only values that exist are the ones declared
+/// here, and <see cref="BusinessCentralEndpointPolicy.EntitySourceKey"/> maps each to its fixed path
+/// segment. Adding a member is a scope decision, and a structural test pins this exact set.
+/// </summary>
+public enum BusinessCentralDiscoveryEntity
+{
+    SalesOrders,
+    ItemLedgerEntries,
+}
+
+/// <summary>What one entity collection probe established.</summary>
+public enum BusinessCentralEntityAccess
+{
+    /// <summary>HTTP 200, a valid collection, and <c>$select=id</c> accepted.</summary>
+    Accessible,
+
+    /// <summary>HTTP 401 or 403 — a durable accessibility fact about this entity.</summary>
+    AccessDenied,
+
+    /// <summary>HTTP 404 — the endpoint reported the entity absent.</summary>
+    NotAvailable,
+
+    /// <summary>
+    /// NOT an entity fact: a transient, protocol or response-contract failure. Discovery as a whole fails
+    /// and nothing is persisted, because recording it as "inaccessible" would turn a temporary outage into
+    /// durable false configuration information.
+    /// </summary>
+    Failed,
+}
+
+/// <summary>
+/// One entity probe's result. <see cref="Message"/> is ALWAYS a constant from
+/// <see cref="BusinessCentralSourceMessages"/> or empty — never a vendor body, a vendor error code, a
+/// returned id or anything else the response carried.
+/// </summary>
+public readonly record struct BusinessCentralEntityProbeResult(BusinessCentralEntityAccess Access, string Message)
+{
+    public static BusinessCentralEntityProbeResult Accessible()
+        => new(BusinessCentralEntityAccess.Accessible, string.Empty);
+
+    public static BusinessCentralEntityProbeResult AccessDenied()
+        => new(BusinessCentralEntityAccess.AccessDenied, BusinessCentralSourceMessages.EntityAccessDenied);
+
+    public static BusinessCentralEntityProbeResult NotAvailable()
+        => new(BusinessCentralEntityAccess.NotAvailable, BusinessCentralSourceMessages.EntityNotAvailable);
+
+    public static BusinessCentralEntityProbeResult Fail(string message)
+        => new(BusinessCentralEntityAccess.Failed, message);
+}
+
+/// <summary>
+/// Business Central discovery's request: it has no inputs. Discovery always probes the closed entity set
+/// against the already-approved configuration, and the configuration's sync toggles deliberately do not
+/// narrow it — they select what S5 will sync, not what the source exposes.
+/// </summary>
+public readonly record struct BusinessCentralDiscoveryRequest;
+
+/// <summary>
 /// Every operator-facing sentence this connector can produce. FIXED SERVER-AUTHORED TEXT.
 ///
 /// They are constants so that a test can assert the exact string a caller receives, and so that no
@@ -109,6 +170,24 @@ public static class BusinessCentralSourceMessages
 
     public const string Connected =
         "Connected to Business Central and resolved the configured company.";
+
+    // ── Discovery (S4) ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A 401 or 403 on ONE entity collection after the same token read the company. Deliberately does
+    /// not name a root cause: Microsoft documents several ways an authenticated application can be
+    /// refused a resource, so claiming a missing permission set would be a guess presented as a fact.
+    /// </summary>
+    public const string EntityAccessDenied =
+        "Business Central refused access to this entity. Check the app's Business Central permissions " +
+        "and access policies.";
+
+    /// <summary>A 404 on ONE entity collection after the same token resolved the company.</summary>
+    public const string EntityNotAvailable =
+        "Business Central does not expose this entity in the configured environment.";
+
+    public const string DiscoveryCompleted =
+        "Discovered entity accessibility for the configured Business Central company.";
 
     // ── Verification warnings, Business Central's own copies ──────────────────
     // Deliberately local rather than shared with Odoo: see the adapter's projection note.

@@ -242,6 +242,53 @@ public sealed class ProductionCompositionTests
         providers.Resolve(identity).Definition.SourceSystem.Should().Be(identity);
     }
 
+    /// <summary>
+    /// BUSINESS CENTRAL DISCOVERY IN THE REAL GRAPH (S4).
+    ///
+    /// The operational orchestrator closed over Business Central discovery resolves to the generic
+    /// implementation, its executor is the production Business Central executor under the same identity,
+    /// exactly ONE Business Central discovery-read provider is registered, and the adapter declares
+    /// exactly Test Connection and Discovery — all resolved from the production composition.
+    /// </summary>
+    [Fact]
+    public void BusinessCentralDiscovery_IsComposedOnTheOperationalBoundary_WithExactlyOneReadProvider()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        const string identity = OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralSourceIdentity.SourceSystem;
+
+        services.GetRequiredService<IConnectorOperationOrchestrator<
+                OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralRuntimeConfiguration,
+                OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryRequest,
+                OrqentraApi.Connectors.Framework.ConnectorDiscoveryOutcome>>()
+            .Should().BeOfType<ConnectorOperationOrchestrator<
+                OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralRuntimeConfiguration,
+                OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryRequest,
+                OrqentraApi.Connectors.Framework.ConnectorDiscoveryOutcome>>();
+
+        var executor = services.GetRequiredService<IConnectorOperationExecutor<
+            OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralRuntimeConfiguration,
+            OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryRequest,
+            OrqentraApi.Connectors.Framework.ConnectorDiscoveryOutcome>>();
+        executor.Should().BeOfType<OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryExecutor>();
+        executor.SourceSystem.Should().Be(identity);
+
+        services.GetServices<OrqentraApi.Connectors.Framework.Reads.IConnectorDiscoveryReadProvider>()
+            .Where(p => p.SourceSystem == identity)
+            .Should().ContainSingle("one Business Central discovery-read provider, never a duplicate")
+            .Which.Should().BeOfType<OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralDiscoveryReadProvider>();
+
+        services.GetRequiredService<OrqentraApi.Connectors.Framework.Reads.IConnectorDiscoveryReadProviderResolver>()
+            .RegisteredIdentities.Should().Equal("dynamics365_business_central", "odoo");
+
+        services.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>()
+            .Resolve(identity).Descriptor.Capabilities.Should().Be(
+                OrqentraApi.Connectors.Framework.ConnectorCapabilities.TestConnection
+                | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Discovery);
+    }
+
     // ── Fixture ───────────────────────────────────────────────────────────────
 
     private static ServiceProvider BuildProductionProvider()

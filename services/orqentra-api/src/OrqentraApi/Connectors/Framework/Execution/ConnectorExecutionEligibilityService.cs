@@ -39,9 +39,10 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 /// decision in the caller's hands, which is the one place it must never live. A caller selects a
 /// legitimate OPERATION; it cannot assert that the invariant does not apply to it.
 ///
-/// NOT LIVE YET. Nothing in production calls this service: the Odoo execution services still resolve
-/// through <c>IOdooExecutionConfigurationResolver</c>, and this foundation is exercised only by
-/// tests. That is deliberate — this slice changes zero HTTP behaviour.
+/// LIVE. Every ordinary operation reaches its source through this gate: test-connection through the
+/// generic test-connection orchestrator (desired-for-verification intent), and discovery, sync and
+/// backfill through the generic operational orchestrator (operational intent), for Odoo and — for test
+/// connection and discovery — Business Central.
 /// </summary>
 public interface IConnectorExecutionEligibilityService<TConfiguration>
     where TConfiguration : class

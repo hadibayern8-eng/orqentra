@@ -391,7 +391,7 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task Capabilities_ReportsTheDescriptor_WithExactlyTestConnection()
+    public async Task Capabilities_ReportsTheDescriptor_WithExactlyTestConnectionAndDiscovery()
     {
         var client = factory.CreateClientForOrg(OrgA);
         var id = await RegisterViaApiAsync(client);
@@ -404,19 +404,18 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         data.GetProperty("source_system").GetString().Should().Be(BusinessCentralSourceIdentity.SourceSystem);
         data.GetProperty("connector_type").GetString().Should().Be("erp");
         data.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString())
-            .Should().ContainSingle(
-                "S2 implements exactly one operation; discovery, sync, incremental_sync, backfill, " +
-                "polling, webhook and grpc_streaming are still undeclared")
-            .Which.Should().Be("test_connection");
+            .Should().Equal(
+                ["discovery", "test_connection"],
+                "S2 implements Test Connection and S4 implements Discovery; sync, incremental_sync, " +
+                "backfill, polling, webhook and grpc_streaming are still undeclared");
     }
 
     /// <summary>
-    /// S2 implemented Test Connection, so <c>test-connection</c> is deliberately NOT in this list any
-    /// more — it is covered by the S2 tester, orchestration and real-RLS suites. Every OTHER operation
-    /// is still undeclared and must still be refused.
+    /// S2 implemented Test Connection and S4 implemented Discovery, so neither route is in this list any
+    /// more — each is covered by its own tester/executor, orchestration and real-RLS suites. Every OTHER
+    /// operation is still undeclared and must still be refused.
     /// </summary>
     [Theory]
-    [InlineData("discovery")]
     [InlineData("sync")]
     [InlineData("backfill")]
     public async Task EveryUnimplementedExecutionRoute_RefusesTheConnector(string route)

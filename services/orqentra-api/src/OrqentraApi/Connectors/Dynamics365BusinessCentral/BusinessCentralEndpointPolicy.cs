@@ -91,4 +91,39 @@ public static class BusinessCentralEndpointPolicy
                 ["$filter"] = $"id eq {companyId:D}",
                 ["$top"] = "1",
             });
+
+    /// <summary>
+    /// The source key — and the path segment — of one approved discovery entity. The two are the SAME
+    /// string by construction, so the entity name a snapshot records can never drift from the endpoint
+    /// that was actually probed. An undeclared enum value is refused rather than mapped.
+    /// </summary>
+    public static string EntitySourceKey(BusinessCentralDiscoveryEntity entity) => entity switch
+    {
+        BusinessCentralDiscoveryEntity.SalesOrders => "salesOrders",
+        BusinessCentralDiscoveryEntity.ItemLedgerEntries => "itemLedgerEntries",
+        _ => throw new BusinessCentralOutboundPolicyException(
+            "The Business Central discovery entity is not in the approved set."),
+    };
+
+    /// <summary>
+    /// THE DISCOVERY PROBE: one approved entity's company-scoped COLLECTION, asking for at most one row
+    /// and only its <c>id</c>.
+    ///
+    /// Microsoft documents company-scoped resource paths (<c>companies({id})/{resource}</c>) and a GET
+    /// on a resource as returning its instances. <c>$top=1</c> bounds the answer and <c>$select=id</c>
+    /// asks for an opaque GUID and nothing else, so proving an entity is readable never requires a
+    /// business field. The response contract is still checked by the caller rather than trusted.
+    ///
+    /// The path stays beneath <see cref="ApiPrefix"/>, which is what the API guard enforces, and the
+    /// query is composed by <see cref="QueryHelpers"/> — it cannot influence path authorization.
+    /// </summary>
+    public static string EntityCollectionProbePath(
+        string environmentName, Guid companyId, BusinessCentralDiscoveryEntity entity)
+        => QueryHelpers.AddQueryString(
+            ApiPrefix(environmentName) + $"companies({companyId:D})/" + EntitySourceKey(entity),
+            new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["$top"] = "1",
+                ["$select"] = "id",
+            });
 }

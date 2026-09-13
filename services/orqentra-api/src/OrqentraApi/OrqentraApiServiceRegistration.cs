@@ -163,10 +163,10 @@ public static class OrqentraApiServiceRegistration
 
         // ── Generic (source-neutral) execution persistence, V038 ──────────────
         //
-        // DORMANT ON ARRIVAL. Nothing in production resolves either of these yet: Business Central
-        // declares exactly one capability, TestConnection, and Odoo keeps its own odoo_* stores
-        // untouched. They are registered now so the composition is wired, pinned and testable before
-        // S4 Discovery and S5 Sync can reach them — the same shape V035 used for dormant schema.
+        // THE DISCOVERY STORE IS LIVE (Business Central S4): BusinessCentralDiscoveryExecutor appends to
+        // it and BusinessCentralDiscoveryReadProvider reads from it. THE EXECUTION STORE IS STILL DORMANT:
+        // nothing resolves IConnectorSyncStateRepository until S5 Sync. Odoo keeps its own odoo_* stores
+        // untouched.
         //
         // Scoped, matching every other repository here: one connection and one RLS context per
         // request. Two separate implementations rather than one class behind two interfaces, because
@@ -399,6 +399,16 @@ public static class OrqentraApiServiceRegistration
                 OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>,
             OdooBackfillExecutor>();
 
+        // EXECUTOR #4, THE FIRST FOR A SECOND CONNECTOR: Business Central discovery (S4). The adapter
+        // injects the operational orchestrator closed over these three types, so this registration is
+        // what makes the generic discovery route reach Business Central — through the operational gate.
+        // Scoped like the others: it composes a scoped secret store, the scoped Business Central clients
+        // and the scoped discovery snapshot store.
+        services.AddScoped<
+            IConnectorOperationExecutor<
+                BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>,
+            BusinessCentralDiscoveryExecutor>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.
@@ -470,9 +480,9 @@ public static class OrqentraApiServiceRegistration
         // Registering a second IConnectorAdapter for a source system already claimed makes
         // ConnectorAdapterResolver's constructor throw, rather than letting DI ordering decide dispatch.
         services.AddScoped<IConnectorAdapter, OdooConnectorAdapter>();
-        // Business Central (connector #2, S1). Declares NO capability yet, so every execution route
-        // refuses it through ConnectorAdapterBase; it exists so registration, the capabilities route
-        // and configuration can address the identity. No dependencies — it reaches nothing.
+        // Business Central (connector #2). Declares TestConnection (S2) and Discovery (S4); sync and
+        // backfill are refused through ConnectorAdapterBase. Its only dependencies are the two generic
+        // orchestrators — it reaches nothing itself.
         services.AddScoped<IConnectorAdapter, BusinessCentralConnectorAdapter>();
         services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
 
@@ -485,6 +495,9 @@ public static class OrqentraApiServiceRegistration
         services.AddScoped<IConnectorHistoryProvider, OdooConnectorHistoryProvider>();
         services.AddScoped<IConnectorHistoryProviderResolver, ConnectorHistoryProviderResolver>();
         services.AddScoped<IConnectorDiscoveryReadProvider, OdooDiscoveryReadProvider>();
+        // Business Central S4: registered in the SAME slice that declares the Discovery capability, because
+        // the generic GET's only support signal is provider registration.
+        services.AddScoped<IConnectorDiscoveryReadProvider, BusinessCentralDiscoveryReadProvider>();
         services.AddScoped<IConnectorDiscoveryReadProviderResolver, ConnectorDiscoveryReadProviderResolver>();
 
         // ── Connector configuration definitions (Phase D1 — describe/validate only) ──

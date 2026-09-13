@@ -50,12 +50,17 @@ public sealed class OperationalExecutionStructureTests
     /// deliberately rather than by accident.
     /// </summary>
     [Fact]
-    public void TheProductionOperationExecutors_AreDiscoverySyncAndBackfill()
+    public void TheProductionOperationExecutors_AreOdooDiscoverySyncBackfill_AndBusinessCentralDiscovery()
     {
         OperationExecutors().Select(t => t.Name).Should().BeEquivalentTo(
-            new[] { "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor" },
-            "discovery, sync and backfill are the three migrated ordinary operations; any further " +
-            "executor must be added to this inventory on purpose");
+            new[]
+            {
+                "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor",
+                // Business Central S4: the first executor for a second connector.
+                "BusinessCentralDiscoveryExecutor",
+            },
+            "Odoo's three ordinary operations and Business Central discovery; any further executor " +
+            "must be added to this inventory on purpose");
     }
 
     /// <summary>
@@ -236,6 +241,7 @@ public sealed class OperationalExecutionStructureTests
         "OdooDiscoveryExecutor.cs",           // an implementation, declaring itself
         "OdooSyncExecutor.cs",                // an implementation, declaring itself
         "OdooBackfillExecutor.cs",            // an implementation, declaring itself
+        "BusinessCentralDiscoveryExecutor.cs", // an implementation, declaring itself (S4)
         "OrqentraApiServiceRegistration.cs",  // composition root: NAMES the type, never invokes it
     ];
 
@@ -275,6 +281,8 @@ public sealed class OperationalExecutionStructureTests
     [InlineData("OdooBackfillService.cs")]
     [InlineData("OdooSchedulerService.cs")]
     [InlineData("OdooConnectorAdapter.cs")]
+    [InlineData("BusinessCentralConnectorAdapter.cs")]
+    [InlineData("BusinessCentralDiscoveryReadProvider.cs")]
     [InlineData("ConnectorExecutionController.cs")]
     public void ANamedProductionConsumer_NeverHoldsAnOperationExecutor(string fileName)
     {
@@ -382,6 +390,7 @@ public sealed class OperationalExecutionStructureTests
     [InlineData("OdooDiscoveryExecutor.cs")]
     [InlineData("OdooSyncExecutor.cs")]
     [InlineData("OdooBackfillExecutor.cs")]
+    [InlineData("BusinessCentralDiscoveryExecutor.cs")]
     // The backfill TRequest: a frozen plan must not become a way to smuggle the row across.
     [InlineData("OdooBackfillExecution.cs")]
     public void NoConnectorRecord_CrossesTheGenericOperationalContracts(string fileName)
@@ -599,10 +608,11 @@ public sealed class OperationalExecutionStructureTests
             "OdooDiscoveryService.cs",             // MIGRATED: the discovery cutover
             "OdooConnectorService.cs",             // MIGRATED: the sync cutover
             "OdooBackfillService.cs",              // MIGRATED: the backfill cutover
+            "BusinessCentralConnectorAdapter.cs",  // BUSINESS CENTRAL S4: discovery, born on the boundary
         },
-        "discovery, sync and backfill are ALL migrated operational consumers — the ledger is " +
-        "complete. The scheduler holds NO orchestrator at all: it reaches sync only through the " +
-        "shared funnel");
+        "Odoo's discovery, sync and backfill are migrated operational consumers, and Business " +
+        "Central discovery arrived already on the boundary. The scheduler holds NO orchestrator at " +
+        "all: it reaches sync only through the shared funnel");
     }
 
     /// <summary>

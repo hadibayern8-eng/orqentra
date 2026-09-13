@@ -5,8 +5,9 @@ using System.Text.Json;
 namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 
 /// <summary>
-/// The Business Central standard API v2.0 client. In S2 it performs exactly ONE read: the company
-/// probe that a connection test rests on.
+/// The Business Central standard API v2.0 client. It performs exactly TWO kinds of read: the company
+/// probe that a connection test rests on (S2), and the minimal entity-collection probe Discovery uses
+/// to learn whether an approved entity is readable (S4). Nothing else.
 ///
 /// WHY THE COMPANIES COLLECTION AND NOT THE SINGLETON. Microsoft's API reference documents
 /// GET companies (the collection); the companies(guid) singleton appears only in prose on two other
@@ -17,10 +18,10 @@ namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 /// requires exactly one row whose id EQUALS the configured company. A service that ignored the filter,
 /// or an environment holding a different company, therefore fails the probe rather than passing it.
 ///
-/// NO BUSINESS DOCUMENTS. salesOrders and itemLedgerEntries are deliberately untouched: proving a
-/// company resolves needs no customer data, and per-entity permission proof belongs to Discovery.
-/// Nothing from the response body — not a company name, not a display name — reaches a message, a log,
-/// an audit row or the API response.
+/// NO BUSINESS DOCUMENTS IN THE COMPANY PROBE. It never touches an entity collection: proving a company
+/// resolves needs no customer data, and per-entity accessibility belongs to the Discovery probe, which
+/// asks each collection for at most one opaque id. Nothing from any response body — not a company name,
+/// not a display name, not a returned id — reaches a message, a log, an audit row or the API response.
 /// </summary>
 public sealed class BusinessCentralApiClient(
     IHttpClientFactory httpClientFactory,
@@ -92,6 +93,176 @@ public sealed class BusinessCentralApiClient(
             return BusinessCentralSourceResult.Fail(
                 BusinessCentralSourceMessages.BusinessCentralUnavailable);
         }
+    }
+
+    /// <summary>
+    /// S4 DISCOVERY: ONE bounded probe of ONE approved entity collection — <c>$top=1&amp;$select=id</c> —
+    /// classified into a closed result.
+    ///
+    /// Same named client, same guard, same single deadline over send, headers and body, same response
+    /// cap, and no retry. The caller has already proved the company with the SAME token in the SAME
+    /// operation, which is the baseline that lets an entity-level 401, 403 or 404 be recorded as a fact
+    /// about that entity. It does not prove WHY a refusal happened, and the result never claims to.
+    ///
+    /// CLASSIFICATION IS BY HTTP STATUS ONLY. Microsoft's error codes are not documented as a stable or
+    /// exhaustive list, and its messages are human text, so no response body is read on a failure path.
+    /// </summary>
+    public async Task<BusinessCentralEntityProbeResult> ProbeEntityCollectionAsync(
+        string environmentName,
+        Guid companyId,
+        BusinessCentralDiscoveryEntity entity,
+        BusinessCentralAccessToken token,
+        CancellationToken ct)
+    {
+        var prefix = BusinessCentralEndpointPolicy.ApiPrefix(environmentName);
+        var path = BusinessCentralEndpointPolicy.EntityCollectionProbePath(environmentName, companyId, entity);
+        var entityKey = BusinessCentralEndpointPolicy.EntitySourceKey(entity);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Value);
+        request.Options.Set(BusinessCentralOutboundOptions.ExpectedApiPrefix, prefix);
+
+        var client = httpClientFactory.CreateClient(BusinessCentralEndpointPolicy.ApiClientName);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(deadlines.Api);
+
+        try
+        {
+            using var response = await client.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+
+            var status = (int)response.StatusCode;
+
+            // Redirects are disabled, so a 3xx is an answer. Its Location is never read.
+            if (status is >= 300 and < 400)
+            {
+                logger.LogWarning(
+                    "Business Central entity probe {Entity} answered {Status}; redirects are not followed",
+                    entityKey, status);
+                return BusinessCentralEntityProbeResult.Fail(BusinessCentralSourceMessages.UnexpectedRedirect);
+            }
+
+            if (status is 401 or 403)
+            {
+                logger.LogInformation(
+                    "Business Central entity probe {Entity} was refused status={Status}", entityKey, status);
+                return BusinessCentralEntityProbeResult.AccessDenied();
+            }
+
+            if (status == 404)
+            {
+                logger.LogInformation(
+                    "Business Central entity probe {Entity} reported the entity absent status={Status}",
+                    entityKey, status);
+                return BusinessCentralEntityProbeResult.NotAvailable();
+            }
+
+            // Only a 200 carries a collection. Any other status — 400, 405, 410, 413, 429, 5xx, or an
+            // unexpected 2xx — is not an entity fact and fails the discovery.
+            if (status != 200)
+                return ClassifyEntityFailure(entityKey, status);
+
+            var body = await BusinessCentralResponseReader.ReadBoundedAsync(
+                response, BusinessCentralEndpointPolicy.ApiResponseMaxBytes, deadline.Token);
+
+            if (body is null)
+            {
+                logger.LogWarning(
+                    "Business Central entity probe {Entity} response exceeded the {Limit}-byte cap",
+                    entityKey, BusinessCentralEndpointPolicy.ApiResponseMaxBytes);
+                return BusinessCentralEntityProbeResult.Fail(
+                    BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
+            }
+
+            return InterpretCollection(entityKey, body);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("Business Central entity probe {Entity} exceeded its deadline", entityKey);
+            return BusinessCentralEntityProbeResult.Fail(BusinessCentralSourceMessages.BusinessCentralTimedOut);
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogWarning(ex, "Business Central entity probe {Entity} failed at the transport layer", entityKey);
+            return BusinessCentralEntityProbeResult.Fail(BusinessCentralSourceMessages.BusinessCentralUnavailable);
+        }
+    }
+
+    /// <summary>
+    /// THE MINIMAL-DATA RESPONSE CONTRACT. A JSON object whose <c>value</c> is an array of ZERO or ONE
+    /// rows, and a row must carry a GUID <c>id</c>. An empty array is a readable, currently empty
+    /// collection — never "unavailable".
+    ///
+    /// A server that returned more than one row ignored <c>$top</c>, and one whose row has no usable id
+    /// did not honour <c>$select=id</c>: either way the source failed the contract this probe relies on
+    /// to stay minimal, so the discovery fails closed instead of accepting it. Nothing else in the
+    /// payload is read, and the id itself is only validated — never logged, returned or persisted.
+    /// </summary>
+    private BusinessCentralEntityProbeResult InterpretCollection(string entityKey, string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+
+            if (root.ValueKind is not JsonValueKind.Object
+                || !root.TryGetProperty("value", out var value)
+                || value.ValueKind is not JsonValueKind.Array)
+            {
+                logger.LogWarning(
+                    "Business Central entity probe {Entity} returned an unexpected response shape", entityKey);
+                return BusinessCentralEntityProbeResult.Fail(
+                    BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
+            }
+
+            var rows = value.GetArrayLength();
+            if (rows > 1)
+            {
+                logger.LogWarning(
+                    "Business Central entity probe {Entity} returned {Count} rows for a single-row probe",
+                    entityKey, rows);
+                return BusinessCentralEntityProbeResult.Fail(
+                    BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
+            }
+
+            if (rows == 1)
+            {
+                var row = value[0];
+                if (row.ValueKind is not JsonValueKind.Object
+                    || !row.TryGetProperty("id", out var id)
+                    || id.ValueKind is not JsonValueKind.String
+                    || !Guid.TryParse(id.GetString(), out _))
+                {
+                    logger.LogWarning(
+                        "Business Central entity probe {Entity} returned a row without a usable id", entityKey);
+                    return BusinessCentralEntityProbeResult.Fail(
+                        BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
+                }
+            }
+
+            return BusinessCentralEntityProbeResult.Accessible();
+        }
+        catch (JsonException)
+        {
+            logger.LogWarning("Business Central entity probe {Entity} response was not valid JSON", entityKey);
+            return BusinessCentralEntityProbeResult.Fail(
+                BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
+        }
+    }
+
+    /// <summary>
+    /// Every non-fact status. 408, 429 and the 5xx range are the documented transient answers; anything
+    /// else is a response this connector did not ask for. Both fail the discovery, and neither is retried.
+    /// </summary>
+    private BusinessCentralEntityProbeResult ClassifyEntityFailure(string entityKey, int status)
+    {
+        logger.LogWarning(
+            "Business Central entity probe {Entity} failed status={Status}", entityKey, status);
+
+        return status is 408 or 429 or (>= 500 and <= 599)
+            ? BusinessCentralEntityProbeResult.Fail(BusinessCentralSourceMessages.BusinessCentralUnavailable)
+            : BusinessCentralEntityProbeResult.Fail(BusinessCentralSourceMessages.BusinessCentralResponseInvalid);
     }
 
     /// <summary>

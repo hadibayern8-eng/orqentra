@@ -126,8 +126,27 @@ also belong to the shared contract vocabulary — an unknown value is 422, never
 Messages name the field and the accepted values, never the submitted value.
 
 `GET /v1/connectors/{id}/capabilities` reports only LIVE capabilities. A Business Central connector
-currently reports an empty list, and every execution route (`test-connection`, `discovery`, `sync`,
-`backfill`) answers **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`** for it.
+reports exactly `["discovery", "test_connection"]`: `POST /v1/connectors/{id}/test-connection` and
+`POST /v1/connectors/{id}/discovery` are supported, and `GET /v1/connectors/{id}/discovery` reads its
+latest persisted snapshot. `sync` and `backfill` still answer **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`**
+for it.
+
+**Business Central discovery semantics** (no wire-shape change — both discovery routes keep their
+existing contracts):
+
+| Aspect | Behaviour |
+|---|---|
+| Admission | Operational eligibility: an unverified configuration epoch, a pending secret mutation, a schema mismatch, a missing configuration or an unusable credential reference returns `status: failed` with the gate's reason and no entities, before any credential read or Microsoft call. Another tenant's connector is 404. |
+| Entities | Exactly `salesOrders` (group `sales`) and `itemLedgerEntries` (group `inventory`), regardless of the configuration's sync toggles. |
+| Accessible | HTTP 200 with a valid collection (including an empty one): `available` and `accessible` true, `recommended_for_sync` true, `field_count` 1 (the probe's `$select=id` was accepted). |
+| Refused | HTTP 401/403: `available` true, `accessible` false, `field_count` 0, `access_error` set on `GET`. |
+| Absent | HTTP 404: `available` and `accessible` false, `field_count` 0, `access_error` set on `GET`. |
+| Status | `succeeded` whenever both entities produced one of the three facts above — even when neither is accessible. Each inaccessible entity is also named in top-level `warnings[]`, because the `POST` entity shape carries no `access_error`. Any transient, protocol or response-contract failure (including of the company check) is `failed` and persists nothing. |
+| `source_version` | Always `null`. |
+| `GET` | `status: success`, `error: null`, the latest successful snapshot regardless of later configuration changes; **404 `NOT_FOUND`** until a discovery has succeeded. |
+
+Vault unreachable remains **503 `SECRET_STORE_UNAVAILABLE`**; a database failure while recording a
+successful discovery is **500 `INTERNAL_ERROR`**.
 
 `PUT /v1/connectors/{id}/configuration` refuses a change to a field the connector's configuration
 schema declares **immutable** with **422 `CONFIGURATION_VALIDATION_ERROR`** naming that field, before
