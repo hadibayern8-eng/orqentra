@@ -272,6 +272,27 @@ whose host is tenant input.
 | Pinecone | Per-org vector count limit. All queries filtered by `organization_id` metadata. |
 | Neo4j | Dedicated instance for Enterprise tier. AGE namespace per org for Starter/Growth. |
 
+### Tenant-owned foreign keys
+
+**A foreign key does not prove tenant ownership.** PostgreSQL performs referential-integrity checks
+internally, **outside** the querying role's RLS policies. A child row whose own `organization_id` is
+genuinely the session's tenant satisfies `WITH CHECK`, and a single-column reference such as
+`(connector_id) → connectors(id)` is then satisfied by *any* tenant's connector — the check sees rows
+RLS hides. The link lands inside the tenant's own visible data, and the constraint doubles as an
+oracle: success reveals whether an arbitrary identifier exists in any tenant.
+
+**Rule:** a tenant-owned child that references a tenant-owned parent must encode organization identity
+in the foreign-key path — directly, as `(organization_id, parent_id) → parent (organization_id, id)`,
+or transitively, through another composite reference that already carries the tenant. Where the parent
+lacks a unique key on `(organization_id, id)`, add a redundant one purely as the FK target; it adds no
+business uniqueness when `id` is already unique.
+
+RLS and an explicit repository predicate remain necessary as well: RLS separates tenants, a
+`connector_id` predicate separates two instances inside one tenant, and the composite key stops a row
+from pointing across tenants — three mechanisms defending three different things. V038 applies this to
+all four generic connector-persistence tables, proven by real-PostgreSQL tests that attempt the
+cross-tenant and cross-connector references as the restricted role.
+
 ---
 
 ## Database Roles (Target Production Model)

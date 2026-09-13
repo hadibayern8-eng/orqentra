@@ -281,7 +281,10 @@ Three separate identities, never conflated:
 
 > **`source_system` is NOT a connector-instance identifier.** There is no
 > `UNIQUE (organization_id, source_system)` constraint and no equivalent application validation, and
-> none may be added. The only uniqueness on `connectors` is `PRIMARY KEY (id)`;
+> none may be added. **No unique constraint or index on `connectors` may contain `source_system`.**
+> `connectors.id` is the globally unique instance identity. V038 adds one further unique index,
+> `connectors_organization_id_id_key` on `(organization_id, id)`, **solely** as a tenant-safe
+> composite foreign-key target; it adds no business uniqueness because `id` is already unique.
 > `idx_connectors_source_system` on `(organization_id, source_system)` is a **non-unique lookup
 > index**, and adding `UNIQUE` to it would silently make the multi-instance model impossible.
 > `ConnectorLookupRlsTests.Schema_DoesNotConstrainOrganizationPlusSourceSystemToBeUnique` pins this
@@ -3831,7 +3834,310 @@ forbidden request never reached the recorder — a call counter, not just a thro
 - Frontend untouched; no frontend gate was required.
 
 **Status:** Business Central S2 COMPLETE. Business Central S1 COMPLETE. Second connector IN
-PROGRESS. Item 10 IN PROGRESS. Next slice: S3 — V038 / generic persistence — NOT STARTED, and it
-opens with a database design review and freeze against this repository before any migration is
-written. The Business Central CONNECTOR itself is NOT done, and no vendor or live production
-enablement is claimed.
+PROGRESS. Item 10 IN PROGRESS. The Business Central CONNECTOR itself is NOT done, and no vendor or live
+production enablement is claimed. S3's current state is recorded in the next section.
+
+---
+
+## Business Central S3 — Generic Connector Persistence — COMPLETE
+
+S3 adds the first **source-neutral** execution persistence: migration V038, the operator grant matrix,
+two generic repositories, and real-PostgreSQL proof. It is a **persistence foundation only**. No
+Business Central discovery or sync executor, history provider, discovery read provider, mapper,
+dispatcher, claim consumer or checkpoint consumer exists yet, and Business Central still declares
+exactly one capability, `TestConnection`. **V038 was applied to the real development database on
+2026-09-13 through Flyway and is FROZEN FOREVER** at SHA-256
+`c84e025f9ea13a97f2672a2dce66ea55611b357231524b5f81ced37c526db565` (Flyway checksum `485440298`).
+Any later correction is **V039 or higher**, never an edit to V038. The tables are dormant: zero rows,
+zero production consumers.
+
+### What was added
+
+- **V038** — `connector_sync_runs`, `connector_sync_checkpoints`, `connector_dispatch_claims`,
+  `connector_discovery_snapshots`, plus a redundant `(organization_id, id)` unique index on
+  `connectors`. Full column, key, check and grant reference: `docs/04_DATABASE_SCHEMA.md`.
+- **Operator grants** — `SELECT, INSERT, UPDATE` on runs, checkpoints and claims; `SELECT, INSERT` on
+  discovery snapshots; no `DELETE`, `TRUNCATE`, `REFERENCES` or sequence grant. Never in Flyway.
+- **`IConnectorSyncStateRepository`** — `BeginRunAsync`, `CompleteRunAsync`, `GetCheckpointAsync`,
+  `TryAdvanceCheckpointAsync`, `AcquireClaimAsync`, `MarkDispatchedAsync`, `MarkFailedAsync`,
+  `GetHistoryPageAsync`.
+- **`IConnectorDiscoverySnapshotRepository`** — `AppendSuccessAsync`, `GetLatestAsync`.
+- Both registered **scoped** in `OrqentraApiServiceRegistration`, and **dormant**: no production
+  execution path resolves either yet.
+
+Every operation names `organizationId` **and** `connectorId` explicitly; nothing infers a sole
+instance. No Npgsql, SQL, Odoo, Business Central or `ConnectorRecord` type crosses either interface.
+Every operation is **one SQL statement**, so none needs a transaction and none holds a lock across a
+round trip.
+
+### Persistence is not the read model
+
+The repositories return **persistence records** — `ConnectorPersistedSyncRun`,
+`ConnectorPersistedSyncRunPage`, `ConnectorPersistedDiscoverySnapshot` — never the wire contracts
+`ConnectorSyncRun` / `ConnectorHistoryPage` / `ConnectorDiscoverySnapshot`. Those carry fields the
+generic tables deliberately do not store: the legacy `mode`, and a discovery `status` / `error`. A
+repository that returned them would have to invent those values, and then the database would no longer
+be the source of truth for what it returned. The **S5 history provider** will project `mode = "real"`;
+the **S4 discovery read provider** will project `status = success` and `error = null`. Neither provider
+exists yet. The history page continues from the raw `(started_at, sync_run_id)` pair, leaving cursor
+encoding to the read layer.
+
+### Checkpoint compare-and-set
+
+Absence of a row **is** "never advanced". `TryAdvanceCheckpointAsync` is one `INSERT … ON CONFLICT DO
+UPDATE`: expected version 0 inserts version 1 and can never match a stored row; expected version N
+advances to N+1 only while the stored version is still N. The same statement refuses to move
+`watermark_at` backwards — timestamps compare generically. Ordering at **equal** timestamps needs the
+tie-breaker key, whose semantics are source-specific, so that decision stays with the caller.
+
+### Dispatch claims: four outcomes, never a boolean
+
+`AcquireClaimAsync` returns a closed `ConnectorClaimAcquisitionStatus`: `Acquired`,
+`AlreadyDispatched`, `PermanentlyFailed`, `InFlight`. A boolean was rejected because "not acquired"
+covers two terminal cases (a checkpoint may progress past them) and one live case (a stream must stop
+before it). Collapsing them advances a checkpoint past a record still in flight, and if that dispatch
+then fails the record is skipped silently and forever. `ClaimToken` is non-null **iff** `Acquired`, and
+is the token the database committed.
+
+**One statement, always one row.** The upsert's conflict action has **no `WHERE`**: each column is
+assigned conditionally — the new value when the row is reclaimable, its own current value otherwise —
+so exactly one row always returns and carries the full truth. A `WHERE reclaimable` form would return
+nothing for both a terminal conflict and a fresh in-flight one, which is the ambiguity this design
+exists to remove. That self-assignment is a semantic no-op only because the table carries no trigger,
+which is pinned by test.
+
+**Terminal state is classified first.** The returned row is mapped in this order: `dispatched` →
+`AlreadyDispatched`; `failed` + `permanent` → `PermanentlyFailed`; `claimed` with the caller's token
+**and** run → `Acquired`; anything else → `InFlight`. A row this caller previously owned still carries
+its token after becoming terminal, so a token-first classifier would tell a caller that reused a token
+it had acquired a finished record — re-dispatching it, or re-dispatching something the source
+permanently rejected. Terminality is a property of the row, never of who is asking.
+
+**A permanent failure is terminal for that exact key**, and never reclaimed; a new source version
+produces a new key. A successful reclaim resets `status`, `claim_token`, `sync_run_id` (the new owning
+run), `claimed_at`, `failure_class`, `failed_at` and `dispatched_at` together. **The lease is supplied
+by the caller** as `staleAfter`, compared against database `now()`, must be positive, and has no
+default: the correct value derives from the maximum legitimate per-record ownership duration, which S5
+determines. A lease shorter than the gap between two competing attempts cannot serialize them — the
+loser re-evaluates against the winner's brand-new claim — so S5 must derive it, never pick a token
+value. Marks require the current token and `status = 'claimed'`; `false` means ownership was lost and
+must never be retried as a different owner.
+
+### Future S5 ordering (not implemented)
+
+`AcquireClaimAsync` commits → ingest HTTP call with **no transaction open** → `MarkDispatchedAsync` or
+`MarkFailedAsync`. There is no distributed transaction; crash safety rests on the lease and the stable
+downstream idempotency key.
+
+### Deferred, and recorded rather than solved
+
+- **Claim retention** — no `DELETE` grant, job or scheduler. Pruning is safe only once the source
+  algorithm proves a pruned key can never re-appear; "older than the watermark minus L" is not yet
+  proven.
+- **Ingest/mark crash window** — a crash after ingest accepts but before the mark leaves a reclaimable
+  claim, so a later sync may re-dispatch. The key travels downstream, but validate-stage Redis dedup
+  has a finite TTL. Ingest, validate, Redis and ClickHouse are unchanged.
+- **Odoo convergence** onto these tables, and the weak V023–V025 policy form — separate, approved work.
+
+### Migration safety
+
+V038 is additive: **no DML, no GRANT, no Odoo table touched, no destructive operation.** It begins
+`SET LOCAL lock_timeout = '5s'`, transaction-local so it cannot bleed into later migrations Flyway
+runs on the same connection.
+
+**V038 is a normal Flyway versioned migration.** It applies **once**, from V037, and Flyway's schema
+history and checksum are what prevent any later re-execution. It is **not** re-entrant and manual
+replay is **not** a desired property: no statement carries `IF NOT EXISTS`, nothing is dropped first,
+and each table's policy is created exactly once. Nothing V038 owns can legitimately pre-exist on a V037
+database, so an unexpected pre-existing object is schema drift and the migration **fails loudly**.
+`IF NOT EXISTS` would hide exactly that — it compares names only, so it would accept a same-named
+`connectors_organization_id_id_key` that is not unique, is partial, or covers other columns, and every
+composite foreign key would then rest on an unreviewed shape.
+
+**The composite FK target is a standalone unique index**, not `ALTER TABLE … ADD CONSTRAINT UNIQUE`.
+PostgreSQL permits a foreign key to reference the columns of a non-partial unique index exactly as it
+permits one to reference a unique constraint — measured on PostgreSQL 16: the composite FK is accepted
+and a cross-tenant reference is still refused. It preserves the tenant-safe composite FKs and adds no
+uniqueness involving `source_system`. Its exact catalog shape is pinned by test, because the name alone
+proves nothing — and PostgreSQL matches a foreign key to a unique index by column **set**, so an
+`(id, organization_id)` index would satisfy every FK and every behavioural test while not being the
+approved object.
+
+**Locks.** The index is an ordinary `CREATE UNIQUE INDEX` (`CONCURRENTLY` cannot run inside Flyway's
+migration transaction): its `SHARE` lock blocks concurrent writes to `connectors` while the index is
+built but permits ordinary reads. The two composite FKs referencing `connectors` take
+`SHARE ROW EXCLUSIVE`, which likewise blocks writes and permits reads. Both were observed in `pg_locks`,
+all locks are held until the migration commits, and `connectors` is a low-volume table.
+
+**V038 statement allowlist.** The existing V035–V037 guard scans for DML **substrings**, which gives
+false positives on `updated_at` and `ON DELETE NO ACTION`; a statement-initial verb denylist would miss
+`WITH … UPDATE`. V038 is instead guarded by a fail-closed **allowlist**: comments and single-quoted
+literals are stripped, any `$` (dollar quoting) is refused outright, and every top-level statement must
+begin with `SET LOCAL`, `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `ALTER TABLE`,
+`CREATE POLICY` or `COMMENT ON`. Because a prefix cannot see inside a statement, `IF NOT EXISTS`,
+`IF EXISTS` and a whole-word `DROP` are refused **anywhere** in an allowed statement — which is what
+stops `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE … DROP CONSTRAINT`. No `DROP` form of any kind is
+allowed. It is a V038 guard, not a PostgreSQL parser. V038's SHA-256 is pinned by test and, since its
+successful application to real development, is **frozen forever**; the V035–V037 applied-history hashes
+are unchanged.
+
+**Harness corrections.** `scripts/test-connector-config-rehearsal.ps1` assumed every migration adds a
+column to `connectors` and adds no index, and keyed its verdict on that column probe — so it would have
+announced "already applied" for a migration real development had never seen. It now runs for a
+migration of any shape, requires every index a migration adds to be named in that migration's own SQL,
+and bases its verdict on the source database's migration head. `scripts/test-connector-config-migration.ps1`
+pinned `connectors`' whole index set as proof that V035–V037 added none; it now subtracts the index V038
+legitimately adds, so it still fails on any unreviewed index.
+
+**Versioned-migration harness model.** Neither script replays migration SQL by hand. Each applies the
+pending chain with **one** Flyway migrate (asserting the target was actually executed), applies the
+operator grant script, then runs a **second** Flyway migrate that must report no pending migration,
+execute nothing, and leave every `flyway_schema_history` row byte-identical (rank, version, checksum,
+installed_on, success). `flyway validate` then passes against the unchanged checksum.
+
+### Evidence
+
+All real-database suites ran as `orqentra_api` (`rolsuper = false`, `rolbypassrls = false`) against the
+disposable `orqentra_rls_test`, **rebuilt through the fresh V001 → V038 chain** rather than patched.
+
+- **Fresh database** (`scripts/test-connector-config-migration.ps1`, rebuild, 85 / 0) — V001 → V038 by
+  one Flyway migrate that executed V038; grants applied; a second Flyway migrate reported "No migration
+  necessary", executed nothing and left schema history byte-identical; V038 recorded exactly once;
+  `flyway validate` passes.
+- **Existing-history rehearsal** (`scripts/test-connector-config-rehearsal.ps1`, 43 passed / 1 not
+  applicable / 0 failed) — real development backed up read-only and restored to a clone at V037; V038
+  applied once through Flyway; every original connector column byte-identical, `connectors` not
+  rewritten; grants applied; second Flyway migrate executed nothing, history byte-identical; validate
+  passes against the unchanged checksum; real development still V037. The catalog proof ran against a
+  `TEMPLATE` copy of that migrated clone (the RLS harness only accepts `rls_test` databases): catalog
+  16 / 0 / 0, lookup + multi-instance + persistence RLS 41 / 0 / 0; the copy was then dropped.
+- **Migration statement guard + V038 freeze — 55 / 0 / 0**, including zero `IF NOT EXISTS`, zero
+  `IF EXISTS`, zero `DROP`, no `CONCURRENTLY`, and exact unconditional creation counts.
+- **Catalog / RLS — 16 / 0 / 0**: RLS enabled and forced on all four; one fail-closed policy with both
+  halves; exactly four foreign keys in the approved composite shapes; the run → connector key the other
+  two tables depend on; the exact index, CHECK and grant sets; nullability and default decisions; no
+  trigger; `DELETE` / `TRUNCATE` / discovery `UPDATE` refused by the database;
+  **`connectors_organization_id_id_key` exact shape** — on `connectors`, unique, non-partial, no
+  expression, immediate, valid, key columns exactly `(organization_id, id)` in order, no `INCLUDE`
+  column; and no unique or primary-key constraint on `connectors` contains `source_system`.
+- **Persistence RLS — 26 / 0 / 0**: fail-closed with no context; tenant read, write and `WITH CHECK`
+  isolation; connector isolation inside one tenant; cross-tenant **and** same-tenant cross-connector
+  references refused by foreign key; pooled connections carry no tenant; chronology, biconditional,
+  key-shape and JSON-array CHECKs refused; revision 0 accepted; a 250-character `source_version`
+  round-trips; two same-source connectors in one organization persist independently.
+- **Claim concurrency — 15 / 0 / 0**: one owner for an absent key; `InFlight` to every outsider of a
+  fresh claim; exactly one reclaimer of a stale or transient claim; dispatched and permanent rows never
+  acquired; the lease decided by the caller's interval; an old token cannot mark after a lease loss;
+  **token reuse against a terminal row still reports terminal**; a reclaim records the new owning run;
+  a losing acquisition leaves a terminal row unchanged.
+- **Checkpoint + run concurrency — 17 / 0 / 0**: concurrent first inserts and concurrent advances each
+  produce exactly one winner; stale versions and backwards watermarks refused; equal watermarks left to
+  the caller; streams independent; runs complete exactly once, including concurrently; every terminal
+  status including `skipped` round-trips; keyset paging has no gaps or repeats.
+- **Connector lookup / multi-instance — 15 / 0 / 0**, the unique-index test revised so it still fails if
+  any unique index involves `source_system`. **Production composition — 8 / 0 / 0.**
+- **Tenancy real-RLS — 287 / 0 / 0, zero RLS skips.** **Odoo — 551 / 0 / 0.** **Business Central —
+  325 / 0 / 0.**
+- **Full `orqentra-api` with the RLS environment ACTIVE — 2809 total: 2771 passed / 0 failed / 38
+  skipped.** The 38 are the same four env-gated real-Vault suites as before S3 (`ORQENTRA_D4_VAULT_ADDR`
+  / `ORQENTRA_VAULT_TEST_ADDR` unset); the S2 baseline was 2680 / 2642 / 0 / 38, so S3 added 129 tests
+  and no new skip.
+- **Non-vacuity: twenty probes (P1–P20), every one detected against the final state.** Code and
+  migration-file probes compiled, failed their intended tests and were restored SHA-256 byte-identical;
+  schema and grant probes were applied to the disposable database, failed their intended tests, and were
+  reverted, after which the whole V038 suite passed 76 / 0 / 0 — FORCE RLS removed; a weak policy;
+  the repository connector predicate dropped; a connector-id-only foreign key; the checkpoint version
+  predicate dropped; permanent failures made reclaimable; the claim token dropped from marks; `UPDATE`
+  granted on discovery snapshots; `DELETE` granted on claims; DML added to V038; a `GRANT` added to
+  V038; a unique index containing `source_system`; every non-acquired conflict collapsed to
+  `AlreadyDispatched`; a hardcoded lease; the reclaim run not recorded; a default restored on
+  `entities`; the run → connector foreign key dropped; **token equality classified before terminal
+  status**; a hidden 100-character `source_version` bound; the chronology CHECKs removed.
+- **Migration-discipline probes P21–P23**, each restored SHA-256 byte-identical: **P21** the unique index
+  made `CREATE UNIQUE INDEX IF NOT EXISTS` — failed the allowlist, the fail-loudly ownership test and the
+  pin; **P22** a `DROP POLICY IF EXISTS` inserted — failed the allowlist, the no-DROP test, the ownership
+  test and the pin; **P23** the approved name kept but the key built as `(id, organization_id)` — V038
+  still **migrated successfully** (PostgreSQL matches FK targets by column set), grants applied, and
+  exactly one test failed: the catalog exact-shape test. A variant adding `INCLUDE (source_system)` failed
+  the exact-shape and unique-key-set tests. Probe databases were dropped. The P10 / P11 / P12 file probes
+  (DML, `GRANT`, a unique key containing `source_system`) were re-run against the tightened guard and
+  still fail.
+- **A fixture defect was found and closed:** the shared reset cleared only the fixture's organizations,
+  so deterministic idempotency keys left by earlier runs could put a test in a state its author never
+  wrote. The reset now clears the four V038 tables completely (no other suite writes them), and the
+  token-reuse tests assert their own preconditions.
+
+### Real-development apply (2026-09-13)
+
+V038 went to the real development database `orqentra` through Flyway only — no manual SQL, no
+`flyway repair`. Destructive and mutating tests stayed on disposable databases; real development received
+only the migration, the operator grant script and read-only verification.
+
+- **Pre-apply.** `HEAD == origin/main == 5ba7ad6`, nothing staged; V038 SHA-256 `c84e025f…db565`; guard +
+  freeze 55 / 0 / 0. Real development at V037 (history baselined at V023), no V038 row, all four tables
+  and `connectors_organization_id_id_key` absent, `connectors_pkey` the only unique index;
+  `orqentra_api` LOGIN, not superuser, not BYPASSRLS, no CREATEDB / CREATEROLE, no role membership.
+  `flyway info`: exactly one pending migration, 038. The local API was stopped first (Odoo polling was
+  already disabled), leaving zero sessions on `orqentra`.
+- **Backup.** `C:\Users\hadib\orqentra-backups\orqentra-pre-v038-20260913-142302.dump`, 518,761 bytes,
+  SHA-256 `b9e707d5dd1060a502edef4da4b76d87c1b7d92bf131e36834962c66cef5de1d`, taken by the rehearsal
+  harness, whose restore digested identically to real development and whose rehearsal of V038 on that
+  exact state passed (43 / 0 / 1 not applicable). The earlier `orqentra-pre-v038-20260913-133434.dump`
+  is retained as well.
+- **Pre-apply fingerprint** (read-only, digests only): every public table's row count and full-row md5
+  (24 tables), every `flyway_schema_history` column, and the catalog — relations and relfilenodes,
+  columns, constraints, indexes, policies, triggers, functions, comments, normalized ACLs, role posture.
+- **Pre-apply validate.** Plain `flyway validate` reported exactly one finding, "resolved migration not
+  applied to database: 038"; with only pending migrations ignored, 39 migrations validated.
+- **Apply.** Flyway 10.22.0 `migrate`: "Migrating schema public to version 038 - connector generic
+  persistence … Successfully applied 1 migration, now at version v038 (execution time 00:00.123s)".
+  History row: rank 16, `038`, `V038__connector_generic_persistence.sql`, checksum `485440298` (equal to
+  both rehearsals), `orqentra_dev`, success. File SHA-256 re-checked immediately: unchanged.
+- **Second migrate:** "Schema public is up to date. No migration necessary"; `flyway_schema_history`
+  byte-identical before and after; exactly one successful V038 row. **Post-apply validate** (no ignore
+  patterns): 39 migrations validated, nothing pending.
+- **Operator grants.** `infra/docker/postgres/operator/orqentra_api_grants.sql` applied by the schema
+  owner through `psql` with `ON_ERROR_STOP` (exit 0); its own guard reported `orqentra_api` f / f / f / f,
+  no memberships, no owned tables.
+- **Direct runtime-role login.** A password (`scram-sha-256`) TCP login as `orqentra_api` — no
+  `SET ROLE` — showed `session_user = current_user = orqentra_api`, `is_superuser = off`, the posture
+  above, and no ownership (all new objects owned by `orqentra_dev`). `has_table_privilege`: runs,
+  checkpoints and claims SELECT / INSERT / UPDATE only; discovery snapshots SELECT / INSERT only; no
+  DELETE, TRUNCATE, REFERENCES or TRIGGER. The only sequence privilege the role holds is the
+  pre-existing `USAGE` on `odoo_sync_run_models_id_seq`. With no tenant context every new table returns
+  0 rows — and so does `connectors`, where the owner sees one — while the real connector's tenant sees
+  its connector. `DELETE`, `UPDATE` on discovery snapshots and `TRUNCATE` were refused by the server
+  (`permission denied`) on the empty new tables inside a rolled-back transaction.
+- **Live catalog.** The V038 catalog on real development is **line-for-line identical** (119 lines) to
+  the disposable `orqentra_rls_test`, where the RLS, concurrency and catalog suites pass, and to the
+  existing-history clone: exact columns, types, nullability and defaults; the 20 CHECKs; exactly four
+  foreign keys, all NO ACTION / NO ACTION, non-deferrable, validated, with the two `connectors`
+  references resolving to `connectors_organization_id_id_key`; that index btree, unique, non-partial,
+  no expression, valid, immediate, keys `(organization_id, id)` and nothing included; no unique index or
+  constraint containing `source_system`, `idx_connectors_source_system` still non-unique; RLS enabled and
+  forced with the `NULLIF` policy in both halves; no user trigger.
+- **Existing state unchanged.** Re-running the fingerprint, every pre-existing line was identical except
+  one: `connectors` internal triggers 2 → 6 — the referential-action triggers PostgreSQL creates for the
+  two composite foreign keys that reference it. All 24 pre-existing tables' data digests (`connectors`
+  1 row, `organizations` 2, all five Odoo tables, `audit_log`, `users`, …) were identical;
+  `connectors` relfilenode unchanged; all fifteen prior history rows identical; every pre-existing
+  privilege identical, so the grant script's declarative reset reproduced the approved matrix exactly.
+  Odoo tables: data, structure, policies and grants identical. The four new tables hold 0 rows.
+- **Application smoke.** The API was rebuilt from the current source and started through the normal
+  sequence as `orqentra_api`: `/health` 200; `/health/ready` 200 with PostgreSQL, Vault and ClickHouse
+  healthy; its session on `orqentra` is `orqentra_api`; an unauthenticated `/v1/connectors` returns 401;
+  no `fail` / `crit` log lines. Authenticated connector reads were not exercised — no IAM-issued token
+  was available non-interactively. Business Central's single `TestConnection` capability is pinned by
+  the structure, registration and composition suites (37 / 0 / 0); no Microsoft call was made.
+- **Disposable regression after the apply.** `orqentra_rls_test` validates against the frozen bytes;
+  Tenancy real-RLS 287 / 0 / 0 (catalog 16, persistence RLS 26, claim concurrency 15, checkpoint + run
+  concurrency 17, lookup 4); full `orqentra-api` with RLS active 2809 total / 2771 passed / 0 failed /
+  38 skipped (the same four real-Vault gates).
+- The obsolete disposable `orqentra_fresh_v038` (pre-correction V038 checksum, unreferenced, a fresh
+  chain rather than a restore) was dropped.
+
+**Status:** Business Central S3 COMPLETE. **V038 APPLIED TO REAL DEVELOPMENT and FROZEN**; real
+development is at **V038**, and any later correction is V039 or higher. Business Central S1 and S2
+COMPLETE. Second connector IN PROGRESS. Item 10 IN PROGRESS. The Business Central CONNECTOR itself is
+NOT done: it still declares only `TestConnection`, and the S3 tables have no production consumer.
+Next: **S4 — Business Central Discovery — NOT STARTED.**

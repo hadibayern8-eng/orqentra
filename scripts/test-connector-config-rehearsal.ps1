@@ -23,6 +23,13 @@
     DIGESTS, NOT VALUES. credential_ref and _odoo_config are compared by md5 and by key STRUCTURE.
     No secret, credential, reference or configuration value is ever printed.
 
+    ONCE THROUGH FLYWAY, NEVER BY HAND. The pending migration is applied by one Flyway migrate, the
+    operator grant script is applied after it, and a SECOND Flyway migrate must then execute nothing
+    and leave schema history byte-identical, followed by a validate against the unchanged checksum.
+    That is the versioned-migration guarantee. Migration SQL is never replayed by hand as a
+    correctness criterion: a versioned migration is expected to fail loudly on objects it already
+    created.
+
 .PARAMETER BackupDir
     Where the retained pre-migration backup is written. Defaults to %USERPROFILE%\orqentra-backups.
 #>
@@ -49,6 +56,7 @@ Set-LocalPostgresPassword -Password $OwnerPw
 $RealDb       = 'orqentra'
 $RepoRoot     = Split-Path -Parent $PSScriptRoot
 $MigrationsDir = Join-Path $RepoRoot 'migrations\postgresql'
+$GrantFile    = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_api_grants.sql'
 
 # Discover the target from the migration files unless one was named explicitly.
 if (-not $TargetVersion) {
@@ -207,19 +215,28 @@ SELECT string_agg(i.relname, ',' ORDER BY i.relname)
 # the "no rewrite" claim, rather than an appeal to documented PostgreSQL behaviour.
 $beforeRelfilenode = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT relfilenode::text FROM pg_class WHERE relname='connectors';").Trim()
 
-# Whether V035's columns are genuinely pending on this clone. Determines which post-migration
+# Whether the target migration's columns are genuinely pending on this clone. Determines which post-migration
 # observations are applicable - see the rewrite section below.
 # The first column the TARGET migration adds, parsed from the migration itself, so this probe
 # follows the migration rather than needing to be edited alongside it.
 $targetSql = Get-Content -Raw $TargetFile.FullName
 $probeColumn = if ($targetSql -match '(?im)^\s*ADD COLUMN(?:\s+IF NOT EXISTS)?\s+(\w+)') { $Matches[1] } else { $null }
-if (-not $probeColumn) { throw "Could not determine a probe column from $($TargetFile.Name)." }
 
-$columnsWerePending = ((Invoke-Psql -Database $RehearsalDb -Statement @"
+# A migration need not add a column to connectors at all. V035-V037 each did, so the probe column was
+# once a safe assumption; V038 adds four TABLES and one constraint instead. Absence is therefore a
+# legitimate shape, not a parsing failure - the column-specific observations below are simply not
+# applicable, and every other check (row digests, grants, RLS, policy, indexes, relfilenode, flyway
+# validate, real-development immutability) still runs unchanged.
+if ($probeColumn) {
+    $columnsWerePending = ((Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT count(*) FROM information_schema.columns
  WHERE table_name='connectors' AND column_name='$probeColumn';
 "@).Trim() -eq '0')
-Write-Host ("    V$TargetVersion columns pending on the clone: {0} (probe column: $probeColumn)" -f $columnsWerePending)
+    Write-Host ("    V$TargetVersion columns pending on the clone: {0} (probe column: $probeColumn)" -f $columnsWerePending)
+} else {
+    $columnsWerePending = $false
+    Write-Host "    V$TargetVersion adds no column to connectors - column-specific probes are not applicable"
+}
 
 Write-Host ("    captured: {0} connector row digest(s), grants, RLS, policy, indexes, relfilenode" -f $cloneConnectors)
 
@@ -257,7 +274,7 @@ $fixturePresent = (Invoke-Psql -Database $RehearsalDb -Statement `
 Check 'deterministic LEGACY_MANAGED fixture seeded into the clone' ($fixturePresent -eq '1')
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 5. Apply ONLY V035 to the clone
+# 5. Apply the pending migrations (up to the target version) to the clone
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host "--- applying pending migrations (target V$TargetVersion) to the clone ---" -ForegroundColor Yellow
@@ -270,6 +287,11 @@ $flywayOut  = & docker @flywayArgs 2>&1 | Out-String
 $applyMs    = [int]((Get-Date) - $applyStart).TotalMilliseconds
 
 Check "pending migrations applied to the clone without error" ($flywayOut -notmatch '(?m)^ERROR')
+# When the source had not reached the target, this FIRST migrate is the one and only execution of it.
+if ([int]$realHead -lt [int]$TargetVersion) {
+    Check "first flyway migrate executed V$TargetVersion" `
+        ($flywayOut -match ('Migrating schema \S+ to version \W?0*{0}\b' -f [int]$TargetVersion))
+}
 # Semantic, not count-pinned. On a first rehearsal there is pending work; on a re-run after the
 # real apply there is none, and "up to date" is the correct outcome rather than a failure. Either
 # way the property is that the clone ENDS AT the target version.
@@ -363,7 +385,18 @@ SELECT string_agg(i.relname, ',' ORDER BY i.relname)
   FROM pg_index ix JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_class t ON t.oid=ix.indrelid
  WHERE t.relname='connectors';
 "@).Trim()
-Check 'index set unchanged - the migration added none' ($afterIndexes -eq $beforeIndexes)
+# A migration MAY add an index to connectors - V038 adds connectors_organization_id_id_key, the
+# tenant-safe composite foreign-key target. What must never happen is an index appearing that nobody
+# reviewed, or an existing one disappearing. So the check is "every index that was there is still
+# there, and anything new is declared by the migration itself" rather than "nothing changed".
+$beforeSet = @($beforeIndexes -split ',' | Where-Object { $_ })
+$afterSet  = @($afterIndexes  -split ',' | Where-Object { $_ })
+$lost  = @($beforeSet | Where-Object { $_ -notin $afterSet })
+$added = @($afterSet  | Where-Object { $_ -notin $beforeSet })
+Check ("no pre-existing index on connectors was lost ({0})" -f $(if ($lost) { $lost -join ',' } else { 'none lost' })) `
+    ($lost.Count -eq 0)
+Check ("every index the migration added is named in its own SQL ({0})" -f $(if ($added) { $added -join ',' } else { 'none added' })) `
+    (($added | Where-Object { $targetSql -notmatch [regex]::Escape($_) }).Count -eq 0)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 7. Operational observation: no table rewrite
@@ -382,14 +415,18 @@ Check "connectors was NOT rewritten (relfilenode $beforeRelfilenode -> $afterRel
 # was already migrated, pg_restore recreates the column inside CREATE TABLE and atthasmissing is
 # legitimately false - so the check is scoped to the run that actually adds the column, rather than
 # asserting something that is not true of a re-run.
-$missingVal = (Invoke-Psql -Database $RehearsalDb -Statement @"
+$missingVal = if ($probeColumn) {
+    (Invoke-Psql -Database $RehearsalDb -Statement @"
 SELECT atthasmissing::text || '|' || coalesce(attmissingval::text,'NULL')
   FROM pg_attribute WHERE attrelid='connectors'::regclass AND attname='$probeColumn';
 "@).Trim()
+} else { 'n/a' }
 # A column added WITHOUT a default needs no missing value at all - that is even cheaper than a
 # catalog default, and equally not a rewrite. The relfilenode check above is the real evidence;
 # this only adds detail when a default was involved.
-if ($columnsWerePending -and $targetSql -match '(?i)ADD COLUMN[^,;]*DEFAULT') {
+if (-not $probeColumn) {
+    Write-Host '  [SKIP] missing-value evidence - this migration adds no column to connectors' -ForegroundColor DarkGray
+} elseif ($columnsWerePending -and $targetSql -match '(?i)ADD COLUMN[^,;]*DEFAULT') {
     Check "$probeColumn's default is a catalog missing value, not a rewritten column ($missingVal)" `
         ($missingVal -like 'true|*')
 } elseif ($columnsWerePending) {
@@ -399,22 +436,58 @@ if ($columnsWerePending -and $targetSql -match '(?i)ADD COLUMN[^,;]*DEFAULT') {
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 8. Re-entrancy: the migration is safe to re-run during a rehearsal
+# 8. Operator grants, applied the way real development will receive them
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
-Write-Host '--- re-entrancy ---' -ForegroundColor Yellow
+Write-Host '--- operator grants ---' -ForegroundColor Yellow
 
-# These migrations use ADD COLUMN IF NOT EXISTS / DROP CONSTRAINT IF EXISTS (the V034 convention).
-# Flyway will not re-run them, but an operator re-running the SQL by hand during a rehearsal must
-# not be punished for it.
-$replayOut = ($targetSql | & docker exec -i -e PGPASSWORD $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
-Check "V$TargetVersion SQL is re-entrant (hand re-run is a clean no-op)" ($replayOut -notmatch '(?m)^ERROR')
-
-$afterReplay = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim()
-Check 'a re-run still changes no pre-existing data' ($afterReplay -eq $beforeDigest)
+# Grants never live in Flyway. The operator script is applied by hand to an already-migrated database,
+# so the rehearsal applies it here - AFTER the connectors grant comparison above, which must reflect
+# the migration alone.
+$grantSql = Get-Content -Raw $GrantFile
+$grantOut = ($grantSql | & docker exec -i -e PGPASSWORD $Pg psql -U $Owner -d $RehearsalDb -v ON_ERROR_STOP=1 2>&1 | Out-String)
+$grantExit = $LASTEXITCODE
+Check 'operator grant script applied to the migrated clone without error' ($grantExit -eq 0 -and $grantOut -notmatch 'ERROR')
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 9. Real development is untouched
+# 9. Versioned-migration semantics: a second Flyway migrate is a no-op
+# ═════════════════════════════════════════════════════════════════════════════
+Write-Host ''
+Write-Host '--- second flyway migrate (must execute nothing) ---' -ForegroundColor Yellow
+
+# A versioned migration runs exactly once. What prevents a second execution is Flyway's schema history
+# and checksum - NOT IF NOT EXISTS guards inside the SQL, which would silently accept a same-named
+# object of a different shape. So the SQL is never replayed by hand as a correctness criterion. Flyway
+# is run again against the migrated clone instead, and must find nothing pending, execute nothing, and
+# leave every schema-history row exactly as the first run wrote it.
+$historyQuery = @"
+SELECT installed_rank::text || '|' || coalesce(version,'') || '|' || coalesce(checksum::text,'')
+    || '|' || installed_on::text || '|' || success::text
+  FROM flyway_schema_history ORDER BY installed_rank;
+"@
+$historyBefore = (Invoke-Psql -Database $RehearsalDb -Statement $historyQuery).Trim()
+
+$secondOut = & docker @flywayArgs 2>&1 | Out-String
+Check 'second flyway migrate completed without error' ($secondOut -notmatch '(?m)^ERROR')
+Check 'second flyway migrate reports no pending migration' ($secondOut -match 'is up to date\. No migration necessary')
+Check "second flyway migrate executed nothing - V$TargetVersion was not run again" ($secondOut -notmatch 'Migrating schema')
+
+$historyAfter = (Invoke-Psql -Database $RehearsalDb -Statement $historyQuery).Trim()
+Check 'schema history byte-identical after the second migrate (no row added or rewritten)' `
+    ($historyAfter -ne '' -and $historyAfter -eq $historyBefore)
+
+$targetCountAfter = (Invoke-Psql -Database $RehearsalDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$TargetVersion';").Trim()
+Check "V$TargetVersion still recorded exactly once (found $targetCountAfter)" ($targetCountAfter -eq '1')
+
+$validateAgainOut = & docker @validateArgs 2>&1 | Out-String
+Check "flyway validate passes against the unchanged V$TargetVersion checksum" `
+    ($validateAgainOut -match 'Successfully validated' -and $validateAgainOut -notmatch '(?m)^ERROR')
+
+$afterSecond = (Invoke-Psql -Database $RehearsalDb -Statement $DigestQuery).Trim()
+Check 'the second migrate changed no pre-existing data' ($afterSecond -eq $beforeDigest)
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 10. Real development is untouched
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host '--- real development is untouched by this rehearsal ---' -ForegroundColor Yellow
@@ -429,11 +502,16 @@ Check 'real development connector rows unchanged by the rehearsal' ($realDigestN
 
 # Informational: 0 before the real apply, 1 after it. Either is correct depending on when this
 # harness runs; what matters is the digest comparison above.
-$realHasNewCols = (Invoke-Psql -Database $RealDb -Statement @"
+if ($probeColumn) {
+    $realHasNewCols = (Invoke-Psql -Database $RealDb -Statement @"
 SELECT count(*) FROM information_schema.columns
  WHERE table_name='connectors' AND column_name='$probeColumn';
 "@).Trim()
-Write-Host ("    real development already has V$TargetVersion's columns: {0}" -f $(if ($realHasNewCols -eq '1') { 'yes (already applied)' } else { 'not yet' }))
+    Write-Host ("    real development already has V$TargetVersion's columns: {0}" -f $(if ($realHasNewCols -eq '1') { 'yes (already applied)' } else { 'not yet' }))
+} else {
+    $realApplied = (Invoke-Psql -Database $RealDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$TargetVersion' AND success;").Trim()
+    Write-Host ("    real development has V$TargetVersion applied: {0}" -f $(if ($realApplied -eq '1') { 'yes' } else { 'not yet' }))
+}
 
 # ═════════════════════════════════════════════════════════════════════════════
 Write-Host ''
@@ -446,7 +524,13 @@ Write-Host "    RETAIN the backup - it is the pre-V$TargetVersion recovery artif
 
 Write-Host ''
 if ($script:failures -eq 0) {
-    if ($columnsWerePending) {
+    # Whether this run APPLIED the target is decided by the source's own migration head, not by whether
+    # a probe column happened to be missing. The column signal only exists for migrations that add a
+    # column to connectors; for any other shape (V038 adds tables and an index) it is always false, and
+    # keying the verdict on it announced "already applied" for a migration real development had never
+    # seen. The head is the fact the verdict is actually about.
+    $targetWasPending = ([int]$realHead -lt [int]$TargetVersion)
+    if ($targetWasPending) {
         Write-Host "REHEARSAL PASSED - V$TargetVersion is cleared for real development" -ForegroundColor Green
     } else {
         Write-Host "REHEARSAL PASSED - V$TargetVersion was already applied to the source; this run re-verified it" -ForegroundColor Green

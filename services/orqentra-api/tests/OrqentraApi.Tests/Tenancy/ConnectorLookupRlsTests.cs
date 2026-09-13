@@ -143,11 +143,22 @@ public sealed class ConnectorLookupRlsTests
                 uniqueIndexes.Add((reader.GetString(0), reader.GetString(1)));
         }
 
-        // The ONLY uniqueness on connectors is the primary key — the connector INSTANCE identity.
-        uniqueIndexes.Should().ContainSingle(
-            "connector instance id is the only thing that must be unique");
-        uniqueIndexes[0].Name.Should().Be("connectors_pkey");
+        // TWO unique keys now, and the second one is not a business rule.
+        //
+        // V038 added UNIQUE (organization_id, id) purely so tenant-owned child tables can reference a
+        // connector by a key that CARRIES the tenant. PostgreSQL performs referential-integrity checks
+        // outside the querying role's RLS policies, so a single-column reference to connectors(id)
+        // proves the connector exists somewhere in the cluster and nothing about who owns it. It adds
+        // no business uniqueness at all: id is already the primary key, so (organization_id, id) is
+        // unique by implication and forbids nothing that was previously permitted.
+        //
+        // The set is still asserted EXACTLY, so a third unique key is a failure rather than a shrug.
+        uniqueIndexes.Select(ix => ix.Name).Should().BeEquivalentTo(
+            ["connectors_pkey", "connectors_organization_id_id_key"],
+            "the instance identity, plus the redundant composite foreign-key target");
 
+        // THE INVARIANT THAT ACTUALLY DEFENDS MULTI-INSTANCE, asserted separately from the set above so
+        // it survives any future addition to it.
         uniqueIndexes.Should().NotContain(ix =>
             ix.Definition.Contains("source_system", StringComparison.Ordinal),
             "a UNIQUE index covering source_system would forbid an organization from owning two " +

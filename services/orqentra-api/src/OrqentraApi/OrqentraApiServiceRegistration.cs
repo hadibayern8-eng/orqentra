@@ -11,6 +11,7 @@ using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Connectors.Framework.Reads;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
@@ -159,6 +160,22 @@ public static class OrqentraApiServiceRegistration
         services.AddScoped<IConnectorHealthWriter>(
             sp => sp.GetRequiredService<PostgresConnectorRepository>());
         services.AddScoped<IConnectorService, ConnectorService>();
+
+        // ── Generic (source-neutral) execution persistence, V038 ──────────────
+        //
+        // DORMANT ON ARRIVAL. Nothing in production resolves either of these yet: Business Central
+        // declares exactly one capability, TestConnection, and Odoo keeps its own odoo_* stores
+        // untouched. They are registered now so the composition is wired, pinned and testable before
+        // S4 Discovery and S5 Sync can reach them — the same shape V035 used for dormant schema.
+        //
+        // Scoped, matching every other repository here: one connection and one RLS context per
+        // request. Two separate implementations rather than one class behind two interfaces, because
+        // they share no state and no statement — the discovery store is append-only and the execution
+        // store is the compare-and-set surface, and keeping them apart is what keeps the append-only
+        // one unable to grow an update path.
+        services.AddScoped<IConnectorSyncStateRepository, PostgresConnectorSyncStateRepository>();
+        services.AddScoped<IConnectorDiscoverySnapshotRepository, PostgresConnectorDiscoverySnapshotRepository>();
+
 
         // Generic secret routing. INTERNAL: no controller resolves it, and the generic configuration HTTP
         // surface does not exist yet. Registered so the coordination semantics are wired and testable

@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Real-PostgreSQL proof of V035 (configuration persistence), V036 (secret-mutation coordination)
-    and V037 (Vault CAS baseline): the fresh V001->V037 chain, every approved constraint, the grant/RLS posture,
+    and V037 (Vault CAS baseline): the fresh V001->head chain (currently V038), every approved constraint, the grant/RLS posture,
     and the rebuild of the disposable orqentra_rls_test harness database.
 
 .DESCRIPTION
@@ -14,10 +14,12 @@
     Building new RLS proofs on top of a stale schema would mean the proofs ran against a database
     shaped differently from the one they claim to describe. It is a disposable harness holding
     nothing but dev-seed residue (verified before the drop), so the honest repair is the normal
-    fresh chain, which doubles as the V001->V037 proof.
+    fresh chain, which doubles as the V001->head proof.
 
     WHAT IS PROVEN HERE
-      * V001 -> V037 applies exactly once, cleanly, and validates.
+      * V001 -> head (currently V038) applies exactly once, cleanly, and validates.
+      * On a rebuild, the fresh chain up to the newest migration is applied by ONE Flyway migrate, and
+        a SECOND Flyway migrate executes nothing and leaves schema history byte-identical.
       * The six columns exist with the exact approved types, nullability and defaults - V035's four
         configuration columns and V036's two secret-mutation marker columns.
       * All nine constraints REJECT every impossible state...
@@ -121,7 +123,7 @@ Write-Host ''
 # 1. Rebuild the harness database through the fresh chain
 # ═════════════════════════════════════════════════════════════════════════════
 if (-not $SkipRebuild) {
-    Write-Host '--- rebuilding the disposable harness database (V001 -> V037) ---' -ForegroundColor Yellow
+    Write-Host "--- rebuilding the disposable harness database (V001 -> V$TargetVer) ---" -ForegroundColor Yellow
 
     # Record what is being discarded, so "nothing of value was lost" is an observation and not an
     # assumption. Printed as counts only.
@@ -141,14 +143,34 @@ SELECT 'connectors=' || (SELECT count(*) FROM connectors)
                     "-user=$Owner",'-connectRetries=10','migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | Out-String
 
-    Check 'fresh chain V001 -> V037 applied without error' ($flywayOut -notmatch '(?m)^ERROR')
+    Check "fresh chain V001 -> V$TargetVer applied without error" ($flywayOut -notmatch '(?m)^ERROR')
     # Semantic, not count-pinned: the number of migrations in the chain grows over time, so a
     # literal count is a latent failure. What matters is the version the database reached.
     Check "flyway reports V$TargetVer as the last migration applied" `
         ((Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history WHERE success;").Trim() -eq $TargetVer)
+    Check "first flyway migrate executed V$TargetVer" `
+        ($flywayOut -match ('Migrating schema \S+ to version \W?0*{0}\b' -f [int]$TargetVer))
 
     $grantOut = Invoke-PsqlFile -Database $HarnessDb -HostPath $GrantFile
     Check 'orqentra_api grant matrix applied to the rebuilt database' ($grantOut -notmatch '(?m)^ERROR|refusing')
+
+    # A versioned migration runs exactly once, and what prevents a second execution is Flyway's schema
+    # history and checksum - not IF NOT EXISTS guards in the SQL, which would silently accept a
+    # same-named object of a different shape. So nothing is replayed by hand: Flyway runs again against
+    # the freshly migrated database and must execute nothing and leave history byte-identical.
+    $historyQuery = @"
+SELECT installed_rank::text || '|' || coalesce(version,'') || '|' || coalesce(checksum::text,'')
+    || '|' || installed_on::text || '|' || success::text
+  FROM flyway_schema_history ORDER BY installed_rank;
+"@
+    $historyBefore = (Invoke-Psql -Database $HarnessDb -Statement $historyQuery).Trim()
+    $secondOut = & docker @flywayArgs 2>&1 | Out-String
+    Check 'second flyway migrate completed without error' ($secondOut -notmatch '(?m)^ERROR')
+    Check 'second flyway migrate reports no pending migration' ($secondOut -match 'is up to date\. No migration necessary')
+    Check "second flyway migrate executed nothing - V$TargetVer was not run again" ($secondOut -notmatch 'Migrating schema')
+    $historyAfter = (Invoke-Psql -Database $HarnessDb -Statement $historyQuery).Trim()
+    Check 'schema history byte-identical after the second migrate (no row added or rewritten)' `
+        ($historyAfter -ne '' -and $historyAfter -eq $historyBefore)
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -160,7 +182,7 @@ Write-Host '--- migration history ---' -ForegroundColor Yellow
 $maxVersion = (Invoke-Psql -Database $HarnessDb -Statement "SELECT max(version) FROM flyway_schema_history;").Trim()
 Check "flyway head is $TargetVer (found $maxVersion)" ($maxVersion -eq $TargetVer)
 
-foreach ($v in @("035", "036", "037")) {
+foreach ($v in (@("035", "036", "037", $TargetVer) | Select-Object -Unique)) {
     $rows = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE version='$v';").Trim()
     Check "V$v applied exactly once (found $rows row(s))" ($rows -eq '1')
 }
@@ -172,7 +194,7 @@ $validateArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"$
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
                   "-user=$Owner",'-connectRetries=10','validate')
 $validateOut = & docker @validateArgs 2>&1 | Out-String
-Check 'flyway validate passes (no checksum drift in V001-V037)' ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
+Check "flyway validate passes (no checksum drift in V001-V$TargetVer)" ($validateOut -match 'Successfully validated' -and $validateOut -notmatch '(?m)^ERROR')
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 3. Column shape
@@ -444,8 +466,16 @@ SELECT string_agg(i.relname, ',' ORDER BY i.relname)
   FROM pg_index ix JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_class t ON t.oid=ix.indrelid
  WHERE t.relname='connectors';
 "@).Trim()
+# What this script proves is that V035-V037 added no index. It used to assert that as "the index set
+# equals the pre-V035 set", which stops being true the moment a LATER reviewed migration legitimately
+# adds one - V038 adds connectors_organization_id_id_key, a redundant (organization_id, id) unique index
+# used only as a tenant-safe composite foreign-key target. So the check subtracts the indexes later
+# migrations are known to add, and still fails on any index nobody reviewed.
 $expectedIndexes = 'connectors_pkey,idx_connectors_health_status,idx_connectors_organization_id,idx_connectors_source_system'
-Check "connectors index set unchanged - V035 added none (found $indexes)" ($indexes -eq $expectedIndexes)
+$laterMigrationIndexes = @('connectors_organization_id_id_key')   # V038
+$indexesAttributableToV035toV037 = (@($indexes -split ',' | Where-Object { $_ -and ($_ -notin $laterMigrationIndexes) }) -join ',')
+Check "connectors index set unchanged by V035-V037 - they added none (found $indexes)" `
+    ($indexesAttributableToV035toV037 -eq $expectedIndexes)
 
 # The multi-instance invariant, re-asserted because V035 touched this table.
 $uniqueOnSource = (Invoke-Psql -Database $HarnessDb -Statement @"

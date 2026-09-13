@@ -144,6 +144,142 @@ beyond the existing table-level `UPDATE` on `connectors`.
 orqentra-ingest at runtime". That claim is superseded by the field-level ownership above. Applied
 migrations are never edited, so it is corrected here rather than in the migration.)*
 
+**Uniqueness on `connectors` (V038).** `id` remains the primary key and is globally unique. V038 adds a
+second, **redundant** unique index, `connectors_organization_id_id_key` on `(organization_id, id)`, whose
+**only** purpose is to be a tenant-safe composite foreign-key target for tenant-owned child tables. It
+adds no business uniqueness: `(organization_id, id)` is unique by implication because `id` already is.
+It is a standalone unique *index* rather than an `ADD CONSTRAINT UNIQUE`: PostgreSQL permits a foreign
+key to reference the columns of a non-partial unique index exactly as it permits one to reference a
+unique constraint, so the index preserves the tenant-safe composite FKs with no uniqueness involving
+`source_system`. Its exact shape — unique, non-partial, no expression, key columns `(organization_id, id)`
+in that order, nothing included — is pinned against the catalog by test.
+
+V038 is a normal Flyway **versioned** migration: it applies once from V037, creates this index and its
+tables unconditionally (no `IF NOT EXISTS`, no `DROP`), and fails loudly if an object it owns already
+exists; Flyway's schema history and checksum prevent later re-execution.
+
+> **Binding multi-instance invariant.** No unique constraint and no unique index on `connectors` may
+> contain `source_system` — in particular never `UNIQUE (organization_id, source_system)`. One
+> organization owning several connectors of the same source system is architecturally valid.
+> `idx_connectors_source_system` stays non-unique. Pinned against the real database by
+> `ConnectorLookupRlsTests` and `ConnectorPersistenceCatalogRlsTests`, and behaviourally by a test that
+> persists two same-source connectors in one organization.
+
+### Generic connector execution persistence (V038)
+
+Four **source-neutral** tables, the first persistence a second connector can use. Every earlier
+execution store is Odoo-shaped (`odoo_sync_runs.mode IN ('mock','real')`, `odoo_model_sync_state`'s
+`write_date` cursor, `odoo_discovery_snapshots`' Odoo detail columns) and is **untouched**: no rename,
+no data copy, no dual write, no RLS or grant change. Convergence is a later, separately approved
+decision.
+
+**All four tables share:** `organization_id` + `connector_id`; RLS **ENABLED and FORCED** with one
+`tenant_isolation` policy, `PERMISSIVE FOR ALL`, `USING` **and** `WITH CHECK` =
+`organization_id = NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID` (the
+fail-closed V016 form — *not* the weaker V023–V025 form); no `source_system` column; no trigger; every
+foreign key `ON DELETE NO ACTION ON UPDATE NO ACTION`, never `CASCADE`.
+
+**Tenant-safe references.** PostgreSQL performs foreign-key checks outside the querying role's RLS
+policies, so a `(connector_id) → connectors(id)` reference would accept another tenant's connector.
+Every reference here carries the tenant: runs and discovery snapshots reference
+`connectors (organization_id, id)`; checkpoints and dispatch claims reference
+`connector_sync_runs (organization_id, connector_id, sync_run_id)`, and therefore reach the connector
+**transitively** through the run's own composite reference.
+
+#### connector_sync_runs
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `sync_run_id` | UUID PK | `DEFAULT gen_random_uuid()` |
+| `organization_id`, `connector_id` | UUID NOT NULL | FK → `connectors (organization_id, id)` |
+| `trigger` | TEXT NOT NULL | `manual`, `scheduled` |
+| `status` | TEXT NOT NULL | `running` (default), `success`, `partial_success`, `failed`, `skipped` |
+| `started_at` | TIMESTAMPTZ NOT NULL | `DEFAULT now()` — database time |
+| `finished_at` | TIMESTAMPTZ NULL | database `now()` at completion; NULL **iff** `running`; `>= started_at` |
+| `records_fetched`, `events_dispatched`, `duplicates_skipped`, `failed_records` | INTEGER NOT NULL | default 0, all `>= 0` |
+| `error_message` | TEXT NULL | ≤ 1000 chars; sanitized connector-authored text only |
+| `configuration_revision` | BIGINT NOT NULL | `>= 0` (0 is a legitimate epoch); **descriptive provenance, never authority** |
+
+`UNIQUE (organization_id, connector_id, sync_run_id)` is the composite FK target for children. Index
+`(organization_id, connector_id, started_at DESC, sync_run_id DESC)` serves keyset history paging.
+**No `mode` column** — the read provider projects the legacy wire value. A run is inserted `running`
+and transitions to a terminal status exactly once; terminal rows are immutable.
+
+#### connector_sync_checkpoints
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `organization_id`, `connector_id`, `stream_key` | PK | `stream_key` non-empty, ≤ 200 chars, never interpreted by the framework |
+| `watermark_at` | TIMESTAMPTZ NOT NULL | **source** ordering time of the last fully terminal prefix — application-supplied, never `now()` |
+| `tie_breaker_key` | TEXT NULL | ≤ 200 chars; stable per-stream key of the last terminal record at `watermark_at`; NULL for timestamp-only sources |
+| `version` | BIGINT NOT NULL | CAS token, `> 0`; rows start at 1 |
+| `last_sync_run_id` | UUID NOT NULL | FK → `connector_sync_runs (organization_id, connector_id, sync_run_id)` |
+| `updated_at` | TIMESTAMPTZ NOT NULL | database time |
+
+**No placeholder row**: absence of a row is the only representation of "never advanced". Advancing is
+one atomic compare-and-set: expected version 0 inserts version 1; expected version N advances to N+1
+only while the stored version is still N **and** `watermark_at` does not move backwards. Ordering at
+**equal** timestamps depends on `tie_breaker_key`, whose semantics are source-specific, so it is the
+caller's decision and never generic SQL. `tie_breaker_key` is **not** a URL, `nextLink`, continuation
+token or request cursor, and no consumer may dereference it — a semantic and consumer rule, not
+something its length bound enforces.
+
+#### connector_dispatch_claims
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `organization_id`, `connector_id`, `idempotency_key` | PK | key is SHA-256 lowercase hex `^[0-9a-f]{64}$`; scoped per connector instance, never global |
+| `sync_run_id` | UUID NOT NULL | the run **currently** owning the claim; FK → `connector_sync_runs (organization_id, connector_id, sync_run_id)` |
+| `status` | TEXT NOT NULL | `claimed`, `dispatched`, `failed` |
+| `failure_class` | TEXT NULL | `transient`, `permanent`; non-NULL **iff** `failed` |
+| `claim_token` | UUID NOT NULL | ownership credential, regenerated on every acquisition |
+| `claimed_at` | TIMESTAMPTZ NOT NULL | `DEFAULT now()` — database time |
+| `dispatched_at` | TIMESTAMPTZ NULL | non-NULL **iff** `dispatched`; `>= claimed_at` |
+| `failed_at` | TIMESTAMPTZ NULL | non-NULL **iff** `failed`; `>= claimed_at` |
+
+The per-record **dispatch claim ledger** — source-executor idempotency, crash/retry ownership, and
+evidence of dispatch or permanent rejection. It is **not** the downstream durable dedup authority.
+The organization-scoped key matters for security: under RLS an `ON CONFLICT` collision with an
+invisible row surfaces as a hard error, so a global key would be a cross-tenant existence oracle
+(the pre-existing `odoo_synced_records` debt).
+
+| Found | Acquisition outcome | Terminal? |
+|-------|---------------------|-----------|
+| absent | `Acquired` | no — the caller now owns dispatch |
+| `dispatched` | `AlreadyDispatched` | **yes** |
+| `failed` / `permanent` | `PermanentlyFailed` | **yes — never reclaimed for this key** |
+| `failed` / `transient` | reclaimed → `Acquired` (or `InFlight` to a losing racer) | no |
+| `claimed`, lease expired | reclaimed → `Acquired` (or `InFlight` to a losing racer) | no |
+| `claimed`, lease fresh, another owner | `InFlight` | **no — a stream must stop before it** |
+
+A **new source version means a new idempotency key**, which is the only path back from a permanent
+failure. The lease compares `claimed_at` against database `now()` minus a **caller-supplied** interval;
+no lease duration is persisted or configured. Marks require the current `claim_token` and
+`status = 'claimed'`; zero affected rows means ownership was lost. **No `attempt_count`, no retention
+and no `DELETE`** — pruning a key the source could re-present would convert duplicate suppression into
+a duplicate.
+
+#### connector_discovery_snapshots
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `snapshot_id` | UUID PK | `DEFAULT gen_random_uuid()` |
+| `organization_id`, `connector_id` | UUID NOT NULL | FK → `connectors (organization_id, id)` |
+| `discovered_at` | TIMESTAMPTZ NOT NULL | `DEFAULT now()` — database time |
+| `configuration_revision` | BIGINT NOT NULL | `>= 0`; descriptive provenance only |
+| `source_version` | TEXT NULL | **unbounded** — the generic contract defines no limit and persistence must not be stricter |
+| `entities` | JSONB NOT NULL | **no default**; `jsonb_typeof(entities) = 'array'` |
+
+**Append-only**, success-only by construction (a failed discovery is never persisted), so there is **no
+`status` and no `error` column**; the read provider projects the constants. `entities` has no default
+so a missing binding fails loudly instead of persisting an empty snapshot that looks real. Index
+`(organization_id, connector_id, discovered_at DESC, snapshot_id DESC)` serves the latest-snapshot read.
+
+**Runtime grants** (`infra/docker/postgres/operator/orqentra_api_grants.sql`, never Flyway):
+`connector_sync_runs`, `connector_sync_checkpoints`, `connector_dispatch_claims` — `SELECT, INSERT,
+UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `TRUNCATE` or
+`REFERENCES` on any of the four**, and no sequence grant (every identifier is a UUID).
+
 ### entity_canonical
 
 | Column | Type | Notes |

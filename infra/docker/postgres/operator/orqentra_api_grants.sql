@@ -95,6 +95,29 @@ GRANT SELECT, INSERT                 ON odoo_discovery_snapshots TO orqentra_api
 -- no RETURNING, so it needs no SELECT.
 GRANT INSERT, UPDATE                 ON odoo_sync_run_models     TO orqentra_api;
 
+-- Generic (source-neutral) connector execution persistence, V038.
+--
+-- SELECT is load-bearing, not convenience: RETURNING requires SELECT on every
+-- returned column, and INSERT ... ON CONFLICT DO UPDATE requires SELECT on the
+-- conflict target and on every column its conditional assignments read.
+--
+-- NO DELETE on any of the four. Runs, checkpoints, dispatch claims and
+-- discovery snapshots are operational and audit-like evidence; claim retention
+-- is deferred debt with no proven-safe pruning rule, so no deletion mechanism
+-- exists at all. TRUNCATE is likewise never granted - it is not filtered by RLS
+-- and would erase every tenant's rows at once. The REVOKE ALL above is what
+-- keeps both absent; they are listed here so the omission reads as deliberate.
+--
+-- REFERENCES is not granted either: foreign keys are created by the migration
+-- owner, and the runtime never creates a constraint.
+GRANT SELECT, INSERT, UPDATE ON connector_sync_runs           TO orqentra_api;
+GRANT SELECT, INSERT, UPDATE ON connector_sync_checkpoints    TO orqentra_api;
+GRANT SELECT, INSERT, UPDATE ON connector_dispatch_claims     TO orqentra_api;
+
+-- Append-only: no UPDATE and no DELETE. A persisted discovery snapshot is a
+-- point-in-time fact; correcting one means appending a newer one.
+GRANT SELECT, INSERT         ON connector_discovery_snapshots TO orqentra_api;
+
 -- audit_log is append-only and immutable. INSERT only: no SELECT, no UPDATE,
 -- no DELETE. The API writes audit entries and never reads or alters them.
 GRANT INSERT ON audit_log TO orqentra_api;
