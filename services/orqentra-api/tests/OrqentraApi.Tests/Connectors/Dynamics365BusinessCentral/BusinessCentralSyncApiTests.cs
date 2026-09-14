@@ -1,0 +1,308 @@
+using System.Net;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Dynamics365BusinessCentral;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Dispatch;
+using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Framework.Persistence;
+using OrqentraApi.Secrets;
+using static OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral.BusinessCentralSyncFixtures;
+using static OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral.BusinessCentralS2Fixtures;
+
+namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
+
+/// <summary>
+/// Business Central S5 — Sync and sync-history over HTTP, through the PRODUCTION controllers, adapter,
+/// operational orchestrator, eligibility gate, sync executor and history provider.
+///
+/// ONLY THE EDGES ARE DOUBLED, each installed through <c>TestOverrides</c> and asserted BY REFERENCE:
+/// Microsoft (beneath the real outbound guard), Vault, the configuration store, the generic sync store
+/// and the ingest boundary. The capability gate, admission, claims, checkpoints and the status policy are
+/// all the real ones.
+/// </summary>
+public sealed class BusinessCentralSyncApiTests
+{
+    private const string OrgA = "0bcd0000-0000-4000-8000-0000000000a1";
+    private const string OrgB = "0bcd0000-0000-4000-8000-0000000000b2";
+
+    private sealed class Host : IDisposable
+    {
+        public required ApiWebApplicationFactory Factory { get; init; }
+        public required RecordingHttpHandler Http { get; init; }
+        public required InMemorySecretStore Vault { get; init; }
+        public required StubConfigurationRepository Configuration { get; init; }
+        public required RecordingSyncStateRepository SyncState { get; init; }
+        public required RecordingRawEventDispatcher Ingest { get; init; }
+        public required RecordingHealthWriter Health { get; init; }
+        public required InMemoryConnectorRepository Connectors { get; init; }
+
+        public void Dispose() => Factory.Dispose();
+    }
+
+    private static Host StartHost()
+    {
+        var http = new RecordingHttpHandler();
+        var clientFactory = new BusinessCentralClientFactory(http);
+        var vault = new InMemorySecretStore();
+        var configuration = new StubConfigurationRepository();
+        var syncState = new RecordingSyncStateRepository();
+        var ingest = new RecordingRawEventDispatcher();
+        var health = new RecordingHealthWriter();
+
+        var factory = new ApiWebApplicationFactory
+        {
+            TestOverrides = services =>
+            {
+                services.RemoveAll<IHttpClientFactory>();
+                services.AddSingleton<IHttpClientFactory>(clientFactory);
+                services.RemoveAll<ISecretStore>();
+                services.AddSingleton<ISecretStore>(vault);
+                services.RemoveAll<IConnectorConfigurationRepository>();
+                services.AddSingleton<IConnectorConfigurationRepository>(configuration);
+                services.RemoveAll<IConnectorSyncStateRepository>();
+                services.AddSingleton<IConnectorSyncStateRepository>(syncState);
+                services.RemoveAll<IConnectorRawEventDispatcher>();
+                services.AddSingleton<IConnectorRawEventDispatcher>(ingest);
+                services.RemoveAll<IConnectorHealthWriter>();
+                services.AddSingleton<IConnectorHealthWriter>(health);
+            },
+        };
+
+        factory.Services.GetRequiredService<IHttpClientFactory>().Should().BeSameAs(clientFactory);
+        factory.Services.GetRequiredService<ISecretStore>().Should().BeSameAs(vault);
+        factory.Services.GetRequiredService<IConnectorConfigurationRepository>().Should().BeSameAs(configuration);
+        factory.Services.GetRequiredService<IConnectorSyncStateRepository>().Should().BeSameAs(syncState);
+        factory.Services.GetRequiredService<IConnectorRawEventDispatcher>().Should().BeSameAs(ingest);
+        factory.Services.GetRequiredService<IConnectorHealthWriter>().Should().BeSameAs(health);
+
+        // The PRODUCTION composition underneath the doubles.
+        using (var scope = factory.Services.CreateScope())
+        {
+            scope.ServiceProvider.GetRequiredService<IConnectorAdapterResolver>()
+                .Resolve(BusinessCentralSourceIdentity.SourceSystem)
+                .Should().BeOfType<BusinessCentralConnectorAdapter>();
+            scope.ServiceProvider.GetRequiredService<IConnectorOperationExecutor<
+                    BusinessCentralRuntimeConfiguration, ConnectorSyncRequest, ConnectorSyncOutcome>>()
+                .Should().BeOfType<BusinessCentralSyncExecutor>();
+        }
+
+        var connectors = (InMemoryConnectorRepository)factory.Services.GetRequiredService<IConnectorRepository>();
+        configuration.Connectors = connectors;
+
+        return new Host
+        {
+            Factory = factory, Http = http, Vault = vault, Configuration = configuration,
+            SyncState = syncState, Ingest = ingest, Health = health, Connectors = connectors,
+        };
+    }
+
+    private static async Task<Guid> SeedConnectorAsync(
+        Host host, string organizationId, long revision = 1, long? verified = 1)
+    {
+        var connectorId = Guid.NewGuid();
+        await host.Connectors.CreateAsync(BusinessCentralTestData.Record(organizationId, connectorId));
+
+        host.Configuration.Rows.Add(new StubConfigurationRepository.Row
+        {
+            ConnectorId = connectorId,
+            OrganizationId = organizationId,
+            SourceSystem = BusinessCentralSourceIdentity.SourceSystem,
+            CredentialRef = BusinessCentralTestData.CanonicalReference(organizationId, connectorId),
+            Revision = revision,
+            SchemaVersion = BusinessCentralConfigurationProvider.CurrentSchemaVersion,
+            VerifiedRevision = verified,
+            Document = BusinessCentralTestData.StoredDocument(),
+        });
+
+        await host.Vault.StoreSecretAsync(
+            CredentialReference.Create("development", Guid.Parse(organizationId), connectorId),
+            BusinessCentralConfigurationProvider.Keys.ClientSecret, ClientSecret);
+
+        return connectorId;
+    }
+
+    private static void ScriptSync(Host host)
+        => host.Http.Respond(HttpStatusCode.OK, TokenSuccessBody())
+                    .Respond(HttpStatusCode.OK, SalesOrderBody())
+                    .Respond(HttpStatusCode.OK, LedgerBody());
+
+    private static async Task<JsonElement> DataOf(HttpResponseMessage response)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        return document.RootElement.GetProperty("data").Clone();
+    }
+
+    // ── POST sync, then GET sync-history ──────────────────────────────────────
+
+    [Fact]
+    public async Task PostSync_Succeeds_OnTheGenericWireShape_AndDispatchesEachRecordOnce()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var data = await DataOf(response);
+        data.GetProperty("operation").GetString().Should().Be("sync");
+        data.GetProperty("status").GetString().Should().Be("succeeded");
+        data.GetProperty("source_system").GetString().Should().Be(BusinessCentralSourceIdentity.SourceSystem);
+        data.GetProperty("records_fetched").GetInt32().Should().Be(2);
+        data.GetProperty("events_published").GetInt32().Should().Be(2);
+        data.GetProperty("duplicates_skipped").GetInt32().Should().Be(0);
+        data.GetProperty("failed_records").GetInt32().Should().Be(0);
+        data.GetProperty("run_id").GetString().Should().NotBeNullOrEmpty();
+
+        host.Ingest.Events.Should().HaveCount(2);
+        host.SyncState.Runs.Should().ContainSingle()
+            .Which.Trigger.Should().Be(ConnectorSyncTrigger.Manual, "the server mints the trigger");
+        host.Health.Observations.Should().Equal("reachable", "successful_sync");
+    }
+
+    [Fact]
+    public async Task ThePublicRoute_TakesNoBody_SoNoCallerCanChooseTheTriggerOrTheTenant()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        // A body asking for a scheduled run against another tenant changes nothing: it is not read.
+        var body = new StringContent(
+            """{"trigger":"scheduled","organization_id":"0bcd0000-0000-4000-8000-0000000000b2"}""",
+            System.Text.Encoding.UTF8, "application/json");
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", body);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        host.SyncState.Runs.Should().ContainSingle().Which.Trigger.Should().Be(ConnectorSyncTrigger.Manual);
+    }
+
+    [Fact]
+    public async Task GetSyncHistory_ReturnsThePersistedRuns_WithModeReal()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        // The recording store answers history from its own rows; project the run the sync just completed.
+        var completion = host.SyncState.Completions.Single();
+        host.SyncState.HistoryRows.Add(new ConnectorPersistedSyncRun
+        {
+            SyncRunId = completion.RunId,
+            OrganizationId = OrgA,
+            ConnectorId = id,
+            Trigger = ConnectorSyncTrigger.Manual,
+            Status = completion.Status,
+            StartedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+            FinishedAt = DateTimeOffset.UtcNow,
+            Counters = completion.Counters,
+            ConfigurationRevision = 1,
+        });
+
+        var response = await client.GetAsync($"/v1/connectors/{id}/sync-history");
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var runs = document.RootElement.GetProperty("data");
+        runs.GetArrayLength().Should().Be(1);
+        runs[0].GetProperty("mode").GetString().Should().Be("real");
+        runs[0].GetProperty("trigger").GetString().Should().Be("manual");
+        runs[0].GetProperty("status").GetString().Should().Be("success");
+        runs[0].TryGetProperty("configuration_revision", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task GetSyncHistory_WithNoRuns_Is200AndAnEmptyPage_NotAnError()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.GetAsync($"/v1/connectors/{id}/sync-history");
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        document.RootElement.GetProperty("data").GetArrayLength().Should().Be(0);
+    }
+
+    // ── Tenancy ───────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task AnotherTenant_Gets404OnBothRoutes_BeforeVaultMicrosoftOrTheSyncStore()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var intruder = host.Factory.CreateClientForOrg(OrgB);
+
+        (await intruder.PostAsync($"/v1/connectors/{id}/sync", null)).StatusCode
+            .Should().Be(HttpStatusCode.NotFound);
+        (await intruder.GetAsync($"/v1/connectors/{id}/sync-history")).StatusCode
+            .Should().Be(HttpStatusCode.NotFound);
+
+        host.Http.CallCount.Should().Be(0, "a cross-tenant request reaches no vendor");
+        host.SyncState.Runs.Should().BeEmpty();
+        host.SyncState.Acquisitions.Should().BeEmpty();
+        host.Ingest.Events.Should().BeEmpty();
+    }
+
+    // ── Admission ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task AnUnverifiedConnector_IsAFailedSync_WithNoVaultMicrosoftIngestOrRun()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA, revision: 2, verified: 1);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await DataOf(response)).GetProperty("status").GetString().Should().Be("failed");
+        host.Http.CallCount.Should().Be(0);
+        host.SyncState.Runs.Should().BeEmpty("admission is decided before any run row exists");
+        host.Ingest.Events.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Backfill_Remains422_WhileSyncIsLive()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync(
+            $"/v1/connectors/{id}/backfill",
+            new StringContent("""{"mode":"rebuild_missing"}""", System.Text.Encoding.UTF8, "application/json"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        document.RootElement.GetProperty("errors")[0].GetProperty("code").GetString()
+            .Should().Be("CONNECTOR_OPERATION_NOT_SUPPORTED");
+    }
+
+    [Fact]
+    public async Task TheCapabilitiesRoute_ReportsTheFourLiveCapabilities()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.GetAsync($"/v1/connectors/{id}/capabilities");
+
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        document.RootElement.GetProperty("data").GetProperty("capabilities")
+            .EnumerateArray().Select(c => c.GetString()).Should().Equal(
+                "discovery", "incremental_sync", "sync", "test_connection");
+    }
+}

@@ -211,6 +211,7 @@ public sealed class OperationalExecutionCompositionTests
                 {
                     "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor",
                     "BusinessCentralDiscoveryExecutor",
+                "BusinessCentralSyncExecutor",
                 },
                 "Odoo's three ordinary operations and Business Central discovery (S4) are the " +
                 "registered executors; any further executor must update this ledger to register");

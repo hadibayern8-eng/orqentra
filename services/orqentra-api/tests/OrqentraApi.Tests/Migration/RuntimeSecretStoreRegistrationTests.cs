@@ -33,6 +33,9 @@ public sealed class RuntimeSecretStoreRegistrationTests
                     ApiWebApplicationFactory.TestPublicKeyPem);
                 builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
         builder.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
+        // The ingest destination is required configuration with no repository default. It is
+        // deliberately unroutable here: this host never dispatches a connector event.
+        builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
                 builder.ConfigureServices(services => captured = [.. services]);
             });
 

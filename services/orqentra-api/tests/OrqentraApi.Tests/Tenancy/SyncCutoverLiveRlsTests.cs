@@ -480,6 +480,9 @@ public sealed class SyncCutoverLiveRlsTests
             builder.UseSetting("Jwt:PublicKey", ApiWebApplicationFactory.TestPublicKeyPem);
             builder.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
             builder.UseSetting("ConnectionStrings:Postgres", RlsHarnessEnvironment.ApiConnectionString!);
+            // The ingest destination is required configuration with no repository default. It is
+            // deliberately unroutable here: this host never dispatches a connector event.
+            builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             builder.UseSetting("Vault:EnvironmentSegment", "development");
             builder.UseSetting("Odoo:IngestUrl", "http://ingest.invalid");
         }

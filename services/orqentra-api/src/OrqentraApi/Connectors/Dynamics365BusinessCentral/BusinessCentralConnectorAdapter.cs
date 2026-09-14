@@ -6,41 +6,52 @@ namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 
 /// <summary>
 /// The Microsoft Dynamics 365 Business Central adapter — identity, registration metadata, Test
-/// Connection (S2) and Discovery (S4).
+/// Connection (S2), Discovery (S4) and manual incremental Sync (S5).
 ///
-/// CAPABILITIES ARE THE TRUTH: TEST-CONNECTION AND DISCOVERY. Sync, IncrementalSync, Backfill, Polling,
+/// CAPABILITIES ARE THE TRUTH: TEST-CONNECTION, DISCOVERY, SYNC AND INCREMENTAL-SYNC. Backfill, Polling,
 /// Webhook and GrpcStreaming stay undeclared, so <see cref="ConnectorAdapterBase"/> refuses each of them
 /// with <see cref="ConnectorOperationNotSupportedException"/> before any override could run. Each
 /// capability is declared in the slice that actually implements it, never to get past registration.
+///
+/// INCREMENTAL-SYNC IS DECLARED WITH SYNC, NEVER ALONE: it is a refinement saying the sync transfers
+/// only what changed, which is exactly what the checkpointed cursor does. POLLING STAYS FALSE — it means
+/// scheduled execution exists, and no scheduler runs this connector. The initial lookback is the first
+/// incremental sync's bootstrap, not Backfill.
 ///
 /// REGISTRATION METADATA IS SEPARATE FROM CAPABILITIES. Business Central authenticates with Microsoft
 /// Entra OAuth 2.0 and its data arrives by pull, so registration accepts exactly auth_method
 /// <c>oauth2</c> and transport_mode <c>polling</c> — while the Polling CAPABILITY, which means
 /// scheduled execution exists, stays undeclared because no scheduler runs this connector.
 ///
-/// THE ADAPTER REACHES NOTHING ITSELF. It holds two dependencies — the generic test-connection
-/// orchestrator and the generic operational orchestrator closed over Business Central discovery — and
-/// contains no Vault access, no HTTP client, no snapshot store, no health writer and no verification
-/// compare-and-set. Admission, execution and persistence all belong below those two boundaries.
+/// THE ADAPTER REACHES NOTHING ITSELF. It holds three dependencies — the generic test-connection
+/// orchestrator and the generic operational orchestrator closed over Business Central discovery and over
+/// Business Central sync — and contains no Vault access, no HTTP client, no raw-event dispatcher, no
+/// snapshot or sync store, no claims, no health writer and no verification compare-and-set. Admission,
+/// execution and persistence all belong below those boundaries.
 /// </summary>
 public sealed class BusinessCentralConnectorAdapter(
     IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration> testConnection,
     IConnectorOperationOrchestrator<
-        BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome> discovery)
+        BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome> discovery,
+    IConnectorOperationOrchestrator<
+        BusinessCentralRuntimeConfiguration, ConnectorSyncRequest, ConnectorSyncOutcome> sync)
     : ConnectorAdapterBase
 {
     public override ConnectorAdapterDescriptor Descriptor { get; } = new()
     {
         SourceSystem = BusinessCentralSourceIdentity.SourceSystem,
         ConnectorType = "erp",
-        Capabilities = ConnectorCapabilities.TestConnection | ConnectorCapabilities.Discovery,
+        Capabilities =
+            ConnectorCapabilities.TestConnection
+            | ConnectorCapabilities.Discovery
+            | ConnectorCapabilities.Sync
+            | ConnectorCapabilities.IncrementalSync,
         SupportedAuthMethods = new[] { "oauth2" }.ToFrozenSet(StringComparer.Ordinal),
         SupportedTransportModes = new[] { "polling" }.ToFrozenSet(StringComparer.Ordinal),
-        // The event families Business Central execution will emit. Declaring them here is what makes
+        // The event families Business Central execution emits. Declaring them here is what makes
         // "an event type is declared before events of that type are accepted" provable at registration
         // instead of hoped for downstream, where both contract checks are currently permissive stubs.
-        // It is a REGISTRATION rule, not a capability: it says nothing about which operations have
-        // shipped, and sync remains undeclared.
+        // It is a REGISTRATION rule, not a capability, and the S5 mapper emits exactly this vocabulary.
         RequiredEventTypes = BusinessCentralEventTypes.Required,
     };
 
@@ -98,6 +109,43 @@ public sealed class BusinessCentralConnectorAdapter(
             return new ConnectorDiscoveryOutcome
             {
                 Operation = ConnectorOperation.Discovery,
+                Status = ConnectorOperationStatus.Failed,
+                StartedAt = startedAt,
+                CompletedAt = DateTimeOffset.UtcNow,
+                Message = run.Reason ?? "Configuration is not eligible for execution.",
+            };
+        }
+
+        return run.Result! with { StartedAt = startedAt };
+    }
+
+    /// <summary>
+    /// THE SAME THIN FACADE, for the operation that actually moves data.
+    ///
+    /// Sync is admitted by the OPERATIONAL intent, exactly as discovery is: an unverified epoch, a
+    /// pending secret mutation, a schema mismatch, a missing configuration or an unusable credential
+    /// reference is refused before Vault, Microsoft or the ingest boundary is reached. Everything after
+    /// admission — the run row, the cursor, the claims, the dispatch and the health write — belongs to
+    /// the executor, which is the only thing that can reason about a record.
+    ///
+    /// The public route supplies no body, so the trigger is server-minted Manual. A future scheduler
+    /// would supply Scheduled without changing anything here.
+    /// </summary>
+    protected override async Task<ConnectorSyncOutcome> SyncCoreAsync(
+        ConnectorExecutionContext context, ConnectorSyncRequest request, CancellationToken ct)
+    {
+        var startedAt = DateTimeOffset.UtcNow;
+
+        var run = await sync.RunAsync(context, request, ct);
+
+        if (run.Eligibility == ConnectorExecutionEligibility.NotFound)
+            throw new KeyNotFoundException($"Connector {context.ConnectorId} not found");
+
+        if (!run.Ran)
+        {
+            return new ConnectorSyncOutcome
+            {
+                Operation = ConnectorOperation.Sync,
                 Status = ConnectorOperationStatus.Failed,
                 StartedAt = startedAt,
                 CompletedAt = DateTimeOffset.UtcNow,

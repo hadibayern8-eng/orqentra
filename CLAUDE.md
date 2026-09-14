@@ -24,7 +24,8 @@
 * Every Kafka message must include required headers such as `schema_version`, `organization_id`, and `request_id`.
 * Every tenant-facing operation must enforce `organization_id` isolation.
 * New data sources must be added through the connector framework, not by modifying core AI, dashboard, storage, notification, or forecast layers.
-* Connectors must publish raw events only to Kafka.
+* Connectors must submit raw connector events through the approved `orqentra-ingest` boundary and must never publish to Kafka directly — `orqentra-ingest` owns publication to the raw-event topic.
+* Downstream normalization (validate, resolve, classify, enrich) produces the final Universal Event — a connector never assembles one itself.
 * Connectors must not write directly to databases or call AI services.
 
 ## Security Rules

@@ -108,6 +108,13 @@ param(
     # default and must be requested explicitly (see -PostgresUser usage in the rollback note).
     [string]$PostgresUser = 'orqentra_api',
 
+    # The orqentra-ingest service connector raw events are dispatched to. Connectors:IngestBaseUrl is
+    # REQUIRED configuration with no tracked appsettings default — a repository default would silently
+    # choose an ingest destination for every deployment that forgot to set one — so the LOCAL address is
+    # supplied here. The local stack publishes ingest on 3001 (scripts/start-local-stack.ps1); point this
+    # elsewhere, or set Connectors__IngestBaseUrl in the shell, when ingest runs somewhere else.
+    [string]$IngestBaseUrl = 'http://127.0.0.1:3001',
+
     [switch]$DisableOdooPolling,
 
     [switch]$SkipBuild,
@@ -419,6 +426,7 @@ if ($ValidateOnly) {
     Write-Host "Jwt__PublicKey_present: true"
     Write-Host "Jwt__PublicKey_is_public_only: true"
     Write-Host "Jwt__Issuer: $env:Jwt__Issuer"
+    Write-Host "Connectors__IngestBaseUrl: $env:Connectors__IngestBaseUrl"
     Write-Host "auth_bypass_supported: false"
     exit 0
 }
@@ -455,6 +463,11 @@ $env:CLICKHOUSE_EVENTS_TABLE = 'events'
 # configuration outranks appsettings in ASP.NET Core, so the API connects as the restricted
 # runtime role and is fully subject to Row-Level Security.
 $env:ConnectionStrings__Postgres = $pgConnectionString
+
+# REQUIRED, ENVIRONMENT-BACKED: the API refuses to start without a valid ingest base URL, and there is
+# no appsettings default to fall back to. The dispatcher appends /v1/events itself, so this is the
+# SERVICE BASE only.
+$env:Connectors__IngestBaseUrl = $IngestBaseUrl
 
 # Overrides the appsettings value, which targets the disposable test Vault.
 $env:Vault__Address  = $VaultAddress

@@ -167,10 +167,23 @@ were decided upstream, and lifecycle belongs to the control plane.
 ```
 Timer fires every {polling_interval_sec}
   → Retrieve new records from source API (incremental where supported)
-  → Map each record to UES via ues_mapping
-  → Attach source_idempotency_key
-  → POST to orqentra-ingest
+  → Map each record to a RAW connector event with a TYPED, source-specific mapper
+  → Claim the source version durably (connector-owned idempotency key)
+  → POST the raw event to orqentra-ingest
+  → orqentra-ingest stamps event_id + source_idempotency_key and publishes it
+  → validate → resolve → classify → enrich produce the final Universal Event
 ```
+
+**Two corrections to the shape above, both current production truth.** Mapping is CODE-DRIVEN and
+source-specific: `ues_mapping` remains stored registration metadata that execution does not consume,
+and there is no mapping interpreter. And a connector does NOT attach `source_idempotency_key` — the
+ingest boundary derives its own from the submitted event. A connector's OWN idempotency key is a
+separate, connector-side concept: it names a source VERSION and backs the dispatch claim that makes
+re-delivery safe. The two are different mechanisms and are never conflated.
+
+**A timer is not implied.** This is the shape of a polling connector's cycle; whether anything schedules
+it is a separate capability. Business Central S5 runs exactly this cycle, manually triggered, with no
+scheduler.
 
 ### Webhook
 
@@ -4343,7 +4356,7 @@ Central declares exactly `TestConnection` and `Discovery`. **V038 APPLIED TO REA
 FROZEN**, unchanged; real development is at **V038**; no V039. Second connector IN PROGRESS. Item 10 IN
 PROGRESS. The Business Central CONNECTOR itself is NOT done: no sync, backfill or scheduled execution
 exists. Next: the **S5 required-event-type registration prerequisite** (COMPLETE — see the section
-below), then **S5 — Business Central Sync — NOT STARTED.**
+below), then **S5 — Business Central Sync** (COMPLETE — see the section below).
 
 ---
 
@@ -4438,4 +4451,211 @@ application path without declaring the event families its future sync will emit.
 
 **Status:** S5 required-event-type registration prerequisite **COMPLETE**. Business Central capabilities
 remain exactly `TestConnection` and `Discovery`, and `POST /v1/connectors/{id}/sync` still answers 422.
-Second connector IN PROGRESS. Item 10 IN PROGRESS. Next: **S5 Sync implementation — NOT STARTED.**
+Second connector IN PROGRESS. Item 10 IN PROGRESS. Next: **S5 Sync implementation** (COMPLETE — see
+the section below).
+
+---
+
+## Business Central S5 — Sync — COMPLETE
+
+S5 is the first Business Central slice that fetches real business records, maps them to raw events,
+claims each source version, dispatches it to `orqentra-ingest`, advances durable checkpoints and serves
+sync history. Capabilities become exactly `TestConnection`, `Discovery`, `Sync` and `IncrementalSync`.
+**Backfill, Polling, Webhook and GrpcStreaming stay undeclared; there is no scheduler; no migration was
+written and V038 is unchanged.**
+
+### Operational flow
+
+`POST /v1/connectors/{connectorId}/sync` (no body, `ConnectorOperate`) → tenant-scoped lookup → adapter
+resolution by persisted `source_system` → the `Sync` capability gate → `SyncCoreAsync` → the generic
+operational orchestrator → `ResolveOperationalAsync` → `BusinessCentralSyncExecutor`. The trigger is
+server-minted `Manual`; a client cannot choose organization, source system, trigger or mode.
+
+### The cursor, and what it does and does not promise
+
+| Aspect | As built |
+|---|---|
+| Clock | ONE captured `capturedStartUtc`; the cutoff is that value, shared by both streams |
+| First sync | `capturedStartUtc − initial_lookback_days` (1–365, default 30) |
+| Resume | `checkpoint.watermark_at − 10 minutes`, inclusive |
+| Query | `$filter=lastModifiedDateTime ge {lower} and lastModifiedDateTime le {cutoff}`, `$orderby=lastModifiedDateTime asc`, `$select={allowlist}` |
+| Never sent | `$skip`, `$top`, `$expand`, `$count` |
+| Headers | `Prefer: odata.maxpagesize=200` and `Data-Access-Intent: ReadWrite`, on the initial request AND every continuation |
+| Tie-breaker | **always NULL** |
+
+**Why there is no tuple cursor.** Business Central documents that `OR` cannot apply filters to two
+different fields, so `t > w OR (t = w AND id > tie)` is unexpressible, and GUID relational filtering and
+ordering are undocumented. Resume is therefore INCLUSIVE and duplicates are absorbed by the durable
+claim ledger. An equal-timestamp cohort spanning several pages is re-read rather than stepped over,
+which a 3-page-cohort test with a checkpoint after each page proves.
+
+**The 10-minute overlap is an Orqentra reconciliation heuristic — not a Business Central guarantee.**
+Read scale-out "might introduce a slight delay" and no bound is published; the underlying platform
+states there is no fixed upper limit on replication lag. `Data-Access-Intent: ReadWrite` reduces
+exposure to that lag but is not a guarantee either: an administrator's Database Access Intent List entry
+takes precedence over the header.
+
+**What S5 guarantees:** no connector-caused skip among rows its scans returned; inclusive re-reading
+around the watermark; idempotent absorption of observable repeats; and no checkpoint advance over a
+non-terminal observed row. **What it does not guarantee:** observation of a version Business Central
+exposes only after it falls outside the reconciliation overlap. **This is not exactly-once.**
+
+### Checkpoints
+
+A watermark may only ever become the `lastModifiedDateTime` of an ACTUALLY OBSERVED row ending a
+contiguous TERMINAL prefix (dispatched, already-dispatched, permanently rejected). `InFlight`, a
+transient ingest failure and an uncertain mark all end that prefix. Advancement is at most once per
+completed page, by compare-and-set on the version read for that stream; a lost compare-and-set is
+CONTENTION — never retried, never overwritten.
+
+**A zero-row scan moves nothing.** No checkpoint is created on a first sync and an existing row is left
+byte-identical, because a wall clock cannot attest to source completeness. The cost is a repeated scan;
+the alternative would be inventing source progress. A clean zero-row sync is still `success` and still
+advances `last_successful_sync_at`.
+
+### Continuation security
+
+`@odata.nextLink` is the only vendor-supplied string this connector dereferences. Before it is followed:
+HTTPS, exact host `api.businesscentral.dynamics.com`, DNS host (no IP literal), default port, no
+userinfo, no traversal, and a normalized path EQUAL to the stream's own collection path — not a prefix
+match, so a deeper sibling resource is refused. Scheme-relative links are refused outright. The query is
+allowlisted to `$skiptoken`, `$select`, `$filter`, `$orderby`; duplicates and unknown keys fail closed;
+`$select`/`$filter`/`$orderby`, when present, must equal what we sent. `$skiptoken` is opaque — never
+decoded, never interpreted, **never persisted**. The request then passes through the existing outbound
+guard again. Independently, EVERY row on EVERY page is re-checked against the window and the ordering
+invariant, so a continuation that behaved unexpectedly still cannot widen the extraction.
+
+### Data minimization
+
+**salesOrders**: `id, number, orderDate, postingDate, requestedDeliveryDate, customerId, customerNumber,
+currencyCode, totalAmountExcludingTax, totalTaxAmount, totalAmountIncludingTax, fullyShipped, status,
+lastModifiedDateTime`. **itemLedgerEntries**: `id, entryNumber, itemNumber, postingDate, entryType,
+documentNumber, documentType, sourceType, sourceNumber, quantity, costAmountActual, salesAmountActual,
+lastModifiedDateTime`. Excluded deliberately: customer/bill-to/ship-to names and contacts, every address
+field, phone, email, salesperson, `externalDocumentNumber`, `description`, lines, attachments,
+dimensions. No `$expand` and no related-resource fetches. Record identifiers are payload facts and never
+log lines; logs carry connector id, stream key, status, counts and elapsed time only.
+
+### Idempotency
+
+`v1|orqentra.connector.sync|{organization}|{connector}|dynamics365_business_central|{stream}|{event_type}|{record id}|{lastModifiedDateTime}|{selected-payload fingerprint}`
+→ SHA-256, lowercase hex, validated against `^[0-9a-f]{64}$` before the repository call.
+
+The **fingerprint** is SHA-256 over a length-prefixed canonical encoding of the selected business fields
+(identity excluded). It closes the same-millisecond hole: timestamps are millisecond-precision and
+Microsoft documents no guarantee of one modification per millisecond, so id + timestamp alone would
+collapse two genuinely different versions into one claim. ONE canonicalization drives both the
+fingerprint and the dispatched JSON, so `1`, `1.0` and `1.00` produce one key AND one byte-identical
+request — which is what lets the ingest boundary's own key absorb a retry. A future mapper change that
+alters the emitted event for unchanged selected values must bump the `v1` namespace deliberately.
+
+### The ingest boundary
+
+A new generic `IConnectorRawEventDispatcher` (plus its implementation and the named `connector-ingest`
+client with an explicit **15-second** timeout) owns the internal URL, deterministic serialization, the
+send, classification and disposal — and owns no claims, checkpoints, mapping, vendor URL or health.
+**Odoo is untouched.** No authentication is sent: the ingest service enforces none, and a token nothing
+validates would be theatre. That gap remains recorded platform debt.
+
+| Ingest answer | Claim | Run effect |
+|---|---|---|
+| **202 — and only 202** | `MarkDispatched` | continue |
+| 400, 413 | `MarkFailed(Permanent)` | terminal for that version; `partial_success` |
+| 401, 403, 404, **any other 2xx** | `MarkFailed(Transient)` | **global abort** — a deployment fault must never poison records |
+| 408, 429, 5xx, timeout, transport | `MarkFailed(Transient)` | stop the stream's prefix |
+| caller cancellation | no ownership-changing mark | propagate |
+
+There is no same-run ingest retry. An ambiguous timeout is marked transient and resent by a later run
+with the SAME key; downstream dedup absorbs it inside its finite TTL, and the residual duplicate risk
+beyond that window is documented rather than engineered away.
+
+### Counters and run status
+
+| Case | fetched | dispatched | duplicates | failed |
+|---|---|---|---|---|
+| Acquired → 202 → marked | +1 | +1 | 0 | 0 |
+| AlreadyDispatched | +1 | 0 | +1 | 0 |
+| PermanentlyFailed (any run's) | +1 | 0 | 0 | **+1** |
+| InFlight | +1 | 0 | 0 | 0 |
+| Acquired → 400/413/transient/protocol | +1 | 0 | 0 | +1 |
+| Claim DB failure before acquisition | +1 | 0 | 0 | 0 |
+| 202 accepted, mark lost | +1 | **+1** | 0 | 0 (not terminal) |
+
+Status is decided by ONE policy, in precedence order: global abort → `failed`; `failed_records > 0` →
+`partial_success`; a stream-scoped source or transient-ingest failure → `partial_success` if another
+stream completed cleanly or this run dispatched or advanced, else `failed`; budget exhaustion →
+`partial_success` **always**; contention only → `partial_success` if this run made progress, else
+`skipped`. Everything complete with no failures → `success`. `skipped` is therefore reserved for safe
+concurrency with no authoritative progress: a source or ingest failure can never wear it.
+
+### Health, retries and bounds
+
+At most ONE source reachability observation per run, written after the outcome is known — never
+"reachable" early and "unreachable" later. Missing secret → configuration fault; Vault outage → none;
+any source auth/transport/protocol/403/404/retry-exhaustion/window/order failure → unreachable once;
+source contacted cleanly → reachable once; ingest-only or PostgreSQL-only failure, contention and
+cancellation → none. `RecordSuccessfulSyncAsync` runs **only** for a `success` run.
+
+Source retries are bounded and narrow: **429, 502, 503 only**, 3 attempts, 2 s then 8 s with ±20 %
+jitter, `Retry-After` honoured when valid and ≤ 15 s (beyond that the request ends as transient rather
+than retrying early), total deliberate sleep ≤ 30 s. **504 is never retried** — Microsoft's guidance is
+to split the request, which server-driven paging already does — and 408 ends the stream. `retry_policy`
+and `rate_limit_policy` stay unconsumed. Bounds: 60 s per page, 2 MiB per page, 200 pages per stream,
+5-minute operation budget checked between pages, 5-minute claim lease (the ingest deadline is 15 s, a
+pinned ratio).
+
+### Run lifecycle
+
+`BeginRunAsync` happens after admission and before Vault, Microsoft and ingest; a failure there means
+zero of all three and no phantom run. The run stores the captured admitted revision and the Manual
+trigger. On any exception or cancellation the run is closed best-effort with a **fresh 5-second cleanup
+deadline** that is NOT linked to the request — a disconnecting client must not strand a `running` row,
+and an unbounded token must not let cleanup hang. A hard process crash can still strand one: known debt,
+and not a reason for V039. A failure in the NORMAL completion write propagates; nothing is undone, the
+checkpoint is not regressed and Microsoft is not blamed.
+
+### History
+
+`BusinessCentralConnectorHistoryProvider` projects the generic run store onto the existing wire
+contract, supplying `mode = "real"` as a constant rather than storing it; `configuration_revision` stays
+behind. No runs is a 200 empty page; cross-tenant is 404 before the provider is reached. The provider
+ships in the SAME slice as the capability, so `POST` and `GET` can never disagree.
+
+### Evidence
+
+- **Full `orqentra-api` with RLS active — 3202 total / 3164 passed / 0 failed / 38 skipped**, zero RLS
+  skips (the same four env-gated real-Vault suites). The S5-prerequisite baseline was 3012 / 2974 / 0 /
+  38, so S5 added 190 tests and no new skip.
+- **S5 real-PostgreSQL — 10 / 0 / 0** as the restricted `orqentra_api` login: one run with two terminal
+  claims and two checkpoints; cross-tenant 404 with zero Vault, Microsoft, ingest and rows; two
+  connectors in one organization staying separate; a second sync reporting duplicates and dispatching
+  nothing; a zero-row sync moving no checkpoint; **two concurrent first syncs dispatching a version
+  exactly once**; **two concurrent zero-row syncs creating no checkpoint at all**; a permanent rejection
+  staying terminal across runs; DELETE refused on runs, claims and checkpoints; and history for the
+  owner only.
+- Executor 38 / 0, query and continuation 33 / 0, mapping and idempotency 29 / 0, dispatcher 22 / 0,
+  retry 21 / 0, run-status policy 20 / 0, history provider 8 / 0, HTTP API 8 / 0.
+- **Non-vacuity: twenty probes, every one detected, each restored SHA-256 byte-identical** — disabled
+  stream queried; lookback ignored; empty scan manufacturing a cutoff watermark; the ReadWrite header
+  dropped; client `$skip` added; a foreign-host continuation accepted; an out-of-window row accepted;
+  the order invariant removed; the fingerprint dropped from the key; decimal scale left unnormalized;
+  any 2xx accepted; an already-dispatched version redispatched; a permanent failure counted as a
+  duplicate; `InFlight` treated as terminal; a transient failure advancing the checkpoint; a lost
+  compare-and-set overwritten; 504 retried; two reachability writes in one run; an unbounded cleanup
+  token; Polling and Backfill advertised.
+- **Four probes initially reported NOT DETECTED and each exposed a genuine gap in the tests, not the
+  code**: the `Data-Access-Intent`/`Prefer` headers were unasserted; the checkpoint-CAS-loss path was
+  untested; the bounded cleanup token was unpinned; and one probe's own mutation was behaviour-neutral.
+  Three new tests closed the first three, after which every probe detects.
+- **One real defect was found by the new tests and fixed**: a stream-scoped failure completed the run
+  with a NULL message, leaving an operator nothing to act on. The first stream that cannot finish now
+  supplies the run's reason.
+
+**Status:** Business Central S5 — Sync **COMPLETE**. Business Central S1 COMPLETE, S2 COMPLETE,
+S3 COMPLETE, S4 COMPLETE, S5 required-event-type registration prerequisite COMPLETE, S5 Sync COMPLETE.
+Capabilities are exactly `TestConnection`, `Discovery`, `Sync`, `IncrementalSync`; `SupportedTransportModes`
+remains `polling`. Sync is MANUAL ONLY — Backfill, Polling, Webhook and GrpcStreaming stay undeclared,
+there is no scheduler, and no frontend was touched. **V038 APPLIED TO REAL DEVELOPMENT and FROZEN**,
+unchanged at `c84e025f…d565`; no V039. Second connector IN PROGRESS. Item 10 IN PROGRESS.
+Next phase: **S6 — NOT STARTED** (S6 is not yet named or scoped in the roadmap; it is defined by the
+next approved instruction, not by this section).

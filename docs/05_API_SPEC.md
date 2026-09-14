@@ -130,10 +130,31 @@ set, so the replacement must still carry every required type — missing ones ar
 in on the caller's behalf.
 
 `GET /v1/connectors/{id}/capabilities` reports only LIVE capabilities. A Business Central connector
-reports exactly `["discovery", "test_connection"]`: `POST /v1/connectors/{id}/test-connection` and
-`POST /v1/connectors/{id}/discovery` are supported, and `GET /v1/connectors/{id}/discovery` reads its
-latest persisted snapshot. `sync` and `backfill` still answer **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`**
-for it.
+reports exactly `["discovery", "incremental_sync", "sync", "test_connection"]`:
+`POST /v1/connectors/{id}/test-connection`, `POST /v1/connectors/{id}/discovery` and
+`POST /v1/connectors/{id}/sync` are supported, `GET /v1/connectors/{id}/discovery` reads its latest
+persisted snapshot and `GET /v1/connectors/{id}/sync-history` reads its persisted runs. `backfill` still
+answers **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`** for it, and the Polling CAPABILITY stays false
+because no scheduler runs this connector.
+
+**Business Central sync semantics** (no wire-shape change — the generic sync and sync-history contracts
+are unchanged):
+
+| Aspect | Behaviour |
+|---|---|
+| Trigger | `POST .../sync` takes NO body. The trigger is server-minted `manual`; no caller can claim `scheduled`, choose a tenant or select a mode. |
+| Admission | Operational eligibility, exactly as discovery: an unverified epoch, a pending secret mutation, a schema mismatch, a missing configuration or an unusable credential reference returns `status: failed` before any credential read, Microsoft call or ingest dispatch. Another tenant's connector is 404. |
+| Streams | Only the configuration's enabled streams run. A disabled stream makes no request, takes no claim, emits no event, moves no checkpoint and contributes no counter. |
+| Window | One captured operation clock: a first sync reads `initial_lookback_days` back, a later one resumes inclusively from the checkpoint minus a 10-minute reconciliation overlap, and both are bounded above by the captured cutoff. |
+| Statuses | `succeeded` (all enabled streams complete, no failed records), `partially_succeeded` (a permanent record rejection, a stream-scoped source or ingest failure with other progress, or the operation budget), `failed` (a global failure, or every enabled stream failing with no progress), `skipped` (safe concurrency only — never a source or ingest failure). |
+| Counters | `records_fetched`, `events_published`, `duplicates_skipped`, `failed_records`. An already-dispatched version is a duplicate; a permanently rejected one is a FAILED record, in every run that observes it. |
+| Zero rows | A clean empty sync is `succeeded` and advances `last_successful_sync_at`, but moves NO checkpoint: a wall clock cannot attest to source completeness. |
+| `GET .../sync-history` | The persisted runs, newest first, with `mode: "real"` projected; no runs is 200 with an empty page; another tenant is 404 before the provider is reached. |
+
+**What a sync does not promise.** Business Central publishes no bounded read-consistency guarantee for
+these APIs, so a record version that only becomes visible after it falls outside the reconciliation
+overlap can be missed. The connector guarantees it never skips a row its own scans returned; it does not
+claim exactly-once observation of the source.
 
 **Business Central discovery semantics** (no wire-shape change — both discovery routes keep their
 existing contracts):

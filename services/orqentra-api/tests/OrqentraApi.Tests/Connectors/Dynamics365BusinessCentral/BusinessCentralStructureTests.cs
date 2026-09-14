@@ -97,7 +97,32 @@ public sealed class BusinessCentralStructureTests
             "BusinessCentralEntityAccess",
             "BusinessCentralEntityProbeResult",
             // S5 prerequisite — the emitted event vocabulary, declared at registration
-            "BusinessCentralEventTypes");
+            "BusinessCentralEventTypes",
+            // S5 — manual incremental sync, raw-event mapping and sync history
+            "BusinessCentralConnectorHistoryProvider",
+            "BusinessCentralDelay",
+            "BusinessCentralEventMapper",
+            "BusinessCentralField",
+            "BusinessCentralItemLedgerEntryRow",
+            "BusinessCentralPageFailure",
+            "BusinessCentralPageResponse",
+            "BusinessCentralParsedPage",
+            "BusinessCentralParseResult",
+            "BusinessCentralSalesOrderRow",
+            "BusinessCentralSourceRetryPolicy",
+            "BusinessCentralSourceRow",
+            "BusinessCentralStreamIncompletion",
+            "BusinessCentralStreamKeys",
+            "BusinessCentralStreamOutcome",
+            "BusinessCentralSyncExecutor",
+            "BusinessCentralSyncLimits",
+            "BusinessCentralSyncQueryPolicy",
+            "BusinessCentralSyncRowParser",
+            "BusinessCentralSyncRunStatusPolicy",
+            "BusinessCentralSyncStream",
+            "BusinessCentralValue",
+            "BusinessCentralValueKind",
+            "IBusinessCentralDelay");
     }
 
     // ── The runtime path carries no secret ───────────────────────────────────
@@ -162,14 +187,18 @@ public sealed class BusinessCentralStructureTests
     // ── The adapter declares exactly what is implemented: Test Connection and Discovery ──
 
     [Fact]
-    public void TheAdapter_DeclaresExactlyTestConnectionAndDiscovery_AndImplementsOnlyThose()
+    public void TheAdapter_DeclaresExactlyTheFourLiveCapabilities_AndImplementsOnlyThose()
     {
         var descriptor = BusinessCentralTestData.Adapter().Descriptor;
 
         descriptor.SourceSystem.Should().Be(BusinessCentralSourceIdentity.SourceSystem);
         descriptor.ConnectorType.Should().Be("erp");
-        descriptor.Capabilities.Should().Be(ConnectorCapabilities.TestConnection | ConnectorCapabilities.Discovery,
-            "S2 implements Test Connection and S4 implements Discovery; Sync, IncrementalSync, Polling, " +
+        descriptor.Capabilities.Should().Be(
+            ConnectorCapabilities.TestConnection
+            | ConnectorCapabilities.Discovery
+            | ConnectorCapabilities.Sync
+            | ConnectorCapabilities.IncrementalSync,
+            "S2 implements Test Connection, S4 Discovery and S5 manual incremental Sync; Polling, " +
             "Backfill, Webhook and GrpcStreaming become live only in their own slices");
         descriptor.SupportedAuthMethods.Should().BeEquivalentTo(["oauth2"]);
         descriptor.SupportedTransportModes.Should().BeEquivalentTo(["polling"],
@@ -177,7 +206,6 @@ public sealed class BusinessCentralStructureTests
 
         foreach (var absent in new[]
                  {
-                     ConnectorCapabilities.Sync, ConnectorCapabilities.IncrementalSync,
                      ConnectorCapabilities.Backfill, ConnectorCapabilities.Polling,
                      ConnectorCapabilities.Webhook, ConnectorCapabilities.GrpcStreaming,
                  })
@@ -191,23 +219,26 @@ public sealed class BusinessCentralStructureTests
             .Where(m => m.Name.EndsWith("CoreAsync", StringComparison.Ordinal))
             .Select(m => m.Name)
             .Should().BeEquivalentTo(
-                ["TestConnectionCoreAsync", "DiscoverCoreAsync"],
+                ["TestConnectionCoreAsync", "DiscoverCoreAsync", "SyncCoreAsync"],
                 "a declared capability must be implemented, and an undeclared one must not be");
     }
 
     /// <summary>
-    /// THE ADAPTER REACHES NOTHING ITSELF. Its two dependencies are the generic orchestrators: the
+    /// THE ADAPTER REACHES NOTHING ITSELF. Its three dependencies are the generic orchestrators: the
     /// test-connection one (admission, verification candidate, compare-and-set, audit) and the operational
-    /// one closed over Business Central discovery (admission, then the executor).
+    /// one closed over Business Central discovery and over Business Central sync (admission, then the
+    /// executor).
     /// </summary>
     [Fact]
-    public void TheAdapter_DependsOnlyOnTheTwoGenericOrchestrators()
+    public void TheAdapter_DependsOnlyOnTheThreeGenericOrchestrators()
     {
         typeof(BusinessCentralConnectorAdapter).GetConstructors().Should().ContainSingle()
             .Which.GetParameters().Select(p => p.ParameterType).Should().Equal(
                 typeof(IConnectorTestConnectionOrchestrator<BusinessCentralRuntimeConfiguration>),
                 typeof(IConnectorOperationOrchestrator<
-                    BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>));
+                    BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>),
+                typeof(IConnectorOperationOrchestrator<
+                    BusinessCentralRuntimeConfiguration, ConnectorSyncRequest, ConnectorSyncOutcome>));
 
         var source = StripComments(ReadBusinessCentral("BusinessCentralConnectorAdapter.cs"));
         foreach (var forbidden in new[]
@@ -215,8 +246,10 @@ public sealed class BusinessCentralStructureTests
                      "ISecretStore", "HttpClient", "IHttpClientFactory", "IConnectorHealthWriter",
                      "TryMarkConfigurationVerifiedAsync", "IConnectorConfigurationRepository",
                      "IConnectorRepository", "BusinessCentralTokenClient", "BusinessCentralApiClient",
-                     "IConnectorDiscoverySnapshotRepository", "IConnectorOperationExecutor",
-                     "BusinessCentralDiscoveryExecutor", "IConnectorExecutionEligibilityService",
+                     "IConnectorDiscoverySnapshotRepository", "IConnectorSyncStateRepository",
+                     "IConnectorRawEventDispatcher", "IConnectorOperationExecutor",
+                     "BusinessCentralDiscoveryExecutor", "BusinessCentralSyncExecutor",
+                     "IConnectorExecutionEligibilityService",
                      "ResolveOperationalAsync", "ResolveDesiredForVerificationAsync",
                  })
         {
@@ -308,13 +341,15 @@ public sealed class BusinessCentralStructureTests
     /// name the health contract.
     /// </summary>
     [Fact]
-    public void OnlyTheConnectionTester_ReferencesTheHealthWriter()
+    public void OnlyTheConnectionTesterAndTheSyncExecutor_ReferenceTheHealthWriter()
     {
         BusinessCentralFiles()
             .Where(name => StripComments(ReadBusinessCentral(name))
                 .Contains("IConnectorHealthWriter", StringComparison.Ordinal))
-            .Should().BeEquivalentTo(["BusinessCentralConnectionTester.cs"],
-                "Test Connection records reachability; Discovery never writes connector health");
+            .Should().BeEquivalentTo(
+                ["BusinessCentralConnectionTester.cs", "BusinessCentralSyncExecutor.cs"],
+                "Test Connection and Sync record reachability; Discovery never writes connector health, " +
+                "and no client, policy, mapper or read provider may");
     }
 
     // ── S2: network code exists, and is confined ─────────────────────────────
@@ -336,9 +371,8 @@ public sealed class BusinessCentralStructureTests
     public void NetworkTypes_AppearOnlyInTheFourApprovedS2Files()
     {
         var files = BusinessCentralFiles();
-        files.Should().HaveCount(15,
-            "anti-vacuity: the guard must actually find the S1+S2+S4 files and the S5-prerequisite " +
-            "event vocabulary");
+        files.Should().HaveCount(22,
+            "anti-vacuity: the guard must actually find every S1, S2, S4, S5-prerequisite and S5 file");
 
         var networkTokens = new[]
         {
@@ -446,8 +480,73 @@ public sealed class BusinessCentralStructureTests
         foreach (var name in BusinessCentralFiles())
         {
             var source = StripComments(ReadBusinessCentral(name));
-            foreach (var forbidden in new[] { "Task.Delay", "Thread.Sleep", "Polly", "RetryHandler", "Retry(" })
-                source.Should().NotContain(forbidden, "{0} must not retry or sleep", name);
+
+            // S5 adds ONE bounded, narrow retry path for sync source pages (429/502/503 only), behind an
+            // injectable delay seam. Interactive Test Connection and Discovery still retry nothing, and no
+            // file may reach for a general-purpose retry framework or sleep inline.
+            foreach (var forbidden in new[] { "Thread.Sleep", "Polly", "RetryHandler" })
+                source.Should().NotContain(forbidden, "{0} must not retry through a framework or sleep", name);
+
+            if (name is not ("BusinessCentralApiClient.cs" or "BusinessCentralSyncContracts.cs"))
+                source.Should().NotContain("Task.Delay", "{0} must not sleep", name);
+        }
+    }
+
+    /// <summary>
+    /// THE INGEST DESTINATION IS APPLICATION CONFIGURATION, AND NOTHING A CONNECTOR CARRIES.
+    ///
+    /// Business Central's configuration schema has no URL field, a source row cannot express one, and a
+    /// continuation link is a vendor READ target that must never become a dispatch destination. If any
+    /// of those could name the ingest service, a tenant or a compromised source could redirect another
+    /// tenant's events. The authority is the validated options object, read in exactly one place.
+    /// </summary>
+    [Fact]
+    public void NoBusinessCentralFile_NamesTheIngestDestination()
+    {
+        foreach (var name in BusinessCentralFiles())
+        {
+            var source = StripComments(ReadBusinessCentral(name));
+
+            foreach (var forbidden in new[]
+                     {
+                         "IngestBaseUrl", "ConnectorIngestOptions", "/v1/events", "ingest.",
+                         "INGEST_BASE_URL",
+                     })
+            {
+                source.Should().NotContain(forbidden,
+                    "{0} must not name or influence the ingest destination", name);
+            }
+        }
+
+        // Anti-vacuity: the connector really does dispatch, through the generic boundary only.
+        StripComments(ReadBusinessCentral("BusinessCentralSyncExecutor.cs"))
+            .Should().Contain("IConnectorRawEventDispatcher");
+    }
+
+    /// <summary>
+    /// THE ONLY TOKEN A CONNECTOR MAY DETACH FROM ITS CALLER IS A BOUNDED CLEANUP TOKEN.
+    ///
+    /// A run row must be closed even when the caller disconnects, so the terminal write deliberately does
+    /// NOT use the request token — but an unbounded one would let cleanup hang forever on a wedged
+    /// database, turning a fast failure into a stuck request. Both halves are pinned: the deadline is
+    /// present, and CancellationToken.None is not.
+    /// </summary>
+    [Fact]
+    public void RunCleanup_UsesABoundedDeadline_NeverAnUnboundedToken()
+    {
+        var source = StripComments(ReadBusinessCentral("BusinessCentralSyncExecutor.cs"));
+
+        source.Should().Contain("new CancellationTokenSource(CleanupDeadline)",
+            "the terminal run write must be bounded");
+        source.Should().NotContain("new CancellationTokenSource()",
+            "an unbounded cleanup token can hang a request that is already failing");
+        source.Should().NotContain("CancellationToken.None",
+            "every other call honours the caller's token");
+
+        foreach (var name in BusinessCentralFiles().Where(n => n != "BusinessCentralSyncExecutor.cs"))
+        {
+            StripComments(ReadBusinessCentral(name)).Should().NotContain("CancellationTokenSource(",
+                "{0} has no business detaching from its caller", name);
         }
     }
 
@@ -535,13 +634,13 @@ public sealed class BusinessCentralStructureTests
     [Fact]
     public void NeitherClient_TouchesAVendorResponseOutsideItsDeadline()
     {
-        // One exchange per vendor call the client makes: the token client has ONE, the API client has TWO
-        // — the S2 company probe and the S4 entity-collection probe — and each must send AND read under
-        // its own linked deadline. Every SendAsync/ReadBoundedAsync must match, so a third, unbounded
-        // exchange cannot hide behind the counts.
+        // One exchange per vendor call the client makes: the token client has ONE, the API client has
+        // THREE — the S2 company probe, the S4 entity-collection probe and the S5 sync page — and each
+        // must send AND read under its own linked deadline. Every SendAsync/ReadBoundedAsync must match,
+        // so a further, unbounded exchange cannot hide behind the counts.
         foreach (var (name, exchanges) in new[]
                  {
-                     ("BusinessCentralTokenClient.cs", 1), ("BusinessCentralApiClient.cs", 2),
+                     ("BusinessCentralTokenClient.cs", 1), ("BusinessCentralApiClient.cs", 3),
                  })
         {
             var source = StripComments(ReadBusinessCentral(name));
@@ -571,30 +670,35 @@ public sealed class BusinessCentralStructureTests
     /// else. The one executor that may exist is the discovery executor.
     /// </summary>
     [Fact]
-    public void NoBusinessCentralFile_ImplementsSyncOrBackfill_OrAnyS5Surface()
+    public void NoBusinessCentralFile_ImplementsBackfillSchedulingOrAnyS6Surface()
     {
         foreach (var name in BusinessCentralFiles())
         {
             var source = StripComments(ReadBusinessCentral(name));
             foreach (var forbidden in new[]
                      {
-                         "SyncCoreAsync", "BackfillCoreAsync", "GetHealthCoreAsync",
-                         "IRawEventDispatcher", "IConnectorHistoryProvider",
-                         // S5: the execution store, checkpoints, dispatch claims, ingest and event mapping.
-                         "IConnectorSyncStateRepository", "BeginRunAsync", "TryAdvanceCheckpointAsync",
-                         "AcquireClaimAsync", "ConnectorSyncRequest", "event_type_definitions",
-                         "ues_mapping", "RetryPolicy", "RateLimitPolicy",
+                         // Operations this connector does not implement, and must not quietly acquire.
+                         "BackfillCoreAsync", "GetHealthCoreAsync",
+                         // Scheduling: S5 is manual only. A poller is a separate, reviewed slice.
+                         "BackgroundService", "IHostedService", "PeriodicTimer",
+                         "ListAllEnabledBySourceSystemAsync", "Trigger = ConnectorSyncTrigger.Scheduled",
+                         // Registration metadata is never consumed at execution time.
+                         "event_type_definitions", "ues_mapping", "retry_policy", "rate_limit_policy",
+                         "record.RetryPolicy", "record.RateLimitPolicy",
+                         // Connectors reach the platform through the ingest boundary and nothing else.
+                         "IProducer", "KafkaProducer", "ClickHouse", "IEventRepository",
                      })
             {
-                source.Should().NotContain(forbidden, "{0} must not reach beyond S4", name);
+                source.Should().NotContain(forbidden, "{0} must not reach beyond S5", name);
             }
         }
 
         BusinessCentralFiles()
             .Where(name => StripComments(ReadBusinessCentral(name))
                 .Contains("IConnectorOperationExecutor", StringComparison.Ordinal))
-            .Should().BeEquivalentTo(["BusinessCentralDiscoveryExecutor.cs"],
-                "discovery is the only operational executor Business Central implements");
+            .Should().BeEquivalentTo(
+                ["BusinessCentralDiscoveryExecutor.cs", "BusinessCentralSyncExecutor.cs"],
+                "discovery and sync are the only operational executors Business Central implements");
     }
 
     // ── Generic registration stays generic ────────────────────────────────────

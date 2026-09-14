@@ -314,12 +314,11 @@ public sealed class BusinessCentralDiscoveryOrchestrationTests
     // ── Everything else stays unsupported ─────────────────────────────────────
 
     [Fact]
-    public async Task SyncAndBackfill_RemainUnsupported_AndReachNothing()
+    public async Task BackfillRemainsUnsupported_AndReachesNothing()
     {
         var rig = Build();
 
-        await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
-            () => rig.Adapter.SyncAsync(Context(), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual }));
+        // S5 implements Sync, so only Backfill is still refused by the capability gate.
         await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
             () => rig.Adapter.BackfillAsync(Context(), new ConnectorBackfillRequest { Mode = ConnectorBackfillMode.RebuildMissing }));
 

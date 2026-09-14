@@ -311,12 +311,11 @@ public sealed class BusinessCentralTestConnectionTests
 
     /// <summary>Discovery became live in S4 and is covered by its own suites; sync and backfill are not.</summary>
     [Fact]
-    public async Task SyncAndBackfill_RemainUnsupported()
+    public async Task BackfillRemainsUnsupported()
     {
         var rig = Build();
 
-        await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
-            () => rig.Adapter.SyncAsync(Context(), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual }));
+        // S5 implements Sync, so only Backfill is still refused by the capability gate.
         await Assert.ThrowsAsync<ConnectorOperationNotSupportedException>(
             () => rig.Adapter.BackfillAsync(Context(), new ConnectorBackfillRequest { Mode = ConnectorBackfillMode.RebuildMissing }));
 

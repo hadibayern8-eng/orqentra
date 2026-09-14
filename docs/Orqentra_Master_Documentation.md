@@ -940,7 +940,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 | Pattern | When Used |
 |---------|-----------|
 | Kafka (async) | Default inter-service communication — events, AI results, notifications |
-| HTTP (sync) | Gateway → orqentra-api and orqentra-iam for real-time API responses |
+| HTTP (sync) | Gateway → orqentra-api and orqentra-iam for real-time API responses; and connector execution inside `orqentra-api` → `orqentra-ingest`, where an acknowledgement is required before a dispatch claim and checkpoint may advance |
 | Redis Pub/Sub | orqentra-realtime pushing to WebSocket clients |
 | gRPC (sync, mTLS) | Native Agent → orqentra-ingest for high-throughput streaming |
 
@@ -1842,10 +1842,10 @@ which no health write touches.
 
 **Invariant rules:**
 
-1. Every connector outputs only Universal Event Schema events — never raw proprietary payloads to downstream consumers.
-2. Connectors publish only to `orqentra.raw.events.*` Kafka topics — never directly to normalized, AI, or delivery topics.
+1. Every connector emits normalization-compatible RAW connector events through `orqentra-ingest` — never raw proprietary payloads to downstream consumers, and never a hand-assembled final Universal Event. The connector owns the observation and the fields it genuinely has; `orqentra-ingest` stamps `event_id`, `source_idempotency_key`, `processing_time` and `arrival_lag_sec`, and the normalization pipeline (validate → resolve → classify → enrich) produces the final Universal Event. Source-specific fields stay INSIDE the connector payload, which no stage downstream reinterprets as a top-level UES field.
+2. A connector reaches the platform only through the ingest boundary — an HTTP request to `orqentra-ingest`, which is what publishes to `orqentra.raw.events.*`. A connector never produces to Kafka itself, and never to normalized, AI or delivery topics.
 3. Credentials are always retrieved from Vault at runtime — never cached in memory beyond the current request.
-4. Event type definitions must be registered before events of that type are accepted — unknown types are rejected at `orqentra-validate`.
+4. Event type definitions must be registered before events of that type are emitted. **CURRENT state:** this is enforced at REGISTRATION, per adapter — an adapter whose execution emits a fixed vocabulary declares it, and `ConnectorService` refuses a registration or an explicit update that omits any required type (Business Central is the first such adapter). **TARGET state:** `orqentra-validate` and `orqentra-classify` enforce the registered event contract globally, so an undeclared type is refused for every source. Those two checks are permissive placeholders today, and classify additionally compares declared types against `source_raw` rather than the event type, so the platform must NOT be described as rejecting unknown event types end to end yet.
 5. Every connector must implement a `test_connection` endpoint that validates credentials and returns reachability status without producing events.
 
 #### 19.5.1 Connector Extensibility Rule

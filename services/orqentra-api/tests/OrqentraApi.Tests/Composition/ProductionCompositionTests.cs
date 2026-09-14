@@ -286,7 +286,9 @@ public sealed class ProductionCompositionTests
         services.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>()
             .Resolve(identity).Descriptor.Capabilities.Should().Be(
                 OrqentraApi.Connectors.Framework.ConnectorCapabilities.TestConnection
-                | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Discovery);
+                | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Discovery
+                | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Sync
+                | OrqentraApi.Connectors.Framework.ConnectorCapabilities.IncrementalSync);
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────

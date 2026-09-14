@@ -10,6 +10,7 @@ using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Connectors.Framework.Reads;
@@ -283,6 +284,13 @@ public static class OrqentraApiServiceRegistration
         // precheck plus the explicit limit+1 streaming read in BusinessCentralResponseReader.
         services.AddSingleton(BusinessCentralHttpDeadlines.Default);
 
+        // S5 sync bounds and the narrow source-retry policy. Singletons of immutable records: they are
+        // configuration-shaped constants, and injecting them is what lets a test prove real behaviour
+        // with small values instead of simulating it.
+        services.AddSingleton(BusinessCentralSyncLimits.Default);
+        services.AddSingleton(BusinessCentralSourceRetryPolicy.Default);
+        services.AddSingleton<IBusinessCentralDelay, BusinessCentralDelay>();
+
         services.AddHttpClient(BusinessCentralEndpointPolicy.TokenClientName, client =>
             {
                 client.BaseAddress = new Uri(BusinessCentralEndpointPolicy.TokenOrigin);
@@ -409,6 +417,15 @@ public static class OrqentraApiServiceRegistration
                 BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>,
             BusinessCentralDiscoveryExecutor>();
 
+        // EXECUTOR #5: Business Central manual incremental sync (S5). Closed over the GENERIC sync
+        // request and outcome, so the adapter needs no source-specific projection. Scoped like the
+        // others: it composes a scoped secret store, the scoped Business Central clients, the scoped
+        // generic sync store, the scoped raw-event dispatcher and the scoped health writer.
+        services.AddScoped<
+            IConnectorOperationExecutor<
+                BusinessCentralRuntimeConfiguration, ConnectorSyncRequest, ConnectorSyncOutcome>,
+            BusinessCentralSyncExecutor>();
+
         // The coordination surface used by secret routing and recovery. Same VaultSecretStore instance as
         // ISecretStore, exposed under a second interface so the reserved __orqentra_ namespace is reachable
         // only from code that is supposed to touch it.
@@ -493,6 +510,9 @@ public static class OrqentraApiServiceRegistration
         // a singleton adapter resolver would. C+1-C1 added the Odoo history provider; C+1-C2 adds
         // the Odoo discovery-read provider.
         services.AddScoped<IConnectorHistoryProvider, OdooConnectorHistoryProvider>();
+        // Business Central S5: registered in the SAME slice that declares the Sync capability, so the
+        // generic sync-history GET can never answer 422 for a connector whose POST sync works.
+        services.AddScoped<IConnectorHistoryProvider, BusinessCentralConnectorHistoryProvider>();
         services.AddScoped<IConnectorHistoryProviderResolver, ConnectorHistoryProviderResolver>();
         services.AddScoped<IConnectorDiscoveryReadProvider, OdooDiscoveryReadProvider>();
         // Business Central S4: registered in the SAME slice that declares the Discovery capability, because
@@ -558,6 +578,28 @@ public static class OrqentraApiServiceRegistration
 
         // Short-timeout clients so a hung dependency can never hold a health request open for
         // HttpClient's 100-second default.
+        // ── The connector → orqentra-ingest client (S5) ──────────────────────
+        //
+        // AN INTERNAL DESTINATION, A DIFFERENT TRUST BOUNDARY. No outbound vendor policy applies and no
+        // connector configuration can influence it: the address comes from application configuration
+        // only. The EXPLICIT timeout is the point of naming the client — an unregistered named client
+        // silently inherits HttpClient's 100-second default, which is far too long to hold a dispatch
+        // claim open for.
+        services.AddHttpClient(
+            ConnectorRawEventDispatcher.ClientName,
+            client => client.Timeout = TimeSpan.FromSeconds(15));
+
+        // REQUIRED CONFIGURATION, VALIDATED AT STARTUP. There is deliberately no repository default:
+        // a missing or malformed ingest address stops the service rather than letting connector events
+        // flow to an unintended destination, or nowhere, unnoticed.
+        services.AddOptions<ConnectorIngestOptions>()
+            .Bind(configuration.GetSection(ConnectorIngestOptions.SectionName))
+            .ValidateOnStart();
+
+        services.AddSingleton<IValidateOptions<ConnectorIngestOptions>, ConnectorIngestOptionsValidator>();
+
+        services.AddScoped<IConnectorRawEventDispatcher, ConnectorRawEventDispatcher>();
+
         services.AddHttpClient("health-vault",      c => c.Timeout = TimeSpan.FromSeconds(5));
         services.AddHttpClient("health-clickhouse", c => c.Timeout = TimeSpan.FromSeconds(5));
         services.AddHttpClient("health-pipeline",   c => c.Timeout = TimeSpan.FromSeconds(5));

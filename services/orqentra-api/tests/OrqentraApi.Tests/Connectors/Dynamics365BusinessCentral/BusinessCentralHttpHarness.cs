@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -32,6 +33,22 @@ public sealed class RecordingHttpHandler : HttpMessageHandler
         _responses.Enqueue(_ => new HttpResponseMessage(status)
         {
             Content = new StringContent(body, Encoding.UTF8, contentType),
+        });
+        return this;
+    }
+
+    /// <summary>A throttling answer that asks for a specific cool-off, as 502 and 503 documentedly do.</summary>
+    public RecordingHttpHandler RespondWithRetryAfter(HttpStatusCode status, TimeSpan retryAfter)
+    {
+        _responses.Enqueue(_ =>
+        {
+            var response = new HttpResponseMessage(status)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
+            };
+            response.Headers.TryAddWithoutValidation(
+                "Retry-After", ((int)retryAfter.TotalSeconds).ToString(CultureInfo.InvariantCulture));
+            return response;
         });
         return this;
     }
@@ -105,19 +122,41 @@ public sealed class RecordingHttpHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>
+    /// A REQUEST-AWARE answer, for tests where two operations run CONCURRENTLY over one handler: a FIFO
+    /// queue would hand run B the page scripted for run A. When set, it answers every request that the
+    /// queue does not, so concurrency tests script by shape rather than by order.
+    /// </summary>
+    public RecordingHttpHandler Always(Func<HttpRequestMessage, HttpResponseMessage> answer)
+    {
+        _always = answer;
+        return this;
+    }
+
+    private Func<HttpRequestMessage, HttpResponseMessage>? _always;
+
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        Requests.Add(request);
-        Bodies.Add(request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken));
+        Func<HttpRequestMessage, HttpResponseMessage>? scripted;
+
+        lock (_gate)
+        {
+            Requests.Add(request);
+            Bodies.Add(request.Content is null ? "" : request.Content.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult());
+            scripted = _responses.Count > 0 ? _responses.Dequeue() : _always;
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
+        await Task.Yield();
 
-        if (_responses.Count == 0)
+        if (scripted is null)
             throw new InvalidOperationException("The harness was asked for an unscripted response.");
 
-        return _responses.Dequeue()(request);
+        return scripted(request);
     }
+
+    private readonly object _gate = new();
 }
 
 /// <summary>Content whose read stream stalls until the reader's token is cancelled.</summary>

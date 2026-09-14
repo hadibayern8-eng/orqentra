@@ -104,6 +104,9 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                 b.UseSetting("Jwt:PublicKey", "");
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
         b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
+        // Supplied so the refusal below is provably about the setting under test, and not
+        // about a missing ingest destination.
+        b.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             });
 
         // CreateClient is what triggers host construction and startup.
@@ -124,6 +127,9 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                     ApiWebApplicationFactory.TestPublicKeyPem);
                 b.UseSetting("Jwt:Issuer", "");
                 b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
+                // Supplied so the refusal below is provably about the setting under test, and not
+                // about a missing ingest destination.
+                b.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             });
 
         var act = () => { _ = noIssuer.CreateClient(); };
@@ -142,6 +148,9 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                 b.UseSetting("Jwt:PublicKey", "-----BEGIN PUBLIC KEY-----\nnot-a-key\n-----END PUBLIC KEY-----");
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
         b.UseSetting("ConnectionStrings:Postgres", ApiWebApplicationFactory.UnusedTestConnectionString);
+        // Supplied so the refusal below is provably about the setting under test, and not
+        // about a missing ingest destination.
+        b.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             });
 
         var act = () => { _ = badKey.CreateClient(); };
@@ -167,6 +176,9 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                 b.UseSetting("Jwt:PublicKey", ApiWebApplicationFactory.TestPublicKeyPem);
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
                 b.UseSetting("ConnectionStrings:Postgres", "");
+                // Supplied so the refusal below is provably about the setting under test, and not
+                // about a missing ingest destination.
+                b.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             });
 
         var act = () => { _ = noDb.CreateClient(); };
@@ -187,6 +199,9 @@ public sealed class AuthBypassRemovedTests(ApiWebApplicationFactory factory)
                 b.UseSetting("Jwt:Issuer", ApiWebApplicationFactory.TestIssuer);
                 b.UseSetting("ConnectionStrings:Postgres",
                     "Host=localhost;Port=5433;Database=orqentra;Username=orqentra_dev;Password=irrelevant;");
+                // Supplied so the refusal below is provably about the setting under test, and not
+                // about a missing ingest destination.
+                b.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             });
 
         var act = () => { _ = privileged.CreateClient(); };

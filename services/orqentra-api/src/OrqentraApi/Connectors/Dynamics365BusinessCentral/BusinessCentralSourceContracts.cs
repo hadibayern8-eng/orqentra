@@ -189,6 +189,54 @@ public static class BusinessCentralSourceMessages
     public const string DiscoveryCompleted =
         "Discovered entity accessibility for the configured Business Central company.";
 
+    // ── Sync (S5) ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A returned record lacked a usable <c>id</c> or <c>lastModifiedDateTime</c>. Those two fields ARE
+    /// the cursor and the idempotency key, so this invalidates the algorithm rather than one record: the
+    /// stream stops and the checkpoint does not move past it.
+    /// </summary>
+    public const string SourceRecordIdentityInvalid =
+        "Business Central returned a record without a usable id or modification timestamp.";
+
+    /// <summary>A row outside the operation's own bounded window — the extraction boundary was violated.</summary>
+    public const string SourceRecordOutsideWindow =
+        "Business Central returned a record outside the requested modification window.";
+
+    /// <summary>
+    /// The response contradicted the ordering the checkpoint algorithm depends on. Trusting it would
+    /// mean advancing a watermark past records that had not been seen.
+    /// </summary>
+    public const string SourceOrderViolated =
+        "Business Central returned records out of the requested modification order.";
+
+    /// <summary>A continuation link that failed the connector's origin, path or query policy.</summary>
+    public const string ContinuationRefused =
+        "Business Central returned a continuation link this connector will not follow.";
+
+    public const string PageLimitReached =
+        "Business Central returned more pages than one sync may follow. The next sync continues.";
+
+    public const string OperationBudgetExhausted =
+        "The sync reached its time budget before completing. The next sync continues from the checkpoint.";
+
+    /// <summary>A selected business value arrived unusable and was recorded as absent. Never echoes it.</summary>
+    public const string DegradedSourceValues =
+        "Some optional Business Central values could not be interpreted and were recorded as absent.";
+
+    public const string SyncCompleted = "Synchronized the configured Business Central streams.";
+
+    public const string SyncNoStreamsEnabled =
+        "No Business Central sync stream is enabled for this connector.";
+
+    /// <summary>A stream ended because another run owns records it would have dispatched.</summary>
+    public const string StreamContended =
+        "Another sync is currently dispatching records for this stream. The next sync continues.";
+
+    /// <summary>The checkpoint moved under this run — a concurrent sync won the compare-and-set.</summary>
+    public const string CheckpointContended =
+        "Another sync advanced this stream's checkpoint first. Nothing was overwritten.";
+
     // ── Verification warnings, Business Central's own copies ──────────────────
     // Deliberately local rather than shared with Odoo: see the adapter's projection note.
 
@@ -224,7 +272,14 @@ public static class BusinessCentralSourceMessages
 /// </summary>
 public sealed record BusinessCentralHttpDeadlines(TimeSpan Token, TimeSpan Api)
 {
-    /// <summary>Production values: 10s for the token exchange, 15s for the company probe.</summary>
+    /// <summary>
+    /// One SYNC page request — headers and body. Longer than the interactive probes because a page
+    /// carries up to 200 business records, and still far inside Business Central's own documented
+    /// server-side operation limits, which the connector must never rely on as its own timeout.
+    /// </summary>
+    public TimeSpan SyncPage { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Production values: 10s for the token exchange, 15s for the company probe, 60s per sync page.</summary>
     public static BusinessCentralHttpDeadlines Default { get; } =
         new(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(15));
 }

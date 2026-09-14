@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -26,8 +27,221 @@ namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 public sealed class BusinessCentralApiClient(
     IHttpClientFactory httpClientFactory,
     BusinessCentralHttpDeadlines deadlines,
-    ILogger<BusinessCentralApiClient> logger)
+    ILogger<BusinessCentralApiClient> logger,
+    BusinessCentralSyncLimits? syncLimits = null,
+    BusinessCentralSourceRetryPolicy? retryPolicy = null,
+    IBusinessCentralDelay? delay = null)
 {
+    private readonly BusinessCentralSyncLimits _syncLimits = syncLimits ?? BusinessCentralSyncLimits.Default;
+
+    private readonly BusinessCentralSourceRetryPolicy _retryPolicy =
+        retryPolicy ?? BusinessCentralSourceRetryPolicy.Default;
+
+    private readonly IBusinessCentralDelay _delay = delay ?? new BusinessCentralDelay();
+
+    /// <summary>
+    /// ONE SYNC PAGE: an authenticated GET of an already-composed, already-validated path.
+    ///
+    /// IT COMPOSES NO URL. The initial path comes from <see cref="BusinessCentralSyncQueryPolicy"/> and a
+    /// continuation comes from the same policy's acceptance check, so there is no path this method can
+    /// be talked into by a response body.
+    ///
+    /// RETRIES ARE BOUNDED AND NARROW. Only 429, 502 and 503 — the conditions Microsoft documents as
+    /// retry-with-cool-off or temporary data-plane failures. 504 is explicitly NOT retried: Microsoft's
+    /// guidance is to split a long request, which server-driven paging already does, so repeating it
+    /// would just burn the throttling budget. 408 is another timeout signal with no documented cool-off
+    /// guidance and ends the stream instead of looping.
+    ///
+    /// THE BODY IS BOUNDED at the sync page cap — larger than the interactive probes because a page
+    /// legitimately carries business records, and still a hard ceiling an external peer cannot exceed.
+    /// </summary>
+    public async Task<BusinessCentralPageResponse> FetchSyncPageAsync(
+        string pathAndQuery,
+        string environmentName,
+        BusinessCentralAccessToken token,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pathAndQuery);
+
+        var prefix = BusinessCentralEndpointPolicy.ApiPrefix(environmentName);
+        var client = httpClientFactory.CreateClient(BusinessCentralEndpointPolicy.ApiClientName);
+        var totalDelay = TimeSpan.Zero;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            var result = await SendSyncPageAsync(client, pathAndQuery, prefix, token, ct);
+
+            if (result.Completed) return result.Response;
+
+            // Retryable, but only while attempts, the per-request delay budget and the caller allow it.
+            if (attempt >= _retryPolicy.MaxAttempts) return result.Response;
+
+            var wait = NextDelay(attempt, result.RetryAfter);
+            if (wait is null || totalDelay + wait.Value > _retryPolicy.MaxTotalDelay) return result.Response;
+
+            totalDelay += wait.Value;
+            logger.LogInformation(
+                "Business Central sync page retry {Attempt} after a retryable status", attempt);
+
+            await _delay.WaitAsync(wait.Value, ct);
+        }
+    }
+
+    private async Task<SyncPageAttempt> SendSyncPageAsync(
+        HttpClient client,
+        string pathAndQuery,
+        string prefix,
+        BusinessCentralAccessToken token,
+        CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, pathAndQuery);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Value);
+        request.Options.Set(BusinessCentralOutboundOptions.ExpectedApiPrefix, prefix);
+
+        // Server-driven paging: the documented way to bound a page. $top would cap the RESULT SET.
+        request.Headers.TryAddWithoutValidation(
+            BusinessCentralSyncQueryPolicy.PreferHeader,
+            $"odata.maxpagesize={_syncLimits.PageSize.ToString(CultureInfo.InvariantCulture)}");
+
+        // Ask for the primary replica. Risk reduction, never a visibility guarantee: an administrator's
+        // access-intent override takes precedence over this header.
+        request.Headers.TryAddWithoutValidation(
+            BusinessCentralSyncQueryPolicy.DataAccessIntentHeader,
+            BusinessCentralSyncQueryPolicy.DataAccessIntentReadWrite);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(deadlines.SyncPage);
+
+        try
+        {
+            using var response = await client.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+
+            var status = (int)response.StatusCode;
+
+            if (status is >= 300 and < 400)
+            {
+                logger.LogWarning(
+                    "Business Central sync page answered {Status}; redirects are not followed", status);
+                return SyncPageAttempt.Done(BusinessCentralPageResponse.Fail(
+                    BusinessCentralPageFailure.Protocol, BusinessCentralSourceMessages.UnexpectedRedirect));
+            }
+
+            if (status is 429 or 502 or 503)
+            {
+                logger.LogWarning("Business Central sync page throttled or unavailable status={Status}", status);
+                return SyncPageAttempt.Retryable(
+                    BusinessCentralPageResponse.Fail(
+                        BusinessCentralPageFailure.Transient,
+                        BusinessCentralSourceMessages.BusinessCentralUnavailable),
+                    ReadRetryAfter(response));
+            }
+
+            if (status != 200)
+                return SyncPageAttempt.Done(ClassifySyncStatus(status));
+
+            var body = await BusinessCentralResponseReader.ReadBoundedAsync(
+                response, _syncLimits.PageMaxBytes, deadline.Token);
+
+            if (body is null)
+            {
+                logger.LogWarning(
+                    "Business Central sync page exceeded the {Limit}-byte cap", _syncLimits.PageMaxBytes);
+                return SyncPageAttempt.Done(BusinessCentralPageResponse.Fail(
+                    BusinessCentralPageFailure.Protocol,
+                    BusinessCentralSourceMessages.BusinessCentralResponseInvalid));
+            }
+
+            return SyncPageAttempt.Done(BusinessCentralPageResponse.Ok(body));
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("Business Central sync page exceeded its deadline");
+            return SyncPageAttempt.Done(BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.Transient, BusinessCentralSourceMessages.BusinessCentralTimedOut));
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogWarning(ex, "Business Central sync page failed at the transport layer");
+            return SyncPageAttempt.Done(BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.Transient, BusinessCentralSourceMessages.BusinessCentralUnavailable));
+        }
+    }
+
+    /// <summary>
+    /// 401 is credential-level and global; 403/404 scope to the stream; 408 and 504 are timeouts that
+    /// must not loop. None of them is retried here — the caller classifies what it means for the run.
+    /// </summary>
+    private BusinessCentralPageResponse ClassifySyncStatus(int status)
+    {
+        logger.LogWarning("Business Central sync page failed status={Status}", status);
+
+        return status switch
+        {
+            401 => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.CredentialRefused,
+                BusinessCentralSourceMessages.BusinessCentralRefused),
+            403 => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.EntityRefused,
+                BusinessCentralSourceMessages.BusinessCentralRefused),
+            404 => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.EntityNotAvailable,
+                BusinessCentralSourceMessages.CompanyNotResolved),
+            408 or 504 => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.Transient,
+                BusinessCentralSourceMessages.BusinessCentralTimedOut),
+            >= 500 and <= 599 => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.Transient,
+                BusinessCentralSourceMessages.BusinessCentralUnavailable),
+            _ => BusinessCentralPageResponse.Fail(
+                BusinessCentralPageFailure.Protocol,
+                BusinessCentralSourceMessages.BusinessCentralResponseInvalid),
+        };
+    }
+
+    /// <summary>
+    /// Business Central documents <c>Retry-After</c> for 502 and 503 and does not document it for 429,
+    /// so it is honoured WHEN PRESENT and never depended upon. A value beyond the honoured ceiling is not
+    /// clamped down to retry early — that would ignore a service explicitly asking for more room — so the
+    /// request ends as transient instead.
+    /// </summary>
+    private TimeSpan? ReadRetryAfter(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        if (header is null) return null;
+
+        var requested = header.Delta ?? (header.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+        if (requested is null || requested <= TimeSpan.Zero) return null;   // malformed, negative or past
+
+        return requested;
+    }
+
+    private TimeSpan? NextDelay(int attempt, TimeSpan? retryAfter)
+    {
+        if (retryAfter is { } requested)
+        {
+            return requested > _retryPolicy.MaxHonouredRetryAfter
+                ? null                      // the service asked for longer than one sync may wait
+                : requested;
+        }
+
+        var index = attempt - 1;
+        if (index >= _retryPolicy.Delays.Count) return null;
+
+        var baseDelay = _retryPolicy.Delays[index];
+        var jitter = 1 + ((Random.Shared.NextDouble() * 2 - 1) * _retryPolicy.JitterFraction);
+        return TimeSpan.FromTicks((long)(baseDelay.Ticks * jitter));
+    }
+
+    private readonly record struct SyncPageAttempt(
+        BusinessCentralPageResponse Response, bool Completed, TimeSpan? RetryAfter)
+    {
+        public static SyncPageAttempt Done(BusinessCentralPageResponse response) => new(response, true, null);
+
+        public static SyncPageAttempt Retryable(BusinessCentralPageResponse response, TimeSpan? retryAfter)
+            => new(response, false, retryAfter);
+    }
+
     public async Task<BusinessCentralSourceResult> ProbeCompanyAsync(
         string environmentName,
         Guid companyId,

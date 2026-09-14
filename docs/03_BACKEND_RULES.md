@@ -20,8 +20,8 @@ Engineering rules for all Orqentra backend services (TypeScript/NestJS and C#/.N
 
 | Pattern | When to Use |
 |---------|-------------|
-| Kafka (async) | Default. All event flow, AI results, notifications. |
-| HTTP (sync) | Gateway → orqentra-api and orqentra-iam only — when a response is required in the same request path. |
+| Kafka (async) | Default, and still the only event TRANSPORT. All event flow, AI results, notifications. `orqentra-ingest` — not the connector — is what publishes a submitted raw event to Kafka. |
+| HTTP (sync) | Gateway → orqentra-api and orqentra-iam, when a response is required in the same request path. ALSO connector execution inside `orqentra-api` → `orqentra-ingest`: a connector must know its event was accepted before it may mark a dispatch claim and advance a checkpoint, so that acknowledgement has to arrive in the same request path. This is the ONLY additional synchronous internal boundary, it carries exactly one raw event per request, and it does not make HTTP a general substitute for Kafka. |
 | Redis Pub/Sub | orqentra-realtime pushing to WebSocket clients. |
 | gRPC (mTLS) | Native Agent → orqentra-ingest for high-throughput infrastructure events only. |
 
@@ -238,6 +238,20 @@ registration repository, so it cannot legitimately read the declaration at the m
 Enforcing at registration means a connector that reaches execution has already been proven to declare
 what it will emit. This does not claim global event-contract enforcement is complete; the permissive
 downstream stubs remain recorded platform debt.
+
+### Connector raw-event dispatch
+
+| Rule | Detail |
+|------|--------|
+| One source-neutral boundary owns the ingest call | `IConnectorRawEventDispatcher` owns the internal destination (from APPLICATION configuration, never a connector's), the `/v1/events` path, deterministic serialization, an explicit timeout, the send, the classification and disposal. It owns no claims, no checkpoints, no source mapping, no vendor URL, no vendor retry policy and no health — those need the record's context, which the boundary deliberately does not have. |
+| Acceptance is the ONE status the service documents as durable | `orqentra-ingest` awaits its Kafka publish before answering **202**, so 202 — and only 202 — evidences a durably queued event. Any other 2xx is a protocol surprise: treating it as success would mark a record dispatched that may never have been published. |
+| Failures are classified by BLAME, not by range | The event's content (400, 413) is terminal for that exact source version. The DEPLOYMENT (401, 403, 404, an unexpected 2xx) is transient and aborts the run: a claim ledger with no delete must never be poisoned permanently by a misconfigured endpoint. Everything else is a temporary service condition. |
+| No response body crosses the boundary | A caller receives a closed outcome and fixed connector-authored text. A service- or vendor-controlled string must never reach a run's error message, a log line or an operator's screen through this path. |
+| A connector reaches the platform only through this boundary | No connector may produce to Kafka, write ClickHouse, or call a dedup cache directly. |
+
+**Current limitation, recorded rather than hidden:** the ingest service enforces no authentication today,
+and no connector sends one. A bearer token nothing validates would be security theatre that hides the
+real gap; closing it is platform work, not connector work.
 
 ### Connector health persistence
 

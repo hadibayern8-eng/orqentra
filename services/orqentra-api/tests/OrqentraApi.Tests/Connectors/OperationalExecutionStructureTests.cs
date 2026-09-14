@@ -50,7 +50,7 @@ public sealed class OperationalExecutionStructureTests
     /// deliberately rather than by accident.
     /// </summary>
     [Fact]
-    public void TheProductionOperationExecutors_AreOdooDiscoverySyncBackfill_AndBusinessCentralDiscovery()
+    public void TheProductionOperationExecutors_AreOdooDiscoverySyncBackfill_AndBusinessCentralDiscoveryAndSync()
     {
         OperationExecutors().Select(t => t.Name).Should().BeEquivalentTo(
             new[]
@@ -58,9 +58,11 @@ public sealed class OperationalExecutionStructureTests
                 "OdooDiscoveryExecutor", "OdooSyncExecutor", "OdooBackfillExecutor",
                 // Business Central S4: the first executor for a second connector.
                 "BusinessCentralDiscoveryExecutor",
+                // Business Central S5: manual incremental sync.
+                "BusinessCentralSyncExecutor",
             },
-            "Odoo's three ordinary operations and Business Central discovery; any further executor " +
-            "must be added to this inventory on purpose");
+            "Odoo's three ordinary operations and Business Central discovery and sync; any further " +
+            "executor must be added to this inventory on purpose");
     }
 
     /// <summary>
@@ -242,6 +244,7 @@ public sealed class OperationalExecutionStructureTests
         "OdooSyncExecutor.cs",                // an implementation, declaring itself
         "OdooBackfillExecutor.cs",            // an implementation, declaring itself
         "BusinessCentralDiscoveryExecutor.cs", // an implementation, declaring itself (S4)
+        "BusinessCentralSyncExecutor.cs",      // an implementation, declaring itself (S5)
         "OrqentraApiServiceRegistration.cs",  // composition root: NAMES the type, never invokes it
     ];
 

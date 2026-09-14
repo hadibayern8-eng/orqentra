@@ -353,9 +353,8 @@ public sealed class BusinessCentralDiscoveryApiTests
     }
 
     [Theory]
-    [InlineData("sync")]
     [InlineData("backfill")]
-    public async Task SyncAndBackfill_Remain422_ForADiscoverableConnector(string route)
+    public async Task BackfillRemains422_ForADiscoverableConnector(string route)
     {
         using var host = StartHost();
         var id = await SeedConnectorAsync(host, OrgA);

@@ -71,11 +71,20 @@ public sealed class ConnectorReadProviderRegistrationLifetimeTests
 
         services.AddOrqentraApiServices(configuration);
 
-        var historyProviderDescriptor = services.Single(d => d.ServiceType == typeof(IConnectorHistoryProvider));
-        historyProviderDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped,
-            "the Odoo history provider delegates to a scoped repository, so it must never be singleton");
-        historyProviderDescriptor.ImplementationType.Should().Be(
-            typeof(OrqentraApi.Connectors.Odoo.OdooConnectorHistoryProvider));
+        var historyProviderDescriptors = services
+            .Where(d => d.ServiceType == typeof(IConnectorHistoryProvider))
+            .ToList();
+
+        historyProviderDescriptors.Select(d => d.ImplementationType).Should().BeEquivalentTo(
+            new[]
+            {
+                typeof(OrqentraApi.Connectors.Odoo.OdooConnectorHistoryProvider),
+                typeof(OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralConnectorHistoryProvider),
+            },
+            "one history provider per source system whose runs are persisted, never a duplicate");
+
+        historyProviderDescriptors.Should().OnlyContain(d => d.Lifetime == ServiceLifetime.Scoped,
+            "a history provider delegates to a scoped repository, so it must never be singleton");
 
         var discoveryProviderDescriptors = services
             .Where(d => d.ServiceType == typeof(IConnectorDiscoveryReadProvider))

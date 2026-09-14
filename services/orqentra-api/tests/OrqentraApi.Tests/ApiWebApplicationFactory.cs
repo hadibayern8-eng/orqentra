@@ -44,6 +44,12 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
     public const string DefaultOrgId = "00000000-0000-0000-0000-000000000001";
 
     /// <summary>
+    /// A syntactically valid ingest base URL that resolves to nothing. Startup validation must pass;
+    /// dispatch must never actually travel here.
+    /// </summary>
+    public const string UnusedTestIngestBaseUrl = "http://ingest.invalid:1";
+
+    /// <summary>
     /// A REAL RSA key pair, generated once per test run and held as PEM.
     ///
     /// <para>
@@ -125,6 +131,12 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         builder.UseSetting("Jwt:PublicKey", TestPublicKeyPem);
         builder.UseSetting("Jwt:Issuer", TestIssuer);
         builder.UseSetting("ConnectionStrings:Postgres", UnusedTestConnectionString);
+
+        // The ingest destination is REQUIRED configuration with no repository default, so the test host
+        // supplies its own. It is deliberately unroutable: every suite that exercises dispatch replaces
+        // the dispatcher itself, so a test that accidentally reached the network would fail loudly
+        // rather than posting somewhere real.
+        builder.UseSetting("Connectors:IngestBaseUrl", UnusedTestIngestBaseUrl);
     }
 
     /// <summary>

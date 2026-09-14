@@ -366,6 +366,9 @@ public sealed class TestConnectionVerificationLiveRlsTests
 
             // THE REAL DISPOSABLE DATABASE, as the restricted runtime role.
             builder.UseSetting("ConnectionStrings:Postgres", RlsHarnessEnvironment.ApiConnectionString!);
+            // The ingest destination is required configuration with no repository default. It is
+            // deliberately unroutable here: this host never dispatches a connector event.
+            builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
             builder.UseSetting("Vault:EnvironmentSegment", "development");
         }
 

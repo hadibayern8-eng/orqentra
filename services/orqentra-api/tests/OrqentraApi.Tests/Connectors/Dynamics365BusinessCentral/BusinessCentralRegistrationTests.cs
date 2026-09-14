@@ -146,16 +146,15 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task OverclaimingIncrementalSync_IsRejected()
+    public async Task ClaimingIncrementalSync_IsNowAccepted_BecauseS5ImplementsIt()
     {
         var svc = RegistrationService(out var repo);
 
-        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
-            svc.RegisterAsync(OrgA, Registration(incremental: true)));
+        var record = await svc.RegisterAsync(OrgA, Registration(incremental: true));
 
-        ex.Message.Should().Contain("incremental_sync_supported");
-        repo.Count.Should().Be(0,
-            "S1 implements no sync; persisting incremental_sync_supported=true would be a false promise");
+        record.IncrementalSyncSupported.Should().BeTrue(
+            "the adapter declares the IncrementalSync capability, so the claim is truthful");
+        repo.Count.Should().Be(1);
     }
 
     // ── G-5: required event types — the S5 contract gate ──────────────────────
@@ -503,8 +502,9 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
 
         await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
             bc.ConnectorId, OrgA, new UpdateConnectorRequest { BackfillSupported = true }));
-        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
-            bc.ConnectorId, OrgA, new UpdateConnectorRequest { IncrementalSyncSupported = true }));
+        // IncrementalSync is now implemented, so claiming it on update is truthful and accepted.
+        await svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { IncrementalSyncSupported = true });
 
         await svc.UpdateAsync(bc.ConnectorId, OrgA,
             new UpdateConnectorRequest { BackfillSupported = false, IncrementalSyncSupported = false });
@@ -633,7 +633,7 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task Capabilities_ReportsTheDescriptor_WithExactlyTestConnectionAndDiscovery()
+    public async Task Capabilities_ReportsTheDescriptor_WithExactlyTheFourLiveCapabilities()
     {
         var client = factory.CreateClientForOrg(OrgA);
         var id = await RegisterViaApiAsync(client);
@@ -647,7 +647,7 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         data.GetProperty("connector_type").GetString().Should().Be("erp");
         data.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString())
             .Should().Equal(
-                ["discovery", "test_connection"],
+                ["discovery", "incremental_sync", "sync", "test_connection"],
                 "S2 implements Test Connection and S4 implements Discovery; sync, incremental_sync, " +
                 "backfill, polling, webhook and grpc_streaming are still undeclared");
     }
@@ -658,7 +658,6 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     /// operation is still undeclared and must still be refused.
     /// </summary>
     [Theory]
-    [InlineData("sync")]
     [InlineData("backfill")]
     public async Task EveryUnimplementedExecutionRoute_RefusesTheConnector(string route)
     {
