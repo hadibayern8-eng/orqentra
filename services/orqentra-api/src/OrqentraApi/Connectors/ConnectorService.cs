@@ -55,6 +55,7 @@ public sealed class ConnectorService(
         AssertCredentialRefNotSupplied(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
         AssertEventTypeDefinitions(req.EventTypeDefinitions);
+        AssertDeclaresRequiredEventTypes(req.SourceSystem, descriptor, req.EventTypeDefinitions);
 
         var now = DateTimeOffset.UtcNow;
         var connectorId = Guid.NewGuid();
@@ -155,7 +156,9 @@ public sealed class ConnectorService(
         // Then the adapter's own declaration, when the persisted source still has one. A row whose
         // source has no registered adapter has nothing to be consistent WITH; the capability and
         // execution routes already report it as unsupported.
-        if (DescriptorFor(record.SourceSystem) is { } descriptor)
+        var descriptor = DescriptorFor(record.SourceSystem);
+
+        if (descriptor is not null)
         {
             AssertConsistentWithAdapter(
                 record.SourceSystem, descriptor,
@@ -169,8 +172,18 @@ public sealed class ConnectorService(
                 req.TransportMode ?? record.TransportMode,
                 req.PollingIntervalSec ?? record.PollingIntervalSec);
 
+        // SUPPLIED-FIELDS-ONLY APPLIES HERE TOO. An update that does not carry event_type_definitions
+        // leaves the stored declarations untouched and is not re-judged against them. An update that DOES
+        // carry them REPLACES the set, so the replacement must still declare everything the adapter emits
+        // — otherwise an ordinary edit could quietly retire a declaration while execution kept emitting
+        // that family. The missing types are refused, never merged in on the caller's behalf.
         if (req.EventTypeDefinitions is not null)
+        {
             AssertEventTypeDefinitions(req.EventTypeDefinitions);
+
+            if (descriptor is not null)
+                AssertDeclaresRequiredEventTypes(record.SourceSystem, descriptor, req.EventTypeDefinitions);
+        }
 
         if (req.UesMapping is not null)
             AssertNoReservedMetadataKeys(req.UesMapping);
@@ -369,6 +382,30 @@ public sealed class ConnectorService(
                 $"incremental_sync_supported cannot be true: the adapter registered for source_system " +
                 $"'{sourceSystem}' does not implement incremental sync.");
         }
+    }
+
+    /// <summary>
+    /// Refuses a declaration that omits an event type the adapter's own execution emits.
+    ///
+    /// DESCRIPTOR-DRIVEN, LIKE EVERY OTHER RULE ON THIS PATH. The required set is read from the
+    /// descriptor the source system selected; no source is named here, so a second connector with a
+    /// fixed emitted vocabulary gets this rule for free and an adapter that declares none is unaffected.
+    ///
+    /// The message names the FIELD and the REQUIRED values — both server-owned — and never echoes a
+    /// submitted event type, which on this path is unconstrained caller input.
+    /// </summary>
+    private static void AssertDeclaresRequiredEventTypes(
+        string sourceSystem,
+        ConnectorAdapterDescriptor descriptor,
+        IReadOnlyList<EventTypeDefinition> defs)
+    {
+        var missing = descriptor.MissingRequiredEventTypes(defs.Select(d => d.EventType));
+        if (missing.Count == 0) return;
+
+        throw new ValidationException(
+            $"event_type_definitions must declare every event type the adapter registered for " +
+            $"source_system '{sourceSystem}' emits. Missing: {string.Join(", ", missing)}. " +
+            "Matching is exact; the value is never normalized.");
     }
 
     private static string Sorted(IReadOnlySet<string>? values)

@@ -36,6 +36,12 @@ public sealed class BusinessCentralConnectorAdapter(
         Capabilities = ConnectorCapabilities.TestConnection | ConnectorCapabilities.Discovery,
         SupportedAuthMethods = new[] { "oauth2" }.ToFrozenSet(StringComparer.Ordinal),
         SupportedTransportModes = new[] { "polling" }.ToFrozenSet(StringComparer.Ordinal),
+        // The event families Business Central execution will emit. Declaring them here is what makes
+        // "an event type is declared before events of that type are accepted" provable at registration
+        // instead of hoped for downstream, where both contract checks are currently permissive stubs.
+        // It is a REGISTRATION rule, not a capability: it says nothing about which operations have
+        // shipped, and sync remains undeclared.
+        RequiredEventTypes = BusinessCentralEventTypes.Required,
     };
 
     /// <summary>

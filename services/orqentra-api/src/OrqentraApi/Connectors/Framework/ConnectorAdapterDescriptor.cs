@@ -65,6 +65,24 @@ public sealed record ConnectorAdapterDescriptor
     /// </summary>
     public IReadOnlySet<string>? SupportedTransportModes { get; init; }
 
+    /// <summary>
+    /// The event types this adapter's own execution will emit, and which a registration must therefore
+    /// DECLARE — or null/empty to leave <c>event_type_definitions</c> unchecked against the adapter.
+    ///
+    /// A MINIMUM SET, NOT A WHITELIST. A registration may declare additional event types; it may not
+    /// omit one of these. The connector contract requires an event type to be declared before events of
+    /// that type are accepted, and a source whose emitted families are fixed in code is exactly the case
+    /// where "declared" can be proven at registration instead of hoped for downstream.
+    ///
+    /// WHY REGISTRATION AND NOT DISPATCH. An executor may hold no connector or registration repository,
+    /// so it cannot legitimately read the declaration at the moment it emits. Enforcing here means a
+    /// connector that reaches execution has already been proven to declare what it will emit.
+    ///
+    /// Compared ORDINALLY, like every other registration set: <c>Sales_Order_Upserted</c> is a different
+    /// identifier, not a spelling of <c>sales_order_upserted</c>.
+    /// </summary>
+    public IReadOnlySet<string>? RequiredEventTypes { get; init; }
+
     public bool Supports(ConnectorCapabilities capability) => Capabilities.HasFlag(capability);
 
     /// <summary>
@@ -78,6 +96,26 @@ public sealed record ConnectorAdapterDescriptor
     /// Always ORDINAL.
     /// </summary>
     public bool AcceptsTransportMode(string transportMode) => Accepts(SupportedTransportModes, transportMode);
+
+    /// <summary>
+    /// The required event types <paramref name="declaredEventTypes"/> does NOT contain, ordinally, in a
+    /// stable ordinal order. Empty when the adapter requires none or the declaration covers them all.
+    /// Returns the MISSING ones rather than a boolean so the refusal can name what is absent without
+    /// echoing anything the caller submitted.
+    /// </summary>
+    public IReadOnlyList<string> MissingRequiredEventTypes(IEnumerable<string> declaredEventTypes)
+    {
+        ArgumentNullException.ThrowIfNull(declaredEventTypes);
+
+        if (RequiredEventTypes is null || RequiredEventTypes.Count == 0) return [];
+
+        var declared = declaredEventTypes.ToHashSet(StringComparer.Ordinal);
+
+        return RequiredEventTypes
+            .Where(required => !declared.Contains(required))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+    }
 
     private static bool Accepts(IReadOnlySet<string>? declared, string value)
         => declared is null || declared.Any(d => string.Equals(d, value, StringComparison.Ordinal));

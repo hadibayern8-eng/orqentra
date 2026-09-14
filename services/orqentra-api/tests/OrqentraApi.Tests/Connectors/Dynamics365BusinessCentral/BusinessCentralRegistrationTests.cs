@@ -158,7 +158,249 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
             "S1 implements no sync; persisting incremental_sync_supported=true would be a false promise");
     }
 
+    // ── G-5: required event types — the S5 contract gate ──────────────────────
+    //
+    // The adapter's execution will emit a FIXED pair of event families. Both downstream contract checks
+    // (validate, classify) are permissive stubs today, so registration is the only place that can prove
+    // the families a connector will emit were declared. The rule is descriptor-driven: ConnectorService
+    // names no source system, which is why the Odoo cases below exercise the same code path.
+
+    [Fact]
+    public async Task ADeclarationCarryingBothRequiredEventTypes_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var record = await svc.RegisterAsync(OrgA, Registration());
+
+        record.EventTypeDefinitions.Select(d => d.EventType).Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" });
+        repo.Count.Should().Be(1);
+    }
+
+    [Theory]
+    // Exactly one of the required pair present.
+    [InlineData("sales_order_upserted")]
+    [InlineData("inventory_ledger_entry_upserted")]
+    // Neither present.
+    [InlineData("unrelated_event")]
+    // Case is part of the identifier: matching is ordinal, never folded.
+    [InlineData("Sales_Order_Upserted")]
+    [InlineData("SALES_ORDER_UPSERTED")]
+    // Neighbouring spellings that are different identifiers, not variants.
+    [InlineData("sales_order_updated")]
+    [InlineData(" sales_order_upserted")]
+    public async Task ADeclarationMissingARequiredEventType_IsRejected_AndNothingIsPersisted(string declared)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(eventTypes: [Declaration(declared)])));
+
+        ex.Message.Should().Contain("event_type_definitions");
+        repo.Count.Should().Be(0, "a refused registration must never be repaired into a compliant one");
+    }
+
+    [Fact]
+    public async Task ADeclarationRepeatingOneRequiredTypeWhileOmittingTheOther_IsRejected()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA,
+            Registration(eventTypes:
+            [
+                Declaration("sales_order_upserted"),
+                Declaration("sales_order_upserted"),
+            ])));
+
+        ex.Message.Should().Contain("inventory_ledger_entry_upserted",
+            "the refusal names what is MISSING, so a duplicate cannot masquerade as coverage");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ADeclarationCarryingBothRequiredTypesInTheWrongCase_IsRejected()
+    {
+        var svc = RegistrationService(out var repo);
+
+        // Both families are "declared" — but under identifiers the emitted events will never use.
+        // Matching is ordinal, so covering the pair case-insensitively covers nothing.
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA,
+            Registration(eventTypes:
+            [
+                Declaration("Sales_Order_Upserted"),
+                Declaration("INVENTORY_LEDGER_ENTRY_UPSERTED"),
+            ])));
+
+        ex.Message.Should().Contain("sales_order_upserted").And.Contain("inventory_ledger_entry_upserted");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task AnUpdateSupplyingBothRequiredTypesInTheWrongCase_IsRejected()
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest
+            {
+                EventTypeDefinitions =
+                [
+                    Declaration("Sales_Order_Upserted"),
+                    Declaration("INVENTORY_LEDGER_ENTRY_UPSERTED"),
+                ],
+            }));
+
+        (await repo.FindAsync(bc.ConnectorId, OrgA))!
+            .EventTypeDefinitions.Select(d => d.EventType).Should().BeEquivalentTo(
+                new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" });
+    }
+
+    [Fact]
+    public async Task ADeclarationCarryingBothRequiredTypesPlusExtras_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, Registration(eventTypes:
+        [
+            Declaration("sales_order_upserted"),
+            Declaration("inventory_ledger_entry_upserted"),
+            Declaration("unrelated_event"),
+        ]));
+
+        repo.Count.Should().Be(1, "the descriptor declares a MINIMUM set, not an exact whitelist");
+    }
+
+    [Fact]
+    public async Task AnEmptyDeclaration_StillFailsTheExistingGenericRule()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, Registration(eventTypes: [])));
+
+        ex.Message.Should().Contain("at least one event type",
+            "the pre-existing shape rule runs first and its message is unchanged");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task TheRefusal_NamesTheFieldAndTheMissingTypes_AndEchoesNothingSubmitted()
+    {
+        var svc = RegistrationService(out _);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA,
+            Registration(eventTypes: [Declaration("attacker_supplied_<script>_value")])));
+
+        ex.Message.Should().Contain("event_type_definitions")
+            .And.Contain("sales_order_upserted")
+            .And.Contain("inventory_ledger_entry_upserted");
+        ex.Message.Should().NotContain("attacker_supplied",
+            "the refusal names server-owned values only; submitted input is unconstrained caller text");
+    }
+
+    [Fact]
+    public void TheDescriptor_RequiresExactlyTheTwoProductionEventTypes()
+    {
+        var descriptor = Adapter().Descriptor;
+
+        descriptor.RequiredEventTypes.Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" },
+            "the literals are pinned here independently of the production constants");
+
+        descriptor.RequiredEventTypes.Should().BeSameAs(BusinessCentralEventTypes.Required,
+            "the descriptor must read the production constants, never re-type the literals");
+
+        BusinessCentralEventTypes.SalesOrderUpserted.Should().Be("sales_order_upserted");
+        BusinessCentralEventTypes.InventoryLedgerEntryUpserted.Should().Be("inventory_ledger_entry_upserted");
+    }
+
+    // ── Update path: an explicit replacement may not drop a required type ──────
+
+    [Fact]
+    public async Task AnUpdateOmittingEventTypeDefinitions_IsAccepted_AndLeavesThemUntouched()
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await svc.UpdateAsync(bc.ConnectorId, OrgA, new UpdateConnectorRequest { Version = "2" });
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.Version.Should().Be("2");
+        stored.EventTypeDefinitions.Select(d => d.EventType).Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" },
+            "supplied-fields-only: an unrelated edit is never re-judged against the stored declarations");
+    }
+
+    [Fact]
+    public async Task AnUpdateSupplyingBothRequiredEventTypes_IsAccepted()
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        await svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { EventTypeDefinitions = RequiredDeclarations() });
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.EventTypeDefinitions.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task AnUpdateSupplyingBothRequiredTypesPlusExtras_IsAccepted()
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        var replacement = RequiredDeclarations();
+        replacement.Add(Declaration("unrelated_event"));
+
+        await svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { EventTypeDefinitions = replacement });
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.EventTypeDefinitions.Should().HaveCount(3);
+    }
+
+    [Theory]
+    [InlineData("sales_order_upserted")]              // drops inventory_ledger_entry_upserted
+    [InlineData("inventory_ledger_entry_upserted")]   // drops sales_order_upserted
+    [InlineData("Sales_Order_Upserted")]              // wrong case satisfies nothing
+    [InlineData("unrelated_event")]
+    public async Task AnUpdateReplacingTheDeclarationWithoutARequiredType_IsRejected_AndNothingChanges(
+        string declared)
+    {
+        var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(
+            bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { EventTypeDefinitions = [Declaration(declared)] }));
+
+        ex.Message.Should().Contain("event_type_definitions");
+
+        var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
+        stored!.EventTypeDefinitions.Select(d => d.EventType).Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" },
+            "a refused replacement must leave the stored declarations exactly as they were, " +
+            "and the missing types are never merged in on the caller's behalf");
+    }
+
     // ── The same generic rule, applied to Odoo ────────────────────────────────
+
+    [Fact]
+    public async Task Odoo_DeclaresNoRequiredEventTypes_SoItsDeclarationsStayUnchecked()
+    {
+        var svc = RegistrationService(out var repo);
+
+        OdooAdapter().Descriptor.RequiredEventTypes.Should().BeNull(
+            "null means unchecked; inventing Odoo required types would change a shipped connector");
+
+        // Odoo's own fixture declares "inventory_threshold" and neither Business Central type.
+        var odoo = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
+        repo.Count.Should().Be(1, "Odoo registration behaviour is exactly what it was");
+        odoo.EventTypeDefinitions.Single().EventType.Should().Be("inventory_threshold");
+
+        await svc.UpdateAsync(odoo.ConnectorId, OrgA,
+            new UpdateConnectorRequest { EventTypeDefinitions = [Declaration("still_anything")] });
+
+        (await repo.FindAsync(odoo.ConnectorId, OrgA))!
+            .EventTypeDefinitions.Single().EventType.Should().Be("still_anything");
+    }
 
     [Fact]
     public async Task TheExistingOdooRegistration_IsStillAccepted_Unchanged()

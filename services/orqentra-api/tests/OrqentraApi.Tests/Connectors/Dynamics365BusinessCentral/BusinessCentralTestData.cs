@@ -42,36 +42,41 @@ internal static class BusinessCentralTestData
         string authMethod = "oauth2",
         string transportMode = "polling",
         bool? backfill = false,
-        bool? incremental = false) => new()
+        bool? incremental = false,
+        List<EventTypeDefinition>? eventTypes = null) => new()
     {
         ConnectorType = connectorType,
         SourceSystem = sourceSystem,
         AuthMethod = authMethod,
         TransportMode = transportMode,
         PollingIntervalSec = 900,
-        EventTypeDefinitions =
-        [
-            new EventTypeDefinition
-            {
-                EventType = "sales_order_upserted",
-                DefaultCategory = "commercial",
-                DefaultSubcategory = "sales_order",
-                DefaultSeverity = "info",
-            },
-            new EventTypeDefinition
-            {
-                EventType = "inventory_ledger_entry_upserted",
-                DefaultCategory = "inventory",
-                DefaultSubcategory = "item_ledger_entry",
-                DefaultSeverity = "info",
-            },
-        ],
+        EventTypeDefinitions = eventTypes ?? RequiredDeclarations(),
         UesMapping = new(),
         RetryPolicy = new RetryPolicy { MaxRetries = 0, BackoffStrategy = "exponential", DlqTopic = "" },
         RateLimitPolicy = new RateLimitPolicy { MaxRequestsPerMinute = 60, BurstCeiling = 1 },
         Version = "1",
         BackfillSupported = backfill,
         IncrementalSyncSupported = incremental,
+    };
+
+    /// <summary>
+    /// The two declarations a Business Central registration must carry. The event-type strings are
+    /// LITERALS here on purpose: if the test read <c>BusinessCentralEventTypes</c>, renaming a constant's
+    /// value would move the implementation and the expectation together and prove nothing.
+    /// </summary>
+    public static List<EventTypeDefinition> RequiredDeclarations() =>
+    [
+        Declaration("sales_order_upserted", "commercial", "sales_order"),
+        Declaration("inventory_ledger_entry_upserted", "inventory", "item_ledger_entry"),
+    ];
+
+    public static EventTypeDefinition Declaration(
+        string eventType, string category = "commercial", string subcategory = "sales_order") => new()
+    {
+        EventType = eventType,
+        DefaultCategory = category,
+        DefaultSubcategory = subcategory,
+        DefaultSeverity = "info",
     };
 
     public static OdooConnectorAdapter OdooAdapter() => new(

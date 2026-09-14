@@ -4342,4 +4342,100 @@ different grouping).
 Central declares exactly `TestConnection` and `Discovery`. **V038 APPLIED TO REAL DEVELOPMENT and
 FROZEN**, unchanged; real development is at **V038**; no V039. Second connector IN PROGRESS. Item 10 IN
 PROGRESS. The Business Central CONNECTOR itself is NOT done: no sync, backfill or scheduled execution
-exists. Next: **S5 — Business Central Sync — NOT STARTED.**
+exists. Next: the **S5 required-event-type registration prerequisite** (COMPLETE — see the section
+below), then **S5 — Business Central Sync — NOT STARTED.**
+
+---
+
+## Business Central S5 Prerequisite — Required Event-Type Registration — COMPLETE
+
+S5 Sync is **NOT STARTED**. This slice is the contract gate S5 must pass through first, and nothing
+else: no sync executor, no raw-event dispatcher, no source paging, no claims, no checkpoints, no
+history provider. Business Central still declares exactly `TestConnection` and `Discovery`, and
+`POST /v1/connectors/{id}/sync` still answers **422 `CONNECTOR_OPERATION_NOT_SUPPORTED`**.
+
+### The blocker this closes
+
+The S5 design froze two fixed event families for Business Central — `sales_order_upserted` and
+`inventory_ledger_entry_upserted`. Before this slice, nothing in production could guarantee a connector
+had declared them:
+
+- **Registration** validated `event_type_definitions` for SHAPE only — a non-empty list whose entries
+  have a non-empty `event_type`. A Business Central connector declaring one unrelated type was accepted.
+- **Operational eligibility** never reads event types (fence, provider, configured document, schema
+  version, revision latch, credential reference), so nothing between registration and dispatch checks.
+- **Downstream enforcement is permissive by construction.** `orqentra-validate`'s connector-contract
+  lookup returns an empty `allowed_source_systems`, which makes its check a no-op;
+  `orqentra-classify`'s event-type contract lookup returns `null` and falls through to "declared".
+  Neither reads the `connectors` table.
+- The only canonical spelling of the two families lived in a **test fixture**, so the emitted vocabulary
+  and the declared vocabulary could drift apart without a single test failing.
+
+A connector could therefore have reached S5 dispatch emitting event families it never declared, and
+every enforcement point would have accepted them — silently, and permanently, since dispatch claims are
+irreversible and no `DELETE` grant exists.
+
+### What was added
+
+- **`ConnectorAdapterDescriptor.RequiredEventTypes`** — an optional, ordinal, source-neutral set naming
+  the event families this adapter's execution emits, plus `MissingRequiredEventTypes(...)`, which
+  returns the absent ones in ordinal order rather than a boolean so a refusal can name what is missing
+  without echoing anything submitted. It joins `SupportedAuthMethods` and `SupportedTransportModes` as a
+  descriptor-driven registration rule, and follows their `null means unchecked` convention exactly.
+- **`BusinessCentralEventTypes`** — the two families as PRODUCTION constants plus the frozen required
+  set, so the descriptor, the future S5 mapper and the idempotency preimage read one definition. The
+  adapter declares `RequiredEventTypes = BusinessCentralEventTypes.Required`.
+- **`ConnectorService.AssertDeclaresRequiredEventTypes`** — enforced on CREATE, and on UPDATE only when
+  `event_type_definitions` is supplied. No source system is named on that path; a structural guard pins
+  that `ConnectorService` contains neither a Business Central identity nor either event literal.
+
+### Semantics
+
+| Case | Result |
+|---|---|
+| Both required types declared | Accepted |
+| Both plus extras | Accepted — the descriptor declares a MINIMUM set, not a whitelist |
+| Either one missing | Refused; nothing persisted |
+| Required types present but wrong-cased | Refused — matching is ordinal, never folded or trimmed |
+| One required type declared twice, the other absent | Refused; the message names what is MISSING |
+| Empty list | Refused by the pre-existing shape rule, message unchanged |
+| UPDATE omitting `event_type_definitions` | Accepted; stored declarations untouched and not re-judged |
+| UPDATE supplying a set without a required type | Refused; stored declarations unchanged, never merged |
+| Adapter with no required set (Odoo) | Unchanged in every respect |
+
+The refusal names the field and the missing server-owned values only. A submitted event type is never
+echoed.
+
+### What this does NOT claim
+
+Downstream event-contract enforcement is still absent: `orqentra-validate` and `orqentra-classify`
+remain permissive placeholders, classify still compares declared types against `source_raw` rather than
+the event-type hint, and `orqentra-ingest` still has no authentication. **All four remain recorded
+platform debt and were deliberately left untouched by this slice.** What is now true is narrower and
+sufficient for S5: a Business Central connector cannot be registered or updated through the supported
+application path without declaring the event families its future sync will emit.
+
+### Evidence
+
+- **Business Central + ConnectorService + composition — 0 failures.** New cases: create accepts the
+  required pair, accepts extras, and refuses each single-type, unrelated-type, wrong-case, and
+  duplicate-without-the-other declaration; the refusal names the field and the missing types and echoes
+  no submitted value; update omitting the field preserves the stored declarations while an explicit
+  replacement dropping a required type is refused and changes nothing; the descriptor requires exactly
+  the two production constants, pinned against independently written literals.
+- **Odoo compatibility proven, not assumed**: its descriptor declares no required set, its existing
+  fixture (which declares `inventory_threshold` and neither Business Central family) still registers,
+  and an update may still replace its declarations with anything.
+- **Non-vacuity: seven probes (P1–P7), every one detected**, each restored SHA-256 byte-identical.
+  P1 a required type dropped from the descriptor; P2 the comparison made case-insensitive; P3 the CREATE
+  rule skipped; P4 the UPDATE rule skipped when the field is supplied; P5 an omitted UPDATE field judged
+  as an empty declaration; P6 a source-system branch added to `ConnectorService`; P7 the Business Central
+  required set applied to Odoo. **P2 initially reported NOT DETECTED and exposed a genuine gap in the
+  tests, not in the code** — every wrong-case case declared only ONE family, so it was refused for the
+  missing one regardless of comparer. A case-wrong declaration covering BOTH families was added, for
+  create and update, after which P2 detects.
+- **No migration.** V038 unchanged and still `c84e025f…d565`; no V039; real development remains at V038.
+
+**Status:** S5 required-event-type registration prerequisite **COMPLETE**. Business Central capabilities
+remain exactly `TestConnection` and `Discovery`, and `POST /v1/connectors/{id}/sync` still answers 422.
+Second connector IN PROGRESS. Item 10 IN PROGRESS. Next: **S5 Sync implementation — NOT STARTED.**

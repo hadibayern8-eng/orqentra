@@ -120,10 +120,14 @@ envelope when a connector's descriptive metadata disagrees with the adapter regi
 | `auth_method` | Must be a value the adapter declares, when it declares any. Business Central declares `oauth2`. |
 | `transport_mode` | Must be a value the adapter declares, when it declares any. Business Central declares `polling` (its data is pulled; this does not mean a scheduler exists). |
 | `backfill_supported`, `incremental_sync_supported` | `true` only when the adapter implements that capability today. `false` or omitted is always accepted. |
+| `event_type_definitions` | Must still contain at least one entry with a non-empty `event_type`, and must also declare every event type the adapter's own execution emits, when it declares any. Business Central requires `sales_order_upserted` and `inventory_ledger_entry_upserted`. A MINIMUM set: extra declarations are accepted. Matching is ordinal — `Sales_Order_Upserted` is a different identifier. Odoo declares no required set, so its declarations stay unchecked. |
 
 On `PUT`, only the fields the request supplies are judged, and `auth_method` / `transport_mode` must
 also belong to the shared contract vocabulary — an unknown value is 422, never a server error.
-Messages name the field and the accepted values, never the submitted value.
+Messages name the field and the accepted values, never the submitted value. An update that omits
+`event_type_definitions` leaves the stored declarations untouched; one that supplies them REPLACES the
+set, so the replacement must still carry every required type — missing ones are refused, never merged
+in on the caller's behalf.
 
 `GET /v1/connectors/{id}/capabilities` reports only LIVE capabilities. A Business Central connector
 reports exactly `["discovery", "test_connection"]`: `POST /v1/connectors/{id}/test-connection` and

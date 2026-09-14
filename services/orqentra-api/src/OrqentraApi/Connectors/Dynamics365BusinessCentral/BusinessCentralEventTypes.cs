@@ -1,0 +1,39 @@
+using System.Collections.Frozen;
+
+namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
+
+/// <summary>
+/// THE event families Business Central execution emits, as production constants.
+///
+/// ONE DEFINITION, THREE CONSUMERS. The adapter descriptor declares these as its required registration
+/// vocabulary, the future sync mapper will stamp them onto the raw events it dispatches, and the
+/// idempotency preimage names one of them per record. Before this type existed the only canonical
+/// spelling lived in a test fixture, which meant the emitted vocabulary and the declared vocabulary
+/// could drift apart without a single test failing.
+///
+/// FIXED, NOT CONFIGURED. Business Central's two approved v1 streams map to exactly one event family
+/// each; there is no data-driven mapping engine and <c>ues_mapping</c> stays unconsumed, so these
+/// values are decided in code and proven at registration rather than read from a connector row.
+///
+/// UPSERT SEMANTICS. Both are "_upserted" because standard-API polling observes current state: it
+/// exposes no reliable deletion signal, so a connector that emitted a delete would be inventing one.
+/// A status transition is simply another upserted version of the same record.
+///
+/// CHANGING A VALUE HERE IS A CONTRACT CHANGE, not a rename: registrations already carry the old
+/// spelling, dispatch claims are permanent, and downstream classification keys off it.
+/// </summary>
+public static class BusinessCentralEventTypes
+{
+    /// <summary>One observed version of a Business Central sales order.</summary>
+    public const string SalesOrderUpserted = "sales_order_upserted";
+
+    /// <summary>One observed version of a Business Central item ledger entry.</summary>
+    public const string InventoryLedgerEntryUpserted = "inventory_ledger_entry_upserted";
+
+    /// <summary>
+    /// The MINIMUM set a Business Central registration must declare. Ordinal by construction: a
+    /// case-insensitive set here would silently accept an identifier the emitted events never use.
+    /// </summary>
+    public static readonly FrozenSet<string> Required =
+        new[] { SalesOrderUpserted, InventoryLedgerEntryUpserted }.ToFrozenSet(StringComparer.Ordinal);
+}

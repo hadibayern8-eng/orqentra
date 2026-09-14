@@ -95,7 +95,9 @@ public sealed class BusinessCentralStructureTests
             "BusinessCentralDiscoveryReadProvider",
             "BusinessCentralDiscoveryRequest",
             "BusinessCentralEntityAccess",
-            "BusinessCentralEntityProbeResult");
+            "BusinessCentralEntityProbeResult",
+            // S5 prerequisite — the emitted event vocabulary, declared at registration
+            "BusinessCentralEventTypes");
     }
 
     // ── The runtime path carries no secret ───────────────────────────────────
@@ -334,7 +336,9 @@ public sealed class BusinessCentralStructureTests
     public void NetworkTypes_AppearOnlyInTheFourApprovedS2Files()
     {
         var files = BusinessCentralFiles();
-        files.Should().HaveCount(14, "anti-vacuity: the guard must actually find the S1+S2+S4 files");
+        files.Should().HaveCount(15,
+            "anti-vacuity: the guard must actually find the S1+S2+S4 files and the S5-prerequisite " +
+            "event vocabulary");
 
         var networkTokens = new[]
         {
@@ -604,8 +608,15 @@ public sealed class BusinessCentralStructureTests
         // Anti-vacuity: the consistency rule must be present for its absence of branches to mean anything.
         source.Should().Contain("AssertConsistentWithAdapter");
         source.Should().Contain("DescriptorFor");
+        source.Should().Contain("MissingRequiredEventTypes",
+            "the required-event-type rule must be present for its absence of source literals to mean anything");
 
-        foreach (var forbidden in new[] { "odoo", "Odoo", "dynamics365", "business_central", "BusinessCentral" })
+        foreach (var forbidden in new[]
+                 {
+                     "odoo", "Odoo", "dynamics365", "business_central", "BusinessCentral",
+                     // The required vocabulary is read from the descriptor, never re-typed here.
+                     "sales_order_upserted", "inventory_ledger_entry_upserted",
+                 })
         {
             source.Should().NotContain(forbidden,
                 "registration consistency is driven by the adapter descriptor, never by naming a source");

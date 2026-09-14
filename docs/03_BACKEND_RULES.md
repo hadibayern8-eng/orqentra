@@ -225,6 +225,19 @@ Mapping it onto the skipped result would turn a deletion race — and every cros
 | Update judges supplied fields only | `PUT /v1/connectors/{id}` validates only the fields the request carries: first against the shared contract vocabulary — so an unknown `transport_mode` is 422, never a database 500 — then against the descriptor. A stored value the request does not touch is never re-judged, so a row written before a rule existed stays editable. |
 | Capability booleans never over-claim | `false` / `null` is always accepted; `true` for an operation the adapter does not implement is refused. A new connector registers `false` until the slice that implements the capability ships. |
 | Validation messages name fields, not values | A registration or update refusal names the field and the accepted values. It never echoes the submitted value, which on the update path is unconstrained caller input. |
+| An adapter may require event-type declarations | A descriptor may declare `RequiredEventTypes`: the event families its own execution emits. `event_type_definitions` must then contain every one of them, compared ORDINALLY — wrong case is a different identifier, never a spelling. It is a MINIMUM set, not a whitelist: extra declarations are accepted. Null or empty means unchecked, which is the compatibility default Odoo uses. |
+| A required declaration cannot be dropped by an update | `PUT` still judges supplied fields only: an update that omits `event_type_definitions` leaves the stored declarations untouched and is not re-judged. An update that SUPPLIES them REPLACES the set, so the replacement must still declare every required type. Missing types are refused, never merged in on the caller's behalf. |
+
+**Why this rule exists, and why it lives at registration.** The connector contract requires an event
+type to be declared before events of that type are accepted, but both downstream enforcement points —
+`orqentra-validate`'s connector contract lookup and `orqentra-classify`'s event-type contract lookup —
+are permissive placeholders today, so nothing downstream would refuse an undeclared type. A source
+whose emitted families are fixed in code is exactly the case where "declared" can be PROVEN instead of
+hoped for. It cannot be enforced at dispatch: an operation executor may hold no connector or
+registration repository, so it cannot legitimately read the declaration at the moment it emits.
+Enforcing at registration means a connector that reaches execution has already been proven to declare
+what it will emit. This does not claim global event-contract enforcement is complete; the permissive
+downstream stubs remain recorded platform debt.
 
 ### Connector health persistence
 
