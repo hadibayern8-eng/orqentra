@@ -1783,8 +1783,8 @@ Every connector — regardless of source system — must implement the standard 
 | `polling_interval_sec` | Required if `transport_mode = polling` |
 | `event_type_definitions` | Array of declared event types with default category/severity/tags |
 | `ues_mapping` | Source field → UES field mapping for each event type |
-| `retry_policy` | Max retries, backoff strategy, DLQ topic |
-| `rate_limit_policy` | Max requests/min, burst ceiling |
+| `retry_policy` | Max retries, backoff strategy, DLQ topic. Declared, stored and validated connector metadata; currently not consumed by a generic runtime retry engine (runtime consumption deferred) |
+| `rate_limit_policy` | Max requests/min, burst ceiling. Declared, stored and validated connector metadata; currently not consumed by a generic runtime rate-limit engine (runtime consumption deferred) |
 | `backfill_supported` | Boolean — can the connector retrieve historical events? |
 | `incremental_sync_supported` | Boolean — can the connector sync only changed records? |
 | `data_retention_policy` | Retention period for raw event cache before discard |

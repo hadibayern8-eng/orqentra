@@ -32,10 +32,12 @@ If a new source has unique fields, those fields live inside the connector-specif
 3. Define connector type and category
 4. Configure authentication — store credentials in Vault only
 5. Declare all supported event types in `event_type_definitions`
-6. Define source-to-UES field mappings in `ues_mapping`
+6. Declare source-to-UES field mappings in `ues_mapping` — stored registration metadata; execution maps with
+   code-driven, typed adapter mapping (Phase C+2, decision B)
 7. Define entity mapping rules
 8. Configure transport mode: `polling`, `webhook`, or `grpc_stream`
-9. Publish raw events only to `orqentra.raw.events.*` Kafka topics
+9. Submit raw connector events through `orqentra-ingest`, which owns publication to `orqentra.raw.events.*` —
+   a connector never publishes to Kafka directly
 10. The existing validation, normalization, enrichment, AI, and delivery pipeline handles everything else
 
 ---
@@ -55,10 +57,18 @@ See `/contracts/connector-contract.schema.json` for the full JSON Schema.
 | `polling_interval_sec` | If polling | Seconds between polls |
 | `event_type_definitions` | Yes | Array of declared event types |
 | `ues_mapping` | Yes | Source field → UES field mapping |
-| `retry_policy` | Yes | Max retries, backoff, DLQ topic |
-| `rate_limit_policy` | Yes | Max requests/min, burst ceiling |
+| `retry_policy` | Yes | Max retries, backoff, DLQ topic — **declared, stored and validated; NOT consumed by a generic runtime policy engine** (see below) |
+| `rate_limit_policy` | Yes | Max requests/min, burst ceiling — **declared, stored and validated; NOT consumed by a generic runtime policy engine** (see below) |
 | `organization_id` | Yes | Tenant that owns this connector |
 | `enabled` | Yes | Boolean — can be disabled without deleting |
+
+**Declared is not enforced.** `retry_policy` and `rate_limit_policy` are registration contract metadata:
+they are validated at the API boundary, stored and returned by the API, and no generic runtime reads them. There is
+no generic retry engine and no generic rate limiter. Each adapter owns its own source retry behaviour —
+Business Central's fixed policy (429/502/503 retried within bounds, 504 not retried) is connector code and
+is NOT derived from `retry_policy`. `retry_policy.dlq_topic` in particular has no runtime meaning today,
+because a connector never publishes to Kafka. Runtime consumption of both fields is DEFERRED to a future
+policy engine (Phase C+2). The fields and the contract are unchanged.
 
 ---
 
@@ -3515,6 +3525,8 @@ workstream has since STARTED: S0 (decision, vendor verification, database design
 and S1 (identity, generic registration consistency, configuration provider/builder, adapter
 registration) is COMPLETE — see the Business Central S1
 section at the end of this document, which supersedes the "not started" status this line used to carry.
+**Every open item this paragraph names was resolved by Phase C+2** — see "Phase C+2 — Item 10 Disposition
+and Closeout" at the end of this document.
 
 ---
 
@@ -4658,4 +4670,154 @@ remains `polling`. Sync is MANUAL ONLY — Backfill, Polling, Webhook and GrpcSt
 there is no scheduler, and no frontend was touched. **V038 APPLIED TO REAL DEVELOPMENT and FROZEN**,
 unchanged at `c84e025f…d565`; no V039. Second connector IN PROGRESS. Item 10 IN PROGRESS.
 Next phase: **S6 — NOT STARTED** (S6 is not yet named or scoped in the roadmap; it is defined by the
-next approved instruction, not by this section).
+next approved instruction, not by this section). *(Superseded by Phase C+2: no S6 was ever defined, the
+second connector is DELIVERED, Item 10 is DONE, and the next frontier is Item 11 — see the next section.)*
+
+---
+
+## Phase C+2 — Item 10 Disposition and Closeout — COMPLETE
+
+Item 10 (generalize the connector framework) closes by **disposition**, not by building every generic
+feature. Its completion rule: each explicit Phase C+ workstream is resolved by an approved decision —
+delivered, deferred, moved or dropped — and no previously unassigned item stays unassigned. Phase C+2 made
+those decisions. It changed no code, test, configuration, schema or contract; no migration was written.
+
+### Durable decisions
+
+**A — Odoo persistence.** The existing `odoo_*` tables do not need renaming or generalization for Item 10.
+All five already carry `organization_id` and `connector_id`, and the Odoo dedup key includes `connector_id`,
+so they create no multi-instance, tenant-isolation or generic-API defect. The generic V038 tables
+(`connector_sync_runs`, `connector_sync_checkpoints`, `connector_dispatch_claims`,
+`connector_discovery_snapshots`) are the source-neutral persistence model for new connectors, proven by
+Business Central. Odoo-specific state stays as reference-connector legacy state until Item 11 decides
+whether moving it is actually beneficial. Renaming tables for naming alone is not a reason.
+
+**B — Data-driven mapping.** Item 10 does not require a generic runtime `ues_mapping` interpreter.
+**Code-driven, typed adapter mapping is the approved execution mechanism**, and two adapters now use it.
+`ues_mapping` remains stored, reserved-key-guarded registration metadata that execution does not read. A
+data-driven mapping engine is deferred until UES versioning and mapping semantics are deliberately
+designed; building one first would freeze a data format before anyone knows what it must express.
+
+**C — Scheduler identity.** Cross-tenant scheduler enumeration is **not** a side effect of generalizing the
+connector framework. It needs an explicit service identity, a tenant-routing and authority model, and very
+likely a database role/grant design, in its own dedicated security frontier. Until that frontier is
+approved and delivered, `ListAllEnabledBySourceSystemAsync` stays fenced — it throws unconditionally — and
+must not be widened to make a scheduler work.
+
+### Workstream disposition
+
+| Workstream | Disposition | Destination / evidence |
+|---|---|---|
+| Generic connector-id reads / history | **DELIVERED** | C+1-B `d90d5c9`, C+1-C1 `f9fb460`, C+1-C2 `068b8b7`; Business Central is a second consumer |
+| Source-wide read retirement | **DELIVERED** | `193c987` — deleted routes plus inert 410 tombstones |
+| Four legacy Odoo execution POSTs | **MOVED TO ITEM 11** | Retirement / hardening — see below |
+| Frontend connector-id cutover and adapter registry | **DELIVERED** | C+1-D `ba06d83`; D6 `770eee3`; unregistered adapters get the generic shell |
+| Second connector | **DELIVERED** | Business Central S1–S5 — framework proof, see below |
+| Generic configuration / execution / eligibility | **DELIVERED** | Phases A–D6; generic execution-eligibility abstraction |
+| Generic Test Connection, Discovery, Sync | **DELIVERED** | Generic orchestrators; two adapters |
+| Generic persistence | **DELIVERED** | V038 via S3 `1e77dd6` |
+| Generic health | **DELIVERED** | `IConnectorHealthWriter`, used by both adapters |
+| Generic raw-event dispatcher | **DELIVERED** | `IConnectorRawEventDispatcher`, S5 `b5c459e` |
+| Semantic configuration versioning | **DELIVERED** | Configuration schema version enforced; a mismatch blocks execution |
+| `odoo_*` persistence migration | **DROPPED AS AN ITEM 10 REQUIREMENT** | Decision A; remaining Odoo RLS / legacy-state hardening → Item 11 |
+| Scheduler identity | **DEFERRED** | Dedicated **Connector Scheduler Identity** frontier (decision C) |
+| Data-driven mapping interpreter | **DEFERRED** | Platform / Item 12 (decision B); typed adapter mapping stays approved |
+| `retry_policy` | Declaration **DELIVERED**; runtime enforcement **DEFERRED** | Future policy engine (Item 12) |
+| `rate_limit_policy` | Declaration **DELIVERED**; runtime enforcement **DEFERRED** | Future policy engine (Item 12) |
+| `event_type_definitions` | Storage + required-type validation **DELIVERED**; global downstream enforcement **MOVED** | Item 12 pipeline work — see below |
+| Raw dispatcher / Odoo convergence | **MOVED TO ITEM 11** | Odoo still dispatches inline |
+| Ingest authentication | **MOVED — HIGH-PRIORITY SECURITY DEBT** | Item 12 / security |
+| Validate / classify contract enforcement | **MOVED TO ITEM 12** | Pipeline work |
+| DLQ alignment | **ITEM 12 PIPELINE WORK** | The DLQ lives in the pipeline, not in connectors |
+| Health | **DELIVERED** | Generic writer and field-level ownership |
+
+**No previously UNASSIGNED item remains unassigned.** `retry_policy` and `rate_limit_policy` runtime
+consumption goes to a deferred policy engine; `event_type_definitions` has its registration layers
+delivered and its global enforcement moved to Item 12.
+
+### Second connector — delivered as framework proof
+
+Microsoft Dynamics 365 Business Central: S1 `af3a20c`, S2 `5ba7ad6`, S3 `1e77dd6`, S4 `5f4f948`, S5
+registration prerequisite `b8f0e34`, S5 Sync `b5c459e`. Capabilities are exactly `TestConnection`,
+`Discovery`, `Sync` and `IncrementalSync`; Sync is manual only. Business Central declares no Polling,
+Backfill, Webhook or GrpcStreaming capability, and a dedicated connector UI is **not** an Item 10
+requirement. The proof is the framework's own rule: across all six Business Central commits, no Odoo
+production file and no AI, dashboard, ClickHouse, notification, forecast, RCA or tenant-lifecycle file
+changed. Every shared change was a source-neutral framework generalization.
+
+**Live Microsoft verification** is Business Central acceptance and hardening, not Item 10 framework
+completion. No phase number is assigned to it. The vendor behaviours not yet exercised against a live
+tenant stay documented in the S4 and S5 sections, and each one has a fail-closed default.
+
+### Scheduling and Polling — current truth
+
+- **Business Central:** `SupportedTransportModes` = `polling`; the Polling execution capability is
+  **false**; there is **no scheduler**; manual `POST /v1/connectors/{id}/sync` is supported.
+- **Generic scheduler enumeration is fenced.** No cross-tenant scheduler identity exists. Execution *below*
+  enumeration is already generic — `ConnectorSyncTrigger.Scheduled` exists and `connector_sync_runs`
+  records it — but no process may list connectors across tenants.
+- **A real Polling capability** for any connector requires the Connector Scheduler Identity frontier.
+- **Item 11 debt:** Odoo currently advertises `ConnectorCapabilities.Polling`, and
+  `GET /v1/connectors/{id}/capabilities` reports it, while its scheduler's enumeration path stays fenced
+  (and `Odoo:PollingEnabled` is off by default). Not fixed here.
+
+### Event-type contract — three layers
+
+1. **Registration storage** — **DELIVERED.** `event_type_definitions` is stored and validated.
+2. **Descriptor-required event types** — **DELIVERED** (`b8f0e34`). `ConnectorService` refuses a
+   registration or explicit update that omits a type the adapter's descriptor requires.
+3. **Global downstream enforcement in `orqentra-validate` / `orqentra-classify`** — **NOT YET DELIVERED;
+   MOVED TO ITEM 12.** Both contract checks are permissive placeholders, and classify compares declared types
+   against `source_raw` rather than the event type. The CURRENT/TARGET distinction in the master
+   documentation's connector invariant 4 still stands.
+
+### Legacy Odoo execution routes
+
+Four source-wide execution POSTs remain: `POST /v1/connectors/odoo/test-connection`, `sync-now`,
+`discovery/run` and `backfill`. They have no frontend callers, they fail closed with
+`AMBIGUOUS_CONNECTOR_INSTANCE` in an organization with more than one Odoo connector, and they are an
+Odoo-specific compatibility surface. **Disposition: MOVED TO ITEM 11** for retirement or hardening. They are
+not deleted by this closeout.
+
+### Connector Scheduler Identity — separate future security frontier
+
+A named frontier, **NOT STARTED**, outside Item 10, Item 11 and Item 12. Purpose: design the scheduler's
+service identity; its tenant authorization and routing; cross-tenant connector enumeration; the
+database-role and grant model; scheduled-execution provenance; and Polling capability truthfulness.
+`ListAllEnabledBySourceSystemAsync` stays fenced until that design is approved. No migration number is
+reserved for it.
+
+### Item 11 — Harden Odoo as reference connector (NEXT, NOT STARTED)
+
+Moved here by this closeout. This is a boundary list, **not** authorization to implement all of it; Item 11
+needs its own audit first.
+
+- retirement or hardening of the four legacy execution POSTs
+- convergence onto the generic raw-event dispatcher (including the `Odoo:IngestUrl` code defaults)
+- convergence onto generic runs, checkpoints and claims — only where hardening justifies it
+- Polling capability truthfulness
+- Odoo scheduler behaviour and hardening (coordinated with Connector Scheduler Identity)
+- RLS hardening of `odoo_discovery_snapshots`, `odoo_sync_run_models` and `odoo_model_sync_state` (RLS
+  enabled, not FORCE, non-`NULLIF` policies)
+- retry and backfill hardening
+- legacy configuration and state debt
+- live Odoo verification
+
+### Item 12 / platform — moved here
+
+- **Ingest authentication — HIGH-PRIORITY SECURITY DEBT.** `POST /v1/events` on `orqentra-ingest` has no
+  caller authentication and accepts `organization_id` from the request body. Registration-time event-type
+  enforcement does not address transport authentication.
+- global event-type enforcement in validate and classify
+- replacing the validate and classify contract placeholders
+- the classify `source_raw`-versus-event-type comparison defect
+- DLQ topic alignment (validate defaults to `orqentra.dlq.pipeline`; the master documentation names
+  `orqentra.validate.dlq`)
+- the future data-driven mapping interpreter
+- a generic `retry_policy` / `rate_limit_policy` runtime policy engine
+- future Business Central connector-suite features: Backfill, dedicated UI, live acceptance, overlap
+  refinement
+
+**Status:** **Phase C+ RESOLVED. ITEM 10 DONE. Second connector DELIVERED AS FRAMEWORK PROOF.** V038 APPLIED
+TO REAL DEVELOPMENT and FROZEN (`c84e025f…d565`); no V039. **Next: ITEM 11 — HARDEN ODOO AS REFERENCE
+CONNECTOR — NOT STARTED.** Connector Scheduler Identity: NOT STARTED.
