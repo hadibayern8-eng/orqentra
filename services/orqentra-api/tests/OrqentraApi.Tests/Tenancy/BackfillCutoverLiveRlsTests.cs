@@ -148,9 +148,10 @@ public sealed class BackfillCutoverLiveRlsTests
     // ── B. Eligible reset, on real rows ───────────────────────────────────────
 
     /// <summary>
-    /// THE RESET, ON REAL TABLES. The target model's dedup AND model-state rows go; the same connector's
-    /// other model and the same-org sibling are untouched — asserted by reading the rows back. And the
-    /// model the audit recorded is exactly the model that was cleared: the plan is frozen once.
+    /// THE RESET, ON REAL TABLES. The target model's dedup rows go and its model-state row becomes a RESET
+    /// TOMBSTONE (O1a: never deleted — cursor cleared, status reset, version advanced); the same
+    /// connector's other model and the same-org sibling are untouched — asserted by reading the rows back.
+    /// And the model the audit recorded is exactly the model that was cleared: the plan is frozen once.
     /// </summary>
     [RequiresBothRlsConnectionsFact]
     public async Task AnEligibleReset_ClearsOnlyTheTargetModel_OfOnlyTheAddressedConnector()
@@ -175,7 +176,8 @@ public sealed class BackfillCutoverLiveRlsTests
             (await ReadDedupModelsAsync(ConnectorA1)).Should().Equal(
                 ["account.move:3"], "only the target model's dedup rows were cleared");
             (await ReadModelStateAsync(ConnectorA1)).Should().Equal(
-                ["account.move"], "only the target model's sync state was cleared");
+                ["account.move|success|2026-01-01 00:00:00|0", "sale.order|reset|<null>|1"],
+                "the target model's state is a reset tombstone one version on, and the other model is untouched");
             (await SnapshotDedupAsync(ConnectorA2)).Should().Be(siblingBefore,
                 "the same-org sibling is byte-for-byte untouched");
 
@@ -614,7 +616,8 @@ public sealed class BackfillCutoverLiveRlsTests
 
     private static async Task<IReadOnlyList<string>> ReadModelStateAsync(Guid connectorId)
         => await ReadStringsAsync(
-            "SELECT model_name FROM odoo_model_sync_state WHERE connector_id = @id ORDER BY model_name",
+            "SELECT model_name || '|' || status || '|' || COALESCE(last_seen_write_date, '<null>') || '|' || version " +
+            "FROM odoo_model_sync_state WHERE connector_id = @id ORDER BY model_name",
             connectorId);
 
     private static async Task<IReadOnlyList<string>> ReadStringsAsync(string sql, Guid connectorId)

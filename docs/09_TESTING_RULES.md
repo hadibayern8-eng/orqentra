@@ -134,6 +134,19 @@ The common shape: **the application code read correctly, and the database disagr
 - Where the generated SQL matters, **capture and assert the SQL** rather than trusting an API name. `insert()` is not guaranteed to omit `RETURNING` merely because it is called `insert()`.
 - Where privilege posture is the point, assert both halves: the permitted operation **succeeds** and the withheld operation **is refused**.
 
+### Ownership fencing: prove every guard is load-bearing
+
+Compare-and-set versions, claim tokens, leases and single-transaction resets fail silently: remove one and an ordinary suite stays green, because a single well-behaved caller never needs the guard. Such a guard is only proven by a test that **fails when the guard is removed**.
+
+- **Race the real statement.** Under the runtime role, against a disposable database, run the competing callers concurrently (two first writers, two readers of the same version, two reclaimers of the same stale claim, a reset against an advance) and assert **exactly one** winner and a zero-row outcome for every loser.
+- **Stale actors, not just concurrent ones.** Prove a caller holding an old version or an old token cannot write after someone else moved on.
+- **Seed time, never sleep.** Lease expiry is compared on the database clock; seed `claimed_at` as `NOW() - interval` through the owner connection instead of waiting.
+- **Non-vacuity probes.** Temporarily remove each guard — the predicate, the grant, the transaction boundary — rebuild, and confirm at least one test fails. Restore the file byte-identically and verify it by hash before continuing. A probe that no test detects is a missing test.
+- **Atomicity needs an injected failure.** A multi-statement write that must be all-or-nothing is proven by failing it between its last statement and its commit and asserting that nothing it wrote survived.
+- **Drive the production writer end to end.** Proven primitives do not prove the path that composes them. In O1a every model-state primitive passed under the runtime role while every real `SaveModelRunsAsync` call was refused one statement earlier, on a missing `SELECT` its `ON CONFLICT` needed. Run the composed method itself as the runtime role, through each branch — including the upsert's conflict branch.
+
+Worked example — Item 11, O1a (V039): `OdooStateOwnershipRlsTests` (real PostgreSQL, `orqentra_api`), `OdooStateOwnershipTests` (claim, cancellation and run-finalization behaviour), `V039MigrationFreezeTests` (frozen migration and the operator grant shape). Probes removed the expected-version predicate, the `claim_token` predicate on the marks, the lease, the reset's single transaction, the `DELETE` revocation on `odoo_model_sync_state` and the `SELECT` grant on `odoo_sync_run_models`; each was detected and restored.
+
 ### Manual smoke databases are operator-reserved
 
 **A database reserved for manual, operator-driven browser testing MUST NOT be a target for a mutation-capable automated integration suite.** Automated integration database != manual smoke database.

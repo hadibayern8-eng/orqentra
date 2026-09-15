@@ -21,36 +21,50 @@ public interface IOdooSyncHistoryRepository
         CancellationToken ct = default);
 
     /// <summary>
-    /// Atomically claims an idempotency key for dispatch.
-    /// Uses INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING, so only one
-    /// concurrent caller can succeed for the same key — preventing duplicate events.
+    /// ATOMICALLY ACQUIRES DISPATCH OWNERSHIP OF ONE SOURCE VERSION (O1a).
     ///
-    /// Returns true  → this caller owns the record and MUST dispatch the event.
-    /// Returns false → another run already dispatched this key — skip without dispatch.
+    /// One <c>INSERT … ON CONFLICT … DO UPDATE … WHERE reclaimable</c> statement, whose outcome is decided
+    /// inside the database:
+    ///   absent                          → claimed, with <paramref name="candidateClaimToken"/>
+    ///   failed                          → reclaimed, with the fresh token
+    ///   claimed, lease expired          → reclaimed, with the fresh token (legacy NULL-token rows too)
+    ///   claimed, still inside its lease → <see cref="OdooClaimAcquisitionStatus.InFlight"/>, untouched
+    ///   dispatched                      → <see cref="OdooClaimAcquisitionStatus.AlreadyDispatched"/>, untouched
     ///
-    /// Special case: if the key exists with status 'failed' (previous dispatch failed),
-    /// the row is re-claimed (status reset to 'claimed') and true is returned so the
-    /// caller can retry the dispatch.
+    /// The lease is compared against PostgreSQL <c>NOW()</c>, never the application clock. The caller must
+    /// mint a fresh random token for EVERY attempt; the returned token is the one actually committed and
+    /// is the only value later marks may present.
     /// </summary>
-    Task<bool> TryClaimSyncedRecordAsync(
+    Task<OdooClaimAcquisition> AcquireSyncedRecordClaimAsync(
         string organizationId, Guid connectorId, string recordModel,
         string recordId, string idempotencyKey,
+        Guid candidateClaimToken, TimeSpan lease,
         CancellationToken ct = default);
 
     /// <summary>
-    /// Marks a claimed record as successfully dispatched (status → 'dispatched').
-    /// Must be called after the ingest endpoint returns 2xx.
+    /// FENCED: marks the record dispatched only if it is still <c>claimed</c> by
+    /// <paramref name="claimToken"/>, and clears the token. Returns false when this caller no longer owns
+    /// the claim — reclaimed after its lease, reset, or already finished — in which case nothing changed.
     /// </summary>
-    Task MarkDispatchedAsync(
-        string organizationId, string idempotencyKey,
+    Task<bool> MarkDispatchedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
         CancellationToken ct = default);
 
     /// <summary>
-    /// Marks a claimed record as failed (status → 'failed').
-    /// The next sync run will re-claim and retry this record.
+    /// FENCED: marks the record failed (retryable, reclaimable by the next run) only if it is still
+    /// <c>claimed</c> by <paramref name="claimToken"/>, and clears the token. Also the release path for a
+    /// claim whose dispatch definitely never started. Returns false when this caller no longer owns it.
     /// </summary>
-    Task MarkDispatchFailedAsync(
-        string organizationId, string idempotencyKey,
+    Task<bool> MarkDispatchFailedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// The current state of one claim row, for a worker whose fenced mark lost and must classify why.
+    /// Only <see cref="OdooClaimState.Dispatched"/> is terminal.
+    /// </summary>
+    Task<OdooClaimState> GetSyncedRecordClaimStateAsync(
+        string organizationId, Guid connectorId, string idempotencyKey,
         CancellationToken ct = default);
 
     // GetRecentRunsAsync WAS HERE AND IS RETIRED (C+1). A bare LIMIT with no cursor, its only
@@ -80,8 +94,13 @@ public interface IOdooSyncHistoryRepository
         CancellationToken ct = default);
 
     /// <summary>
-    /// Persists per-model sync results to odoo_sync_run_models and upserts odoo_model_sync_state.
-    /// Called once after all models have been synced in a run.
+    /// Persists per-model sync results to odoo_sync_run_models and records odoo_model_sync_state for
+    /// models that completed. Called once after all models have been synced in a run.
+    ///
+    /// VERSION-FENCED SINCE O1a. The state write reads the row and then either inserts version 1 or
+    /// advances the version it read; it never overwrites a row somebody else changed in between. A lost
+    /// write is logged and skipped — never retried blindly — and the fields it writes are exactly the
+    /// pre-O1a ones, so the incremental cursor this run reads next time is unchanged.
     /// </summary>
     Task SaveModelRunsAsync(
         IReadOnlyList<OdooSyncRunModel> modelRuns,
@@ -94,11 +113,38 @@ public interface IOdooSyncHistoryRepository
     Task<IReadOnlyDictionary<Guid, (int RecordsFetchedToday, int DuplicatesSkippedToday)>> GetTodaySyncTotalsGroupedAsync(
         string organizationId, CancellationToken ct = default);
 
+    // ── Model state ownership (O1a) ──────────────────────────────────────────
+
+    /// <summary>The model's state row including its ownership version, or null when no row exists.</summary>
+    Task<OdooModelSyncState?> GetModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName,
+        CancellationToken ct = default);
+
     /// <summary>
-    /// Deletes all idempotency records in odoo_synced_records for the specified models
-    /// and resets odoo_model_sync_state for those models, scoped to this connector.
-    /// Used only by the reset_sync_state backfill mode — allows a full re-sync on the next run.
-    /// Caller must audit-log this action before calling.
+    /// FIRST WRITER. Inserts the row at version 1 with <c>ON CONFLICT DO NOTHING</c>. Returns 1, or null
+    /// when a row already exists — created by a concurrent writer or by a reset tombstone. A caller that
+    /// expected absence and gets null has lost: it must stop, and must NOT fall back to an update.
+    /// </summary>
+    Task<long?> TryInsertModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, OdooModelStateWrite write,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// COMPARE-AND-SET. Writes <paramref name="write"/> and increments the version only if the row is
+    /// still at <paramref name="expectedVersion"/>. Returns the new version, or null on contention.
+    /// </summary>
+    Task<long?> TryAdvanceModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, long expectedVersion,
+        OdooModelStateWrite write, CancellationToken ct = default);
+
+    /// <summary>
+    /// Resets sync state for the specified models of this connector, in ONE transaction: deletes their
+    /// idempotency records in odoo_synced_records and writes a RESET TOMBSTONE to odoo_model_sync_state
+    /// (cursor fields NULL, status <see cref="OdooModelStateStatus.Reset"/>, version 1 if inserted or
+    /// incremented if present). Model-state rows are never deleted, so the reset invalidates every version
+    /// an in-flight worker read and fences out a worker that had seen no row. If the transaction fails,
+    /// neither effect is committed. Returns the number of idempotency records deleted.
+    /// Used only by the reset_sync_state backfill mode; the caller must audit-log it first.
     /// </summary>
     Task<int> ClearSyncStateForModelsAsync(
         string organizationId, Guid connectorId,

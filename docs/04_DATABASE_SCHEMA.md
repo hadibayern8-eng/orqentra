@@ -280,6 +280,68 @@ so a missing binding fails loudly instead of persisting an empty snapshot that l
 UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `TRUNCATE` or
 `REFERENCES` on any of the four**, and no sequence grant (every identifier is a UUID).
 
+### Odoo state ownership fencing (V039)
+
+> **Status: Item 11, O1a — implemented and tested, pending review and commit.** V039 is **APPLIED and
+> FROZEN** on the development database (Flyway checksum `-1710959514`, file SHA-256
+> `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`). O1b (paged extraction and H1
+> full current-state reconciliation) is **NOT STARTED**; neither Item 11 nor O1 is complete.
+
+V039 adds two ownership tokens to the Odoo-shaped durable state (V019/V022/V025) and nothing else: no
+index, no policy, no data change, no grant, no rename. The shapes are the ones V038 already uses for
+generic persistence (`connector_sync_checkpoints.version`, `connector_dispatch_claims.claim_token`).
+Timestamps are not tokens: `updated_at` and `claimed_at` hold transaction-start `NOW()`, are not unique,
+and can repeat after a database clock step.
+
+| Table | Column | Type | Notes |
+|-------|--------|------|-------|
+| `odoo_model_sync_state` | `version` | BIGINT NOT NULL DEFAULT 0 | `CHECK (version >= 0)`; ownership generation; pre-existing rows are 0 |
+| `odoo_synced_records` | `claim_token` | UUID NULL | per-record dispatch ownership token; pre-existing rows are NULL |
+
+**`odoo_model_sync_state` — version-fenced, never deleted.**
+- A first write is `INSERT … version 1 … ON CONFLICT DO NOTHING RETURNING version`, with **no** fallback
+  update: an existing row was written by someone the caller did not see (a concurrent writer or a reset
+  tombstone).
+- Every later write is a compare-and-set on the version the caller read: `SET … version = version + 1
+  … WHERE <primary key> AND version = @expected_version RETURNING version`. Zero rows means ownership was
+  lost; the loss is logged and not retried. `last_seen_write_date` is carried through unchanged — O1a
+  changes no cursor semantics.
+- **Reset writes a tombstone instead of deleting.** Status `reset`, `last_successful_sync_at`,
+  `last_seen_write_date` and `last_run_id` NULL, version advanced (inserted at 1 when no row existed),
+  **in the same transaction** as the delete of that model's `odoo_synced_records` claims. The incremental
+  read trusts only status `success`, so the next sync takes a full snapshot.
+- The runtime role has **no `DELETE`** on this table. A monotonic version only fences if a row is never
+  deleted and re-inserted — otherwise a worker holding version 1 of a deleted row could commit against a
+  brand-new version 1 (ABA).
+
+**`odoo_synced_records` — token-fenced claims.**
+- Acquisition is one statement: `INSERT … status 'claimed', claimed_at NOW(), claim_token @fresh …
+  ON CONFLICT (idempotency_key) DO UPDATE … WHERE reclaimable RETURNING claim_token`. A row is reclaimable
+  when it is `failed`, or `claimed` with `claimed_at < NOW() - lease` on the **database** clock. A
+  dispatched row is never reclaimable. No row returned is classified by a follow-up read as
+  `AlreadyDispatched` (terminal) or `InFlight`.
+- The lease is **15 minutes** (application constant `OdooClaimLease.Duration`, not persisted).
+- `MarkDispatched` / `MarkDispatchFailed` require `status = 'claimed' AND claim_token = @claim_token`,
+  scoped by organization and connector, and clear the token. Zero rows means ownership was lost.
+- Legacy claimed rows with a NULL token match no mark, are `InFlight` inside the lease and are reclaimed
+  with a fresh token once it expires. **No CHECK** couples `status = 'claimed'` to a non-NULL token.
+- The runtime role **keeps `DELETE`** here: reset deletes a model's claims.
+
+**Runtime grants** (`infra/docker/postgres/operator/orqentra_api_grants.sql`, never Flyway):
+`odoo_model_sync_state` — `SELECT, INSERT, UPDATE` (DELETE removed in O1a);
+`odoo_synced_records` — `SELECT, INSERT, UPDATE, DELETE` (unchanged);
+`odoo_sync_run_models` — `SELECT, INSERT, UPDATE` (SELECT added in O1a; no DELETE).
+
+> **Pre-existing grant defect — corrected in O1a.** `odoo_sync_run_models`'s only writer, `SaveModelRunsAsync`,
+> uses `INSERT … ON CONFLICT (sync_run_id, model_name) DO UPDATE`, which needs `SELECT` on the conflict target.
+> From 2026-08-17 the runtime role held only `INSERT, UPDATE`, so every per-model write was refused and the
+> model-state write after it was never reached. O1a added `SELECT` in the operator grants script; the statement
+> and the table's RLS policy are unchanged. Per-model history missing for the affected runs is not
+> reconstructed. Details: `docs/06_CONNECTOR_FRAMEWORK.md`, "Item 11, O1a".
+
+Not in O1a: stale `running` run cleanup after a hard crash, the O1b paged `write_date`/`id` cursor, and
+H1 reconciliation. `last_seen_write_date` is not yet an active read cursor.
+
 ### entity_canonical
 
 | Column | Type | Notes |

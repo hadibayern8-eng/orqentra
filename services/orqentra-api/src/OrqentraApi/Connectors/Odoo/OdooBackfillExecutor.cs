@@ -396,7 +396,8 @@ public sealed class OdooBackfillExecutor(
 
             if (dryRun) { if (mode != OdooBackfillModes.RebuildMissingEvents) missing++; continue; }
 
-            // Dispatch to ingest — bypass normal idempotency claim for backfill.
+            // Dispatch to ingest — DISPATCH-FIRST, deliberately without a prior claim: force_republish and
+            // rebuild_missing_events exist to re-emit versions a claim already records as dispatched.
             try
             {
                 var json    = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
@@ -405,10 +406,7 @@ public sealed class OdooBackfillExecutor(
 
                 if (r.IsSuccessStatusCode)
                 {
-                    // Re-claim the record so future syncs recognise it as dispatched.
-                    await syncHistoryRepository.TryClaimSyncedRecordAsync(
-                        organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
-                    await syncHistoryRepository.MarkDispatchedAsync(organizationId, iKey, ct);
+                    await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
                     republished++;
                 }
                 else
@@ -424,7 +422,7 @@ public sealed class OdooBackfillExecutor(
                     failed++;
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 var errMsg = $"Dispatch exception for record {mapped.RecordId}: {ex.Message}";
                 logger.LogError(
@@ -453,6 +451,37 @@ public sealed class OdooBackfillExecutor(
             FailedRecordIds      = failedIds.Count > 0 ? failedIds : null,
             DetectedFrom         = detectedFrom,
         };
+    }
+
+    /// <summary>
+    /// CLAIM BOOKKEEPING AFTER A SUCCESSFUL REPUBLISH, OWNERSHIP-SAFE (O1a).
+    ///
+    /// The event has already reached ingest; this only lets later syncs recognise the version as
+    /// dispatched. It acquires the claim with a FRESH token and marks it with exactly that token. If the
+    /// record is already dispatched there is nothing to record. If another worker holds a live claim, that
+    /// worker owns the outcome and nothing is touched — this republish was simply an extra copy
+    /// (at-least-once). Backfill never marks a claim it does not own.
+    /// </summary>
+    private async Task RecordRepublishedAsync(
+        string organizationId, Guid connectorId, string modelName, string recordId, string idempotencyKey,
+        CancellationToken ct)
+    {
+        var claim = await syncHistoryRepository.AcquireSyncedRecordClaimAsync(
+            organizationId, connectorId, modelName, recordId, idempotencyKey,
+            Guid.NewGuid(), OdooClaimLease.Duration, ct);
+
+        if (!claim.IsAcquired)
+            return;
+
+        var marked = await syncHistoryRepository.MarkDispatchedAsync(
+            organizationId, connectorId, idempotencyKey, claim.ClaimToken!.Value, ct);
+
+        if (!marked)
+        {
+            logger.LogWarning(
+                "Backfill lost its claim before marking a republished record; nothing was overwritten " +
+                "model={Model} connector={ConnectorId}", modelName, connectorId);
+        }
     }
 
     // ── Auth resolution ───────────────────────────────────────────────────────

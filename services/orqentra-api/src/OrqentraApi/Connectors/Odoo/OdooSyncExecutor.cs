@@ -159,147 +159,207 @@ public sealed class OdooSyncExecutor(
         var syncRunId = await historyRepository.StartRunAsync(
             connectorId, organizationId, RealSyncMode, TriggerLabel(request.Trigger), ct);
 
-        // ── Configured connector whose credential is missing: fail closed ─────
-        // No Odoo call, nothing dispatched to ingest. The run record is finished as "failed" so sync
-        // history reflects the credential failure instead of a mock success.
-        if (credentialMissing)
+        // ── CONTROLLED FINALIZATION (O1a) ─────────────────────────────────────
+        // From here on the run row exists, so every controlled exit must leave it terminal. Normal and
+        // partial exits already write their own status; an exception or a caller cancellation gets a
+        // best-effort `failed` completion and then propagates unchanged. A hard process crash can still
+        // strand the row as `running` — that recovery is generic debt, not this method's.
+        var finished = false;
+        try
         {
-            logger.LogError(
-                "Odoo sync aborted — credential missing connector_id={ConnectorId} org={OrgId} run_id={RunId}",
-                connectorId, organizationId, syncRunId);
-            // A CONFIGURATION FAULT. Failed immediately, because a connector whose expected secret is
-            // absent is definitively unusable — but the source reachability streak is untouched,
-            // because nothing was dialled and a missing credential is not a flaky network.
-            await health.RecordConfigurationFaultAsync(
-                organizationId, connectorId, MissingCredentialMessage, ct);
-            await historyRepository.FinishRunAsync(
-                syncRunId, organizationId, "failed", 0, 0, 0, 0, MissingCredentialMessage, ct);
-            return new OdooSyncResult(
-                SyncRunId:        syncRunId,
-                EventsDispatched: 0,
-                SyncMode:         RealSyncMode,
-                Status:           "failed",
-                CompletedAt:      DateTimeOffset.UtcNow,
-                Error:            MissingCredentialMessage);
-        }
-
-        // ── Real mode: discovery-driven multi-model sync ──────────────────────
-        var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
-        var url      = config["url"];
-        var db       = config["database"];
-        var username = config["username"];
-
-        var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
-            connectorId, organizationId, runtime, config, url, db, username, apiKey, ct);
-
-        if (resolveError is not null)
-        {
-            logger.LogError(
-                "Odoo API resolution failed connector_id={ConnectorId}: {Error}",
-                connectorId, resolveError);
-            // THE SOURCE DID NOT ANSWER. This feeds the reachability streak, so one refused sync
-            // leaves the connector healthy and it degrades only once the failures persist.
-            await health.RecordSourceUnreachableAsync(
-                organizationId, connectorId, resolveError, ct);
-            await historyRepository.FinishRunAsync(
-                syncRunId, organizationId, "failed", 0, 0, 0, 0, resolveError, ct);
-            return new OdooSyncResult(
-                SyncRunId: syncRunId, EventsDispatched: 0, SyncMode: RealSyncMode,
-                Status: "failed", CompletedAt: DateTimeOffset.UtcNow, Error: resolveError);
-        }
-
-        // THE SOURCE ANSWERED AND AUTHENTICATED. Recorded here, before the model loop, because that
-        // is the moment it became true: reachability is a property of the connection, not of how many
-        // records happened to have changed upstream. It resets the streak and clears the current
-        // error; it deliberately does NOT advance last_successful_sync_at, which belongs to a
-        // completed cycle.
-        await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
-
-        var connTz    = config.GetValueOrDefault("connector_timezone");
-        var connDtFmt = config.GetValueOrDefault("date_format");
-        var ingestUrl = IngestBaseUrl();
-
-        var outcome = await modelSync.RunAsync(
-            syncRunId, connectorId, organizationId,
-            client!, uid, apiKey, db,
-            connTz, connDtFmt,
-            ingestUrl, ct);
-
-        // Stale dispatch detection: if every record was skipped as a duplicate and nothing
-        // was dispatched, check whether ClickHouse actually has any events. If not, the
-        // odoo_synced_records table is stale (prior run claimed records but pipeline dropped them).
-        var staleWarnings = new List<string>(outcome.Warnings ?? []);
-        if (outcome.TotalSkipped > 0 && outcome.TotalDispatched == 0 && outcome.TotalFailed == 0)
-        {
-            try
+            // ── Configured connector whose credential is missing: fail closed ─────
+            // No Odoo call, nothing dispatched to ingest. The run record is finished as "failed" so sync
+            // history reflects the credential failure instead of a mock success.
+            if (credentialMissing)
             {
-                var chCount = await eventRepository.CountByConnectorAsync(
-                    organizationId, connectorId.ToString(), ct);
-                if (chCount == 0)
+                logger.LogError(
+                    "Odoo sync aborted — credential missing connector_id={ConnectorId} org={OrgId} run_id={RunId}",
+                    connectorId, organizationId, syncRunId);
+                // A CONFIGURATION FAULT. Failed immediately, because a connector whose expected secret is
+                // absent is definitively unusable — but the source reachability streak is untouched,
+                // because nothing was dialled and a missing credential is not a flaky network.
+                await health.RecordConfigurationFaultAsync(
+                    organizationId, connectorId, MissingCredentialMessage, ct);
+                await historyRepository.FinishRunAsync(
+                    syncRunId, organizationId, "failed", 0, 0, 0, 0, MissingCredentialMessage, ct);
+                finished = true;
+                return new OdooSyncResult(
+                    SyncRunId:        syncRunId,
+                    EventsDispatched: 0,
+                    SyncMode:         RealSyncMode,
+                    Status:           "failed",
+                    CompletedAt:      DateTimeOffset.UtcNow,
+                    Error:            MissingCredentialMessage);
+            }
+
+            // ── Real mode: discovery-driven multi-model sync ──────────────────────
+            var apiKey   = (await secretStore.GetSecretAsync(reference, "api_key", ct))!;
+            var url      = config["url"];
+            var db       = config["database"];
+            var username = config["username"];
+
+            var (client, uid, resolveError) = await ResolveClientAndAuthAsync(
+                connectorId, organizationId, runtime, config, url, db, username, apiKey, ct);
+
+            if (resolveError is not null)
+            {
+                logger.LogError(
+                    "Odoo API resolution failed connector_id={ConnectorId}: {Error}",
+                    connectorId, resolveError);
+                // THE SOURCE DID NOT ANSWER. This feeds the reachability streak, so one refused sync
+                // leaves the connector healthy and it degrades only once the failures persist.
+                await health.RecordSourceUnreachableAsync(
+                    organizationId, connectorId, resolveError, ct);
+                await historyRepository.FinishRunAsync(
+                    syncRunId, organizationId, "failed", 0, 0, 0, 0, resolveError, ct);
+                finished = true;
+                return new OdooSyncResult(
+                    SyncRunId: syncRunId, EventsDispatched: 0, SyncMode: RealSyncMode,
+                    Status: "failed", CompletedAt: DateTimeOffset.UtcNow, Error: resolveError);
+            }
+
+            // THE SOURCE ANSWERED AND AUTHENTICATED. Recorded here, before the model loop, because that
+            // is the moment it became true: reachability is a property of the connection, not of how many
+            // records happened to have changed upstream. It resets the streak and clears the current
+            // error; it deliberately does NOT advance last_successful_sync_at, which belongs to a
+            // completed cycle.
+            await health.RecordSourceReachableAsync(organizationId, connectorId, ct);
+
+            var connTz    = config.GetValueOrDefault("connector_timezone");
+            var connDtFmt = config.GetValueOrDefault("date_format");
+            var ingestUrl = IngestBaseUrl();
+
+            var outcome = await modelSync.RunAsync(
+                syncRunId, connectorId, organizationId,
+                client!, uid, apiKey, db,
+                connTz, connDtFmt,
+                ingestUrl, ct);
+
+            // Stale dispatch detection: if every record was skipped as a duplicate and nothing
+            // was dispatched, check whether ClickHouse actually has any events. If not, the
+            // odoo_synced_records table is stale (prior run claimed records but pipeline dropped them).
+            var staleWarnings = new List<string>(outcome.Warnings ?? []);
+            if (outcome.TotalSkipped > 0 && outcome.TotalDispatched == 0 && outcome.TotalFailed == 0)
+            {
+                try
                 {
-                    staleWarnings.Add(
-                        $"{outcome.TotalSkipped} record(s) are marked as dispatched in sync history " +
-                        "but no events are stored in ClickHouse for this connector. " +
-                        "The pipeline may have dropped events from a prior run. " +
-                        "Use Rebuild Missing Events to recover.");
+                    var chCount = await eventRepository.CountByConnectorAsync(
+                        organizationId, connectorId.ToString(), ct);
+                    if (chCount == 0)
+                    {
+                        staleWarnings.Add(
+                            $"{outcome.TotalSkipped} record(s) are marked as dispatched in sync history " +
+                            "but no events are stored in ClickHouse for this connector. " +
+                            "The pipeline may have dropped events from a prior run. " +
+                            "Use Rebuild Missing Events to recover.");
+                        logger.LogWarning(
+                            "Stale dispatch detected: connector={ConnectorId} org={OrgId} skipped={Skipped} ch_count=0",
+                            connectorId, organizationId, outcome.TotalSkipped);
+                    }
+                }
+                catch (Exception ex)
+                {
                     logger.LogWarning(
-                        "Stale dispatch detected: connector={ConnectorId} org={OrgId} skipped={Skipped} ch_count=0",
-                        connectorId, organizationId, outcome.TotalSkipped);
+                        "Stale dispatch check failed connector={ConnectorId}: {Error}",
+                        connectorId, ex.Message);
                 }
             }
-            catch (Exception ex)
+
+            // ── A CLEAN CYCLE OWNS last_successful_sync_at, AND EVENT VOLUME DOES NOT ─────────────
+            // Reached the source, ran the model loop, ended with no failed records. That is a clean sync
+            // even when zero upstream records changed, every fetched record was a duplicate and zero
+            // events were dispatched.
+            //
+            // Status and the failure streak are NOT touched here: the reachability observation above
+            // already recorded that the source answered. TotalFailed > 0 records NO connector health at
+            // all — a record that failed to reach ingest is a downstream problem, and blaming the source
+            // for it would be wrong. Those failures are in odoo_sync_runs, where sync history belongs.
+            if (outcome.TotalFailed == 0)
             {
-                logger.LogWarning(
-                    "Stale dispatch check failed connector={ConnectorId}: {Error}",
-                    connectorId, ex.Message);
+                await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
             }
-        }
 
-        // ── A CLEAN CYCLE OWNS last_successful_sync_at, AND EVENT VOLUME DOES NOT ─────────────
-        // Reached the source, ran the model loop, ended with no failed records. That is a clean sync
-        // even when zero upstream records changed, every fetched record was a duplicate and zero
-        // events were dispatched.
-        //
-        // Status and the failure streak are NOT touched here: the reachability observation above
-        // already recorded that the source answered. TotalFailed > 0 records NO connector health at
-        // all — a record that failed to reach ingest is a downstream problem, and blaming the source
-        // for it would be wrong. Those failures are in odoo_sync_runs, where sync history belongs.
-        if (outcome.TotalFailed == 0)
+            var multiStatus = outcome.TotalFailed == 0 ? "success"
+                            : outcome.TotalDispatched > 0 ? "partial_success"
+                            : "failed";
+
+            logger.LogInformation(
+                "Odoo multi-model sync completed connector_id={ConnectorId} mode={Mode} " +
+                "run_id={RunId} models={Models} fetched={Fetched} dispatched={Dispatched} " +
+                "skipped={Skipped} failed={Failed} fallback={Fallback}",
+                connectorId, RealSyncMode, syncRunId,
+                outcome.Models.Count, outcome.TotalFetched,
+                outcome.TotalDispatched, outcome.TotalSkipped, outcome.TotalFailed,
+                outcome.FallbackMode);
+
+            await historyRepository.FinishRunAsync(
+                syncRunId, organizationId, multiStatus,
+                outcome.TotalFetched, outcome.TotalDispatched,
+                outcome.TotalSkipped, outcome.TotalFailed, null, ct);
+            finished = true;
+
+            return new OdooSyncResult(
+                SyncRunId:         syncRunId,
+                EventsDispatched:  outcome.TotalDispatched,
+                SyncMode:          RealSyncMode,
+                Status:            multiStatus,
+                CompletedAt:       DateTimeOffset.UtcNow,
+                RecordsFetched:    outcome.TotalFetched,
+                DuplicatesSkipped: outcome.TotalSkipped,
+                FailedRecords:     outcome.TotalFailed,
+                Models:            outcome.Models.Count > 0 ? outcome.Models : null,
+                SkippedModels:     outcome.SkippedModels.Count > 0 ? outcome.SkippedModels : null,
+                Warnings:          staleWarnings.Count > 0 ? staleWarnings : null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
+            if (!finished)
+                await FinalizeAbandonedRunAsync(syncRunId, organizationId, CancelledRunMessage);
+            throw;
         }
-
-        var multiStatus = outcome.TotalFailed == 0 ? "success"
-                        : outcome.TotalDispatched > 0 ? "partial_success"
-                        : "failed";
-
-        logger.LogInformation(
-            "Odoo multi-model sync completed connector_id={ConnectorId} mode={Mode} " +
-            "run_id={RunId} models={Models} fetched={Fetched} dispatched={Dispatched} " +
-            "skipped={Skipped} failed={Failed} fallback={Fallback}",
-            connectorId, RealSyncMode, syncRunId,
-            outcome.Models.Count, outcome.TotalFetched,
-            outcome.TotalDispatched, outcome.TotalSkipped, outcome.TotalFailed,
-            outcome.FallbackMode);
-
-        await historyRepository.FinishRunAsync(
-            syncRunId, organizationId, multiStatus,
-            outcome.TotalFetched, outcome.TotalDispatched,
-            outcome.TotalSkipped, outcome.TotalFailed, null, ct);
-
-        return new OdooSyncResult(
-            SyncRunId:         syncRunId,
-            EventsDispatched:  outcome.TotalDispatched,
-            SyncMode:          RealSyncMode,
-            Status:            multiStatus,
-            CompletedAt:       DateTimeOffset.UtcNow,
-            RecordsFetched:    outcome.TotalFetched,
-            DuplicatesSkipped: outcome.TotalSkipped,
-            FailedRecords:     outcome.TotalFailed,
-            Models:            outcome.Models.Count > 0 ? outcome.Models : null,
-            SkippedModels:     outcome.SkippedModels.Count > 0 ? outcome.SkippedModels : null,
-            Warnings:          staleWarnings.Count > 0 ? staleWarnings : null);
+        catch (Exception) when (!finished)
+        {
+            await FinalizeAbandonedRunAsync(syncRunId, organizationId, FailedRunMessage);
+            throw;
+        }
     }
+
+    // ── Abandoned-run finalization ────────────────────────────────────────────
+
+    /// <summary>The persisted reason for a run the caller cancelled. There is no `cancelled` status.</summary>
+    public const string CancelledRunMessage = "cancelled";
+
+    /// <summary>
+    /// The persisted reason for a run an unexpected exception ended. Deliberately generic: an exception
+    /// message may carry a URL, a vendor string or a driver detail, and none of those belong in history.
+    /// </summary>
+    public const string FailedRunMessage = "Sync failed unexpectedly before completing.";
+
+    /// <summary>How long abandoned-run finalization may take once the run is already unwinding.</summary>
+    private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// BEST-EFFORT, BOUNDED, AND NEVER THE PRIMARY OUTCOME. Uses a FRESH 10-second token: the caller's may
+    /// already be cancelled, and an unbounded one could hang shutdown. A failure here is logged and
+    /// swallowed so the original exception or cancellation is what the caller sees. It writes history
+    /// only — never health — so a cancellation is not recorded as a source failure.
+    /// </summary>
+    private async Task FinalizeAbandonedRunAsync(Guid syncRunId, string organizationId, string reason)
+    {
+        using var cleanup = new CancellationTokenSource(CleanupBudget);
+        try
+        {
+            await historyRepository.FinishRunAsync(
+                syncRunId, organizationId, "failed", 0, 0, 0, 0, reason, cleanup.Token);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "Could not finalize an abandoned Odoo sync run; it may remain 'running' run_id={RunId}: {Error}",
+                syncRunId, ex.GetType().Name);
+        }
+    }
+
 
     // ── Client resolution ─────────────────────────────────────────────────────
 

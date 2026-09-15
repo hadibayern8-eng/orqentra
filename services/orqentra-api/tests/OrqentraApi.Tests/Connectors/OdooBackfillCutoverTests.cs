@@ -609,8 +609,9 @@ public sealed class OdooBackfillCutoverTests
                 document: revision > 0 ? GenericDocument() : null);
 
             var history = new InMemoryOdooSyncHistoryRepository();
-            (await history.TryClaimSyncedRecordAsync(OrgA, ConnectorA, "sale.order", "1", SeededKey))
-                .Should().BeTrue("the fixture must actually seed dedup state, or every assertion is vacuous");
+            (await history.AcquireSyncedRecordClaimAsync(
+                    OrgA, ConnectorA, "sale.order", "1", SeededKey, Guid.NewGuid(), OdooClaimLease.Duration))
+                .IsAcquired.Should().BeTrue("the fixture must actually seed dedup state, or every assertion is vacuous");
 
             var clients = new CountingBackfillClientFactory(authenticates);
             var ingest = new CountingIngestFactory();

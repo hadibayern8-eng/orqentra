@@ -9,9 +9,18 @@ namespace OrqentraApi.Connectors.Odoo;
 /// Mirrors the RLS pattern from PostgresConnectorRepository:
 /// every query is preceded by SET app.current_organization_id = '&lt;uuid&gt;'.
 /// </summary>
-public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
+public sealed class PostgresOdooSyncHistoryRepository(
+    IConfiguration config,
+    ILogger<PostgresOdooSyncHistoryRepository>? logger = null)
     : IOdooSyncHistoryRepository
 {
+    /// <summary>
+    /// TEST SEAM for the reset-atomicity proof: invoked inside the reset transaction after both
+    /// statements have run and before COMMIT. Production never sets it. A throwing hook must leave
+    /// neither the claim delete nor the tombstone committed.
+    /// </summary>
+    public Func<CancellationToken, Task>? BeforeResetCommitForTesting { get; init; }
+
     private NpgsqlConnection CreateConnection()
     {
         var cs = config.GetConnectionString("Postgres")
@@ -90,93 +99,201 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    // ── Dispatch claims (O1a: token-fenced, lease-recovered) ─────────────────
+
+    /// <summary>
+    /// The one reclaim rule. A failed row is retryable; a claimed row is reclaimable only once its lease
+    /// has expired on the DATABASE clock. A dispatched row satisfies neither, which is what makes it
+    /// terminal. Legacy claimed rows with a NULL token fall under the same lease rule.
+    /// </summary>
+    private const string ReclaimablePredicate = @"
+        (   odoo_synced_records.status = 'failed'
+         OR (odoo_synced_records.status = 'claimed'
+             AND odoo_synced_records.claimed_at < NOW() - @lease) )";
+
     /// <inheritdoc />
-    public async Task<bool> TryClaimSyncedRecordAsync(
+    public async Task<OdooClaimAcquisition> AcquireSyncedRecordClaimAsync(
         string organizationId, Guid connectorId, string recordModel,
         string recordId, string idempotencyKey,
+        Guid candidateClaimToken, TimeSpan lease,
         CancellationToken ct = default)
     {
-        if (!Guid.TryParse(organizationId, out var orgGuid))
-            return false;
+        ArgumentException.ThrowIfNullOrEmpty(idempotencyKey);
+
+        if (candidateClaimToken == Guid.Empty)
+        {
+            throw new ArgumentException(
+                "A claim needs a real ownership token; the empty GUID would be indistinguishable from " +
+                "'unset' and could match a token nobody minted.",
+                nameof(candidateClaimToken));
+        }
+
+        if (lease <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(lease), lease,
+                "A lease of zero or less makes every live claim instantly reclaimable, so two workers " +
+                "could own the same record at the same moment.");
+        }
+
+        var orgGuid = RequireOrganization(organizationId);
 
         using var conn = CreateConnection();
         await conn.OpenAsync(ct);
         await SetOrgContextAsync(conn, orgGuid, ct);
 
         using var cmd = conn.CreateCommand();
-        // Atomic claim via INSERT ON CONFLICT:
-        //   • New key → INSERT succeeds → RETURNING returns the key → true.
-        //   • Existing key with status='failed' → UPDATE re-claims it → RETURNING returns key → true.
-        //   • Existing key with status='claimed'/'dispatched' → condition false → silent drop → no row → false.
-        cmd.CommandText = @"
+        // A CONDITIONAL CONFLICT ACTION, NOT THE GENERIC "ALWAYS UPDATE" FORM, ON PURPOSE.
+        //
+        // Every already-dispatched record a scan meets would otherwise have its row rewritten just to be
+        // told it is a duplicate, and O1b's full current-state reconciliation meets a great many of them.
+        // So the update fires only when the row is reclaimable, and a losing attempt returns no row and
+        // is then classified by a read. The read may observe a later state than the conflict did; every
+        // answer other than "dispatched" is classified InFlight, which is the conservative reading, so the
+        // race can only ever make a caller wait — never treat an unfinished record as finished.
+        //
+        // PostgreSQL locks the conflicting row for DO UPDATE and re-checks the WHERE clause against its
+        // latest version, so two concurrent reclaimers can never both win.
+        cmd.CommandText = $@"
             INSERT INTO odoo_synced_records
                 (organization_id, connector_id, record_model, record_id,
-                 idempotency_key, status, claimed_at)
+                 idempotency_key, status, claimed_at, claim_token)
             VALUES
                 (@org_id, @connector_id, @model, @record_id,
-                 @key, 'claimed', NOW())
+                 @key, 'claimed', NOW(), @claim_token)
             ON CONFLICT (idempotency_key) DO UPDATE
-                SET status = 'claimed', claimed_at = NOW()
-                WHERE odoo_synced_records.status = 'failed'
-            RETURNING idempotency_key";
+                SET status      = 'claimed',
+                    claimed_at  = NOW(),
+                    claim_token = EXCLUDED.claim_token
+                WHERE {ReclaimablePredicate}
+            RETURNING claim_token";
 
         cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
         cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        cmd.Parameters.AddWithValue("@model",        recordModel);
-        cmd.Parameters.AddWithValue("@record_id",    recordId);
-        cmd.Parameters.AddWithValue("@key",          idempotencyKey);
+        cmd.Parameters.AddWithValue("@model",        NpgsqlDbType.Text, recordModel);
+        cmd.Parameters.AddWithValue("@record_id",    NpgsqlDbType.Text, recordId);
+        cmd.Parameters.AddWithValue("@key",          NpgsqlDbType.Text, idempotencyKey);
+        cmd.Parameters.AddWithValue("@claim_token",  NpgsqlDbType.Uuid, candidateClaimToken);
+        cmd.Parameters.AddWithValue("@lease",        NpgsqlDbType.Interval, lease);
 
         var returned = await cmd.ExecuteScalarAsync(ct);
-        return returned is not null;
+        if (returned is Guid committed)
+        {
+            // The committed token, read back. Equal to the candidate by construction; requiring the round
+            // trip is what keeps every later mark honest if that ever stopped being true.
+            return committed == candidateClaimToken
+                ? OdooClaimAcquisition.Acquired(committed)
+                : OdooClaimAcquisition.InFlight();
+        }
+
+        var state = await ReadClaimStateAsync(conn, orgGuid, connectorId, idempotencyKey, ct);
+        return state == OdooClaimState.Dispatched
+            ? OdooClaimAcquisition.AlreadyDispatched()
+            : OdooClaimAcquisition.InFlight();
     }
 
     /// <inheritdoc />
-    public async Task MarkDispatchedAsync(
-        string organizationId, string idempotencyKey,
+    public Task<bool> MarkDispatchedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
         CancellationToken ct = default)
+        => FencedClaimUpdateAsync(
+            organizationId, connectorId, idempotencyKey, claimToken,
+            "status = 'dispatched', last_synced_at = NOW(), claim_token = NULL", ct);
+
+    /// <inheritdoc />
+    public Task<bool> MarkDispatchFailedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
+        CancellationToken ct = default)
+        => FencedClaimUpdateAsync(
+            organizationId, connectorId, idempotencyKey, claimToken,
+            "status = 'failed', dispatch_failed_at = NOW(), claim_token = NULL", ct);
+
+    /// <summary>
+    /// EVERY OWNER MUTATION GOES THROUGH HERE. The token predicate is the fence: a worker whose claim was
+    /// reclaimed after its lease, deleted by a reset, or already finished affects zero rows. A NULL token
+    /// never equals anything, so a legacy claim is unmarkable by construction. The terminal transition
+    /// clears the token, so no finished row still "belongs" to anyone.
+    /// </summary>
+    private async Task<bool> FencedClaimUpdateAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
+        string assignments, CancellationToken ct)
     {
-        if (!Guid.TryParse(organizationId, out var orgGuid)) return;
+        ArgumentException.ThrowIfNullOrEmpty(idempotencyKey);
+        if (claimToken == Guid.Empty)
+            throw new ArgumentException("A fenced mark needs the owned claim token.", nameof(claimToken));
+
+        var orgGuid = RequireOrganization(organizationId);
 
         using var conn = CreateConnection();
         await conn.OpenAsync(ct);
         await SetOrgContextAsync(conn, orgGuid, ct);
 
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
+        cmd.CommandText = $@"
             UPDATE odoo_synced_records
-               SET status        = 'dispatched',
-                   last_synced_at = NOW()
+               SET {assignments}
              WHERE organization_id = @org_id
+               AND connector_id    = @connector_id
                AND idempotency_key = @key
-               AND status          = 'claimed'";
-        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
-        cmd.Parameters.AddWithValue("@key",    idempotencyKey);
-        await cmd.ExecuteNonQueryAsync(ct);
+               AND status          = 'claimed'
+               AND claim_token     = @claim_token";
+        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@key",          NpgsqlDbType.Text, idempotencyKey);
+        cmd.Parameters.AddWithValue("@claim_token",  NpgsqlDbType.Uuid, claimToken);
+
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     /// <inheritdoc />
-    public async Task MarkDispatchFailedAsync(
-        string organizationId, string idempotencyKey,
+    public async Task<OdooClaimState> GetSyncedRecordClaimStateAsync(
+        string organizationId, Guid connectorId, string idempotencyKey,
         CancellationToken ct = default)
     {
-        if (!Guid.TryParse(organizationId, out var orgGuid)) return;
+        ArgumentException.ThrowIfNullOrEmpty(idempotencyKey);
+        var orgGuid = RequireOrganization(organizationId);
 
         using var conn = CreateConnection();
         await conn.OpenAsync(ct);
         await SetOrgContextAsync(conn, orgGuid, ct);
+        return await ReadClaimStateAsync(conn, orgGuid, connectorId, idempotencyKey, ct);
+    }
 
+    private static async Task<OdooClaimState> ReadClaimStateAsync(
+        NpgsqlConnection conn, Guid orgGuid, Guid connectorId, string idempotencyKey, CancellationToken ct)
+    {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            UPDATE odoo_synced_records
-               SET status             = 'failed',
-                   dispatch_failed_at  = NOW()
+            SELECT status FROM odoo_synced_records
              WHERE organization_id = @org_id
-               AND idempotency_key  = @key
-               AND status           = 'claimed'";
-        cmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
-        cmd.Parameters.AddWithValue("@key",    idempotencyKey);
-        await cmd.ExecuteNonQueryAsync(ct);
+               AND connector_id    = @connector_id
+               AND idempotency_key = @key";
+        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@key",          NpgsqlDbType.Text, idempotencyKey);
+
+        return await cmd.ExecuteScalarAsync(ct) switch
+        {
+            null or DBNull => OdooClaimState.Absent,
+            "dispatched"   => OdooClaimState.Dispatched,
+            "failed"       => OdooClaimState.Failed,
+            // 'claimed', and anything unrecognised, is "somebody else's and not finished" — the
+            // conservative reading.
+            _              => OdooClaimState.Claimed,
+        };
     }
+
+    /// <summary>
+    /// An unparseable organization id must fail loudly here. The pre-O1a claim methods returned "not
+    /// claimed" for it, which a caller would read as a duplicate and skip a record forever.
+    /// </summary>
+    private static Guid RequireOrganization(string organizationId)
+        => Guid.TryParse(organizationId, out var orgGuid)
+            ? orgGuid
+            : throw new ArgumentException(
+                "The organization id must be a GUID; odoo_synced_records is tenant-scoped.",
+                nameof(organizationId));
+
 
     // GetRecentRunsAsync is RETIRED (C+1) — see IOdooSyncHistoryRepository.
 
@@ -348,31 +465,31 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
                 (object?)run.Error ?? DBNull.Value));
             await insertCmd.ExecuteNonQueryAsync(ct);
 
-            // Upsert odoo_model_sync_state only for runs that completed (not skipped)
+            // Record odoo_model_sync_state only for runs that completed (not skipped). VERSION-FENCED:
+            // read the row, then insert version 1 or advance exactly the version read. The written fields
+            // are the pre-O1a ones, and last_seen_write_date is carried through untouched, so the cursor
+            // the next run reads is unchanged. A lost write is contention: logged, never retried.
             if (run.Status is "success" or "partial_success")
             {
-                using var upsertCmd = conn.CreateCommand();
-                upsertCmd.CommandText = @"
-                    INSERT INTO odoo_model_sync_state
-                        (organization_id, connector_id, model_name,
-                         last_successful_sync_at, last_run_id, status, updated_at)
-                    VALUES
-                        (@org_id, @connector_id, @model_name,
-                         @last_sync, @last_run_id, @status, NOW())
-                    ON CONFLICT (organization_id, connector_id, model_name) DO UPDATE SET
-                        last_successful_sync_at = EXCLUDED.last_successful_sync_at,
-                        last_run_id             = EXCLUDED.last_run_id,
-                        status                  = EXCLUDED.status,
-                        updated_at              = NOW()";
+                var current = await ReadModelStateAsync(conn, orgGuid, run.ConnectorId, run.ModelName, ct);
+                var write = new OdooModelStateWrite(
+                    LastSuccessfulSyncAt: run.FinishedAt ?? run.StartedAt,
+                    LastSeenWriteDate:    current?.LastSeenWriteDate,
+                    LastRunId:            run.SyncRunId,
+                    Status:               run.Status);
 
-                upsertCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
-                upsertCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, run.ConnectorId);
-                upsertCmd.Parameters.AddWithValue("@model_name",   run.ModelName);
-                upsertCmd.Parameters.AddWithValue("@last_sync",    NpgsqlDbType.TimestampTz,
-                    run.FinishedAt ?? run.StartedAt);
-                upsertCmd.Parameters.AddWithValue("@last_run_id",  NpgsqlDbType.Uuid, run.SyncRunId);
-                upsertCmd.Parameters.AddWithValue("@status",       run.Status);
-                await upsertCmd.ExecuteNonQueryAsync(ct);
+                var newVersion = current is null
+                    ? await InsertModelStateAsync(conn, orgGuid, run.ConnectorId, run.ModelName, write, ct)
+                    : await AdvanceModelStateAsync(
+                        conn, orgGuid, run.ConnectorId, run.ModelName, current.Version, write, ct);
+
+                if (newVersion is null)
+                {
+                    logger?.LogWarning(
+                        "Odoo model state write lost its version check — another writer or a reset changed " +
+                        "the row first; not retried connector_id={ConnectorId} model={Model} run_id={RunId}",
+                        run.ConnectorId, run.ModelName, run.SyncRunId);
+                }
             }
         }
     }
@@ -418,41 +535,211 @@ public sealed class PostgresOdooSyncHistoryRepository(IConfiguration config)
         if (modelNames.Count == 0 || !Guid.TryParse(organizationId, out var orgGuid))
             return 0;
 
+        // Duplicates would make the tombstone upsert touch one row twice in a single statement, which
+        // PostgreSQL refuses. Ordinal, because model names are case-sensitive identifiers.
+        var models = modelNames.Distinct(StringComparer.Ordinal).ToArray();
+
         using var conn = CreateConnection();
         await conn.OpenAsync(ct);
         await SetOrgContextAsync(conn, orgGuid, ct);
 
+        // ONE TRANSACTION. There must never be a committed state where the claims are gone but the old
+        // model state (and its version) survives: a worker holding that version could then advance it and
+        // quietly undo the reset for everything before its watermark.
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
         // Delete idempotency records for these models so next sync treats them as new.
-        using var delCmd = conn.CreateCommand();
-        delCmd.CommandText = @"
-            DELETE FROM odoo_synced_records
-             WHERE organization_id = @org_id
-               AND connector_id    = @connector_id
-               AND record_model    = ANY(@models)";
-        delCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
-        delCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        // An array parameter must name its ELEMENT type. Bound as a bare array flag, Npgsql 8 refuses
-        // the parameter outright, so a real reset_sync_state had never succeeded against PostgreSQL -
-        // it surfaced as a 400 carrying the driver's own message. Found by the backfill real-PG gate.
-        delCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text,
-            modelNames.ToArray());
+        int deleted;
+        await using (var delCmd = conn.CreateCommand())
+        {
+            delCmd.Transaction = tx;
+            delCmd.CommandText = @"
+                DELETE FROM odoo_synced_records
+                 WHERE organization_id = @org_id
+                   AND connector_id    = @connector_id
+                   AND record_model    = ANY(@models)";
+            delCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+            delCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+            // An array parameter must name its ELEMENT type. Bound as a bare array flag, Npgsql 8 refuses
+            // the parameter outright, so a real reset_sync_state had never succeeded against PostgreSQL -
+            // it surfaced as a 400 carrying the driver's own message. Found by the backfill real-PG gate.
+            delCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text, models);
+            deleted = await delCmd.ExecuteNonQueryAsync(ct);
+        }
 
-        var deleted = await delCmd.ExecuteNonQueryAsync(ct);
+        // THE RESET TOMBSTONE. Replaces the old DELETE: the cursor fields are cleared so the next sync
+        // does a full snapshot (the incremental read only trusts status 'success'), and the version moves
+        // forward instead of disappearing. Inserted at version 1 for a model that had no row, so a worker
+        // that saw "absent" loses its first insert rather than recreating pre-reset progress.
+        await using (var tombstone = conn.CreateCommand())
+        {
+            tombstone.Transaction = tx;
+            tombstone.CommandText = @"
+                INSERT INTO odoo_model_sync_state
+                    (organization_id, connector_id, model_name,
+                     last_successful_sync_at, last_seen_write_date, last_run_id,
+                     status, version, updated_at)
+                SELECT @org_id, @connector_id, m, NULL, NULL, NULL, @reset_status, 1, NOW()
+                  FROM unnest(@models) AS m
+                ON CONFLICT (organization_id, connector_id, model_name) DO UPDATE
+                   SET last_successful_sync_at = NULL,
+                       last_seen_write_date    = NULL,
+                       last_run_id             = NULL,
+                       status                  = EXCLUDED.status,
+                       version                 = odoo_model_sync_state.version + 1,
+                       updated_at              = NOW()";
+            tombstone.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+            tombstone.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+            tombstone.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text, models);
+            tombstone.Parameters.AddWithValue("@reset_status", NpgsqlDbType.Text, OdooModelStateStatus.Reset);
+            await tombstone.ExecuteNonQueryAsync(ct);
+        }
 
-        // Reset model sync state so next sync does a full snapshot, not incremental.
-        using var resetCmd = conn.CreateCommand();
-        resetCmd.CommandText = @"
-            DELETE FROM odoo_model_sync_state
-             WHERE organization_id = @org_id
-               AND connector_id    = @connector_id
-               AND model_name      = ANY(@models)";
-        resetCmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
-        resetCmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
-        resetCmd.Parameters.AddWithValue("@models",       NpgsqlDbType.Array | NpgsqlDbType.Text,
-            modelNames.ToArray());
+        if (BeforeResetCommitForTesting is { } hook)
+            await hook(ct);
 
-        await resetCmd.ExecuteNonQueryAsync(ct);
-
+        await tx.CommitAsync(ct);
         return deleted;
+    }
+
+    // ── Model state ownership (O1a) ──────────────────────────────────────────
+
+    /// <inheritdoc />
+    public async Task<OdooModelSyncState?> GetModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName,
+        CancellationToken ct = default)
+    {
+        var orgGuid = RequireOrganization(organizationId);
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        return await ReadModelStateAsync(conn, orgGuid, connectorId, modelName, ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<long?> TryInsertModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, OdooModelStateWrite write,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var orgGuid = RequireOrganization(organizationId);
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        return await InsertModelStateAsync(conn, orgGuid, connectorId, modelName, write, ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<long?> TryAdvanceModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, long expectedVersion,
+        OdooModelStateWrite write, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var orgGuid = RequireOrganization(organizationId);
+
+        using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await SetOrgContextAsync(conn, orgGuid, ct);
+        return await AdvanceModelStateAsync(conn, orgGuid, connectorId, modelName, expectedVersion, write, ct);
+    }
+
+    private static async Task<OdooModelSyncState?> ReadModelStateAsync(
+        NpgsqlConnection conn, Guid orgGuid, Guid connectorId, string modelName, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT organization_id, connector_id, model_name, last_successful_sync_at,
+                   last_seen_write_date, last_run_id, status, updated_at, version
+              FROM odoo_model_sync_state
+             WHERE organization_id = @org_id
+               AND connector_id    = @connector_id
+               AND model_name      = @model_name";
+        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@model_name",   NpgsqlDbType.Text, modelName);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;
+
+        int Ord(string name) => reader.GetOrdinal(name);
+
+        return new OdooModelSyncState(
+            OrganizationId:       reader.GetGuid(Ord("organization_id")).ToString(),
+            ConnectorId:          reader.GetGuid(Ord("connector_id")),
+            ModelName:            reader.GetString(Ord("model_name")),
+            LastSuccessfulSyncAt: reader.IsDBNull(Ord("last_successful_sync_at"))
+                                      ? null : reader.GetFieldValue<DateTimeOffset>(Ord("last_successful_sync_at")),
+            LastSeenWriteDate:    reader.IsDBNull(Ord("last_seen_write_date"))
+                                      ? null : reader.GetString(Ord("last_seen_write_date")),
+            LastRunId:            reader.IsDBNull(Ord("last_run_id")) ? null : reader.GetGuid(Ord("last_run_id")),
+            Status:               reader.GetString(Ord("status")),
+            UpdatedAt:            reader.GetFieldValue<DateTimeOffset>(Ord("updated_at")),
+            Version:              reader.GetInt64(Ord("version")));
+    }
+
+    private static async Task<long?> InsertModelStateAsync(
+        NpgsqlConnection conn, Guid orgGuid, Guid connectorId, string modelName,
+        OdooModelStateWrite write, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        // FIRST WRITER ONLY. DO NOTHING on conflict and no fallback update: a row that exists was created
+        // by someone this caller did not see — a concurrent writer or a reset tombstone — and writing over
+        // it would be exactly the stale write the version exists to prevent.
+        cmd.CommandText = @"
+            INSERT INTO odoo_model_sync_state
+                (organization_id, connector_id, model_name,
+                 last_successful_sync_at, last_seen_write_date, last_run_id,
+                 status, version, updated_at)
+            VALUES
+                (@org_id, @connector_id, @model_name,
+                 @last_sync, @last_seen, @last_run_id,
+                 @status, 1, NOW())
+            ON CONFLICT (organization_id, connector_id, model_name) DO NOTHING
+            RETURNING version";
+        BindStateWrite(cmd, orgGuid, connectorId, modelName, write);
+
+        return await cmd.ExecuteScalarAsync(ct) is long version ? version : null;
+    }
+
+    private static async Task<long?> AdvanceModelStateAsync(
+        NpgsqlConnection conn, Guid orgGuid, Guid connectorId, string modelName, long expectedVersion,
+        OdooModelStateWrite write, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            UPDATE odoo_model_sync_state
+               SET last_successful_sync_at = @last_sync,
+                   last_seen_write_date    = @last_seen,
+                   last_run_id             = @last_run_id,
+                   status                  = @status,
+                   version                 = version + 1,
+                   updated_at              = NOW()
+             WHERE organization_id = @org_id
+               AND connector_id    = @connector_id
+               AND model_name      = @model_name
+               AND version         = @expected_version
+            RETURNING version";
+        BindStateWrite(cmd, orgGuid, connectorId, modelName, write);
+        cmd.Parameters.AddWithValue("@expected_version", NpgsqlDbType.Bigint, expectedVersion);
+
+        return await cmd.ExecuteScalarAsync(ct) is long version ? version : null;
+    }
+
+    private static void BindStateWrite(
+        NpgsqlCommand cmd, Guid orgGuid, Guid connectorId, string modelName, OdooModelStateWrite write)
+    {
+        cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
+        cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
+        cmd.Parameters.AddWithValue("@model_name",   NpgsqlDbType.Text, modelName);
+        cmd.Parameters.Add(new NpgsqlParameter("@last_sync", NpgsqlDbType.TimestampTz)
+            { Value = (object?)write.LastSuccessfulSyncAt ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@last_seen", NpgsqlDbType.Text)
+            { Value = (object?)write.LastSeenWriteDate ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@last_run_id", NpgsqlDbType.Uuid)
+            { Value = (object?)write.LastRunId ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@status", NpgsqlDbType.Text, write.Status);
     }
 }

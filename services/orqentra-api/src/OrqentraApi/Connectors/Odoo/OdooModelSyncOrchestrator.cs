@@ -74,6 +74,11 @@ public sealed class OdooModelSyncOrchestrator(
 
         foreach (var modelName in targetModels)
         {
+            // CALLER CANCELLATION PROPAGATES. The Odoo API clients convert their own exceptions into
+            // failed results, so without this check a cancelled run would race through every remaining
+            // model recording each as a source failure.
+            ct.ThrowIfCancellationRequested();
+
             if (!OdooAdapterRegistry.TryGet(modelName, out var adapter))
             {
                 skippedModels.Add(new OdooSkippedModelResult(modelName, SkipReason.NoAdapter));
@@ -121,7 +126,7 @@ public sealed class OdooModelSyncOrchestrator(
         {
             await historyRepository.SaveModelRunsAsync(syncRunModels, ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
                 "Failed to persist model run details connector_id={ConnectorId}: {Error}",
@@ -161,7 +166,7 @@ public sealed class OdooModelSyncOrchestrator(
                 since = await historyRepository.GetLastSuccessfulModelSyncAtAsync(
                     organizationId, connectorId, modelName, ct);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 logger.LogWarning(
                     "Could not read last sync time for model={Model} connector_id={ConnectorId}: {Error}",
@@ -178,7 +183,7 @@ public sealed class OdooModelSyncOrchestrator(
             fetchResult = await apiClient.FetchRecordsAsync(
                 db, uid, apiKey, modelName, domain, fieldList, limit: 100, ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
                 "Fetch threw for model={Model} connector_id={ConnectorId}: {Error}",
@@ -191,6 +196,9 @@ public sealed class OdooModelSyncOrchestrator(
                 StartedAt: started, FinishedAt: DateTimeOffset.UtcNow,
                 Error: ex.Message);
         }
+
+        // A client that swallowed a cancellation reports it as a failed fetch; it is not one.
+        ct.ThrowIfCancellationRequested();
 
         if (!fetchResult.Success)
         {
@@ -239,13 +247,19 @@ public sealed class OdooModelSyncOrchestrator(
                 organizationId, connectorId.ToString(),
                 modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
 
-            bool claimed;
+            ct.ThrowIfCancellationRequested();
+
+            // ── OWNERSHIP (O1a) ──────────────────────────────────────────────
+            // A FRESH token for every attempt. Only the token the database committed may mark the row, so a
+            // worker that stalls past the lease and resumes can never overwrite whoever reclaimed it.
+            OdooClaimAcquisition claim;
             try
             {
-                claimed = await historyRepository.TryClaimSyncedRecordAsync(
-                    organizationId, connectorId, modelName, mapped.RecordId, key, ct);
+                claim = await historyRepository.AcquireSyncedRecordClaimAsync(
+                    organizationId, connectorId, modelName, mapped.RecordId, key,
+                    Guid.NewGuid(), OdooClaimLease.Duration, ct);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 logger.LogWarning(
                     "Claim failed model={Model} record={RecordId}: {Error}",
@@ -254,40 +268,82 @@ public sealed class OdooModelSyncOrchestrator(
                 continue;
             }
 
-            if (!claimed)
+            // Not acquired: already dispatched, or held by another live owner. Both are counted as they were
+            // before O1a; neither is dispatched here.
+            if (!claim.IsAcquired)
             {
                 dupSkipped++;
                 continue;
             }
 
+            var claimToken = claim.ClaimToken!.Value;
+
+            // CANCELLED BEFORE THE DISPATCH STARTED: nothing was sent, so the owned claim is released with a
+            // fresh bounded cleanup token and the cancellation propagates.
+            if (ct.IsCancellationRequested)
+            {
+                await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
+                ct.ThrowIfCancellationRequested();
+            }
+
+            HttpResponseMessage response;
             try
             {
                 var json = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
-                using var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                using var response = await httpClient.PostAsync(
-                    $"{ingestBaseUrl}/v1/events", content, ct);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    await historyRepository.MarkDispatchedAsync(organizationId, key, ct);
-                    dispatched++;
-                }
-                else
-                {
-                    await historyRepository.MarkDispatchFailedAsync(organizationId, key, ct);
-                    failedRecs++;
-                    logger.LogWarning(
-                        "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
-                        modelName, mapped.RecordId, (int)response.StatusCode);
-                }
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                response = await httpClient.PostAsync($"{ingestBaseUrl}/v1/events", content, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // CANCELLED DURING THE DISPATCH: delivery is ambiguous, so the claim is deliberately left
+                // claimed for lease recovery rather than falsely marked failed.
+                throw;
             }
             catch (Exception ex)
             {
-                await historyRepository.MarkDispatchFailedAsync(organizationId, key, ct);
+                // A transport failure or the client's own timeout (not the caller's cancellation).
                 failedRecs++;
                 logger.LogError(
                     "Dispatch threw model={Model} record={RecordId}: {Error}",
                     modelName, mapped.RecordId, ex.Message);
+                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+                continue;
+            }
+
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    bool marked;
+                    try
+                    {
+                        marked = await historyRepository.MarkDispatchedAsync(
+                            organizationId, connectorId, key, claimToken, ct);
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        // The mark itself failed (a database error). Counted as a failed record, exactly as
+                        // before O1a — but the claim is NOT marked failed on a guess: it stays owned and the
+                        // lease recovers it, so nothing is overwritten.
+                        failedRecs++;
+                        logger.LogError(
+                            "Marking dispatched failed model={Model} record={RecordId}: {Error}",
+                            modelName, mapped.RecordId, ex.Message);
+                        continue;
+                    }
+
+                    dispatched++;
+                    if (!marked)
+                        await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
+                }
+                else
+                {
+                    failedRecs++;
+                    logger.LogWarning(
+                        "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
+                        modelName, mapped.RecordId, (int)response.StatusCode);
+                    await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+                }
             }
         }
 
@@ -310,6 +366,87 @@ public sealed class OdooModelSyncOrchestrator(
             SkippedReason:     null,
             StartedAt: started, FinishedAt: DateTimeOffset.UtcNow,
             Error: null);
+    }
+
+    // ── Claim ownership helpers (O1a) ─────────────────────────────────────────
+
+    /// <summary>How long a claim release may take once the caller has already cancelled.</summary>
+    private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(10);
+
+    private async Task MarkFailedOrReportLossAsync(
+        string organizationId, Guid connectorId, string key, Guid claimToken,
+        string modelName, string recordId, CancellationToken ct)
+    {
+        bool marked;
+        try
+        {
+            marked = await historyRepository.MarkDispatchFailedAsync(
+                organizationId, connectorId, key, claimToken, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // Left owned; the lease recovers it. The record is already counted as failed.
+            logger.LogWarning(
+                "Marking failed did not complete model={Model} record={RecordId}: {Error}",
+                modelName, recordId, ex.Message);
+            return;
+        }
+
+        if (!marked)
+            await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, recordId, ct);
+    }
+
+    /// <summary>
+    /// A fenced mark affected zero rows: this worker no longer owns the claim. It re-reads the row only to
+    /// say WHY, and never writes. Dispatched means somebody finished it; anything else means it is not
+    /// this worker's and not finished. Duplicate delivery is possible and acceptable; a stale overwrite is
+    /// not, and cannot happen.
+    /// </summary>
+    private async Task ReportLostOwnershipAsync(
+        string organizationId, Guid connectorId, string key, string modelName, string recordId,
+        CancellationToken ct)
+    {
+        OdooClaimState state;
+        try
+        {
+            state = await historyRepository.GetSyncedRecordClaimStateAsync(organizationId, connectorId, key, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                "Odoo claim ownership lost and its current state could not be read model={Model} " +
+                "connector_id={ConnectorId}: {Error}", modelName, connectorId, ex.Message);
+            return;
+        }
+
+        logger.LogWarning(
+            "Odoo claim ownership lost before the mark — nothing was overwritten current_state={State} " +
+            "model={Model} record={RecordId} connector_id={ConnectorId}",
+            state, modelName, recordId, connectorId);
+    }
+
+    /// <summary>
+    /// Releases a claim whose dispatch definitely never started, after the caller cancelled. Uses a FRESH
+    /// bounded token — the caller's is already cancelled and an unbounded one could hang shutdown. A
+    /// failure here is swallowed: the lease recovers the claim, and the caller's cancellation stays the
+    /// primary outcome.
+    /// </summary>
+    private async Task ReleaseUnstartedClaimAsync(
+        string organizationId, Guid connectorId, string key, Guid claimToken, string modelName)
+    {
+        using var cleanup = new CancellationTokenSource(CleanupBudget);
+        try
+        {
+            await historyRepository.MarkDispatchFailedAsync(
+                organizationId, connectorId, key, claimToken, cleanup.Token);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "Could not release an unstarted Odoo claim after cancellation; the lease will recover it " +
+                "model={Model} connector_id={ConnectorId}: {Error}",
+                modelName, connectorId, ex.GetType().Name);
+        }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

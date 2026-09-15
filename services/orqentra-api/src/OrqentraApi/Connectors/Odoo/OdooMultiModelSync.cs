@@ -50,7 +50,9 @@ public sealed record OdooModelSyncState(
     string?         LastSeenWriteDate,
     Guid?           LastRunId,
     string          Status,
-    DateTimeOffset  UpdatedAt
+    DateTimeOffset  UpdatedAt,
+    // The row's ownership generation (V039). A persistence concurrency token, never an API field.
+    long            Version
 );
 
 /// <summary>Reason codes for skipped models.</summary>

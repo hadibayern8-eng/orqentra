@@ -982,10 +982,10 @@ public sealed class OdooConnectorServiceTests
 
         var results = await Task.WhenAll(
             Enumerable.Range(0, 8).Select(_ =>
-                history.TryClaimSyncedRecordAsync(
-                    OrgId, connectorId, "sale.order", "1042", key)));
+                history.AcquireSyncedRecordClaimAsync(
+                    OrgId, connectorId, "sale.order", "1042", key, Guid.NewGuid(), OdooClaimLease.Duration)));
 
-        results.Count(r => r).Should().Be(1,
+        results.Count(r => r.IsAcquired).Should().Be(1,
             "only one concurrent claim per idempotency key should succeed");
     }
 

@@ -1,0 +1,637 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using FluentAssertions;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using OrqentraApi.Connectors;
+using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Adapters;
+using OrqentraApi.Secrets;
+using OrqentraApi.Tests.Events;
+
+namespace OrqentraApi.Tests.Connectors;
+
+/// <summary>
+/// ITEM 11, O1a — WHO MAY FINISH A RECORD, AND WHAT A RUN LEAVES BEHIND WHEN IT ENDS BADLY.
+///
+/// These tests drive the real Odoo sync orchestrator, sync executor and backfill executor against the
+/// in-memory double, which mirrors the ownership CONTRACT (fresh token per attempt, fenced marks, lease on
+/// an injectable clock). They prove the callers use that contract correctly. The statements themselves —
+/// row locks, atomicity, RLS — are proven only against real PostgreSQL, in OdooStateOwnershipRlsTests.
+/// </summary>
+public sealed class OdooStateOwnershipTests
+{
+    private const string OrgId = "01a00000-0000-4000-8000-0000000000a1";
+    private static readonly Guid ConnectorId = Guid.Parse("01a00000-0000-4000-8000-0000000000c1");
+
+    // ── Orchestrator: a normal claim lifecycle ────────────────────────────────
+
+    [Fact]
+    public void TheLease_ExceedsTheLongestLegitimateRecordOwnership_WithMargin()
+    {
+        OdooClaimLease.Duration.Should().Be(TimeSpan.FromMinutes(15));
+        OdooClaimLease.Duration.Should().BeGreaterThanOrEqualTo(3 * OdooClaimLease.MaxExpectedRecordOwnership,
+            "a healthy worker that is merely slow must never lose its claim to a reclaimer");
+    }
+
+    [Fact]
+    public void TheIngestClientTimeout_IsWithinTheLeaseAssumption()
+    {
+        // The "ingest" client is not configured, so it carries HttpClient's default timeout. If someone
+        // configures it longer, the lease arithmetic above stops being true and this fails.
+        new HttpClient().Timeout.Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedIngestTimeout);
+    }
+
+    [Fact]
+    public async Task ASuccessfulDispatch_MarksWithTheAcquiredToken_AndClearsIt()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+
+        await rig.RunAsync();
+
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        attempt.Outcome.Should().Be(OdooClaimAcquisitionStatus.Acquired);
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (attempt.Key, attempt.CandidateToken, "dispatched", true));
+        rig.History.GetKeyStatus(attempt.Key).Should().Be("dispatched");
+        rig.History.GetClaimToken(attempt.Key).Should().BeNull("the terminal transition clears the token");
+    }
+
+    [Fact]
+    public async Task ARejectedDispatch_MarksFailedWithTheOwnedToken()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.InternalServerError);
+
+        var outcome = await rig.RunAsync();
+
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (attempt.Key, attempt.CandidateToken, "failed", true));
+        rig.History.GetClaimToken(attempt.Key).Should().BeNull();
+        outcome.TotalFailed.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task EveryAcquisition_MintsAFreshToken()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.InternalServerError);
+        await rig.RunAsync();
+        rig.Ingest.Status = HttpStatusCode.Accepted;
+        await rig.RunAsync();
+
+        var tokens = rig.History.ClaimAttempts.Select(a => a.CandidateToken).ToList();
+        tokens.Should().HaveCount(2).And.OnlyHaveUniqueItems(
+            "a failed record's reacquisition must carry a new ownership generation");
+        rig.History.ClaimAttempts.Should().OnlyContain(a => a.Outcome == OdooClaimAcquisitionStatus.Acquired);
+    }
+
+    [Fact]
+    public async Task ADispatchedRecord_IsAlreadyDispatched_AndNeverSentAgain()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+        rig.History.SeedClaim(rig.Key, OrgId, ConnectorId, "sale.order", "dispatched", null, DateTimeOffset.UtcNow);
+
+        var outcome = await rig.RunAsync();
+
+        rig.History.ClaimAttempts.Should().ContainSingle()
+            .Which.Outcome.Should().Be(OdooClaimAcquisitionStatus.AlreadyDispatched);
+        rig.Ingest.Calls.Should().Be(0);
+        rig.History.Marks.Should().BeEmpty();
+        outcome.TotalSkipped.Should().Be(1);
+    }
+
+    // ── Orchestrator: legacy NULL-token claims ────────────────────────────────
+
+    [Fact]
+    public async Task ALegacyNullTokenClaim_InsideItsLease_IsInFlight_AndNeverMarked()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+        rig.History.SeedClaim(rig.Key, OrgId, ConnectorId, "sale.order", "claimed", token: null, DateTimeOffset.UtcNow);
+
+        await rig.RunAsync();
+
+        rig.History.ClaimAttempts.Should().ContainSingle()
+            .Which.Outcome.Should().Be(OdooClaimAcquisitionStatus.InFlight);
+        rig.Ingest.Calls.Should().Be(0);
+        rig.History.Marks.Should().BeEmpty();
+        rig.History.GetKeyStatus(rig.Key).Should().Be("claimed");
+        rig.History.GetClaimToken(rig.Key).Should().BeNull("nobody may adopt a legacy claim inside its lease");
+    }
+
+    [Fact]
+    public async Task ALegacyNullTokenClaim_PastItsLease_IsReclaimedWithAFreshToken()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+        rig.History.SeedClaim(rig.Key, OrgId, ConnectorId, "sale.order", "claimed", token: null,
+            DateTimeOffset.UtcNow - OdooClaimLease.Duration - TimeSpan.FromMinutes(1));
+
+        await rig.RunAsync();
+
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        attempt.Outcome.Should().Be(OdooClaimAcquisitionStatus.Acquired);
+        rig.Ingest.Calls.Should().Be(1);
+        rig.History.GetKeyStatus(rig.Key).Should().Be("dispatched");
+    }
+
+    // ── Orchestrator: stale owners ────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted, "dispatched")]
+    [InlineData(HttpStatusCode.InternalServerError, "failed")]
+    public async Task AStaleOwner_CannotCommitAfterAReclaim(HttpStatusCode ingestAnswer, string attemptedTransition)
+    {
+        var rig = OrchestratorRig.Create(ingestAnswer);
+        Guid reclaimerToken = Guid.Empty;
+
+        // While worker A's dispatch is in the air, it stalls past the lease and worker B reclaims.
+        rig.Ingest.DuringSend = async _ =>
+        {
+            rig.History.Clock = () => DateTimeOffset.UtcNow + OdooClaimLease.Duration + TimeSpan.FromMinutes(1);
+            var b = await rig.History.AcquireSyncedRecordClaimAsync(
+                OrgId, ConnectorId, "sale.order", "1", rig.Key, Guid.NewGuid(), OdooClaimLease.Duration);
+            b.IsAcquired.Should().BeTrue("the claim is past its lease, so a second worker may take it");
+            reclaimerToken = b.ClaimToken!.Value;
+        };
+
+        await rig.RunAsync();
+
+        var workerA = rig.History.ClaimAttempts[0].CandidateToken;
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (rig.Key, workerA, attemptedTransition, false));
+        rig.History.GetKeyStatus(rig.Key).Should().Be("claimed", "the stale owner changed nothing");
+        rig.History.GetClaimToken(rig.Key).Should().Be(reclaimerToken, "the reclaimer still owns it");
+
+        (await rig.History.MarkDispatchedAsync(OrgId, ConnectorId, rig.Key, reclaimerToken))
+            .Should().BeTrue("the live owner can still finish its own claim");
+    }
+
+    // ── Orchestrator: cancellation ────────────────────────────────────────────
+
+    [Fact]
+    public async Task CancellationBeforeDispatch_ReleasesOnlyTheOwnedClaim_AndPropagates()
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+        using var cts = new CancellationTokenSource();
+        rig.History.AfterClaimAttempt = (_, outcome) => { if (outcome.IsAcquired) cts.Cancel(); };
+
+        var act = () => rig.RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        rig.Ingest.Calls.Should().Be(0, "the dispatch never started");
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (attempt.Key, attempt.CandidateToken, "failed", true),
+            "an unstarted claim is released with its own token, so the next run can retry it at once");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationDuringDispatch_LeavesTheClaimForLeaseRecovery_AndPropagates(bool storeHonorsCancellation)
+    {
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted);
+        // With false, nothing downstream refuses the cancelled token, so only the orchestrator's own
+        // cancellation handling can keep the claim from being marked failed.
+        rig.History.MarksHonorCancellation = storeHonorsCancellation;
+        using var cts = new CancellationTokenSource();
+        rig.Ingest.DuringSend = async token =>
+        {
+            cts.Cancel();
+            await Task.Delay(Timeout.Infinite, token);
+        };
+
+        var act = () => rig.RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        rig.History.Marks.Should().BeEmpty("delivery is ambiguous, so the claim must not be marked failed");
+        rig.History.GetKeyStatus(attempt.Key).Should().Be("claimed");
+        rig.History.GetClaimToken(attempt.Key).Should().Be(attempt.CandidateToken,
+            "the lease, not a guess, decides when it may be retried");
+    }
+
+    [Fact]
+    public async Task AClientThatSwallowsCancellation_DoesNotTurnItIntoASourceFailure()
+    {
+        using var cts = new CancellationTokenSource();
+        var rig = OrchestratorRig.Create(HttpStatusCode.Accepted, onFetch: () => cts.Cancel());
+
+        var act = () => rig.RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        rig.History.ClaimAttempts.Should().BeEmpty();
+        rig.History.SavedModelRuns.Should().BeEmpty("a cancelled run records no model outcome at all");
+    }
+
+    // ── Executor: run finalization ────────────────────────────────────────────
+
+    [Fact]
+    public async Task ACleanRun_WritesItsOwnTerminalStatus_Once()
+    {
+        var rig = await ExecutorRig.CreateAsync();
+
+        var run = await rig.RunAsync();
+
+        run.Result!.Status.Should().Be("success");
+        rig.History.FinishedRuns.Should().ContainSingle().Which.Status.Should().Be("success");
+    }
+
+    [Fact]
+    public async Task AnExceptionAfterRunStart_FinalizesTheRunFailed_AndPropagates()
+    {
+        var rig = await ExecutorRig.CreateAsync(discoveryFault: new InvalidOperationException("boom"));
+
+        var act = () => rig.RunAsync();
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("boom");
+        var run = rig.History.FinishedRuns.Should().ContainSingle().Subject;
+        run.Status.Should().Be("failed");
+        run.ErrorMessage.Should().Be(OdooSyncExecutor.FailedRunMessage, "the persisted reason is sanitized");
+        rig.History.StartedRuns.Should().ContainSingle().Which.Status.Should().NotBe("running");
+    }
+
+    [Fact]
+    public async Task ACancellationAfterRunStart_FinalizesTheRunCancelled_WithAFreshToken_AndNoFailureHealth()
+    {
+        using var cts = new CancellationTokenSource();
+        var rig = await ExecutorRig.CreateAsync(onFetch: () => cts.Cancel());
+
+        var act = () => rig.RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        var run = rig.History.FinishedRuns.Should().ContainSingle().Subject;
+        run.Status.Should().Be("failed");
+        run.ErrorMessage.Should().Be(OdooSyncExecutor.CancelledRunMessage);
+
+        rig.History.LastFinishRunToken.CanBeCanceled.Should().BeTrue("cleanup is bounded, never unbounded");
+        rig.History.LastFinishRunToken.IsCancellationRequested.Should().BeFalse(
+            "cleanup must not reuse the caller's already-cancelled token");
+
+        var health = (await rig.Connectors.FindAsync(ConnectorId, OrgId))!.Health;
+        health.ConsecutiveFailures.Should().Be(0, "a cancellation is not a source failure");
+        health.LastError.Should().BeNull();
+        health.LastSuccessfulSyncAt.Should().BeNull("a cancelled run is not a successful sync");
+    }
+
+    [Fact]
+    public async Task ACleanupFailure_PreservesTheOriginalException()
+    {
+        var rig = await ExecutorRig.CreateAsync(discoveryFault: new InvalidOperationException("original"));
+        rig.History.OnFinishRun = (_, status, _) =>
+        {
+            if (status == "failed") throw new TimeoutException("cleanup failed too");
+        };
+
+        var act = () => rig.RunAsync();
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("original");
+    }
+
+    // ── Backfill: claim bookkeeping after a republish ─────────────────────────
+
+    [Fact]
+    public async Task ABackfillRepublish_RecordsOwnershipWithItsOwnToken()
+    {
+        var rig = await BackfillRig.CreateAsync(HttpStatusCode.Accepted);
+
+        var run = await rig.RunAsync();
+
+        run.Result!.TotalEventsRepublished.Should().Be(1);
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (attempt.Key, attempt.CandidateToken, "dispatched", true));
+    }
+
+    [Fact]
+    public async Task ABackfill_NeverMarksAClaimAnotherWorkerHolds()
+    {
+        var rig = await BackfillRig.CreateAsync(HttpStatusCode.Accepted);
+        var foreignToken = Guid.NewGuid();
+        rig.History.SeedClaim(rig.Key, OrgId, ConnectorId, "sale.order", "claimed", foreignToken, DateTimeOffset.UtcNow);
+
+        var run = await rig.RunAsync();
+
+        rig.Ingest.Calls.Should().Be(1, "backfill is dispatch-first by design");
+        run.Result!.TotalEventsRepublished.Should().Be(1);
+        rig.History.ClaimAttempts.Should().ContainSingle()
+            .Which.Outcome.Should().Be(OdooClaimAcquisitionStatus.InFlight);
+        rig.History.Marks.Should().BeEmpty("backfill must never mark somebody else's live claim");
+        rig.History.GetClaimToken(rig.Key).Should().Be(foreignToken);
+    }
+
+    [Fact]
+    public async Task ABackfillWhoseDispatchFails_FabricatesNoOwnership()
+    {
+        var rig = await BackfillRig.CreateAsync(HttpStatusCode.BadRequest);
+
+        await rig.RunAsync();
+
+        rig.History.ClaimAttempts.Should().BeEmpty();
+        rig.History.Marks.Should().BeEmpty();
+    }
+
+    // ── Fixtures ──────────────────────────────────────────────────────────────
+
+    private static readonly IReadOnlyDictionary<string, object?> SaleOrder =
+        new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"]           = 1,
+            ["name"]         = "SO/2026/00001",
+            ["state"]        = "sale",
+            ["write_date"]   = "2026-01-15 10:00:00",
+            ["date_order"]   = "2026-01-15 09:00:00",
+            ["partner_id"]   = new object[] { 10, "Partner" },
+            ["amount_total"] = 1000d,
+            ["create_date"]  = "2026-01-10 08:00:00",
+        };
+
+    /// <summary>The production key for <see cref="SaleOrder"/>, derived through the real adapter.</summary>
+    private static string SaleOrderKey()
+    {
+        OdooAdapterRegistry.TryGet("sale.order", out var adapter).Should().BeTrue();
+        var mapped = adapter!.MapRecord(SaleOrder, ConnectorId.ToString(), OrgId, null, null)!;
+        var input = $"{OrgId}:{ConnectorId}:odoo:sale.order:{mapped.RecordId}:{mapped.EventType}:{mapped.WriteDate}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+    }
+
+    private sealed class OrchestratorRig
+    {
+        public required InMemoryOdooSyncHistoryRepository History { get; init; }
+        public required HookedIngest Ingest { get; init; }
+        public required OdooModelSyncOrchestrator Orchestrator { get; init; }
+        public required IOdooApiClient Client { get; init; }
+        public string Key { get; } = SaleOrderKey();
+
+        public static OrchestratorRig Create(HttpStatusCode ingestStatus, Action? onFetch = null)
+        {
+            var history = new InMemoryOdooSyncHistoryRepository();
+            var ingest = new HookedIngest { Status = ingestStatus };
+            return new OrchestratorRig
+            {
+                History = history,
+                Ingest = ingest,
+                Client = new OneRecordClient(onFetch),
+                Orchestrator = new OdooModelSyncOrchestrator(
+                    history, new NoDiscovery(), ingest, new ConfigurationBuilder().Build(),
+                    NullLogger<OdooModelSyncOrchestrator>.Instance),
+            };
+        }
+
+        public Task<MultiModelSyncOutcome> RunAsync(CancellationToken ct = default)
+            => Orchestrator.RunAsync(
+                Guid.NewGuid(), ConnectorId, OrgId, Client, 7, "fixture-key", "db",
+                null, null, "http://ingest.invalid", ct);
+    }
+
+    private sealed class ExecutorRig
+    {
+        public required InMemoryConnectorRepository Connectors { get; init; }
+        public required InMemoryOdooSyncHistoryRepository History { get; init; }
+        public required IConnectorOperationOrchestrator<
+            OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> Sync { get; init; }
+
+        public Task<ConnectorOperationalRun<OdooSyncResult>> RunAsync(CancellationToken ct = default)
+            => Sync.RunAsync(
+                ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
+                new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual }, ct);
+
+        public static async Task<ExecutorRig> CreateAsync(Exception? discoveryFault = null, Action? onFetch = null)
+        {
+            var (connectors, configuration, secrets, cfg) = await EligibleConnectorAsync();
+            var history = new InMemoryOdooSyncHistoryRepository();
+            var ingest = new HookedIngest { Status = HttpStatusCode.Accepted };
+
+            var modelSync = new OdooModelSyncOrchestrator(
+                history, discoveryFault is null ? new NoDiscovery() : new ThrowingDiscovery(discoveryFault),
+                ingest, cfg, NullLogger<OdooModelSyncOrchestrator>.Instance);
+
+            return new ExecutorRig
+            {
+                Connectors = connectors,
+                History = history,
+                Sync = D5TestWiring.BuildSyncOrchestrator(
+                    configuration, cfg, secrets, new FixedClientFactory(new EmptyClient(onFetch)),
+                    history, modelSync, new InMemoryEventRepository(), connectors),
+            };
+        }
+    }
+
+    private sealed class BackfillRig
+    {
+        public required InMemoryOdooSyncHistoryRepository History { get; init; }
+        public required HookedIngest Ingest { get; init; }
+        public required IConnectorOperationOrchestrator<
+            OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult> Backfill { get; init; }
+        public string Key { get; } = SaleOrderKey();
+
+        public Task<ConnectorOperationalRun<OdooBackfillResult>> RunAsync()
+            => Backfill.RunAsync(
+                ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
+                new OdooBackfillExecution
+                {
+                    Mode = ConnectorBackfillMode.ForceRepublish,
+                    DryRun = false,
+                    Plan = new OdooBackfillPlan
+                    {
+                        Models = ["sale.order"],
+                        Warnings = [],
+                        AvailableFieldsByModel = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal)
+                        {
+                            ["sale.order"] = new HashSet<string>(SaleOrder.Keys, StringComparer.Ordinal),
+                        },
+                    },
+                });
+
+        public static async Task<BackfillRig> CreateAsync(HttpStatusCode ingestStatus)
+        {
+            var (connectors, configuration, secrets, cfg) = await EligibleConnectorAsync();
+            var history = new InMemoryOdooSyncHistoryRepository();
+            var ingest = new HookedIngest { Status = ingestStatus };
+            return new BackfillRig
+            {
+                History = history,
+                Ingest = ingest,
+                Backfill = D5TestWiring.BuildBackfillOrchestrator(
+                    configuration, cfg, secrets, new FixedClientFactory(new OneRecordClient(null)),
+                    history, new InMemoryEventRepository(), ingest),
+            };
+        }
+    }
+
+    private static async Task<(InMemoryConnectorRepository, LegacyBackedConfigurationRepository, InMemorySecretStore, IConfiguration)>
+        EligibleConnectorAsync()
+    {
+        var connectors = new InMemoryConnectorRepository();
+        var cfg = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
+        var secrets = new InMemorySecretStore();
+        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), ConnectorId);
+
+        await connectors.CreateAsync(new ConnectorRecord
+        {
+            ConnectorId = ConnectorId,
+            OrganizationId = OrgId,
+            ConnectorType = "erp",
+            SourceSystem = "odoo",
+            CredentialRef = reference.ToString(),
+            AuthMethod = "api_key",
+            TransportMode = "polling",
+            PollingIntervalSec = 300,
+            Version = "17.0",
+            Enabled = true,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await secrets.StoreSecretAsync(reference, "api_key", "fixture-not-a-real-credential");
+
+        var (_, configuration) = D5TestWiring.BuildResolver(connectors, cfg);
+        configuration.SetColumns(
+            ConnectorId, 5,
+            schemaVersion: OdooConfigurationProvider.CurrentSchemaVersion,
+            verifiedRevision: 5,
+            pending: null,
+            document: ConnectorConfigurationDocument.Create(
+            [
+                new(OdooConfigurationProvider.Keys.Url, ConnectorConfigurationValue.FromString("https://odoo.example.com")),
+                new(OdooConfigurationProvider.Keys.Database, ConnectorConfigurationValue.FromString("db")),
+                new(OdooConfigurationProvider.Keys.Username, ConnectorConfigurationValue.FromString("user")),
+                new(OdooConfigurationProvider.Keys.ApiMode, ConnectorConfigurationValue.FromString(OdooApiMode.XmlRpc)),
+            ]));
+
+        return (connectors, configuration, secrets, cfg);
+    }
+
+    /// <summary>The ingest boundary, with a hook that runs while a request is in the air.</summary>
+    private sealed class HookedIngest : IHttpClientFactory
+    {
+        private readonly Handler _handler;
+        public HookedIngest() => _handler = new Handler(this);
+
+        public HttpStatusCode Status { get; set; } = HttpStatusCode.Accepted;
+        public Func<CancellationToken, Task>? DuringSend { get; set; }
+        public int Calls => _handler.Calls;
+
+        public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+
+        private sealed class Handler(HookedIngest owner) : HttpMessageHandler
+        {
+            public int Calls { get; private set; }
+
+            protected override async Task<HttpResponseMessage> SendAsync(
+                HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Calls++;
+                if (owner.DuringSend is { } hook) await hook(cancellationToken);
+                return new HttpResponseMessage(owner.Status);
+            }
+        }
+    }
+
+    private sealed class FixedClientFactory(IOdooApiClient client) : IOdooApiClientFactory
+    {
+        public IOdooApiClient Create(string baseUrl, string apiMode) => client;
+    }
+
+    /// <summary>An authenticating source that returns one sale order, like a real client it swallows errors.</summary>
+    private class OneRecordClient(Action? onFetch) : IOdooApiClient
+    {
+        public string ApiMode => OdooApiMode.XmlRpc;
+
+        public Task<OdooAuthResult> AuthenticateAsync(string db, string username, string apiKey, CancellationToken ct = default)
+            => Task.FromResult(new OdooAuthResult(true, 7, "17.0", null));
+
+        public Task<IReadOnlySet<string>> GetAvailableFieldsAsync(string db, int uid, string apiKey, string model, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal));
+
+        public Task<OdooFetchResult> FetchSaleOrdersAsync(string db, int uid, string apiKey, IReadOnlyList<string> fields, int limit = 20, CancellationToken ct = default)
+            => Task.FromResult(new OdooFetchResult(true, [], null));
+
+        public Task<ModelDiscoveryInfo> DiscoverModelAsync(string db, int uid, string apiKey, string model, CancellationToken ct = default)
+            => Task.FromResult(new ModelDiscoveryInfo(model, true, true, new HashSet<string>(StringComparer.Ordinal), null));
+
+        public Task<OdooContextInfo> GetContextInfoAsync(string db, int uid, string apiKey, CancellationToken ct = default)
+            => Task.FromResult(new OdooContextInfo("UTC", "en_US", "Acme"));
+
+        public virtual Task<OdooFetchRecordsResult> FetchRecordsAsync(
+            string db, int uid, string apiKey, string model,
+            IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
+            int limit = 50, CancellationToken ct = default)
+        {
+            if (onFetch is not null)
+            {
+                onFetch();
+                // A real Odoo client converts its own exceptions — including a cancellation — into a failed result.
+                return Task.FromResult(new OdooFetchRecordsResult(false, [], "operation was cancelled"));
+            }
+
+            return Task.FromResult(model == "sale.order"
+                ? new OdooFetchRecordsResult(true, [SaleOrder], null)
+                : new OdooFetchRecordsResult(true, [], null));
+        }
+    }
+
+    /// <summary>A quiet source: nothing changed upstream. The same swallowing behaviour on cancellation.</summary>
+    private sealed class EmptyClient(Action? onFetch) : OneRecordClient(null)
+    {
+        public override Task<OdooFetchRecordsResult> FetchRecordsAsync(
+            string db, int uid, string apiKey, string model,
+            IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
+            int limit = 50, CancellationToken ct = default)
+        {
+            if (onFetch is null)
+                return Task.FromResult(new OdooFetchRecordsResult(true, [], null));
+
+            onFetch();
+            return Task.FromResult(new OdooFetchRecordsResult(false, [], "operation was cancelled"));
+        }
+    }
+
+    private sealed class NoDiscovery : IOdooDiscoveryRepository
+    {
+        public Task<Guid> SaveSnapshotAsync(OdooDiscoverySnapshot snapshot, CancellationToken ct = default)
+            => Task.FromResult(Guid.NewGuid());
+
+        public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(string organizationId, Guid connectorId, CancellationToken ct = default)
+            => Task.FromResult<OdooDiscoverySnapshot?>(null);
+    }
+
+    private sealed class ThrowingDiscovery(Exception fault) : IOdooDiscoveryRepository
+    {
+        public Task<Guid> SaveSnapshotAsync(OdooDiscoverySnapshot snapshot, CancellationToken ct = default)
+            => throw fault;
+
+        public Task<OdooDiscoverySnapshot?> GetLatestSnapshotAsync(string organizationId, Guid connectorId, CancellationToken ct = default)
+            => throw fault;
+    }
+}
+
+/// <summary>
+/// THE LEASE ARITHMETIC AGAINST THE COMPOSED HOST. OdooClaimLease.MaxExpectedRecordOwnership is only true
+/// while the real "ingest" client and the database driver keep the bounds it assumes; if either is raised,
+/// a healthy slow worker could lose its claim to a reclaimer, and this fails first.
+/// </summary>
+public sealed class OdooClaimLeaseCompositionTests(ApiWebApplicationFactory factory)
+    : IClassFixture<ApiWebApplicationFactory>
+{
+    [Fact]
+    public void TheComposedIngestClient_DoesNotExceedTheAssumedTimeout()
+    {
+        var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
+
+        clients.CreateClient("ingest").Timeout.Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedIngestTimeout);
+    }
+
+    [Fact]
+    public void TheDatabaseDriverDefaults_MatchTheAssumedBounds()
+    {
+        var defaults = new Npgsql.NpgsqlConnectionStringBuilder();
+
+        TimeSpan.FromSeconds(defaults.Timeout).Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedDatabaseConnectTimeout);
+        TimeSpan.FromSeconds(defaults.CommandTimeout).Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedDatabaseCommandTimeout);
+    }
+}

@@ -6,8 +6,13 @@ namespace OrqentraApi.Tests.Connectors;
 /// <summary>
 /// In-memory implementation of IOdooSyncHistoryRepository for unit tests.
 /// State persists across calls to the same instance (required for repeated-sync
-/// deduplication tests). TryClaimSyncedRecordAsync is thread-safe so concurrent
-/// tests produce deterministic results.
+/// deduplication tests).
+///
+/// MIRRORS THE O1a OWNERSHIP CONTRACT, NOT THE DATABASE. Claims carry a random token and a lease measured
+/// on <see cref="Clock"/>; marks are fenced on the token; model state carries a version that every
+/// mutation increments; reset writes a tombstone. It exists so executor- and orchestrator-level tests can
+/// observe ownership behaviour. The statements themselves — atomicity, row locks, RLS — are proven only
+/// against real PostgreSQL, never here.
 /// </summary>
 public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryRepository
 {
@@ -61,6 +66,8 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         int recordsFetched, int eventsDispatched, int duplicatesSkipped,
         int failedRecords, string? errorMessage, CancellationToken ct = default)
     {
+        LastFinishRunToken = ct;
+        OnFinishRun?.Invoke(syncRunId, status, errorMessage);
         if (_runs.TryGetValue(syncRunId, out var existing))
         {
             _runs[syncRunId] = existing with
@@ -77,63 +84,164 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         return Task.CompletedTask;
     }
 
-    // ── Atomic claim ──────────────────────────────────────────────────────────
+    // ── Token-fenced claims (O1a) ─────────────────────────────────────────────
+
+    private sealed class ClaimRow
+    {
+        public required string OrganizationId { get; init; }
+        public required Guid ConnectorId { get; init; }
+        public required string RecordModel { get; init; }
+        public string Status { get; set; } = "claimed";
+        public Guid? Token { get; set; }
+        public DateTimeOffset ClaimedAt { get; set; }
+    }
+
+    private readonly Dictionary<string, ClaimRow> _claims = new(StringComparer.Ordinal);
+
+    /// <summary>The lease clock. Tests advance it to make a claim stale without waiting.</summary>
+    public Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>Invoked after every acquisition attempt (inside the gate) — a deterministic hook for race tests.</summary>
+    public Action<string, OdooClaimAcquisition>? AfterClaimAttempt { get; set; }
+
+    /// <summary>The token the most recent FinishRunAsync received — proves cleanup uses a fresh one.</summary>
+    public CancellationToken LastFinishRunToken { get; private set; }
+
+    /// <summary>Invoked at the start of every FinishRunAsync with (runId, status, error); may throw.</summary>
+    public Action<Guid, string, string?>? OnFinishRun { get; set; }
+
+    /// <summary>Every acquisition attempt, in order, for tests that assert what was attempted.</summary>
+    public List<(string Key, Guid CandidateToken, OdooClaimAcquisitionStatus Outcome)> ClaimAttempts { get; } = [];
+
+    /// <summary>Every fenced mark, in order, with whether it matched the owner.</summary>
+    public List<(string Key, Guid Token, string Transition, bool Matched)> Marks { get; } = [];
+
+    /// <summary>
+    /// When false, marks ignore an already-cancelled token instead of throwing. Lets a test prove the caller's
+    /// own cancellation handling rather than leaning on the store refusing a cancelled token.
+    /// </summary>
+    public bool MarksHonorCancellation { get; set; } = true;
 
     /// <inheritdoc />
-    public async Task<bool> TryClaimSyncedRecordAsync(
+    public Task<OdooClaimAcquisition> AcquireSyncedRecordClaimAsync(
         string organizationId, Guid connectorId, string recordModel,
         string recordId, string idempotencyKey,
+        Guid candidateClaimToken, TimeSpan lease,
         CancellationToken ct = default)
     {
-        // Acquire the gate so concurrent claims for the same key are serialised.
-        await _claimGate.WaitAsync(ct);
-        try
+        ct.ThrowIfCancellationRequested();
+        if (candidateClaimToken == Guid.Empty) throw new ArgumentException("empty token");
+        if (lease <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(lease));
+
+        lock (_claims)
         {
-            if (_claimedKeys.TryGetValue(idempotencyKey, out var existing))
+            var now = Clock();
+            OdooClaimAcquisition outcome;
+
+            if (!_claims.TryGetValue(idempotencyKey, out var row))
             {
-                if (existing == "failed")
+                _claims[idempotencyKey] = new ClaimRow
                 {
-                    // Previous dispatch failed — re-claim for retry.
-                    _claimedKeys[idempotencyKey] = "claimed";
-                    return true;
-                }
-                // Already claimed or dispatched by this or another run.
-                return false;
+                    OrganizationId = organizationId, ConnectorId = connectorId, RecordModel = recordModel,
+                    Status = "claimed", Token = candidateClaimToken, ClaimedAt = now,
+                };
+                outcome = OdooClaimAcquisition.Acquired(candidateClaimToken);
+            }
+            else if (row.Status == "failed" || (row.Status == "claimed" && row.ClaimedAt < now - lease))
+            {
+                row.Status = "claimed";
+                row.Token = candidateClaimToken;
+                row.ClaimedAt = now;
+                outcome = OdooClaimAcquisition.Acquired(candidateClaimToken);
+            }
+            else
+            {
+                outcome = row.Status == "dispatched"
+                    ? OdooClaimAcquisition.AlreadyDispatched()
+                    : OdooClaimAcquisition.InFlight();
             }
 
-            _claimedKeys[idempotencyKey] = "claimed";
-            return true;
-        }
-        finally
-        {
-            _claimGate.Release();
+            ClaimAttempts.Add((idempotencyKey, candidateClaimToken, outcome.Status));
+            AfterClaimAttempt?.Invoke(idempotencyKey, outcome);
+            return Task.FromResult(outcome);
         }
     }
 
     /// <inheritdoc />
-    public Task MarkDispatchedAsync(
-        string organizationId, string idempotencyKey,
+    public Task<bool> MarkDispatchedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
         CancellationToken ct = default)
+        => Task.FromResult(FencedTransition(organizationId, connectorId, idempotencyKey, claimToken, "dispatched", ct));
+
+    /// <inheritdoc />
+    public Task<bool> MarkDispatchFailedAsync(
+        string organizationId, Guid connectorId, string idempotencyKey, Guid claimToken,
+        CancellationToken ct = default)
+        => Task.FromResult(FencedTransition(organizationId, connectorId, idempotencyKey, claimToken, "failed", ct));
+
+    private bool FencedTransition(
+        string organizationId, Guid connectorId, string key, Guid token, string transition, CancellationToken ct)
     {
-        lock (_claimedKeys)
+        if (MarksHonorCancellation)
+            ct.ThrowIfCancellationRequested();
+        lock (_claims)
         {
-            if (_claimedKeys.TryGetValue(idempotencyKey, out var s) && s == "claimed")
-                _claimedKeys[idempotencyKey] = "dispatched";
+            var matched = _claims.TryGetValue(key, out var row)
+                          && row.OrganizationId == organizationId
+                          && row.ConnectorId == connectorId
+                          && row.Status == "claimed"
+                          && row.Token == token;
+            if (matched)
+            {
+                row!.Status = transition;
+                row.Token = null;
+            }
+
+            Marks.Add((key, token, transition, matched));
+            return matched;
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public Task MarkDispatchFailedAsync(
-        string organizationId, string idempotencyKey,
+    public Task<OdooClaimState> GetSyncedRecordClaimStateAsync(
+        string organizationId, Guid connectorId, string idempotencyKey,
         CancellationToken ct = default)
     {
-        lock (_claimedKeys)
+        lock (_claims)
         {
-            if (_claimedKeys.TryGetValue(idempotencyKey, out var s) && s == "claimed")
-                _claimedKeys[idempotencyKey] = "failed";
+            if (!_claims.TryGetValue(idempotencyKey, out var row)
+                || row.OrganizationId != organizationId || row.ConnectorId != connectorId)
+                return Task.FromResult(OdooClaimState.Absent);
+
+            return Task.FromResult(row.Status switch
+            {
+                "dispatched" => OdooClaimState.Dispatched,
+                "failed"     => OdooClaimState.Failed,
+                _            => OdooClaimState.Claimed,
+            });
         }
-        return Task.CompletedTask;
+    }
+
+    /// <summary>Seeds a claim row directly, for ownership tests (including legacy NULL-token claims).</summary>
+    public void SeedClaim(
+        string idempotencyKey, string organizationId, Guid connectorId, string recordModel,
+        string status, Guid? token, DateTimeOffset claimedAt)
+    {
+        lock (_claims)
+        {
+            _claims[idempotencyKey] = new ClaimRow
+            {
+                OrganizationId = organizationId, ConnectorId = connectorId, RecordModel = recordModel,
+                Status = status, Token = token, ClaimedAt = claimedAt,
+            };
+        }
+    }
+
+    /// <summary>The current token of a claim row (null when absent or unowned).</summary>
+    public Guid? GetClaimToken(string idempotencyKey)
+    {
+        lock (_claims)
+            return _claims.TryGetValue(idempotencyKey, out var row) ? row.Token : null;
     }
 
     // ── History ───────────────────────────────────────────────────────────────
@@ -180,16 +288,24 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
 
     // ── Multi-model sync support ──────────────────────────────────────────────
 
-    private readonly Dictionary<(string, Guid, string), DateTimeOffset> _modelSyncTimes = new();
+    private readonly Dictionary<(string, Guid, string), OdooModelSyncState> _modelStates = new();
     public  readonly List<OdooSyncRunModel> SavedModelRuns = new();
+
+    /// <summary>State writes that lost their version check.</summary>
+    public int StateContentionCount { get; private set; }
 
     public Task<DateTimeOffset?> GetLastSuccessfulModelSyncAtAsync(
         string organizationId, Guid connectorId, string modelName,
         CancellationToken ct = default)
     {
-        var key = (organizationId, connectorId, modelName);
-        return Task.FromResult(
-            _modelSyncTimes.TryGetValue(key, out var t) ? (DateTimeOffset?)t : null);
+        lock (_modelStates)
+        {
+            // Same rule as the SQL: only a 'success' row is an incremental starting point.
+            return Task.FromResult(
+                _modelStates.TryGetValue((organizationId, connectorId, modelName), out var st) && st.Status == "success"
+                    ? st.LastSuccessfulSyncAt
+                    : null);
+        }
     }
 
     public Task SaveModelRunsAsync(
@@ -198,11 +314,72 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         SavedModelRuns.AddRange(modelRuns);
         foreach (var run in modelRuns)
         {
-            if (run.Status is "success" or "partial_success")
-                _modelSyncTimes[(run.OrganizationId, run.ConnectorId, run.ModelName)] =
-                    run.FinishedAt ?? run.StartedAt;
+            if (run.Status is not ("success" or "partial_success"))
+                continue;
+
+            lock (_modelStates)
+            {
+                _modelStates.TryGetValue((run.OrganizationId, run.ConnectorId, run.ModelName), out var current);
+                var write = new OdooModelStateWrite(
+                    run.FinishedAt ?? run.StartedAt, current?.LastSeenWriteDate, run.SyncRunId, run.Status);
+
+                var written = current is null
+                    ? InsertState(run.OrganizationId, run.ConnectorId, run.ModelName, write)
+                    : AdvanceState(run.OrganizationId, run.ConnectorId, run.ModelName, current.Version, write);
+                if (written is null) StateContentionCount++;
+            }
         }
         return Task.CompletedTask;
+    }
+
+    public Task<OdooModelSyncState?> GetModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, CancellationToken ct = default)
+    {
+        lock (_modelStates)
+            return Task.FromResult(
+                _modelStates.TryGetValue((organizationId, connectorId, modelName), out var st) ? st : null);
+    }
+
+    public Task<long?> TryInsertModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, OdooModelStateWrite write,
+        CancellationToken ct = default)
+    {
+        lock (_modelStates)
+            return Task.FromResult(InsertState(organizationId, connectorId, modelName, write));
+    }
+
+    public Task<long?> TryAdvanceModelSyncStateAsync(
+        string organizationId, Guid connectorId, string modelName, long expectedVersion,
+        OdooModelStateWrite write, CancellationToken ct = default)
+    {
+        lock (_modelStates)
+            return Task.FromResult(AdvanceState(organizationId, connectorId, modelName, expectedVersion, write));
+    }
+
+    private long? InsertState(string org, Guid connectorId, string model, OdooModelStateWrite write)
+    {
+        var key = (org, connectorId, model);
+        if (_modelStates.ContainsKey(key)) return null;
+        _modelStates[key] = new OdooModelSyncState(
+            org, connectorId, model, write.LastSuccessfulSyncAt, write.LastSeenWriteDate,
+            write.LastRunId, write.Status, DateTimeOffset.UtcNow, 1);
+        return 1;
+    }
+
+    private long? AdvanceState(string org, Guid connectorId, string model, long expected, OdooModelStateWrite write)
+    {
+        var key = (org, connectorId, model);
+        if (!_modelStates.TryGetValue(key, out var st) || st.Version != expected) return null;
+        _modelStates[key] = st with
+        {
+            LastSuccessfulSyncAt = write.LastSuccessfulSyncAt,
+            LastSeenWriteDate = write.LastSeenWriteDate,
+            LastRunId = write.LastRunId,
+            Status = write.Status,
+            UpdatedAt = DateTimeOffset.UtcNow,
+            Version = st.Version + 1,
+        };
+        return st.Version + 1;
     }
 
     public Task<IReadOnlyDictionary<Guid, (int RecordsFetchedToday, int DuplicatesSkippedToday)>> GetTodaySyncTotalsGroupedAsync(
@@ -225,30 +402,40 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         CancellationToken ct = default)
     {
         var modelSet = new HashSet<string>(modelNames, StringComparer.Ordinal);
+        int deleted;
 
-        // Remove matching idempotency keys
-        var keysToRemove = new List<string>();
-        foreach (var (key, _) in _claimedKeys)
+        lock (_claims)
         {
-            // In-memory: we can't filter by model since we only store the key hash.
-            // For test purposes, clear all keys when reset_sync_state is used.
-            keysToRemove.Add(key);
+            var doomed = _claims
+                .Where(kv => kv.Value.OrganizationId == organizationId
+                             && kv.Value.ConnectorId == connectorId
+                             && modelSet.Contains(kv.Value.RecordModel))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var k in doomed) _claims.Remove(k);
+            deleted = doomed.Count;
         }
-        lock (_claimedKeys)
+
+        // The reset tombstone: never a delete, always a version step.
+        lock (_modelStates)
         {
-            foreach (var k in keysToRemove)
-                _claimedKeys.Remove(k);
+            foreach (var model in modelSet)
+            {
+                var key = (organizationId, connectorId, model);
+                _modelStates[key] = _modelStates.TryGetValue(key, out var st)
+                    ? st with
+                    {
+                        LastSuccessfulSyncAt = null, LastSeenWriteDate = null, LastRunId = null,
+                        Status = OdooModelStateStatus.Reset, UpdatedAt = DateTimeOffset.UtcNow,
+                        Version = st.Version + 1,
+                    }
+                    : new OdooModelSyncState(
+                        organizationId, connectorId, model, null, null, null,
+                        OdooModelStateStatus.Reset, DateTimeOffset.UtcNow, 1);
+            }
         }
 
-        // Remove model sync times
-        var timeKeysToRemove = _modelSyncTimes.Keys
-            .Where(k => k.Item1 == organizationId && k.Item2 == connectorId &&
-                        modelSet.Contains(k.Item3))
-            .ToList();
-        foreach (var k in timeKeysToRemove)
-            _modelSyncTimes.Remove(k);
-
-        return Task.FromResult(keysToRemove.Count);
+        return Task.FromResult(deleted);
     }
 
     // ── Test helpers ──────────────────────────────────────────────────────────
@@ -257,13 +444,13 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
 
     public int ClaimedKeyCount(string status = "dispatched")
     {
-        lock (_claimedKeys)
-            return _claimedKeys.Values.Count(s => s == status);
+        lock (_claims)
+            return _claims.Values.Count(r => r.Status == status);
     }
 
     public string? GetKeyStatus(string idempotencyKey)
     {
-        lock (_claimedKeys)
-            return _claimedKeys.TryGetValue(idempotencyKey, out var s) ? s : null;
+        lock (_claims)
+            return _claims.TryGetValue(idempotencyKey, out var r) ? r.Status : null;
     }
 }

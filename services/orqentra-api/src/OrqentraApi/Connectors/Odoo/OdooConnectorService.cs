@@ -268,10 +268,14 @@ public sealed class OdooConnectorService(
                 organizationId, connectorId.ToString(), "sale.order",
                 rec.RecordId, "order_created", rec.WriteDate);
 
-            var claimed = await historyRepository.TryClaimSyncedRecordAsync(
-                organizationId, connectorId, "sale.order", rec.RecordId, key, ct);
+            // Unreachable dead code (see the note below), kept compiling against the O1a ownership contract
+            // so no unfenced claim mutation survives anywhere. Its retirement is O4's.
+            var claim = await historyRepository.AcquireSyncedRecordClaimAsync(
+                organizationId, connectorId, "sale.order", rec.RecordId, key,
+                Guid.NewGuid(), OdooClaimLease.Duration, ct);
 
-            if (!claimed) { duplicatesSkipped++; continue; }
+            if (!claim.IsAcquired) { duplicatesSkipped++; continue; }
+            var claimToken = claim.ClaimToken!.Value;
 
             try
             {
@@ -282,18 +286,18 @@ public sealed class OdooConnectorService(
 
                 if (response.IsSuccessStatusCode)
                 {
-                    await historyRepository.MarkDispatchedAsync(organizationId, key, ct);
+                    await historyRepository.MarkDispatchedAsync(organizationId, connectorId, key, claimToken, ct);
                     dispatched++;
                 }
                 else
                 {
-                    await historyRepository.MarkDispatchFailedAsync(organizationId, key, ct);
+                    await historyRepository.MarkDispatchFailedAsync(organizationId, connectorId, key, claimToken, ct);
                     failedDispatch++;
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                await historyRepository.MarkDispatchFailedAsync(organizationId, key, ct);
+                await historyRepository.MarkDispatchFailedAsync(organizationId, connectorId, key, claimToken, ct);
                 failedDispatch++;
                 logger.LogError(
                     "Mock dispatch failed connector_id={ConnectorId} key={Key}: {Error}",

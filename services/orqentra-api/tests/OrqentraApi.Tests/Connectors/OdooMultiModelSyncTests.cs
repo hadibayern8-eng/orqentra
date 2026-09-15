@@ -181,11 +181,13 @@ public sealed class OdooMultiModelSyncTests
 
         key1.Should().NotBe(key2, "model name is part of the idempotency key");
 
-        var claimed1 = await history.TryClaimSyncedRecordAsync(OrgId, connId, "sale.order", "100", key1);
-        var claimed2 = await history.TryClaimSyncedRecordAsync(OrgId, connId, "account.move", "100", key2);
+        var claimed1 = await history.AcquireSyncedRecordClaimAsync(
+            OrgId, connId, "sale.order", "100", key1, Guid.NewGuid(), OdooClaimLease.Duration);
+        var claimed2 = await history.AcquireSyncedRecordClaimAsync(
+            OrgId, connId, "account.move", "100", key2, Guid.NewGuid(), OdooClaimLease.Duration);
 
-        claimed1.Should().BeTrue();
-        claimed2.Should().BeTrue("different model → different key → not a duplicate");
+        claimed1.IsAcquired.Should().BeTrue();
+        claimed2.IsAcquired.Should().BeTrue("different model → different key → not a duplicate");
     }
 
     // ── Orchestrator — fallback mode ──────────────────────────────────────────
@@ -265,11 +267,13 @@ public sealed class OdooMultiModelSyncTests
 
         key1.Should().NotBe(key2, "org ID is part of idempotency key → different tenants never collide");
 
-        var c1 = await history.TryClaimSyncedRecordAsync(OrgId,  connId, "sale.order", "1", key1);
-        var c2 = await history.TryClaimSyncedRecordAsync(OrgId2, connId, "sale.order", "1", key2);
+        var c1 = await history.AcquireSyncedRecordClaimAsync(
+            OrgId,  connId, "sale.order", "1", key1, Guid.NewGuid(), OdooClaimLease.Duration);
+        var c2 = await history.AcquireSyncedRecordClaimAsync(
+            OrgId2, connId, "sale.order", "1", key2, Guid.NewGuid(), OdooClaimLease.Duration);
 
-        c1.Should().BeTrue();
-        c2.Should().BeTrue("different organization → different key → not a duplicate");
+        c1.IsAcquired.Should().BeTrue();
+        c2.IsAcquired.Should().BeTrue("different organization → different key → not a duplicate");
     }
 
     // ── Model sync state (incremental) ────────────────────────────────────────

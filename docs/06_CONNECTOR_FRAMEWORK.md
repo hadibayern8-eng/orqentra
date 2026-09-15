@@ -4821,3 +4821,201 @@ needs its own audit first.
 **Status:** **Phase C+ RESOLVED. ITEM 10 DONE. Second connector DELIVERED AS FRAMEWORK PROOF.** V038 APPLIED
 TO REAL DEVELOPMENT and FROZEN (`c84e025f…d565`); no V039. **Next: ITEM 11 — HARDEN ODOO AS REFERENCE
 CONNECTOR — NOT STARTED.** Connector Scheduler Identity: NOT STARTED.
+*(Superseded by Item 11 O1a: Item 11 is IN PROGRESS and V039 exists — see the next section.)*
+
+---
+
+## Item 11, O1a — Odoo State Ownership Foundation — IMPLEMENTED AND TESTED, READY FOR FINAL REVIEW
+
+The first subphase of Item 11 (harden Odoo as the reference connector). O1 is split: **O1a** makes the
+ownership of Odoo's durable sync state provably safe; **O1b** (paged extraction and the H1 full
+current-state reconciliation, both approved in design) is **NOT STARTED**. O1a changes no extraction
+semantics: the incremental `since` still comes from the last `success` model state, the fetch still asks
+for one bounded batch of 100, and `last_seen_write_date` is carried through unchanged — it is **not** an
+active read cursor. Neither O1 nor Item 11 is complete. **O1a also corrected a pre-existing grant defect that
+had stopped real syncs from saving per-model results and model state since 2026-08-17 — see "Pre-existing
+defect found and corrected in O1a" below.**
+
+### What was unsafe
+
+Before O1a a `claimed` row was never reclaimed, so a worker that died between claim and mark stranded
+that record permanently. Marks matched the organization, the key and `status = 'claimed'` — not an owner.
+Model state was an unconditional upsert, and reset deleted it. Adding a lease alone would have traded a
+stranded record for a worse failure: a slow worker whose claim was reclaimed could still mark it, and a
+worker that read model state before a reset could write its pre-reset progress straight back.
+`claimed_at` and `updated_at` cannot fence either case — they hold transaction-start `NOW()`, are not
+unique, and can repeat after a database clock step. O1a introduces real tokens (V039, see
+`docs/04_DATABASE_SCHEMA.md`).
+
+### Claims: acquire, own, finish
+
+- **Acquisition** is one statement with a caller-minted random `claim_token`: insert a `claimed` row, or
+  take over a `failed` row or a `claimed` row whose **15-minute** lease has expired on the database clock,
+  returning the token. No row returned → a follow-up read classifies it as `AlreadyDispatched` (terminal,
+  skipped) or `InFlight` (skipped this run). PostgreSQL's row lock and re-evaluated `WHERE` guarantee one
+  winner among concurrent reclaimers.
+- **The lease** (`OdooClaimLease.Duration`) is sized against one record's longest legitimate ownership —
+  three database commands, one ingest POST at the composed `ingest` client timeout and one connect, 205 s
+  in total — with more than 4× margin. A test pins the composed client timeout to that assumption.
+- **Marks are fenced.** `MarkDispatchedAsync` / `MarkDispatchFailedAsync` take the token and change the row
+  only while it is still `claimed` with that token, in that organization and connector; the terminal
+  transition clears the token. `false` means ownership was lost: the orchestrator re-reads the claim state
+  and logs, and never overwrites another owner.
+- **Legacy claims** (pre-V039 `claimed` rows, NULL token) are never markable; inside their lease they are
+  `InFlight`, after it they are reclaimed with a fresh token.
+- **Backfill** republishes, then records ownership through the same acquisition with its own token and
+  marks only a claim it acquired. It never marks a claim another worker holds and fabricates nothing when
+  its dispatch failed.
+
+### Model state: versioned, never deleted
+
+- First write: insert at version 1, `ON CONFLICT DO NOTHING`, no fallback update.
+- Every later write: compare-and-set on the version read, incrementing it. A lost write is logged, not
+  retried and not overwritten.
+- **Reset** (`ClearSyncStateForModelsAsync`) runs **one transaction**: delete the models' claims, then write
+  a tombstone per model (status `reset`, cursor fields NULL, version advanced; inserted at 1 when absent).
+  A worker holding a pre-reset version, or one that saw no row, loses its next write instead of undoing
+  the reset.
+- The runtime role's `DELETE` on `odoo_model_sync_state` is **revoked** in the operator grants script; a
+  deleted-and-reinserted row would hand an old version holder a brand-new, matching version (ABA).
+  `DELETE` on `odoo_synced_records` stays, because reset needs it.
+
+### Cancellation and run finalization
+
+- **Before dispatch** — cancellation observed after a claim is acquired releases that claim (marks it
+  failed with its own token, under a fresh bounded 10-second token) and propagates; the next run can retry
+  it at once.
+- **During dispatch** — delivery is ambiguous, so the claim is deliberately **left claimed** for lease
+  recovery rather than guessed failed; the cancellation propagates.
+- A client that swallows cancellation and returns does not become a source failure: every catch that
+  would count one is filtered on the caller's token, and a cancelled run records no model outcome.
+- **Run finalization.** Once `StartRunAsync` has created the run, any exception or cancellation before the
+  run's own terminal write finalizes it `failed` with zero counters under a **fresh 10-second token not
+  linked to the request** — message `cancelled` for a cancellation, a fixed sanitized message otherwise.
+  A cleanup failure is logged and never masks the original exception. Finalization writes no health, so a
+  cancelled run is not a source failure. A **hard process crash can still strand a `running` row**: stale
+  running-row cleanup is outside O1a.
+- Health behaviour is otherwise unchanged.
+
+### Not in O1a
+
+O1b paged extraction (page loops for Sync and Backfill, page size 200, `write_date ASC, id ASC`, the source
+cutoff probe, the 30-minute overlap, H1 reconciliation, `last_seen_write_date` as a read cursor, JSON-2
+paged fail-closed, the 250-page ceiling, the 10-minute budget, the 20,000-row cohort ceiling); stale
+running-row cleanup; O2–O6; Connector Scheduler Identity; Item 12.
+
+### PRE-EXISTING DEFECT FOUND AND CORRECTED IN O1a — `odoo_sync_run_models` runtime grant
+
+**What was wrong.** `SaveModelRunsAsync` writes each per-model result with
+`INSERT … ON CONFLICT (sync_run_id, model_name) DO UPDATE`. PostgreSQL requires `SELECT` on an `ON CONFLICT`
+target, but from `cfd03bb` (2026-08-17, "security: enforce api runtime row level security") the operator
+grants gave `odoo_sync_run_models` only `INSERT, UPDATE`, with a comment claiming no `SELECT` was needed.
+Every call was refused with `42501` before it reached the model-state write, and the orchestrator logged a
+warning and carried on. The defect predates O1a; O1a's end-to-end tests found it.
+
+**Historical impact.** On real development (read-only), the 13 real runs from 2026-08-17 to 2026-09-14 have
+no per-model row, and `odoo_sync_run_models` and `odoo_model_sync_state` were both last written 2026-08-14
+11:47 UTC. **That history is not reconstructed**, and nothing here claims it can be: no mechanism rebuilds a
+past run's per-model results. O1b's H1 reconciliation re-reads the source's *current* state; it does not
+recreate past run history.
+
+**Correction — a privilege fix, not a persistence change.** The operator grants script now gives
+`odoo_sync_run_models` `SELECT, INSERT, UPDATE`. No DELETE, TRUNCATE, REFERENCES, column-level ACL or sequence
+change. The statement, its `ON CONFLICT` semantics and the table's RLS policy are unchanged, and no production
+code changed. Applied with `psql -f` to the disposable database and to real development, never through Flyway.
+
+**What it changes in operation.** Real syncs persist per-model results and model state again, now through
+O1a's version fence, so the incremental `since` moves again after a successful sync. That restores the
+pre-cutover behaviour; it does not activate O1b's cursor (`last_seen_write_date` is still carried through,
+never read). The next successful real sync moves `since` past the frozen 2026-08-14 value while the fetch is
+still capped at 100 rows — the known O1 extraction gap that O1b closes.
+
+**Read boundary.** The API has no read path on this table; the new `SELECT` exists for the conflict target.
+RLS (`odoo_sync_run_models_org_isolation`, enabled, the V024 non-`NULLIF` form) remains the tenant boundary
+and was not changed.
+
+**Proof.**
+- **Before and after**, on the disposable database as `orqentra_api`, with `SaveModelRunsAsync`'s statement
+  shape: under the old grant the plain `INSERT` succeeds and the upsert is refused (`42501`); under the new
+  grant the insert and the `DO UPDATE` branch both succeed. A cross-tenant upsert onto another organization's
+  row is refused by RLS and leaves that row untouched.
+- **Real PostgreSQL, as `orqentra_api`, driving the production method**: `SaveModelRunsAsync` persists the
+  per-model row and then inserts model state at version 1; a later run advances it to 2 carrying
+  `last_seen_write_date` through unchanged; a failed model records its row and writes no state; saving the
+  same run and model twice takes the `DO UPDATE` branch (one row, updated in place) and advances the version;
+  a save racing a reset never resurrects the pre-reset cursor. The read boundary: each organization reads
+  only its own rows, even when addressing another's row by id; a session with no tenant context reads 0 rows;
+  an empty or invalid context fails closed with `22P02`; a cross-tenant upsert is refused with `42501`; a
+  second connector in the same organization keeps its own rows and its own state version.
+- **Non-vacuity**: with `SELECT` revoked on the disposable database, 9 tests fail (8 with `42501` from the
+  writer, 1 on the privilege assertion); with the grant restored, all pass.
+- **Real development**, direct `orqentra_api` login after the apply: `odoo_sync_run_models`
+  SELECT/INSERT/UPDATE/DELETE = true/true/true/false; `odoo_model_sync_state` DELETE still refused; a
+  no-context read returns 0 rows; an empty context fails closed; Flyway history byte-identical and `validate`
+  passing.
+
+### Recorded deviations
+
+- **Where the concurrency proofs ran.** The instruction asked for the real-PostgreSQL ownership proofs
+  against the development database. They ran against the disposable `orqentra_rls_test` database, rebuilt
+  V001→V039 with the operator grants, as `session_user = current_user = orqentra_api`, because
+  `docs/09_TESTING_RULES.md` and the RLS rules forbid mutation-capable fixtures against development. The
+  development database received the migration, the grants and **read-only** proofs (identity, privilege
+  matrix, a refused `DELETE` on model state, a permitted rolled-back `DELETE` on claims).
+- **Acquisition does not rewrite the losing row.** V038's claim acquisition always updates on conflict;
+  Odoo's updates only a reclaimable row and classifies the rest with a read, so a re-scan that meets
+  thousands of dispatched records (as O1b's H1 reconciliation will) produces no row writes.
+- **Test seam.** `PostgresOdooSyncHistoryRepository.BeforeResetCommitForTesting` is public (the test
+  project has no `InternalsVisibleTo`); only tests set it, to inject a failure between the reset's last
+  statement and its commit.
+- **Duplicate counter.** A record skipped as `InFlight` is still counted in `duplicates_skipped`, as
+  before O1a; separating the two is not part of this slice.
+
+### Evidence
+
+- **V039 applied to real development once, through Flyway**: installed rank 17, checksum `-1710959514`,
+  29 ms, success; a second `migrate` a no-op with the history byte-identical; `validate` passed. File
+  SHA-256 `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`; V038 unchanged at
+  `c84e025f…d565`. Rehearsed first on a restored clone of development (backup SHA-256
+  `f541f025…42c6`). Post-apply: 14 model-state rows all version 0, 110 claims all token NULL; indexes,
+  policies and RLS flags unchanged; original-column data digests identical.
+- **Direct `orqentra_api` login on development** (TCP password, no `SET ROLE`): not superuser;
+  `odoo_model_sync_state` SELECT/INSERT/UPDATE yes, DELETE no — `DELETE` refused with *permission
+  denied*; `odoo_synced_records` all four yes; `odoo_sync_run_models` SELECT/INSERT/UPDATE yes, DELETE no
+  (after the grant correction); no-context reads return 0 rows.
+- **Full `orqentra-api` with RLS active — 3294 total / 3256 passed / 0 failed / 38 skipped**, zero RLS
+  skips; the 38 are the same four env-gated real-Vault suites as the S5 baseline (3202 / 3164 / 0 / 38).
+- **Real PostgreSQL, `OdooStateOwnershipRlsTests` — 33 / 0 / 0** as `orqentra_api`: two first writers →
+  one version-1 row; two readers of one version → one CAS winner; the version only moves forward; a reset
+  invalidates a version already read and beats a writer that saw no row; a reset racing an advance, ten
+  times, serializes to either order without ABA; `DELETE` refused on model state and allowed on claims;
+  two claimers of an absent key and two stale reclaimers → one owner each; a fresh claim not reclaimed; a
+  dispatched claim untouched; a failed claim reacquired with a new token; a stale token unable to mark
+  either way; legacy NULL-token claims unmarkable, then reclaimed; terminal transitions clearing the token;
+  reset deleting claims and writing the tombstone together, and an injected failure before commit leaving
+  both exactly as they were; cross-tenant marks, acquisitions and state writes affecting nothing; another
+  connector in the same organization isolated; and the nine `SaveModelRunsAsync` / `odoo_sync_run_models`
+  tests listed under the grant correction above. All Tenancy real-PostgreSQL suites 339 / 0 / 0, including
+  the updated `BackfillCutoverLiveRlsTests` (22), whose reset assertion now expects the tombstone.
+- **Unit** — `OdooStateOwnershipTests` 21 / 0 (lease margin, a token per acquisition, fenced marks, legacy
+  claims, stale owners, cancellation before and during dispatch, run finalization, backfill ownership),
+  `OdooClaimLeaseCompositionTests` 2 / 0, `V039MigrationFreezeTests` 11 / 0 (including the
+  `odoo_sync_run_models` grant shape); all Odoo-named test classes 533 / 0.
+- **Non-vacuity: eleven code and grant probes, every one detected, each restored SHA-256 byte-identical
+  (re-run after the grant correction with the same result), plus the `SELECT` revocation probe above** — the
+  expected-version predicate removed from the CAS; the `claim_token` predicate removed from the marks; the
+  lease removed; `DELETE` restored on model state in the grants file and re-applied to the disposable
+  database; the reset split into two commits; the first writer falling back to an update; the tombstone
+  not advancing the version; the unstarted-claim release removed; run finalization on an exception
+  removed; backfill marking a claim it did not acquire; the orchestrator's during-dispatch cancellation
+  catch disabled.
+- **One probe initially reported NOT DETECTED and exposed a gap in the tests, not the code**: with the
+  during-dispatch cancellation catch disabled, the in-memory store's own refusal of the cancelled token
+  still kept the claim from being marked. The test now also runs against a store that ignores
+  cancellation, so only the orchestrator's handling can pass it; the probe then detected.
+
+**Status:** Item 11 **IN PROGRESS**. **O1a — Odoo State Ownership Foundation: IMPLEMENTED AND TESTED,
+READY FOR FINAL REVIEW AND COMMIT.** **V039 APPLIED TO REAL DEVELOPMENT and FROZEN** (`517ee6b7…619a`).
+Pre-existing `odoo_sync_run_models` grant defect: **CORRECTED IN O1a**. O1b —
+paged extraction and H1 reconciliation: **NOT STARTED** (H1 approved, not active). O2–O6 NOT STARTED.
+Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.

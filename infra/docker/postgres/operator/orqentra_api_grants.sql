@@ -87,13 +87,24 @@ GRANT SELECT, INSERT, UPDATE ON connectors       TO orqentra_api;
 -- both for reads and because their INSERTs use RETURNING, which requires SELECT
 -- on the returned columns.
 GRANT SELECT, INSERT, UPDATE         ON odoo_sync_runs           TO orqentra_api;
+-- odoo_synced_records keeps DELETE: reset_sync_state deletes a model's claims.
 GRANT SELECT, INSERT, UPDATE, DELETE ON odoo_synced_records      TO orqentra_api;
-GRANT SELECT, INSERT, UPDATE, DELETE ON odoo_model_sync_state    TO orqentra_api;
+-- odoo_model_sync_state has NO DELETE (Item 11, O1a / V039). Its version column is
+-- an ownership generation, and that only holds if a row is never deleted and
+-- re-inserted: a worker holding version 1 of a deleted row could otherwise commit
+-- against a brand-new version 1. Reset writes a tombstone instead of deleting.
+GRANT SELECT, INSERT, UPDATE         ON odoo_model_sync_state    TO orqentra_api;
 GRANT SELECT, INSERT                 ON odoo_discovery_snapshots TO orqentra_api;
 
--- odoo_sync_run_models is written only by INSERT ... ON CONFLICT DO UPDATE with
--- no RETURNING, so it needs no SELECT.
-GRANT INSERT, UPDATE                 ON odoo_sync_run_models     TO orqentra_api;
+-- odoo_sync_run_models is written by one statement, SaveModelRunsAsync's
+-- INSERT ... ON CONFLICT (sync_run_id, model_name) DO UPDATE. It has no RETURNING,
+-- but ON CONFLICT DO UPDATE requires SELECT on the conflict target, so SELECT is
+-- load-bearing. Without it every per-model write is refused (42501) and the
+-- version-fenced model-state write that follows is never reached: the defect that
+-- stood from the 2026-08-17 runtime-role cutover until Item 11 O1a corrected it.
+-- The API has no read path on this table; RLS remains the tenant boundary for
+-- SELECT. No DELETE: the API never deletes run history.
+GRANT SELECT, INSERT, UPDATE         ON odoo_sync_run_models     TO orqentra_api;
 
 -- Generic (source-neutral) connector execution persistence, V038.
 --
