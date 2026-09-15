@@ -5019,3 +5019,245 @@ READY FOR FINAL REVIEW AND COMMIT.** **V039 APPLIED TO REAL DEVELOPMENT and FROZ
 Pre-existing `odoo_sync_run_models` grant defect: **CORRECTED IN O1a**. O1b —
 paged extraction and H1 reconciliation: **NOT STARTED** (H1 approved, not active). O2–O6 NOT STARTED.
 Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.
+*(Superseded in part by Item 11, O1b: the extraction, cursor and status statements above describe the O1a
+commit; paged extraction, the source watermark and H1 reconciliation are described in the next section.)*
+
+---
+
+## Item 11, O1b — Odoo Paged Extraction, Source-Derived Cursor and H1 Reconciliation — IMPLEMENTED AND TESTED, PENDING REVIEW
+
+The second subphase of Item 11's O1 (Odoo extraction correctness). O1a (local commit `a98c980`) made ownership of
+Odoo's durable sync state provably safe; O1b makes what Sync and Backfill read correct. **O1a and O1b together
+complete O1's implementation behaviour, but O1 is not done until both are reviewed, committed and pushed as
+approved.** Item 11 is not complete. No migration: O1b uses the V039 schema unchanged.
+
+**Deployment rule.** O1a must never be pushed or deployed without O1b. O1a's grant correction restored model-state
+persistence, so under the pre-O1b extraction a real sync could have moved a capped, wall-clock cursor past records
+it never read. O1b removes that path.
+
+### The defect this closes
+
+Before O1b each model was one `search_read` of 100 rows ordered `id desc`, filtered by `write_date >=` the wall-clock
+`last_successful_sync_at` of the last successful run; Backfill read 500 rows the same way. Any model with more
+changes than the cap silently skipped the rest, and a later cursor could step over them for good.
+
+### The window
+
+Each model reads ONE fixed source window per run. The lower bound is the source watermark minus 30 minutes
+(inclusive), or none at all for full current-state reconciliation. The upper bound is probed from the source:
+`search_read` with the lower bound, fields `id, write_date`, order `write_date desc, id desc`, limit 1. No row is a
+successful zero-row window and invents no watermark. Otherwise the newest source second `S` gives the exclusive
+cutoff `C = S + 1 s`. Orqentra's clock never defines either bound; rows changed while the scan runs land at or
+beyond `C` and belong to a later window.
+
+### Main pages and the single-second cohort
+
+Main pages ask for `write_date >= L` (when there is a lower bound) and `write_date < C`, ordered
+`write_date asc, id asc`, 200 rows, with no offset. Odoo displays `write_date` to the second but compares and orders by
+the hidden microseconds, so:
+
+- a **short page** is the tail: every row is processed and the window is complete;
+- a **full page** ends in some second `F`: rows from earlier seconds are complete and are processed; rows of `F` are
+  discarded there;
+- **cohort mode** re-reads `F` by a strict id keyset — `write_date >= F`, `write_date < F + 1 s`, `id > lastId`,
+  `id asc`, 200 rows — until a short page proves `F` exhausted, and the scan continues from `F + 1 s`.
+
+No page offset, no cross-page id set and no persisted tie-breaker exist. Every response is validated against the
+bounds, order and limit requested; a source that ignores them stops the model with a protocol error instead of
+silently skipping rows. `records_fetched` counts each source row the logical scan processed once — the discarded
+main-page rows of `F` are not counted.
+
+### The source watermark
+
+For an incremental model the cursor is `odoo_model_sync_state.last_seen_write_date`: Odoo's raw UTC `write_date`
+string, exactly `yyyy-MM-dd HH:mm:ss`, never a normalized event time (event-time normalization, which a connector
+timezone can affect, is a separate concern and is not consulted). `last_successful_sync_at` is informational only and
+is never read as a cursor.
+
+- **H1 — full current-state reconciliation** runs when the model has no state, a NULL watermark, or a watermark not in
+  the approved shape (the malformed value is ignored with a safe warning and never echoed). The window has no
+  `write_date` lower bound.
+- **Scan progress and watermark progress are separate.** The scan continues past a record that did not finish, so
+  later records still dispatch. The watermark may only advance to the newest CLOSED second — every row read — whose
+  every row, and every row before it, reached a terminal claim. After the first non-terminal row it freezes for the
+  rest of the run. Terminal means dispatched by this run, or already dispatched before it. Mapping failure, dispatch
+  failure, `InFlight`, a claim database error, an unresolved mark and lost ownership not resolved to dispatched are
+  not terminal. Odoo has no permanent-failure state, so a poison row holds the watermark: visible debt for O3.
+- **Every advance uses the O1a primitives.** It is written after each page or completed cohort, with the version
+  compare-and-set (a first write is the version-1 insert, with no fallback update), and adopts the returned version.
+  On a lost compare-and-set the model STOPS — no blind retry, no overwrite. A reset tombstone therefore invalidates a
+  running scan. A mid-run advance records status `partial_success`; the run's completion write records the final one.
+- **State ownership is never reacquired.** A worker mutates `odoo_model_sync_state` only with the generation it owns:
+  the version-1 insert for the absence it read, or the version its latest successful compare-and-set returned. Once a
+  compare-and-set is lost, or a state write's outcome is unknown, ownership is gone for the rest of the run. The loser
+  still records its per-model history (`partial_success` with progress, otherwise `skipped` with `contention`), but its
+  completion write is **skipped**: it never re-reads the row, because the newer version it would find belongs to a
+  worker that is still progressing. An owner's completion write uses its owned version with no fresh read; if that
+  compare-and-set loses, it is logged as contention and not retried. This is structural: every per-model result must
+  carry its ownership (a required field with no default), and the completion writer never reads the row — anything but
+  an owned generation writes history only. So a replica that lost can never make the winner
+  lose its next compare-and-set: **the winner finishes the window in the same run.** Every actual mutation still
+  increments the version (O1a). Two replicas never regress the watermark, never leap it and never deliver a version
+  twice; uncontrolled, they can still both stop early for a different reason — each can meet a record the other holds
+  in flight, which holds the watermark by design — and the next run finishes the window.
+- **H1 may span several runs.** Each run persists its safe prefix; the next resumes 30 minutes below it. A run that
+  has not read its whole window with every row terminal never reports success.
+
+**What H1 can and cannot recover.** It reconciles the current observable version of every active record still at
+the source — including versions the capped sync never read, which dispatch now, while versions already dispatched
+are absorbed by their claims. It cannot recreate overwritten intermediate versions, deleted records, records archived
+out of `search_read`'s default `active_test`, or models outside the sync plan. No deletion or tombstone events are
+inferred.
+
+**The 30-minute overlap is a reconciliation heuristic.** It absorbs ordinary delayed visibility and replays within the
+overlap, and the claims absorb the re-reads. It does not guarantee capture of a source transaction that becomes
+visible more than 30 minutes behind a watermark already written, and no exactly-once or perfect-visibility claim is
+made.
+
+### Ceilings
+
+Per model, per run: **200-row pages**, **250 pages** (main and cohort pages alike), a **10-minute budget** checked
+between pages, and a **20,000-row single-second cohort ceiling**. A page or time ceiling persists the safe prefix and
+ends the model `partial_success` with an explicit "incomplete, resumes" warning — never success. Exceeding the cohort
+ceiling ends the model `failed` with an explicit reason, the watermark held before that second.
+
+### Status, counters and health
+
+Model status, first matching rule: cohort ceiling → `failed`; a source, probe, protocol, state-read or state-write
+error → `partial_success` if authoritative progress occurred (a dispatch or a watermark advance), otherwise `failed`;
+a lost compare-and-set → `partial_success` with progress, otherwise `skipped` with the new skip reason
+`contention`; a page or time ceiling → `partial_success`; the whole window read with every row terminal (including zero
+rows and all already dispatched) → `success`; other progress → `partial_success`; failed records without progress →
+`failed`; only in-flight records → `skipped` (`contention`).
+
+Run status: `success` only if every enabled model succeeded; `skipped` when every enabled model was skipped for
+contention; `failed` when every non-skipped model failed and nothing was dispatched; `partial_success` otherwise. Models
+without an adapter are not enabled. `RecordSuccessfulSyncAsync` now runs only for a `success` run — never for partial,
+failed, skipped or cancelled runs — and claim contention, compare-and-set loss, database and ingest failures are never
+recorded against the source. No page or record health writes exist.
+
+`duplicates_skipped` counts only already-dispatched versions. A record held by another live worker is **not** a
+duplicate: it is counted internally, reported through a warning, and holds the watermark. The public response shape is
+unchanged; the vocabulary gained only the additive skip reason `contention`.
+
+### Full-snapshot models
+
+Models that intentionally have no incremental lower bound (`product.pricelist`, `product.pricelist.item`) are read as
+complete paged windows with the same probe, pages and cohorts, and never write a source watermark. They read the
+state row once at the start only to own the generation their completion write uses; if that read fails they still
+sync, and write no completion state.
+
+### Source client and JSON-2
+
+`IOdooApiClient.FetchRecordsAsync` takes an explicit `order`, one of `write_date asc, id asc`,
+`write_date desc, id desc`, `id asc` or `id desc`; anything else is refused before a request. XML-RPC (the
+real-development protocol) and legacy JSON-RPC pass the domain, order and limit to `search_read` and are verified by
+request-shape tests. **Paged extraction is not verified for `json2`**, so Sync and Backfill fail the model closed with
+"paged extraction is not verified for the json2 API mode" before any source read, and the json2 client itself refuses
+every order but its historical `id desc`. No capped fallback exists. No O2 concern (redirects, SSRF, timeouts, byte
+caps, retries, PII) changed.
+
+### Backfill paging
+
+The fixed 500-row read is gone. Backfill pages its explicit range with the same scanner and ceilings:
+`write_date >= floor(from)` for incremental models (full-snapshot models keep ignoring `from`, as their search domain
+always did) and `write_date < floor(to) + 1 s`, which keeps `to` inclusive at the second Odoo displays; the upper edge is
+probed from the source. `rebuild_missing_events` looks existing keys up **per page or cohort batch** through the
+existing ClickHouse query, with the batch's own event-time span clipped to the requested range, so no set for the whole
+range is ever held. Backfill never reads or writes the Sync watermark. Its claims stay dispatch-first: after a
+successful dispatch it acquires with its own token and marks only a claim it acquired; `AlreadyDispatched` and another
+worker's `InFlight` are left untouched; a failed dispatch fabricates nothing. Backfill and Sync may each deliver the same
+version at least once; downstream dedup remains the secondary safety. A model that reached a ceiling reports
+`partial_success` with a warning, and **the operation is never a silent success**: a model that could not be read, or
+stopped early, keeps the overall status from `success` even with zero failed records.
+
+### Cancellation and run finalization
+
+Unchanged from O1a. Cancellation propagates; an owned claim whose dispatch never started is released under a fresh
+bounded token; an in-flight dispatch leaves its claim for lease recovery; a watermark already persisted stays and none
+is written while unwinding; the run is finalized under the fresh 10-second token with the status O1b computed. A hard
+crash can still strand a `running` row.
+
+### Recorded decisions and deviations
+
+- **Cohort ceiling precedence.** §20's explicit rule ("model: failed") is applied even when progress occurred earlier in
+  the run; the run status still reports `partial_success` when records were dispatched.
+- **Rebuild-missing presence check, per page.** The per-page lookup window is the batch's event-time span clipped to the
+  requested range, where it was the whole range. A present event for the same record and event type whose event-time
+  day lies outside the batch's span is no longer seen, and that version is republished — an at-least-once duplicate
+  absorbed by claims and downstream dedup.
+- **Backfill boundaries and status.** `to` now includes its whole displayed second (sub-second rows in that second were
+  previously excluded), and a failed or incomplete model no longer lets the operation report `success`.
+- **Adapter search domains.** `IOdooModelSyncAdapter.BuildSearchDomain` is no longer called by Sync or Backfill; it is
+  retained unchanged.
+- **Test seams.** `OdooModelSyncOrchestrator` and `OdooBackfillExecutor` accept an optional `TimeProvider` and optional
+  `OdooScanLimits`; production uses the system clock and the approved defaults, and a test pins the defaults. The
+  backfill executor's constructor-dependency guard (`OperationalExecutionStructureTests`) now lists both, explicitly.
+- **Legacy JSON-RPC** keeps paged extraction because it calls the same `search_read` with the same domain, order and
+  limit; its request shape is proven by test, not against a live legacy instance.
+
+### Not in O1b
+
+O2–O6 (including redirect, SSRF, timeout, byte-cap, retry and PII work), a permanent-failure state for poison rows,
+deletion or archive events, the known same-second same-event-type idempotency-key limitation, the connector-timezone
+effect on event-time normalization, stale `running` row cleanup, Connector Scheduler Identity and Item 12.
+
+### Evidence
+
+- **Full `orqentra-api` with RLS active — 3395 total / 3357 passed / 0 failed / 38 skipped**,
+  zero RLS skips; the skips are the four env-gated real-Vault suites.
+- **Stateful mock source.** Every O1b test runs against a source that honours the AND domain, the four orders and the
+  limit, hides the microseconds behind a second-precision `write_date`, hides archived records, logs every request and
+  can be mutated between calls.
+- **Sync (42 tests)**: 101, 200, 201 and 501 records; 450 records in one second with microseconds out of id order,
+  visited by the id keyset; a 20,001-row second failing at the real 20,000 ceiling with the watermark held; H1 for a
+  never-synced model, legacy `last_successful_sync_at` state and a malformed watermark; H1 dispatching the versions the
+  capped sync missed while absorbing the rest; H1 spanning several runs to completion; overwritten, deleted and archived
+  records not reconstructed; the inclusive 30-minute overlap; zero rows; all already dispatched; in-flight, dispatch-failure
+  and mapping-failure records mid-page with later rows dispatching and the watermark held; the terminal prefix across
+  pages; page and time ceilings (the budget by an injected clock); source mutation before and after a row is read; the
+  cutoff second; the Odoo clock far ahead or behind; compare-and-set loss; a deterministic winner and loser (the loser
+  records its history, performs no state mutation, and the winner's next compare-and-set on the version its previous one
+  returned succeeds); a source failure after progress completing on the owned generation with no invented cursor; pure
+  contention; a reset race whose tombstone status and version survive completion; cancellation;
+  JSON-2 fail-closed; a full-snapshot pricelist; run status; health only for a successful run.
+- **Backfill (13 tests)**: 501 records, a single-second cohort, page and cohort ceilings, per-page existing-key
+  lookup inside the requested range, force_republish without ClickHouse, a dry run, never writing the Sync watermark,
+  the inclusive `to` second, a full-snapshot model ignoring `from`, JSON-2 fail-closed, an unreadable model never
+  reporting success, and Backfill racing Sync on one version (delivered at least once, marked only by the claim owner).
+- **Primitives (32 tests)**: the watermark format, the closed terminal prefix, the scanner refusing responses that
+  ignore limit, order, cutoff or keyset, source errors, the page ceiling counting cohort pages, and XML-RPC, legacy JSON-RPC
+  and json2 order handling.
+- **Real PostgreSQL, `orqentra_api`, RLS active (9 tests)**: the first watermark inserted at version 1 and each
+  advance incrementing exactly the adopted version; a compare-and-set loss stopping the model with the competing state
+  and its version intact and the loser's history row recorded; a reset invalidating a running scan, its tombstone status
+  and version surviving the run's completion; a controlled race in which one replica loses its compare-and-set after
+  real progress, records only its history, and the winner's next compare-and-set — on the version its own previous one
+  returned — succeeds and finishes the same window in the same run (451 versions delivered once, every claim
+  dispatched, no leap; repeated three times); two uncontrolled replicas with no duplicate delivery, no regression and
+  no leap, completed by a following run; already-dispatched replay terminal while an in-flight record holds the watermark
+  even though a later record dispatched; another tenant's sync and a raw cross-tenant update unable to touch this state;
+  the same organization's other connector keeping its own watermark.
+- **O1a regression**: `OdooStateOwnershipTests` (25), `OdooStateOwnershipRlsTests` (34) and `V039MigrationFreezeTests`
+  (11) green — their `SaveModelRunsAsync` cases now pass explicit ownership, and a save racing a reset is proven never
+  to adopt the tombstone; Odoo-named test classes 634 / 0; Tenancy real-PostgreSQL suites 349 / 0 / 0; the eleven O1a
+  probes re-run and all detected.
+- **No reacquisition path (structural)**: the run model's ownership is required, has no default and is not nullable
+  (pinned by reflection); the completion writer contains no model-state read (pinned against its source); and on real
+  PostgreSQL a run with `Lost` or no ownership writes its history while an existing generation stays untouched and an
+  absent row is not created.
+- **Non-vacuity: 22 probes, every one detected, each restored SHA-256 byte-identical** — a fixed 100-row read with no
+  page loop; the main page's explicit order removed; the source cutoff removed; `last_successful_sync_at` read as the
+  cursor again; the watermark advanced past non-terminal rows; H1 given a recent lower bound; the cohort id keyset
+  removed; a page or time ceiling reported as success (Sync and Backfill); Backfill writing a Sync watermark; the
+  compare-and-set stop disabled; `InFlight` treated as terminal; the cutoff without its extra second; json2 treated as
+  verified; `InFlight` counted as a duplicate; the watermark regression guard removed; boundary-second rows processed
+  from the main page without the cohort; a compare-and-set loser re-reading the latest version and performing the old
+  completion write — once in the orchestrator, once in the repository (the controlled race fails: the winner's generation
+  moved from 2 to 3); the null-ownership read-latest-then-advance fallback restored in the repository; the ownership
+  field made optional and nullable again; and both together.
+
+**Status:** Item 11 **IN PROGRESS**. O1 **IMPLEMENTED LOCALLY, NOT PUSHED**. O1a — **DONE LOCALLY** (`a98c980`), **NOT
+PUSHED**. **O1b — Paged Extraction, Source-Derived Cursor and H1 Reconciliation: IMPLEMENTED AND TESTED, PENDING
+REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O2–O6 NOT STARTED. Connector Scheduler
+Identity: NOT STARTED. Item 12: NOT STARTED.

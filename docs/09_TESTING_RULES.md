@@ -147,6 +147,26 @@ Compare-and-set versions, claim tokens, leases and single-transaction resets fai
 
 Worked example — Item 11, O1a (V039): `OdooStateOwnershipRlsTests` (real PostgreSQL, `orqentra_api`), `OdooStateOwnershipTests` (claim, cancellation and run-finalization behaviour), `V039MigrationFreezeTests` (frozen migration and the operator grant shape). Probes removed the expected-version predicate, the `claim_token` predicate on the marks, the lease, the reset's single transaction, the `DELETE` revocation on `odoo_model_sync_state` and the `SELECT` grant on `odoo_sync_run_models`; each was detected and restored.
 
+### Paged extraction: the fake source must honour the query
+
+A pagination test is only as honest as the source double behind it. A fake that returns "all the rows" whatever the
+domain, order or limit makes every paging assertion pass for a scanner that does not page at all.
+
+- **Honour the query.** The source double evaluates the domain (every term, combined as the real source combines them),
+  the requested order and the limit, and refuses a term or order it does not understand instead of ignoring it.
+- **Model the real precision.** When the source orders by a hidden finer value than it displays (Odoo's microseconds
+  behind a second-precision `write_date`), the double must too, so boundary-second handling is actually exercised.
+- **Log every request and allow mutation between calls**, so tests can assert the page and cohort transitions and prove
+  behaviour when rows change mid-scan.
+- **Validate in production as well.** The scanner checks each response against the bounds, order and limit it asked for,
+  so a real or fake source that ignores them fails loudly.
+- **Probe the paging guards** the same way as ownership guards: remove the page loop, the explicit order, the cutoff, the
+  keyset, the terminal-prefix rule, the ceiling status — each must fail a test.
+
+Worked example — Item 11, O1b: `StatefulOdooSource` and `OdooFakeSearch` (tests/Connectors/OdooFakeSource.cs),
+`OdooPagedSyncTests`, `OdooPagedBackfillTests`, `OdooPagedExtractionTests` and, against real PostgreSQL,
+`OdooPagedSyncRlsTests`.
+
 ### Manual smoke databases are operator-reserved
 
 **A database reserved for manual, operator-driven browser testing MUST NOT be a target for a mutation-capable automated integration suite.** Automated integration database != manual smoke database.

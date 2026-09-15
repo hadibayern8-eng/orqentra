@@ -294,6 +294,12 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
     /// <summary>State writes that lost their version check.</summary>
     public int StateContentionCount { get; private set; }
 
+    /// <summary>One run's completion state write: written (with the new version), contention, or skipped because ownership was lost.</summary>
+    public sealed record CompletionRecord(Guid RunId, string Model, string Outcome, long? Version);
+
+    /// <summary>Every completion state decision SaveModelRunsAsync made, in order.</summary>
+    public List<CompletionRecord> CompletionWrites { get; } = [];
+
     public Task<DateTimeOffset?> GetLastSuccessfulModelSyncAtAsync(
         string organizationId, Guid connectorId, string modelName,
         CancellationToken ct = default)
@@ -317,16 +323,25 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
             if (run.Status is not ("success" or "partial_success"))
                 continue;
 
+            // Same rule as the SQL repository: a run that does not own a generation writes history only, and the
+            // row is never read to reacquire one.
+            if (run.StateOwnership is not { Owned: true } owned)
+            {
+                CompletionWrites.Add(new CompletionRecord(run.SyncRunId, run.ModelName, "skipped_ownership_lost", null));
+                continue;
+            }
+
             lock (_modelStates)
             {
-                _modelStates.TryGetValue((run.OrganizationId, run.ConnectorId, run.ModelName), out var current);
                 var write = new OdooModelStateWrite(
-                    run.FinishedAt ?? run.StartedAt, current?.LastSeenWriteDate, run.SyncRunId, run.Status);
+                    run.FinishedAt ?? run.StartedAt, owned.LastSeenWriteDate, run.SyncRunId, run.Status);
 
-                var written = current is null
-                    ? InsertState(run.OrganizationId, run.ConnectorId, run.ModelName, write)
-                    : AdvanceState(run.OrganizationId, run.ConnectorId, run.ModelName, current.Version, write);
+                var written = owned.Version is { } version
+                    ? AdvanceState(run.OrganizationId, run.ConnectorId, run.ModelName, version, write)
+                    : InsertState(run.OrganizationId, run.ConnectorId, run.ModelName, write);
                 if (written is null) StateContentionCount++;
+                CompletionWrites.Add(new CompletionRecord(
+                    run.SyncRunId, run.ModelName, written is null ? "contention" : "written", written));
             }
         }
         return Task.CompletedTask;
@@ -344,16 +359,49 @@ public sealed class InMemoryOdooSyncHistoryRepository : IOdooSyncHistoryReposito
         string organizationId, Guid connectorId, string modelName, OdooModelStateWrite write,
         CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        BeforeStateWrite?.Invoke(modelName);
         lock (_modelStates)
-            return Task.FromResult(InsertState(organizationId, connectorId, modelName, write));
+        {
+            var result = InsertState(organizationId, connectorId, modelName, write);
+            StateWrites.Add(new StateWriteRecord("insert", organizationId, modelName, null, write.LastSeenWriteDate, result));
+            return Task.FromResult(result);
+        }
     }
 
     public Task<long?> TryAdvanceModelSyncStateAsync(
         string organizationId, Guid connectorId, string modelName, long expectedVersion,
         OdooModelStateWrite write, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        BeforeStateWrite?.Invoke(modelName);
         lock (_modelStates)
-            return Task.FromResult(AdvanceState(organizationId, connectorId, modelName, expectedVersion, write));
+        {
+            var result = AdvanceState(organizationId, connectorId, modelName, expectedVersion, write);
+            StateWrites.Add(new StateWriteRecord("advance", organizationId, modelName, expectedVersion, write.LastSeenWriteDate, result));
+            return Task.FromResult(result);
+        }
+    }
+
+    /// <summary>One direct model-state write (the primitives Sync uses for its watermark), with its outcome.</summary>
+    public sealed record StateWriteRecord(
+        string Kind, string OrganizationId, string Model, long? ExpectedVersion, string? LastSeenWriteDate, long? Result);
+
+    /// <summary>Every call to the insert/advance primitives, in order. SaveModelRunsAsync is not recorded here.</summary>
+    public List<StateWriteRecord> StateWrites { get; } = [];
+
+    /// <summary>Invoked with the model name just before a primitive state write is evaluated — a race hook.</summary>
+    public Action<string>? BeforeStateWrite { get; set; }
+
+    /// <summary>Seeds a model-state row directly, including legacy and malformed cursor values.</summary>
+    public void SeedModelState(
+        string organizationId, Guid connectorId, string modelName,
+        DateTimeOffset? lastSuccessfulSyncAt, string? lastSeenWriteDate, string status = "success", long version = 1)
+    {
+        lock (_modelStates)
+            _modelStates[(organizationId, connectorId, modelName)] = new OdooModelSyncState(
+                organizationId, connectorId, modelName, lastSuccessfulSyncAt, lastSeenWriteDate,
+                null, status, DateTimeOffset.UtcNow, version);
     }
 
     private long? InsertState(string org, Guid connectorId, string model, OdooModelStateWrite write)

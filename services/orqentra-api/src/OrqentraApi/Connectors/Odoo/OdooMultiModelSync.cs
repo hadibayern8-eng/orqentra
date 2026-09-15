@@ -35,7 +35,11 @@ public sealed record OdooSyncRunModel(
     string?         SkippedReason,
     DateTimeOffset  StartedAt,
     DateTimeOffset? FinishedAt,
-    string?         Error
+    string?         Error,
+    // Not persisted. REQUIRED: the model-state generation the run still owns at completion (Item 11, O1b). There
+    // is no default and no "not tracked" value — a caller that owns nothing passes Lost — so no run can reach the
+    // completion write without saying which generation, if any, it owns.
+    OdooModelStateOwnership StateOwnership
 );
 
 /// <summary>
@@ -63,4 +67,10 @@ public static class SkipReason
     public const string NotRecommended  = "not_recommended";
     public const string NoAdapter       = "no_adapter";
     public const string DiscoveryNeeded = "discovery_required";
+
+    /// <summary>
+    /// The model was attempted but made no authoritative progress because another worker held its records or
+    /// another sync or reset changed its state first (Item 11, O1b). Nothing was overwritten.
+    /// </summary>
+    public const string Contention      = "contention";
 }

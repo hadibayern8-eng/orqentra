@@ -449,7 +449,7 @@ public sealed class OdooStateOwnershipRlsTests
         var repo = NewRepo();
 
         var first = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
-        await repo.SaveModelRunsAsync([ModelRun(first, "success")]);
+        await repo.SaveModelRunsAsync([ModelRun(first, "success", await ReadOwnershipAsync(ConnectorA1))]);
         (await ReadRunModelAsync(first)).Should().Be((1, OrgA, ConnectorA1, "success", 1, 1, 0),
             "the per-model result is persisted before the model state");
         var created = await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model);
@@ -461,16 +461,16 @@ public sealed class OdooStateOwnershipRlsTests
         await SetLastSeenWriteDateAsync(ConnectorA1, Model, "2026-01-01 00:00:00");
 
         var second = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
-        await repo.SaveModelRunsAsync([ModelRun(second, "partial_success", eventsDispatched: 0, failedRecords: 1)]);
+        await repo.SaveModelRunsAsync([ModelRun(second, "partial_success", await ReadOwnershipAsync(ConnectorA1), eventsDispatched: 0, failedRecords: 1)]);
         (await ReadRunModelAsync(second)).Should().Be((1, OrgA, ConnectorA1, "partial_success", 1, 0, 1));
         var advanced = await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model);
-        advanced!.Version.Should().Be(2, "a later run advances exactly the version it read");
+        advanced!.Version.Should().Be(2, "a later run advances exactly the generation it owns");
         advanced.Status.Should().Be("partial_success");
         advanced.LastRunId.Should().Be(second);
         advanced.LastSeenWriteDate.Should().Be("2026-01-01 00:00:00", "the stored cursor is carried through untouched");
 
         var failed = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
-        await repo.SaveModelRunsAsync([ModelRun(failed, "failed", eventsDispatched: 0)]);
+        await repo.SaveModelRunsAsync([ModelRun(failed, "failed", await ReadOwnershipAsync(ConnectorA1), eventsDispatched: 0)]);
         (await ReadRunModelAsync(failed)).Status.Should().Be("failed", "a failed model's result is still recorded");
         (await ReadVersionAsync(ConnectorA1, Model)).Should().Be(2, "a run that did not complete writes no model state");
     }
@@ -482,16 +482,16 @@ public sealed class OdooStateOwnershipRlsTests
         var repo = NewRepo();
         var run = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
 
-        await repo.SaveModelRunsAsync([ModelRun(run, "partial_success", eventsDispatched: 0, failedRecords: 1)]);
+        await repo.SaveModelRunsAsync([ModelRun(run, "partial_success", await ReadOwnershipAsync(ConnectorA1), eventsDispatched: 0, failedRecords: 1)]);
         (await ReadRunModelAsync(run)).Should().Be((1, OrgA, ConnectorA1, "partial_success", 1, 0, 1));
 
         // The same (sync_run_id, model_name) again: the INSERT conflicts and the DO UPDATE branch runs.
-        await repo.SaveModelRunsAsync([ModelRun(run, "success")]);
+        await repo.SaveModelRunsAsync([ModelRun(run, "success", await ReadOwnershipAsync(ConnectorA1))]);
 
         (await ReadRunModelAsync(run)).Should().Be((1, OrgA, ConnectorA1, "success", 1, 1, 0),
             "one row per run and model, updated in place");
         var state = await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model);
-        state!.Version.Should().Be(2, "each completed save advances the version it read");
+        state!.Version.Should().Be(2, "each completed save advances the generation it owns");
         state.Status.Should().Be("success");
         state.LastSeenWriteDate.Should().BeNull();
     }
@@ -503,28 +503,52 @@ public sealed class OdooStateOwnershipRlsTests
         {
             await ResetAsync();
             var repo = NewRepo();
-            await repo.SaveModelRunsAsync([ModelRun(await repo.StartRunAsync(ConnectorA1, OrgA, "real"), "success")]);
+            await repo.SaveModelRunsAsync([ModelRun(await repo.StartRunAsync(ConnectorA1, OrgA, "real"), "success", OdooModelStateOwnership.Absent)]);
             await SetLastSeenWriteDateAsync(ConnectorA1, Model, "2026-03-01 00:00:00");
             var racing = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
+            var owned = await ReadOwnershipAsync(ConnectorA1);   // what the racing run owned when it started
 
             await Task.WhenAll(
-                NewRepo().SaveModelRunsAsync([ModelRun(racing, "success")]),
+                NewRepo().SaveModelRunsAsync([ModelRun(racing, "success", owned)]),
                 NewRepo().ClearSyncStateForModelsAsync(OrgA, ConnectorA1, [Model]));
 
             (await ReadRunModelAsync(racing)).Count.Should().Be(1, "the per-model result is recorded whatever the order");
             var final = await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model);
             final!.LastSeenWriteDate.Should().BeNull("whatever the order, the pre-reset cursor must not survive");
-            if (final.Status == "success")
-            {
-                final.Version.Should().Be(3, "reset first (v2), then the save read the tombstone and advanced it");
-                final.LastRunId.Should().Be(racing);
-            }
-            else
-            {
-                final.Status.Should().Be(OdooModelStateStatus.Reset);
-                final.Version.Should().BeOneOf(new[] { 2L, 3L },
-                    "either the save lost its compare-and-set to the reset (v2) or committed before it (v3)");
-            }
+            final.Status.Should().Be(OdooModelStateStatus.Reset,
+                "the save never adopts the tombstone's generation: it committed before the reset, or lost to it");
+            final.Version.Should().BeOneOf(new[] { 2L, 3L },
+                "either the save lost its compare-and-set to the reset (v2) or committed before it (v3)");
+        }
+    }
+
+    [RequiresBothRlsConnectionsFact]
+    public async Task SaveModelRuns_WithoutAnOwnedGeneration_WritesHistoryOnly_AndNeverReacquiresTheState()
+    {
+        await ResetAsync();
+        var repo = NewRepo();
+        var first = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
+        await repo.SaveModelRunsAsync([ModelRun(first, "success", OdooModelStateOwnership.Absent)]);
+        await SetLastSeenWriteDateAsync(ConnectorA1, Model, "2026-02-01 00:00:00");
+        var before = await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model);
+        before!.Version.Should().Be(1);
+
+        // Lost, and no ownership at all (only reachable by defeating the non-nullable contract), on an existing row
+        // and on a model with no row. Each must write its history and nothing else — no read, no adopted version.
+        foreach (var (label, ownership) in new[] { ("lost", OdooModelStateOwnership.Lost), ("none", null!) })
+        {
+            var run = await repo.StartRunAsync(ConnectorA1, OrgA, "real");
+            await repo.SaveModelRunsAsync([ModelRun(run, "success", ownership)]);
+            (await ReadRunModelAsync(run)).Should().Be((1, OrgA, ConnectorA1, "success", 1, 1, 0),
+                "the {0} run's per-model history is still recorded", label);
+            (await repo.GetModelSyncStateAsync(OrgA, ConnectorA1, Model)).Should().BeEquivalentTo(before,
+                "the {0} run neither re-read nor advanced the existing generation", label);
+
+            var absentRun = await repo.StartRunAsync(ConnectorA2, OrgA, "real");
+            await repo.SaveModelRunsAsync([ModelRun(absentRun, "success", ownership, connectorId: ConnectorA2)]);
+            (await ReadRunModelAsync(absentRun)).Should().Be((1, OrgA, ConnectorA2, "success", 1, 1, 0));
+            (await repo.GetModelSyncStateAsync(OrgA, ConnectorA2, Model)).Should().BeNull(
+                "the {0} run did not claim the absence it never observed", label);
         }
     }
 
@@ -584,8 +608,8 @@ public sealed class OdooStateOwnershipRlsTests
         await ResetAsync();
         var runA = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
         var runB = await NewRepo().StartRunAsync(ConnectorB1, OrgB, "real");
-        await NewRepo().SaveModelRunsAsync([ModelRun(runA, "success")]);
-        await NewRepo().SaveModelRunsAsync([ModelRun(runB, "success", organizationId: OrgB, connectorId: ConnectorB1)]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runA, "success", OdooModelStateOwnership.Absent)]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runB, "success", OdooModelStateOwnership.Absent, organizationId: OrgB, connectorId: ConnectorB1)]);
 
         foreach (var (org, own, foreign) in new[] { (OrgA, runA, runB), (OrgB, runB, runA) })
         {
@@ -604,7 +628,7 @@ public sealed class OdooStateOwnershipRlsTests
     {
         await ResetAsync();
         var run = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
-        await NewRepo().SaveModelRunsAsync([ModelRun(run, "success")]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(run, "success", OdooModelStateOwnership.Absent)]);
         (await ReadRunModelAsync(run)).Count.Should().Be(1, "the row exists, so zero below is a real denial");
 
         // Pooling off: a recycled session could carry a reset-but-defined setting, which is a different case.
@@ -625,7 +649,7 @@ public sealed class OdooStateOwnershipRlsTests
     {
         await ResetAsync();
         var run = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
-        await NewRepo().SaveModelRunsAsync([ModelRun(run, "success")]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(run, "success", OdooModelStateOwnership.Absent)]);
 
         foreach (var context in new[] { string.Empty, "not-a-uuid" })
         {
@@ -651,11 +675,11 @@ public sealed class OdooStateOwnershipRlsTests
     {
         await ResetAsync();
         var runA = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
-        await NewRepo().SaveModelRunsAsync([ModelRun(runA, "success")]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runA, "success", OdooModelStateOwnership.Absent)]);
 
         // Org B presents org A's run id. The conflict lands on a row org B's policy cannot see.
         var act = () => NewRepo().SaveModelRunsAsync(
-            [ModelRun(runA, "failed", eventsDispatched: 9, failedRecords: 9, organizationId: OrgB, connectorId: ConnectorB1)]);
+            [ModelRun(runA, "failed", OdooModelStateOwnership.Absent, eventsDispatched: 9, failedRecords: 9, organizationId: OrgB, connectorId: ConnectorB1)]);
 
         (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("42501",
             "the DO UPDATE branch is refused by row-level security, not silently applied");
@@ -670,9 +694,9 @@ public sealed class OdooStateOwnershipRlsTests
         var runA1 = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
         var runA2 = await NewRepo().StartRunAsync(ConnectorA2, OrgA, "real");
 
-        await NewRepo().SaveModelRunsAsync([ModelRun(runA1, "success")]);
-        await NewRepo().SaveModelRunsAsync([ModelRun(runA2, "partial_success", eventsDispatched: 0, failedRecords: 1, connectorId: ConnectorA2)]);
-        await NewRepo().SaveModelRunsAsync([ModelRun(runA2, "success", connectorId: ConnectorA2)]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runA1, "success", await ReadOwnershipAsync(ConnectorA1))]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runA2, "partial_success", await ReadOwnershipAsync(ConnectorA2), eventsDispatched: 0, failedRecords: 1, connectorId: ConnectorA2)]);
+        await NewRepo().SaveModelRunsAsync([ModelRun(runA2, "success", await ReadOwnershipAsync(ConnectorA2), connectorId: ConnectorA2)]);
 
         // RLS is the organization boundary, so both rows are visible inside org A; the row key is the run,
         // and each run belongs to exactly one connector.
@@ -707,12 +731,20 @@ public sealed class OdooStateOwnershipRlsTests
     private static OdooModelStateWrite Write(string status, string? lastSeen = null)
         => new(DateTimeOffset.UtcNow, lastSeen, Guid.NewGuid(), status);
 
+    /// <summary>A per-model result. The generation it owns is always explicit, exactly as the orchestrator passes it.</summary>
     private static OdooSyncRunModel ModelRun(
-        Guid syncRunId, string status, int eventsDispatched = 1, int failedRecords = 0,
+        Guid syncRunId, string status, OdooModelStateOwnership ownership, int eventsDispatched = 1, int failedRecords = 0,
         string organizationId = OrgA, Guid? connectorId = null)
         => new(syncRunId, organizationId, connectorId ?? ConnectorA1, Model, status,
                RecordsFetched: 1, EventsDispatched: eventsDispatched, DuplicatesSkipped: 0, FailedRecords: failedRecords,
-               SkippedReason: null, StartedAt: DateTimeOffset.UtcNow, FinishedAt: DateTimeOffset.UtcNow, Error: null);
+               SkippedReason: null, StartedAt: DateTimeOffset.UtcNow, FinishedAt: DateTimeOffset.UtcNow, Error: null,
+               StateOwnership: ownership);
+
+    /// <summary>What a run owns after the orchestrator's execution-start read: the absence, or the version read.</summary>
+    private static async Task<OdooModelStateOwnership> ReadOwnershipAsync(Guid connectorId)
+        => await NewRepo().GetModelSyncStateAsync(OrgA, connectorId, Model) is { } state
+            ? OdooModelStateOwnership.AtVersion(state.Version, state.LastSeenWriteDate)
+            : OdooModelStateOwnership.Absent;
 
     // Mirrors the statement in PostgresOdooSyncHistoryRepository.SaveModelRunsAsync, which the end-to-end
     // tests above execute for real; this copy exists only to show the INSERT and ON CONFLICT halves apart.

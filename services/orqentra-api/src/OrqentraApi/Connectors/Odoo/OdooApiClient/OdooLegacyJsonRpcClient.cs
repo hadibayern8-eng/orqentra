@@ -392,9 +392,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
         string model,
         IReadOnlyList<object[]>? domain,
         IReadOnlyList<string> fields,
-        int limit = 50,
+        int limit,
+        string order,
         CancellationToken ct = default)
     {
+        if (!OdooSourceOrder.IsSupported(order))
+            return new OdooFetchRecordsResult(false, [], "Unsupported search order.");
+
         try
         {
             object[] domainArg = domain is null || domain.Count == 0
@@ -413,7 +417,7 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
                     {
                         ["fields"] = fields.ToArray(),
                         ["limit"]  = limit,
-                        ["order"]  = "id desc",
+                        ["order"]  = order,
                     },
                 },
             };

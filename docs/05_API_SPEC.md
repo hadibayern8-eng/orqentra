@@ -219,6 +219,13 @@ that it executed.
 
 No route, request or response shape changed, and no error code was added.
 
+**Paged backfill (Item 11, O1b).** Backfill no longer reads a fixed 500 records per model: it pages the whole requested
+range from the source, `from` inclusive at its second and `to` inclusive at its whole displayed second. A model that
+reaches its page or time ceiling reports `partial_success` with a warning, one that exceeds the single-second cohort
+ceiling reports `failed` with a reason, and a model that could not be read — including an Odoo connector using the
+unverified `json2` API mode — keeps the operation from reporting `success`. The response shape is unchanged. Details:
+`docs/06_CONNECTOR_FRAMEWORK.md`, "Item 11, O1b".
+
 ---
 
 ## Retired Source-Wide Odoo Reads

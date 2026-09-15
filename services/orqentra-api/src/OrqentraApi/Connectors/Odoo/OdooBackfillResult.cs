@@ -40,7 +40,7 @@ public sealed record OdooBackfillResult
 
     /// <summary>
     /// Non-fatal informational warnings (e.g. "fallback to sale.order — run discovery first",
-    /// "date range exceeds 90 days — only the most recent 500 records per model were fetched").
+    /// "a model stopped at its page ceiling before the requested range was fully read").
     /// Empty list when no warnings.
     /// </summary>
     [JsonPropertyName("warnings")]

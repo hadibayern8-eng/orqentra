@@ -443,7 +443,7 @@ public sealed class OperationalExecutionStructureTests
     /// recorded one — the audit/execution disagreement the frozen plan exists to prevent.
     /// </summary>
     [Fact]
-    public void TheBackfillExecutor_HoldsOnlyItsSevenSourceDependencies()
+    public void TheBackfillExecutor_HoldsOnlyItsSourceDependencies()
     {
         var dependencies = typeof(OdooBackfillExecutor)
             .GetConstructors()
@@ -462,6 +462,10 @@ public sealed class OperationalExecutionStructureTests
             typeof(System.Net.Http.IHttpClientFactory),                 // the ingest boundary
             typeof(Microsoft.Extensions.Configuration.IConfiguration),  // the ingest base URL
             typeof(Microsoft.Extensions.Logging.ILogger<>),
+            // Item 11, O1b: the paged read's time budget and ceilings. Both optional, both source-execution
+            // concerns — the system clock and the approved limits in production — never admission or planning.
+            typeof(TimeProvider),
+            typeof(OdooScanLimits),
         }, "the executor owns source execution and nothing about admission or planning");
     }
 

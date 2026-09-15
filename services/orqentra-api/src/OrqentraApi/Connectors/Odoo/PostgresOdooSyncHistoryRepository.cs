@@ -465,23 +465,35 @@ public sealed class PostgresOdooSyncHistoryRepository(
                 (object?)run.Error ?? DBNull.Value));
             await insertCmd.ExecuteNonQueryAsync(ct);
 
-            // Record odoo_model_sync_state only for runs that completed (not skipped). VERSION-FENCED:
-            // read the row, then insert version 1 or advance exactly the version read. The written fields
-            // are the pre-O1a ones, and last_seen_write_date is carried through untouched, so the cursor
-            // the next run reads is unchanged. A lost write is contention: logged, never retried.
+            // Record odoo_model_sync_state only for runs that completed (not skipped). VERSION-FENCED, and the
+            // written cursor is the one the owned generation already holds, so the next run's cursor is
+            // unchanged. A lost write is contention: logged, never retried.
             if (run.Status is "success" or "partial_success")
             {
-                var current = await ReadModelStateAsync(conn, orgGuid, run.ConnectorId, run.ModelName, ct);
+                // OWNED GENERATION ONLY (Item 11, O1b). State ownership is never reacquired: the row is never
+                // read here. A run that does not own a generation — lost, or no ownership at all — writes history
+                // only, because a newer version it could find belongs to a worker that is still progressing, and
+                // bumping it would make that worker lose its next compare-and-set.
+                if (run.StateOwnership is not { Owned: true } owned)
+                {
+                    logger?.LogInformation(
+                        "Odoo model state completion skipped — this run does not own the state generation " +
+                        "connector_id={ConnectorId} model={Model} run_id={RunId}",
+                        run.ConnectorId, run.ModelName, run.SyncRunId);
+                    continue;
+                }
+
                 var write = new OdooModelStateWrite(
                     LastSuccessfulSyncAt: run.FinishedAt ?? run.StartedAt,
-                    LastSeenWriteDate:    current?.LastSeenWriteDate,
+                    LastSeenWriteDate:    owned.LastSeenWriteDate,
                     LastRunId:            run.SyncRunId,
                     Status:               run.Status);
 
-                var newVersion = current is null
-                    ? await InsertModelStateAsync(conn, orgGuid, run.ConnectorId, run.ModelName, write, ct)
-                    : await AdvanceModelStateAsync(
-                        conn, orgGuid, run.ConnectorId, run.ModelName, current.Version, write, ct);
+                // Absent → the version-1 insert only; AtVersion(v) → the compare-and-set on v only.
+                var newVersion = owned.Version is { } expected
+                    ? await AdvanceModelStateAsync(
+                        conn, orgGuid, run.ConnectorId, run.ModelName, expected, write, ct)
+                    : await InsertModelStateAsync(conn, orgGuid, run.ConnectorId, run.ModelName, write, ct);
 
                 if (newVersion is null)
                 {

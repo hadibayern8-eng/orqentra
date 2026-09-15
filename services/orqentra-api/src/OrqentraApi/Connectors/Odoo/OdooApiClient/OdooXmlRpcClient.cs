@@ -504,9 +504,13 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
         string model,
         IReadOnlyList<object[]>? domain,
         IReadOnlyList<string> fields,
-        int limit = 50,
+        int limit,
+        string order,
         CancellationToken ct = default)
     {
+        if (!OdooSourceOrder.IsSupported(order))
+            return new OdooFetchRecordsResult(false, [], "Unsupported search order.");
+
         try
         {
             // Build domain XML: wrap each [field, op, value] tuple as a nested array
@@ -531,7 +535,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Struct(
                     ("fields", Arr(fields.Select(Str).ToArray())),
                     ("limit",  Int(limit)),
-                    ("order",  Str("id desc"))));
+                    ("order",  Str(order))));
 
             var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
             var records  = ParseRawStructListAsDict(response);

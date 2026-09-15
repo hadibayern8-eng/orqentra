@@ -265,23 +265,26 @@ public sealed class OdooSyncExecutor(
                 }
             }
 
+            // ── THE RUN STATUS (Item 11, O1b) ─────────────────────────────────────────────────────
+            // Derived from the per-model statuses, not from a failed-record count: a model can now end
+            // incomplete with zero failed records (a page or time ceiling, a record another worker holds,
+            // a state change by another sync), and none of those is a clean cycle.
+            var multiStatus = outcome.DecideRunStatus();
+
             // ── A CLEAN CYCLE OWNS last_successful_sync_at, AND EVENT VOLUME DOES NOT ─────────────
-            // Reached the source, ran the model loop, ended with no failed records. That is a clean sync
-            // even when zero upstream records changed, every fetched record was a duplicate and zero
-            // events were dispatched.
+            // Reached the source, ran the model loop, and every enabled model read its whole window with
+            // every record terminal. That is a clean sync even when zero upstream records changed, every
+            // fetched record was a duplicate and zero events were dispatched.
             //
             // Status and the failure streak are NOT touched here: the reachability observation above
-            // already recorded that the source answered. TotalFailed > 0 records NO connector health at
-            // all — a record that failed to reach ingest is a downstream problem, and blaming the source
-            // for it would be wrong. Those failures are in odoo_sync_runs, where sync history belongs.
-            if (outcome.TotalFailed == 0)
+            // already recorded that the source answered. A partial, failed or skipped run records NO
+            // connector health at all — a record that failed to reach ingest, claim contention and a state
+            // compare-and-set loss are not source failures, and blaming the source for them would be wrong.
+            // Those outcomes are in odoo_sync_runs, where sync history belongs.
+            if (multiStatus == "success")
             {
                 await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
             }
-
-            var multiStatus = outcome.TotalFailed == 0 ? "success"
-                            : outcome.TotalDispatched > 0 ? "partial_success"
-                            : "failed";
 
             logger.LogInformation(
                 "Odoo multi-model sync completed connector_id={ConnectorId} mode={Mode} " +

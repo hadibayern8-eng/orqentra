@@ -282,10 +282,11 @@ UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `T
 
 ### Odoo state ownership fencing (V039)
 
-> **Status: Item 11, O1a — implemented and tested, pending review and commit.** V039 is **APPLIED and
-> FROZEN** on the development database (Flyway checksum `-1710959514`, file SHA-256
-> `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`). O1b (paged extraction and H1
-> full current-state reconciliation) is **NOT STARTED**; neither Item 11 nor O1 is complete.
+> **Status: Item 11.** O1a (these ownership columns) is committed locally and **not pushed**; O1b (paged
+> extraction, the source-derived cursor and H1 full current-state reconciliation) is **implemented and tested,
+> pending review**, and uses this schema unchanged — no new migration. V039 is **APPLIED and FROZEN** on the
+> development database (Flyway checksum `-1710959514`, file SHA-256
+> `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`). Neither O1 nor Item 11 is complete.
 
 V039 adds two ownership tokens to the Odoo-shaped durable state (V019/V022/V025) and nothing else: no
 index, no policy, no data change, no grant, no rename. The shapes are the ones V038 already uses for
@@ -304,12 +305,12 @@ and can repeat after a database clock step.
   tombstone).
 - Every later write is a compare-and-set on the version the caller read: `SET … version = version + 1
   … WHERE <primary key> AND version = @expected_version RETURNING version`. Zero rows means ownership was
-  lost; the loss is logged and not retried. `last_seen_write_date` is carried through unchanged — O1a
-  changes no cursor semantics.
+  lost; the loss is logged and not retried. The run's completion write carries `last_seen_write_date`
+  through unchanged; only the scan's own watermark advance moves it (see "Cursor meaning" below).
 - **Reset writes a tombstone instead of deleting.** Status `reset`, `last_successful_sync_at`,
   `last_seen_write_date` and `last_run_id` NULL, version advanced (inserted at 1 when no row existed),
-  **in the same transaction** as the delete of that model's `odoo_synced_records` claims. The incremental
-  read trusts only status `success`, so the next sync takes a full snapshot.
+  **in the same transaction** as the delete of that model's `odoo_synced_records` claims. The NULL
+  watermark makes the next sync a full current-state reconciliation.
 - The runtime role has **no `DELETE`** on this table. A monotonic version only fences if a row is never
   deleted and re-inserted — otherwise a worker holding version 1 of a deleted row could commit against a
   brand-new version 1 (ABA).
@@ -339,8 +340,25 @@ and can repeat after a database clock step.
 > and the table's RLS policy are unchanged. Per-model history missing for the affected runs is not
 > reconstructed. Details: `docs/06_CONNECTOR_FRAMEWORK.md`, "Item 11, O1a".
 
-Not in O1a: stale `running` run cleanup after a hard crash, the O1b paged `write_date`/`id` cursor, and
-H1 reconciliation. `last_seen_write_date` is not yet an active read cursor.
+**Cursor meaning (Item 11, O1b).** For an incremental model, `last_seen_write_date` is THE Sync source
+watermark: Odoo's raw UTC `write_date` string, exactly `yyyy-MM-dd HH:mm:ss`, of the newest source second whose
+rows were all read and all reached a terminal claim. It is advanced during the scan with the version
+compare-and-set above and never moves backwards. A NULL, absent or malformed value means full current-state
+reconciliation (no `write_date` lower bound); otherwise the next window starts 30 minutes below it, inclusive.
+`last_successful_sync_at` is **informational only** and is never read as a cursor. A mid-run watermark advance
+records status `partial_success`; the run's completion write records the final model status. Full-snapshot
+models (such as `product.pricelist`) never write a watermark. Backfill never writes this row.
+
+**Owned generation only (Item 11, O1b).** A worker mutates this row only with the generation it owns: the
+version-1 insert for the absence it read, or the version its latest successful compare-and-set returned. Once a
+compare-and-set is lost (to another worker or a reset tombstone), or a write's outcome is unknown, ownership is gone
+for the rest of the run and is never reacquired. The run's completion write uses the owned version with **no fresh
+read**, and is **skipped entirely** when ownership was lost — the loser still writes its `odoo_sync_run_models`
+history row. The completion writer never reads this row, and a per-model result without an owned generation writes
+history only — there is no read-latest-then-advance path. A completion compare-and-set that loses is logged as
+contention and not retried. Every actual mutation still increments the version.
+
+Not implemented: stale `running` run cleanup after a hard crash.
 
 ### entity_canonical
 

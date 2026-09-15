@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using FluentAssertions;
@@ -336,6 +337,72 @@ public sealed class OdooStateOwnershipTests
         rig.History.Marks.Should().BeEmpty();
     }
 
+    // ── Completion state ownership is never reacquired (Item 11, O1b) ───────────
+
+    [Fact]
+    public void EveryRunModel_MustNameItsStateOwnership_WhichHasNoDefaultAndIsNeverNull()
+    {
+        // Compilation enforces this for every constructor call: omitting the argument does not compile, and passing
+        // null is a nullability warning. This pins the contract itself, so it cannot silently become optional again.
+        var constructor = typeof(OdooSyncRunModel).GetConstructors().Should().ContainSingle().Subject;
+        var parameter = constructor.GetParameters().Single(p => p.Name == nameof(OdooSyncRunModel.StateOwnership));
+        parameter.ParameterType.Should().Be(typeof(OdooModelStateOwnership));
+        parameter.IsOptional.Should().BeFalse("a default would let a run reach the completion write owning nothing");
+        parameter.HasDefaultValue.Should().BeFalse();
+
+        var nullability = new NullabilityInfoContext();
+        nullability.Create(parameter).WriteState.Should().Be(NullabilityState.NotNull);
+        nullability.Create(typeof(OdooSyncRunModel).GetProperty(nameof(OdooSyncRunModel.StateOwnership))!)
+            .ReadState.Should().Be(NullabilityState.NotNull);
+    }
+
+    [Fact]
+    public void TheCompletionWrite_NeverReadsModelState_SoItCannotReacquireAGeneration()
+    {
+        var source = File.ReadAllText(Path.Combine(ApiProjectRoot(),
+            "src", "OrqentraApi", "Connectors", "Odoo", "PostgresOdooSyncHistoryRepository.cs"));
+        var start = source.IndexOf("public async Task SaveModelRunsAsync(", StringComparison.Ordinal);
+        start.Should().BeGreaterThan(0);
+        var end = source.IndexOf("\n    public ", start + 1, StringComparison.Ordinal);
+        end.Should().BeGreaterThan(start);
+        var body = System.Text.RegularExpressions.Regex.Replace(
+            source[start..end], @"//.*?$", "", System.Text.RegularExpressions.RegexOptions.Multiline);
+
+        body.Should().Contain("AdvanceModelStateAsync", "the method under inspection is the completion writer");
+        body.Should().NotContain("ReadModelStateAsync", "the completion write must not read the row it writes");
+        body.Should().NotContain("GetModelSyncStateAsync");
+        body.Should().NotContainEquivalentOf("FROM odoo_model_sync_state");
+    }
+
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("none")]
+    public async Task TheInMemoryDouble_KeepsTheSameContract_HistoryOnly_WithoutAnOwnedGeneration(string label)
+    {
+        var history = new InMemoryOdooSyncHistoryRepository();
+        history.SeedModelState(OrgId, ConnectorId, "sale.order", null, "2026-02-01 00:00:00", version: 1);
+        var ownership = label == "lost" ? OdooModelStateOwnership.Lost : null!;
+        var run = new OdooSyncRunModel(Guid.NewGuid(), OrgId, ConnectorId, "sale.order", "success", 1, 1, 0, 0, null,
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null, ownership);
+        var absent = run with { ModelName = "account.move" };
+
+        await history.SaveModelRunsAsync([run, absent]);
+
+        history.SavedModelRuns.Should().HaveCount(2);
+        (await history.GetModelSyncStateAsync(OrgId, ConnectorId, "sale.order"))!.Version.Should().Be(1);
+        (await history.GetModelSyncStateAsync(OrgId, ConnectorId, "account.move")).Should().BeNull();
+        history.CompletionWrites.Should().OnlyContain(c => c.Outcome == "skipped_ownership_lost");
+    }
+
+    private static string ApiProjectRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "OrqentraApi")))
+            dir = dir.Parent;
+        dir.Should().NotBeNull("the orqentra-api project root must be locatable from the test output");
+        return dir!.FullName;
+    }
+
     // ── Fixtures ──────────────────────────────────────────────────────────────
 
     private static readonly IReadOnlyDictionary<string, object?> SaleOrder =
@@ -560,7 +627,7 @@ public sealed class OdooStateOwnershipTests
         public virtual Task<OdooFetchRecordsResult> FetchRecordsAsync(
             string db, int uid, string apiKey, string model,
             IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-            int limit = 50, CancellationToken ct = default)
+            int limit, string order, CancellationToken ct = default)
         {
             if (onFetch is not null)
             {
@@ -570,7 +637,7 @@ public sealed class OdooStateOwnershipTests
             }
 
             return Task.FromResult(model == "sale.order"
-                ? new OdooFetchRecordsResult(true, [SaleOrder], null)
+                ? OdooFakeSearch.Apply([SaleOrder], domain, limit, order)
                 : new OdooFetchRecordsResult(true, [], null));
         }
     }
@@ -581,7 +648,7 @@ public sealed class OdooStateOwnershipTests
         public override Task<OdooFetchRecordsResult> FetchRecordsAsync(
             string db, int uid, string apiKey, string model,
             IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-            int limit = 50, CancellationToken ct = default)
+            int limit, string order, CancellationToken ct = default)
         {
             if (onFetch is null)
                 return Task.FromResult(new OdooFetchRecordsResult(true, [], null));

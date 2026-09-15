@@ -100,8 +100,8 @@ public sealed class OdooBackfillService(
         {
             warnings.Add(
                 $"Date range spans {(int)(toDate - fromDate).TotalDays} days. " +
-                "Only the most recent records per model are fetched (limit 500). " +
-                "Consider narrowing the range for complete coverage.");
+                "Each model is paged through the whole range, but a model that reaches its page or time " +
+                "ceiling stops early and reports partial_success. Consider narrowing the range.");
         }
 
         plan = plan with { Warnings = warnings };

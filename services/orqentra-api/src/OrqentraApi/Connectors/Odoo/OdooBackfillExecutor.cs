@@ -49,10 +49,15 @@ public sealed class OdooBackfillExecutor(
     IEventRepository eventRepository,
     IHttpClientFactory httpClientFactory,
     IConfiguration appConfiguration,
-    ILogger<OdooBackfillExecutor> logger)
+    ILogger<OdooBackfillExecutor> logger,
+    TimeProvider? timeProvider = null,
+    OdooScanLimits? scanLimits = null)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+    private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
+    private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
 
     /// <summary>
     /// The canonical persisted identity, compared ORDINALLY against the persisted <c>source_system</c>
@@ -212,6 +217,7 @@ public sealed class OdooBackfillExecutor(
         var totalRepublished = 0;
         var totalPresent     = 0;
         var totalFailed      = 0;
+        var warnings         = request.Plan.Warnings.ToList();
 
         foreach (var modelName in request.Plan.Models)
         {
@@ -241,7 +247,7 @@ public sealed class OdooBackfillExecutor(
                     detectedFrom?.ToString("O") ?? "null", modelName, organizationId);
             }
 
-            var modelResult = await RunModelBackfillAsync(
+            var (modelResult, modelWarnings) = await RunModelBackfillAsync(
                 organizationId, connectorId, adapter, request.Plan,
                 client!, uid, apiKey, db,
                 connTz, connFmt,
@@ -251,6 +257,7 @@ public sealed class OdooBackfillExecutor(
                 ingestUrl, httpClient, ct);
 
             modelResults.Add(modelResult);
+            warnings.AddRange(modelWarnings);
             totalScanned     += modelResult.RecordsScanned;
             totalMissing     += modelResult.EventsMissing;
             totalRepublished += modelResult.EventsRepublished;
@@ -258,8 +265,12 @@ public sealed class OdooBackfillExecutor(
             totalFailed      += modelResult.FailedRecords;
         }
 
-        var overallStatus = totalFailed == 0 ? "success"
-            : totalRepublished > 0 ? "partial_success"
+        // NEVER A SILENT SUCCESS (Item 11, O1b). A model that stopped at a ceiling, or that could not be read at
+        // all, keeps the operation from reporting success even when it counted no failed record.
+        var anyIncomplete = modelResults.Any(m => m.Status == "partial_success");
+        var anyFailedModel = modelResults.Any(m => m.Status == "failed");
+        var overallStatus = totalFailed == 0 && !anyIncomplete && !anyFailedModel ? "success"
+            : totalRepublished > 0 || anyIncomplete ? "partial_success"
             : "failed";
 
         logger.LogInformation(
@@ -283,16 +294,23 @@ public sealed class OdooBackfillExecutor(
             Status                    = request.DryRun ? "dry_run" : overallStatus,
             StartedAt                 = startedAt,
             CompletedAt               = DateTimeOffset.UtcNow,
-            Warnings                  = request.Plan.Warnings.ToList(),
+            Warnings                  = warnings,
         };
     }
 
     /// <summary>
-    /// One model's backfill. Moved verbatim from the service apart from taking the frozen
-    /// <see cref="OdooBackfillPlan"/> instead of a discovery snapshot — the only thing the snapshot
-    /// was ever consulted for was this model's available-field set.
+    /// One model's backfill, PAGED (Item 11, O1b).
+    ///
+    /// The fixed 500-row read is gone. The model is read through <see cref="OdooWindowScanner"/> over one fixed
+    /// source window: <c>write_date &gt;= floor(from)</c> (for incremental models — full-snapshot models keep
+    /// ignoring <c>from</c>, exactly as their search domain always did) and <c>write_date &lt; floor(to) + 1s</c>,
+    /// which keeps <c>to</c> inclusive at the second Odoo displays. The upper edge is probed from the source, never
+    /// taken from the wall clock. A ceiling ends the model as partial_success with a warning, never as success.
+    ///
+    /// BACKFILL NEVER TOUCHES THE SYNC WATERMARK. It holds no model state and calls no state write; it only
+    /// republishes and records claims dispatch-first.
     /// </summary>
-    private async Task<OdooBackfillModelResult> RunModelBackfillAsync(
+    private async Task<(OdooBackfillModelResult Result, IReadOnlyList<string> Warnings)> RunModelBackfillAsync(
         string organizationId, Guid connectorId,
         IOdooModelSyncAdapter adapter, OdooBackfillPlan plan,
         IOdooApiClient client, int uid, string apiKey, string db,
@@ -303,58 +321,35 @@ public sealed class OdooBackfillExecutor(
         string ingestUrl, HttpClient httpClient,
         CancellationToken ct)
     {
-        var modelName = adapter.ModelName;
+        var modelName   = adapter.ModelName;
+        var budgetStart = _clock.GetUtcNow();
+        var warnings    = new List<string>();
 
-        // Build search domain: start from since=fromDate, then append to-filter manually.
-        var domain = new List<object[]>(adapter.BuildSearchDomain(fromDate) ?? []);
-        if (toDate.HasValue)
+        OdooBackfillModelResult Failed(string? error) => new()
         {
-            var toStr = toDate.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss");
-            domain.Add(["write_date", "<=", toStr]);
-        }
+            Model = modelName, Status = "failed", Error = error, DetectedFrom = detectedFrom,
+        };
 
-        var availableFields = plan.FieldsFor(modelName);
-        var fieldList       = adapter.BuildFieldList(availableFields);
+        // ── JSON-2 FAILS CLOSED ───────────────────────────────────────────────
+        if (!OdooPagedExtraction.IsVerifiedFor(client.ApiMode))
+            return (Failed(OdooPagedExtraction.UnverifiedModeReason), warnings);
 
-        OdooFetchRecordsResult fetchResult;
-        try
-        {
-            fetchResult = await client.FetchRecordsAsync(
-                db, uid, apiKey, modelName,
-                domain.Count > 0 ? domain : null,
-                fieldList, limit: 500, ct);
-        }
-        catch (Exception ex)
+        DateTime? lower = adapter.SupportsIncrementalSync && fromDate is { } from ? OdooSourceTime.Floor(from) : null;
+        DateTime? upper = toDate is { } to ? OdooSourceTime.Floor(to).AddSeconds(1) : null;
+
+        var fieldList = OdooPagedExtraction.WithScanFields(adapter.BuildFieldList(plan.FieldsFor(modelName)));
+        var source    = new OdooScanSource(client, db, uid, apiKey, modelName, fieldList);
+
+        var probe = await OdooWindowScanner.ProbeAsync(source, lower, upper, ct);
+        if (!probe.Success)
         {
             logger.LogWarning(
-                "Backfill fetch threw model={Model} connector={ConnectorId}: {Error}",
-                modelName, connectorId, ex.Message);
-            return new OdooBackfillModelResult
-            {
-                Model  = modelName, Status = "failed",
-                Error  = ex.Message,
-            };
+                "Backfill cutoff probe failed model={Model} connector={ConnectorId}: {Error}",
+                modelName, connectorId, probe.Error);
+            return (Failed(probe.Error), warnings);
         }
 
-        if (!fetchResult.Success)
-        {
-            return new OdooBackfillModelResult
-            {
-                Model  = modelName, Status = "failed",
-                Error  = fetchResult.Error,
-            };
-        }
-
-        // For rebuild_missing_events: load set of already-present (recordId, eventType) from ClickHouse.
-        IReadOnlySet<(string, string)> existingKeys = new HashSet<(string, string)>();
-        if (mode == OdooBackfillModes.RebuildMissingEvents)
-        {
-            existingKeys = await eventRepository.GetExistingEventKeysForModelAsync(
-                organizationId, connectorId.ToString(), modelName,
-                fromDate, toDate, ct);
-        }
-
-        var scanned         = fetchResult.Records.Count;
+        var scanned         = 0;
         var missing         = 0;
         var republished     = 0;
         var present         = 0;
@@ -362,83 +357,143 @@ public sealed class OdooBackfillExecutor(
         string? firstError  = null;
         var failedIds       = new List<string>();
 
-        foreach (var record in fetchResult.Records)
+        OdooScanStop stop = OdooScanStop.Complete;
+        string? scanError = null;
+
+        if (probe.Cutoff is { } cutoff)
         {
-            AdapterEvent? mapped;
-            try
+            var scanner = new OdooWindowScanner(source, lower, cutoff, _limits, _clock, budgetStart);
+
+            await foreach (var batch in scanner.ReadAsync(ct))
             {
-                mapped = adapter.MapRecord(
-                    record, connectorId.ToString(), organizationId, connTz, connFmt);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    "Backfill MapRecord threw model={Model} connector={ConnectorId}: {Error}",
-                    modelName, connectorId, ex.Message);
-                firstError ??= $"MapRecord error: {ex.Message}";
-                failed++;
-                continue;
-            }
-
-            if (mapped is null) { firstError ??= "Adapter returned null for a record"; failed++; continue; }
-
-            // Idempotency key (same algorithm as normal sync).
-            var iKey = ComputeIdempotencyKey(
-                organizationId, connectorId.ToString(),
-                modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
-
-            if (mode == OdooBackfillModes.RebuildMissingEvents)
-            {
-                var alreadyPresent = existingKeys.Contains((mapped.RecordId, mapped.EventType));
-                if (alreadyPresent) { present++; continue; }
-                missing++;
-            }
-
-            if (dryRun) { if (mode != OdooBackfillModes.RebuildMissingEvents) missing++; continue; }
-
-            // Dispatch to ingest — DISPATCH-FIRST, deliberately without a prior claim: force_republish and
-            // rebuild_missing_events exist to re-emit versions a claim already records as dispatched.
-            try
-            {
-                var json    = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
-                using var c = new StringContent(json, Encoding.UTF8, "application/json");
-                using var r = await httpClient.PostAsync($"{ingestUrl}/v1/events", c, ct);
-
-                if (r.IsSuccessStatusCode)
+                // Map the page first: rebuild_missing_events needs the page's event-time span for its lookup.
+                var mappedRows = new List<(AdapterEvent Event, string Json, DateTimeOffset? EventTime)>(batch.Rows.Count);
+                foreach (var row in batch.Rows)
                 {
-                    await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
-                    republished++;
+                    scanned++;
+                    AdapterEvent? mapped;
+                    try
+                    {
+                        mapped = adapter.MapRecord(
+                            row.Record, connectorId.ToString(), organizationId, connTz, connFmt);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            "Backfill MapRecord threw model={Model} connector={ConnectorId}: {Error}",
+                            modelName, connectorId, ex.Message);
+                        firstError ??= $"MapRecord error: {ex.Message}";
+                        failed++;
+                        continue;
+                    }
+
+                    if (mapped is null) { firstError ??= "Adapter returned null for a record"; failed++; continue; }
+
+                    var element = JsonSerializer.SerializeToElement(mapped.Payload, JsonOpts);
+                    DateTimeOffset? eventTime =
+                        element.ValueKind == JsonValueKind.Object
+                        && element.TryGetProperty("event_time", out var et) && et.ValueKind == JsonValueKind.String
+                        && DateTimeOffset.TryParse(et.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed)
+                            ? parsed : null;
+                    mappedRows.Add((mapped, element.GetRawText(), eventTime));
                 }
-                else
+
+                // For rebuild_missing_events: the already-present (recordId, eventType) set for THIS PAGE only, through
+                // the existing ClickHouse lookup. Its window is the page's own event-time span, clipped to the
+                // requested range, so no set for the whole range is ever held.
+                IReadOnlySet<(string, string)> existingKeys = new HashSet<(string, string)>();
+                if (mode == OdooBackfillModes.RebuildMissingEvents
+                    && PageLookupWindow(mappedRows.Select(m => m.EventTime), fromDate, toDate) is { } window)
                 {
-                    var body = await r.Content.ReadAsStringAsync(ct);
-                    var bodySnippet = body.Length > 200 ? body[..200] : body;
-                    var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.StatusCode} — {bodySnippet}";
-                    logger.LogWarning(
-                        "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
-                        modelName, mapped.RecordId, (int)r.StatusCode, bodySnippet);
-                    firstError ??= errMsg;
-                    if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                    failed++;
+                    existingKeys = await eventRepository.GetExistingEventKeysForModelAsync(
+                        organizationId, connectorId.ToString(), modelName,
+                        window.From, window.To, ct);
+                }
+
+                foreach (var (mapped, json, _) in mappedRows)
+                {
+                    // Idempotency key (same algorithm as normal sync).
+                    var iKey = ComputeIdempotencyKey(
+                        organizationId, connectorId.ToString(),
+                        modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
+
+                    if (mode == OdooBackfillModes.RebuildMissingEvents)
+                    {
+                        var alreadyPresent = existingKeys.Contains((mapped.RecordId, mapped.EventType));
+                        if (alreadyPresent) { present++; continue; }
+                        missing++;
+                    }
+
+                    if (dryRun) { if (mode != OdooBackfillModes.RebuildMissingEvents) missing++; continue; }
+
+                    // Dispatch to ingest — DISPATCH-FIRST, deliberately without a prior claim: force_republish and
+                    // rebuild_missing_events exist to re-emit versions a claim already records as dispatched.
+                    try
+                    {
+                        using var c = new StringContent(json, Encoding.UTF8, "application/json");
+                        using var r = await httpClient.PostAsync($"{ingestUrl}/v1/events", c, ct);
+
+                        if (r.IsSuccessStatusCode)
+                        {
+                            await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
+                            republished++;
+                        }
+                        else
+                        {
+                            var body = await r.Content.ReadAsStringAsync(ct);
+                            var bodySnippet = body.Length > 200 ? body[..200] : body;
+                            var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.StatusCode} — {bodySnippet}";
+                            logger.LogWarning(
+                                "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
+                                modelName, mapped.RecordId, (int)r.StatusCode, bodySnippet);
+                            firstError ??= errMsg;
+                            if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
+                            failed++;
+                        }
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        var errMsg = $"Dispatch exception for record {mapped.RecordId}: {ex.Message}";
+                        logger.LogError(
+                            "Backfill dispatch threw model={Model} record={RecordId}: {Error}",
+                            modelName, mapped.RecordId, ex.Message);
+                        firstError ??= errMsg;
+                        if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
+                        failed++;
+                    }
                 }
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                var errMsg = $"Dispatch exception for record {mapped.RecordId}: {ex.Message}";
-                logger.LogError(
-                    "Backfill dispatch threw model={Model} record={RecordId}: {Error}",
-                    modelName, mapped.RecordId, ex.Message);
-                firstError ??= errMsg;
-                if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                failed++;
-            }
+
+            stop      = scanner.Stop;
+            scanError = scanner.Error;
         }
 
-        var status = failed == 0 ? "success"
-            : republished > 0 ? "partial_success"
-            : "failed";
+        string status;
+        string? error = failed > 0 ? firstError : null;
+        switch (stop)
+        {
+            case OdooScanStop.CohortCeiling:
+                status = "failed";
+                error  = scanError;
+                break;
+            case OdooScanStop.SourceError or OdooScanStop.ProtocolError:
+                status = republished > 0 ? "partial_success" : "failed";
+                error  = scanError;
+                break;
+            case OdooScanStop.PageCeiling or OdooScanStop.TimeBudget:
+                status = "partial_success";
+                warnings.Add(
+                    $"Model '{modelName}': backfill stopped at the " +
+                    (stop == OdooScanStop.PageCeiling ? "page ceiling" : "time budget") +
+                    " before the requested range was fully read; run it again or narrow the range to cover the rest.");
+                break;
+            default:
+                status = failed == 0 ? "success" : republished > 0 ? "partial_success" : "failed";
+                break;
+        }
 
-        return new OdooBackfillModelResult
+        var result = new OdooBackfillModelResult
         {
             Model                = modelName,
             RecordsScanned       = scanned,
@@ -447,10 +502,36 @@ public sealed class OdooBackfillExecutor(
             EventsAlreadyPresent = present,
             FailedRecords        = failed,
             Status               = dryRun ? "dry_run" : status,
-            Error                = failed > 0 ? firstError : null,
+            Error                = error,
             FailedRecordIds      = failedIds.Count > 0 ? failedIds : null,
             DetectedFrom         = detectedFrom,
         };
+        return (result, warnings);
+    }
+
+    /// <summary>
+    /// The ClickHouse lookup window for one page: the page's own event-time span, clipped to the requested range.
+    /// The lookup compares whole days of event_time, so clipping is decided by day; the bounds passed are the exact
+    /// span values, which the lookup truncates to their days. Null when the page mapped no event or the clipped
+    /// window is empty — then nothing in the requested range can be present for this page.
+    /// </summary>
+    private static (DateTimeOffset From, DateTimeOffset To)? PageLookupWindow(
+        IEnumerable<DateTimeOffset?> eventTimes, DateTimeOffset? requestedFrom, DateTimeOffset? requestedTo)
+    {
+        DateTimeOffset? min = null, max = null;
+        foreach (var t in eventTimes)
+        {
+            if (t is not { } value) continue;
+            if (min is null || value < min) min = value;
+            if (max is null || value > max) max = value;
+        }
+        if (min is not { } lo || max is not { } hi) return null;
+
+        var from = requestedFrom is { } rf && rf.UtcDateTime.Date > lo.UtcDateTime.Date ? rf : lo;
+        var to   = requestedTo   is { } rt && rt.UtcDateTime.Date < hi.UtcDateTime.Date ? rt : hi;
+        if (from.UtcDateTime.Date > to.UtcDateTime.Date) return null;
+
+        return (from, to);
     }
 
     /// <summary>

@@ -106,7 +106,9 @@ public interface IOdooApiClient
 
     /// <summary>
     /// Generic search_read for any Odoo model. Returns raw records as typed dictionaries.
-    /// domain: list of [field, op, value] filter tuples; null means no filter.
+    /// domain: list of [field, op, value] filter tuples, combined with AND; null means no filter.
+    /// order: one of <see cref="OdooSourceOrder"/> — explicit, because paged extraction depends on it
+    /// (Item 11, O1b). An unsupported order is refused, never forwarded or replaced.
     /// Never throws — errors are captured in OdooFetchRecordsResult.Error.
     /// </summary>
     Task<OdooFetchRecordsResult> FetchRecordsAsync(
@@ -114,7 +116,8 @@ public interface IOdooApiClient
         string model,
         IReadOnlyList<object[]>? domain,
         IReadOnlyList<string> fields,
-        int limit = 50,
+        int limit,
+        string order,
         CancellationToken ct = default);
 }
 

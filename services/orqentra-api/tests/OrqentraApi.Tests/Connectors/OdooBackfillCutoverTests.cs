@@ -270,6 +270,13 @@ public sealed class OdooBackfillCutoverTests
     {
         var rig = await Rig.BuildAsync(revision: 5, verified: 5);
         var plan = Plan("sale.order");
+        // One source record, so the paged read actually reaches a main page after its cutoff probe (O1b).
+        rig.Clients.Records.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = 1, ["name"] = "SO/1", ["state"] = "sale", ["write_date"] = "2026-01-15 10:00:00",
+            ["date_order"] = "2026-01-15 09:00:00", ["partner_id"] = new object[] { 10, "Partner" },
+            ["amount_total"] = 10d, ["create_date"] = "2026-01-10 08:00:00",
+        });
 
         var run = await rig.Orchestrator.RunAsync(
             rig.Context(), Execution(ConnectorBackfillMode.RebuildMissing, plan: plan));
@@ -278,7 +285,10 @@ public sealed class OdooBackfillCutoverTests
         OdooAdapterRegistry.TryGet("sale.order", out var adapter).Should().BeTrue();
 
         rig.Clients.LastFetchModel.Should().Be("sale.order");
-        rig.Clients.LastFetchFields.Should().Equal(adapter.BuildFieldList(plan.FieldsFor("sale.order")),
+        var pages = rig.Clients.Fetches.Where(f => f.Order == OdooSourceOrder.WriteDateAscIdAsc).ToList();
+        pages.Should().NotBeEmpty("the record is read through a main page");
+        pages.Should().OnlyContain(
+            f => f.Fields.SequenceEqual(adapter.BuildFieldList(plan.FieldsFor("sale.order"))),
             "the fields executed are the fields the audited plan was frozen with");
     }
 
@@ -694,6 +704,12 @@ public sealed class OdooBackfillCutoverTests
         public string? LastFetchModel { get; private set; }
         public IReadOnlyList<string>? LastFetchFields { get; private set; }
 
+        /// <summary>Records the source holds; empty unless a test adds some. Queries honour search_read semantics.</summary>
+        public List<IReadOnlyDictionary<string, object?>> Records { get; } = [];
+
+        /// <summary>Every fetch, in order: its search order and requested fields.</summary>
+        public List<(string Order, IReadOnlyList<string> Fields)> Fetches { get; } = [];
+
         public IOdooApiClient Create(string baseUrl, string apiMode)
         {
             CreateCalls++;
@@ -731,12 +747,13 @@ public sealed class OdooBackfillCutoverTests
             public Task<OdooFetchRecordsResult> FetchRecordsAsync(
                 string db, int uid, string apiKey, string model,
                 IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-                int limit = 50, CancellationToken ct = default)
+                int limit, string order, CancellationToken ct = default)
             {
                 owner.FetchCalls++;
                 owner.LastFetchModel = model;
                 owner.LastFetchFields = fields.ToList();
-                return Task.FromResult(new OdooFetchRecordsResult(true, [], null));
+                owner.Fetches.Add((order, fields.ToList()));
+                return Task.FromResult(OdooFakeSearch.Apply(owner.Records, domain, limit, order));
             }
         }
     }

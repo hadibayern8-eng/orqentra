@@ -314,9 +314,15 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         string model,
         IReadOnlyList<object[]>? domain,
         IReadOnlyList<string> fields,
-        int limit = 50,
+        int limit,
+        string order,
         CancellationToken ct = default)
     {
+        // FAIL CLOSED (Item 11, O1b). This REST call's paging semantics are unverified, so it keeps its one
+        // historical order and refuses any other rather than returning rows in an order the caller did not get.
+        if (order != OdooSourceOrder.IdDesc)
+            return new OdooFetchRecordsResult(false, [], OdooPagedExtraction.UnverifiedModeReason);
+
         try
         {
             var fieldsCsv = string.Join(",", fields);

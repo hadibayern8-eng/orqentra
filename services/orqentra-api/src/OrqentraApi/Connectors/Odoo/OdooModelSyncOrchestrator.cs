@@ -10,22 +10,44 @@ namespace OrqentraApi.Connectors.Odoo;
 /// Reads the tenant's latest discovery snapshot to determine which models to sync,
 /// iterates each model with its adapter, and dispatches events to the ingest API.
 /// Falls back to sale.order-only sync when no discovery exists.
+///
+/// PAGED, SOURCE-CURSORED EXTRACTION (Item 11, O1b). Each model reads one fixed source window —
+/// <c>[watermark − 30 min, cutoff)</c>, or <c>[−∞, cutoff)</c> for a full current-state reconciliation —
+/// through <see cref="OdooWindowScanner"/>. The cutoff is probed from the source; the watermark is the source's
+/// raw <c>write_date</c> of the newest CLOSED second whose every row reached a terminal claim, written with the
+/// O1a version compare-and-set. The wall clock never defines either boundary.
 /// </summary>
 public sealed class OdooModelSyncOrchestrator(
     IOdooSyncHistoryRepository historyRepository,
     IOdooDiscoveryRepository   discoveryRepository,
     IHttpClientFactory         httpClientFactory,
     IConfiguration             configuration,
-    ILogger<OdooModelSyncOrchestrator> logger)
+    ILogger<OdooModelSyncOrchestrator> logger,
+    TimeProvider?              timeProvider = null,
+    OdooScanLimits?            scanLimits   = null)
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
+    /// The inclusive overlap re-read below a trusted watermark. A reconciliation HEURISTIC: it absorbs ordinary
+    /// delayed visibility and replays within the overlap, and the claims absorb the re-reads. It does not
+    /// guarantee capture of a source transaction that becomes visible more than this far behind a watermark
+    /// that was already written.
+    /// </summary>
+    public static readonly TimeSpan WatermarkOverlap = TimeSpan.FromMinutes(30);
+
+    /// <summary>The model-state status a mid-run watermark advance records. Completion is recorded by the run.</summary>
+    public const string WatermarkProgressStatus = "partial_success";
+
+    private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
+    private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
 
     // ── Entry point ───────────────────────────────────────────────────────────
 
     /// <summary>
     /// Runs discovery-driven multi-model sync for one connector.
     /// Returns per-model results and aggregate counters.
-    /// Never throws — all model-level errors are captured in results.
+    /// Never throws for a model-level failure — those are captured in results. A caller cancellation propagates.
     /// </summary>
     public async Task<MultiModelSyncOutcome> RunAsync(
         Guid syncRunId,
@@ -71,6 +93,7 @@ public sealed class OdooModelSyncOrchestrator(
         var totalDispatched = 0;
         var totalSkipped    = 0;
         var totalFailed     = 0;
+        var totalInFlight   = 0;
 
         foreach (var modelName in targetModels)
         {
@@ -89,14 +112,21 @@ public sealed class OdooModelSyncOrchestrator(
             var availableFields = GetAvailableFieldsForModel(snapshot, modelName);
 
             var modelStarted = DateTimeOffset.UtcNow;
-            var modelRun = await RunModelAsync(
+            var scan = await RunModelAsync(
                 syncRunId, connectorId, organizationId,
                 apiClient, uid, apiKey, db,
                 adapter, availableFields,
                 connectorTimezone, dateFormat,
                 ingestBaseUrl, httpClient, ct);
 
+            var modelRun = scan.Run;
             syncRunModels.Add(modelRun with { StartedAt = modelStarted, FinishedAt = DateTimeOffset.UtcNow });
+            warnings.AddRange(scan.Warnings);
+
+            totalFetched    += modelRun.RecordsFetched;
+            totalDispatched += modelRun.EventsDispatched;
+            totalSkipped    += modelRun.DuplicatesSkipped;
+            totalInFlight   += scan.InFlight;
 
             if (modelRun.Status == "skipped")
             {
@@ -112,9 +142,6 @@ public sealed class OdooModelSyncOrchestrator(
                 FailedRecords:     modelRun.FailedRecords,
                 Status:            modelRun.Status));
 
-            totalFetched    += modelRun.RecordsFetched;
-            totalDispatched += modelRun.EventsDispatched;
-            totalSkipped    += modelRun.DuplicatesSkipped;
             // A "failed" model with 0 failed records means the fetch itself failed.
             // Count it as 1 failure so the top-level status is never "success" when a model failed.
             totalFailed += modelRun.Status == "failed" && modelRun.FailedRecords == 0
@@ -141,12 +168,17 @@ public sealed class OdooModelSyncOrchestrator(
             Models:          modelResults,
             SkippedModels:   skippedModels,
             Warnings:        warnings,
-            FallbackMode:    fallbackMode);
+            FallbackMode:    fallbackMode)
+        {
+            TotalInFlight = totalInFlight,
+        };
     }
 
     // ── Per-model sync ────────────────────────────────────────────────────────
 
-    private async Task<OdooSyncRunModel> RunModelAsync(
+    private sealed record ModelScan(OdooSyncRunModel Run, IReadOnlyList<string> Warnings, int InFlight);
+
+    private async Task<ModelScan> RunModelAsync(
         Guid syncRunId, Guid connectorId, string organizationId,
         IOdooApiClient apiClient, int uid, string apiKey, string db,
         IOdooModelSyncAdapter adapter, IReadOnlySet<string> availableFields,
@@ -154,218 +186,404 @@ public sealed class OdooModelSyncOrchestrator(
         string ingestBaseUrl, HttpClient httpClient,
         CancellationToken ct)
     {
-        var modelName = adapter.ModelName;
-        var started   = DateTimeOffset.UtcNow;
+        var modelName   = adapter.ModelName;
+        var started     = DateTimeOffset.UtcNow;
+        var budgetStart = _clock.GetUtcNow();
+        var warnings    = new List<string>();
 
-        // Determine incremental sync boundary for this model
-        DateTimeOffset? since = null;
-        if (adapter.SupportsIncrementalSync)
+        // ── STATE OWNERSHIP ───────────────────────────────────────────────────
+        // The model-state generation this run owns: none until the state is read, then the observed absence or the
+        // version read, then the version each successful compare-and-set returns — and none again, for good, once a
+        // compare-and-set is lost or a write's outcome is unknown. The completion write uses exactly this.
+        var ownership = OdooModelStateOwnership.Lost;
+
+        ModelScan Finish(string status, int fetched, int dispatched, int duplicates, int failed, int inFlight,
+            string? error, string? skippedReason = null)
+            => new(new OdooSyncRunModel(
+                    SyncRunId: syncRunId, OrganizationId: organizationId,
+                    ConnectorId: connectorId, ModelName: modelName,
+                    Status: status, RecordsFetched: fetched, EventsDispatched: dispatched,
+                    DuplicatesSkipped: duplicates, FailedRecords: failed, SkippedReason: skippedReason,
+                    StartedAt: started, FinishedAt: DateTimeOffset.UtcNow, Error: error,
+                    StateOwnership: ownership),
+                warnings, inFlight);
+
+        // ── JSON-2 FAILS CLOSED ───────────────────────────────────────────────
+        if (!OdooPagedExtraction.IsVerifiedFor(apiClient.ApiMode))
         {
-            try
-            {
-                since = await historyRepository.GetLastSuccessfulModelSyncAtAsync(
-                    organizationId, connectorId, modelName, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(
-                    "Could not read last sync time for model={Model} connector_id={ConnectorId}: {Error}",
-                    modelName, connectorId, ex.Message);
-            }
+            logger.LogWarning(
+                "Odoo paged extraction refused for an unverified API mode model={Model} connector_id={ConnectorId}",
+                modelName, connectorId);
+            return Finish("failed", 0, 0, 0, 0, 0, OdooPagedExtraction.UnverifiedModeReason);
         }
 
-        var domain     = adapter.BuildSearchDomain(since);
-        var fieldList  = adapter.BuildFieldList(availableFields);
-
-        OdooFetchRecordsResult fetchResult;
+        // ── THE SOURCE WATERMARK ──────────────────────────────────────────────
+        // Only incremental models own a watermark. last_successful_sync_at is informational and is never read
+        // as a cursor. A watermark that is absent, NULL or not in the approved shape means full current-state
+        // reconciliation (H1): no write_date lower bound at all.
+        var incremental = adapter.SupportsIncrementalSync;
+        OdooModelSyncState? state = null;
+        DateTime? watermark = null;
         try
         {
-            fetchResult = await apiClient.FetchRecordsAsync(
-                db, uid, apiKey, modelName, domain, fieldList, limit: 100, ct);
+            state = await historyRepository.GetModelSyncStateAsync(organizationId, connectorId, modelName, ct);
+            ownership = state is null
+                ? OdooModelStateOwnership.Absent
+                : OdooModelStateOwnership.AtVersion(state.Version, state.LastSeenWriteDate);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
-                "Fetch threw for model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, ex.Message);
-            return new OdooSyncRunModel(
-                SyncRunId: syncRunId, OrganizationId: organizationId,
-                ConnectorId: connectorId, ModelName: modelName,
-                Status: "failed", RecordsFetched: 0, EventsDispatched: 0,
-                DuplicatesSkipped: 0, FailedRecords: 0, SkippedReason: null,
-                StartedAt: started, FinishedAt: DateTimeOffset.UtcNow,
-                Error: ex.Message);
+                "Could not read model sync state model={Model} connector_id={ConnectorId}: {Error}",
+                modelName, connectorId, ex.GetType().Name);
+            // A full-snapshot model needs no cursor to read its source, so it continues — owning no generation, it
+            // writes no completion state. An incremental model cannot choose its window without the watermark.
+            if (incremental)
+                return Finish("failed", 0, 0, 0, 0, 0, "The model's sync state could not be read; the model was not synced.");
         }
 
-        // A client that swallowed a cancellation reports it as a failed fetch; it is not one.
-        ct.ThrowIfCancellationRequested();
+        if (incremental)
+        {
+            if (state?.LastSeenWriteDate is not null)
+            {
+                if (OdooSourceTime.TryParseWatermark(state.LastSeenWriteDate, out var trusted))
+                {
+                    watermark = trusted;
+                }
+                else
+                {
+                    // The raw value is deliberately not logged or echoed.
+                    logger.LogWarning(
+                        "Stored Odoo source watermark is not in the approved format; reconciling from scratch " +
+                        "model={Model} connector_id={ConnectorId}", modelName, connectorId);
+                    warnings.Add(
+                        $"Model '{modelName}': the stored source position was not in the expected format and was " +
+                        "ignored; a full current-state reconciliation runs.");
+                }
+            }
+        }
 
-        if (!fetchResult.Success)
+        var reconciling = incremental && watermark is null;
+        DateTime? lower = watermark?.Add(-WatermarkOverlap);
+
+        var source = new OdooScanSource(
+            apiClient, db, uid, apiKey, modelName,
+            OdooPagedExtraction.WithScanFields(adapter.BuildFieldList(availableFields)));
+
+        // ── THE SOURCE-DERIVED CUTOFF ─────────────────────────────────────────
+        var probe = await OdooWindowScanner.ProbeAsync(source, lower, upperExclusive: null, ct);
+        if (!probe.Success)
         {
             logger.LogWarning(
-                "Fetch failed model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, fetchResult.Error);
-            return new OdooSyncRunModel(
-                SyncRunId: syncRunId, OrganizationId: organizationId,
-                ConnectorId: connectorId, ModelName: modelName,
-                Status: "failed", RecordsFetched: fetchResult.Records.Count,
-                EventsDispatched: 0, DuplicatesSkipped: 0, FailedRecords: 0,
-                SkippedReason: null,
-                StartedAt: started, FinishedAt: DateTimeOffset.UtcNow,
-                Error: fetchResult.Error);
+                "Odoo cutoff probe failed model={Model} connector_id={ConnectorId}: {Error}",
+                modelName, connectorId, probe.Error);
+            return Finish("failed", 0, 0, 0, 0, 0, probe.Error);
         }
 
-        var dispatched  = 0;
-        var dupSkipped  = 0;
-        var failedRecs  = 0;
+        // Nothing at or after the lower bound: a clean, zero-row window. No watermark is invented.
+        if (probe.Cutoff is not { } cutoff)
+            return Finish("success", 0, 0, 0, 0, 0, null);
 
-        foreach (var record in fetchResult.Records)
+        var scanner = new OdooWindowScanner(source, lower, cutoff, _limits, _clock, budgetStart);
+        var prefix  = new OdooTerminalPrefix();
+
+        long? version          = state?.Version;
+        DateTime? persisted    = watermark;
+        var watermarkAdvanced  = false;
+        var casLost            = false;
+        string? stateWriteError = null;
+
+        var fetched    = 0;
+        var dispatched = 0;
+        var duplicates = 0;
+        var failed     = 0;
+        var inFlight   = 0;
+
+        await foreach (var batch in scanner.ReadAsync(ct))
         {
-            AdapterEvent? mapped = null;
+            foreach (var row in batch.Rows)
+            {
+                ct.ThrowIfCancellationRequested();
+                fetched++;
+
+                var outcome = await ProcessRowAsync(
+                    connectorId, organizationId, adapter, row.Record,
+                    connectorTimezone, dateFormat, ingestBaseUrl, httpClient, ct);
+
+                switch (outcome)
+                {
+                    case RowOutcome.Dispatched:          dispatched++; break;
+                    case RowOutcome.DispatchedUnconfirmed: dispatched++; break;
+                    case RowOutcome.AlreadyDispatched:   duplicates++; break;
+                    case RowOutcome.InFlight:            inFlight++;   break;
+                    case RowOutcome.Failed:              failed++;     break;
+                }
+
+                prefix.Observe(row.Second, outcome is RowOutcome.Dispatched or RowOutcome.AlreadyDispatched);
+            }
+
+            if (batch.ClosesThrough is { } closed)
+                prefix.CloseThrough(closed);
+
+            if (!incremental || prefix.ClosedTerminalThrough is not { } candidate
+                || (persisted is { } p && candidate <= p))
+                continue;
+
+            // ── WATERMARK CAS (O1a primitives) ─────────────────────────────
+            var write = new OdooModelStateWrite(
+                LastSuccessfulSyncAt: state?.LastSuccessfulSyncAt,
+                LastSeenWriteDate:    OdooSourceTime.ToSource(candidate),
+                LastRunId:            syncRunId,
+                Status:               WatermarkProgressStatus);
+            long? written;
             try
             {
-                mapped = adapter.MapRecord(
-                    record, connectorId.ToString(), organizationId,
-                    connectorTimezone, dateFormat);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    "MapRecord threw model={Model} connector_id={ConnectorId}: {Error}",
-                    modelName, connectorId, ex.Message);
-                failedRecs++;
-                continue;
-            }
-
-            if (mapped is null)
-            {
-                failedRecs++;
-                continue;
-            }
-
-            var key = ComputeIdempotencyKey(
-                organizationId, connectorId.ToString(),
-                modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
-
-            ct.ThrowIfCancellationRequested();
-
-            // ── OWNERSHIP (O1a) ──────────────────────────────────────────────
-            // A FRESH token for every attempt. Only the token the database committed may mark the row, so a
-            // worker that stalls past the lease and resumes can never overwrite whoever reclaimed it.
-            OdooClaimAcquisition claim;
-            try
-            {
-                claim = await historyRepository.AcquireSyncedRecordClaimAsync(
-                    organizationId, connectorId, modelName, mapped.RecordId, key,
-                    Guid.NewGuid(), OdooClaimLease.Duration, ct);
+                // Absent when read: first writer only, never a fallback update.
+                written = version is { } expected
+                    ? await historyRepository.TryAdvanceModelSyncStateAsync(
+                        organizationId, connectorId, modelName, expected, write, ct)
+                    : await historyRepository.TryInsertModelSyncStateAsync(
+                        organizationId, connectorId, modelName, write, ct);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 logger.LogWarning(
-                    "Claim failed model={Model} record={RecordId}: {Error}",
-                    modelName, mapped.RecordId, ex.Message);
-                failedRecs++;
-                continue;
+                    "Could not write the Odoo source watermark model={Model} connector_id={ConnectorId}: {Error}",
+                    modelName, connectorId, ex.GetType().Name);
+                stateWriteError = "The model's source position could not be recorded; the model was stopped.";
+                ownership = OdooModelStateOwnership.Lost;   // the write's outcome is unknown
+                break;
             }
 
-            // Not acquired: already dispatched, or held by another live owner. Both are counted as they were
-            // before O1a; neither is dispatched here.
-            if (!claim.IsAcquired)
+            if (written is null)
             {
-                dupSkipped++;
-                continue;
+                // Another sync or a reset moved this model's state. Stop; never retry blindly or overwrite.
+                logger.LogWarning(
+                    "Odoo source watermark lost its version check; stopping the model model={Model} " +
+                    "connector_id={ConnectorId}", modelName, connectorId);
+                ownership = OdooModelStateOwnership.Lost;   // for good: never reacquired during completion
+                casLost = true;
+                break;
             }
 
-            var claimToken = claim.ClaimToken!.Value;
+            version           = written;
+            persisted         = candidate;
+            watermarkAdvanced = true;
+            ownership         = OdooModelStateOwnership.AtVersion(written.Value, OdooSourceTime.ToSource(candidate));
+        }
 
-            // CANCELLED BEFORE THE DISPATCH STARTED: nothing was sent, so the owned claim is released with a
-            // fresh bounded cleanup token and the cancellation propagates.
-            if (ct.IsCancellationRequested)
-            {
-                await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
-                ct.ThrowIfCancellationRequested();
-            }
+        // ── STATUS (first matching rule) ──────────────────────────────────────
+        var progress = dispatched > 0 || watermarkAdvanced;
+        string status;
+        string? error = null;
+        string? skippedReason = null;
 
-            HttpResponseMessage response;
-            try
-            {
-                var json = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
-                using var content = new StringContent(json, Encoding.UTF8, "application/json");
-                response = await httpClient.PostAsync($"{ingestBaseUrl}/v1/events", content, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // CANCELLED DURING THE DISPATCH: delivery is ambiguous, so the claim is deliberately left
-                // claimed for lease recovery rather than falsely marked failed.
-                throw;
-            }
-            catch (Exception ex)
-            {
-                // A transport failure or the client's own timeout (not the caller's cancellation).
-                failedRecs++;
-                logger.LogError(
-                    "Dispatch threw model={Model} record={RecordId}: {Error}",
-                    modelName, mapped.RecordId, ex.Message);
-                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
-                continue;
-            }
-
-            using (response)
-            {
-                if (response.IsSuccessStatusCode)
+        switch (scanner.Stop)
+        {
+            case OdooScanStop.CohortCeiling:
+                status = "failed";
+                error  = scanner.Error;
+                break;
+            case OdooScanStop.SourceError or OdooScanStop.ProtocolError:
+                status = progress ? "partial_success" : "failed";
+                error  = scanner.Error;
+                break;
+            default:
+                if (stateWriteError is not null)
                 {
-                    bool marked;
-                    try
-                    {
-                        marked = await historyRepository.MarkDispatchedAsync(
-                            organizationId, connectorId, key, claimToken, ct);
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        // The mark itself failed (a database error). Counted as a failed record, exactly as
-                        // before O1a — but the claim is NOT marked failed on a guess: it stays owned and the
-                        // lease recovers it, so nothing is overwritten.
-                        failedRecs++;
-                        logger.LogError(
-                            "Marking dispatched failed model={Model} record={RecordId}: {Error}",
-                            modelName, mapped.RecordId, ex.Message);
-                        continue;
-                    }
-
-                    dispatched++;
-                    if (!marked)
-                        await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
+                    status = progress ? "partial_success" : "failed";
+                    error  = stateWriteError;
+                }
+                else if (casLost)
+                {
+                    status = progress ? "partial_success" : "skipped";
+                    if (!progress) skippedReason = SkipReason.Contention;
+                    warnings.Add(
+                        $"Model '{modelName}': another sync or a reset changed this model's state; this run " +
+                        "stopped the model without overwriting it.");
+                }
+                else if (scanner.Stop is OdooScanStop.PageCeiling or OdooScanStop.TimeBudget)
+                {
+                    status = "partial_success";
+                    var limit = scanner.Stop == OdooScanStop.PageCeiling ? "page ceiling" : "time budget";
+                    warnings.Add(reconciling
+                        ? $"Model '{modelName}': current-state reconciliation is incomplete ({limit} reached); it " +
+                          "resumes from the last recorded source position on the next sync."
+                        : $"Model '{modelName}': the sync stopped at the {limit}; the remaining changes resume on " +
+                          "the next sync.");
+                }
+                else if (scanner.Stop == OdooScanStop.Complete && !prefix.Broken)
+                {
+                    status = "success";
+                }
+                else if (progress)
+                {
+                    status = "partial_success";
+                }
+                else if (failed > 0)
+                {
+                    status = "failed";
                 }
                 else
                 {
-                    failedRecs++;
-                    logger.LogWarning(
-                        "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
-                        modelName, mapped.RecordId, (int)response.StatusCode);
-                    await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+                    status = "skipped";
+                    skippedReason = SkipReason.Contention;
                 }
-            }
+                break;
         }
 
-        var status = failedRecs == 0 && fetchResult.Records.Count > 0
-                   ? "success"
-                   : failedRecs > 0 && dispatched > 0
-                   ? "partial_success"
-                   : failedRecs > 0
-                   ? "failed"
-                   : "success"; // 0 records fetched = up to date
+        if (inFlight > 0)
+            warnings.Add(
+                $"Model '{modelName}': {inFlight} record(s) were being dispatched by another worker and were left " +
+                "to it; the source position did not move past them.");
+        else if (prefix.Broken && status != "failed")
+            warnings.Add(
+                $"Model '{modelName}': the source position is held at the first record that did not finish; later " +
+                "records were still processed and will be replayed safely.");
 
-        return new OdooSyncRunModel(
-            SyncRunId: syncRunId, OrganizationId: organizationId,
-            ConnectorId: connectorId, ModelName: modelName,
-            Status: status,
-            RecordsFetched:    fetchResult.Records.Count,
-            EventsDispatched:  dispatched,
-            DuplicatesSkipped: dupSkipped,
-            FailedRecords:     failedRecs,
-            SkippedReason:     null,
-            StartedAt: started, FinishedAt: DateTimeOffset.UtcNow,
-            Error: null);
+        return Finish(status, fetched, dispatched, duplicates, failed, inFlight, error, skippedReason);
+    }
+
+    // ── One record (O1a ownership, unchanged) ─────────────────────────────────
+
+    private enum RowOutcome
+    {
+        /// <summary>Dispatched and marked with this worker's token: terminal.</summary>
+        Dispatched,
+        /// <summary>Delivered, but this worker's mark did not land and the claim is not confirmed dispatched.</summary>
+        DispatchedUnconfirmed,
+        /// <summary>Already dispatched before this attempt: terminal.</summary>
+        AlreadyDispatched,
+        /// <summary>Owned by another live worker: not terminal.</summary>
+        InFlight,
+        /// <summary>Mapping, claim, dispatch or mark failure: not terminal.</summary>
+        Failed,
+    }
+
+    private async Task<RowOutcome> ProcessRowAsync(
+        Guid connectorId, string organizationId,
+        IOdooModelSyncAdapter adapter, IReadOnlyDictionary<string, object?> record,
+        string? connectorTimezone, string? dateFormat,
+        string ingestBaseUrl, HttpClient httpClient,
+        CancellationToken ct)
+    {
+        var modelName = adapter.ModelName;
+
+        AdapterEvent? mapped;
+        try
+        {
+            mapped = adapter.MapRecord(
+                record, connectorId.ToString(), organizationId,
+                connectorTimezone, dateFormat);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "MapRecord threw model={Model} connector_id={ConnectorId}: {Error}",
+                modelName, connectorId, ex.Message);
+            return RowOutcome.Failed;
+        }
+
+        if (mapped is null)
+            return RowOutcome.Failed;
+
+        var key = ComputeIdempotencyKey(
+            organizationId, connectorId.ToString(),
+            modelName, mapped.RecordId, mapped.EventType, mapped.WriteDate);
+
+        ct.ThrowIfCancellationRequested();
+
+        // ── OWNERSHIP (O1a) ──────────────────────────────────────────────────
+        // A FRESH token for every attempt. Only the token the database committed may mark the row, so a
+        // worker that stalls past the lease and resumes can never overwrite whoever reclaimed it.
+        OdooClaimAcquisition claim;
+        try
+        {
+            claim = await historyRepository.AcquireSyncedRecordClaimAsync(
+                organizationId, connectorId, modelName, mapped.RecordId, key,
+                Guid.NewGuid(), OdooClaimLease.Duration, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                "Claim failed model={Model} record={RecordId}: {Error}",
+                modelName, mapped.RecordId, ex.Message);
+            return RowOutcome.Failed;
+        }
+
+        // Not acquired: already dispatched (terminal), or held by another live owner (not terminal).
+        if (!claim.IsAcquired)
+            return claim.Status == OdooClaimAcquisitionStatus.AlreadyDispatched
+                ? RowOutcome.AlreadyDispatched
+                : RowOutcome.InFlight;
+
+        var claimToken = claim.ClaimToken!.Value;
+
+        // CANCELLED BEFORE THE DISPATCH STARTED: nothing was sent, so the owned claim is released with a
+        // fresh bounded cleanup token and the cancellation propagates.
+        if (ct.IsCancellationRequested)
+        {
+            await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
+            ct.ThrowIfCancellationRequested();
+        }
+
+        HttpResponseMessage response;
+        try
+        {
+            var json = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            response = await httpClient.PostAsync($"{ingestBaseUrl}/v1/events", content, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // CANCELLED DURING THE DISPATCH: delivery is ambiguous, so the claim is deliberately left
+            // claimed for lease recovery rather than falsely marked failed.
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A transport failure or the client's own timeout (not the caller's cancellation).
+            logger.LogError(
+                "Dispatch threw model={Model} record={RecordId}: {Error}",
+                modelName, mapped.RecordId, ex.Message);
+            await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+            return RowOutcome.Failed;
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                logger.LogWarning(
+                    "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
+                    modelName, mapped.RecordId, (int)response.StatusCode);
+                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+                return RowOutcome.Failed;
+            }
+
+            bool marked;
+            try
+            {
+                marked = await historyRepository.MarkDispatchedAsync(
+                    organizationId, connectorId, key, claimToken, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // The mark itself failed (a database error). Counted as a failed record, exactly as before
+                // O1a — but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
+                logger.LogError(
+                    "Marking dispatched failed model={Model} record={RecordId}: {Error}",
+                    modelName, mapped.RecordId, ex.Message);
+                return RowOutcome.Failed;
+            }
+
+            if (marked)
+                return RowOutcome.Dispatched;
+
+            // Ownership was lost before the mark. Terminal only if somebody else finished this version.
+            var current = await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
+            return current == OdooClaimState.Dispatched ? RowOutcome.Dispatched : RowOutcome.DispatchedUnconfirmed;
+        }
     }
 
     // ── Claim ownership helpers (O1a) ─────────────────────────────────────────
@@ -400,9 +618,10 @@ public sealed class OdooModelSyncOrchestrator(
     /// A fenced mark affected zero rows: this worker no longer owns the claim. It re-reads the row only to
     /// say WHY, and never writes. Dispatched means somebody finished it; anything else means it is not
     /// this worker's and not finished. Duplicate delivery is possible and acceptable; a stale overwrite is
-    /// not, and cannot happen.
+    /// not, and cannot happen. An unreadable state is reported as <see cref="OdooClaimState.Absent"/>, which
+    /// is never terminal.
     /// </summary>
-    private async Task ReportLostOwnershipAsync(
+    private async Task<OdooClaimState> ReportLostOwnershipAsync(
         string organizationId, Guid connectorId, string key, string modelName, string recordId,
         CancellationToken ct)
     {
@@ -416,13 +635,14 @@ public sealed class OdooModelSyncOrchestrator(
             logger.LogWarning(
                 "Odoo claim ownership lost and its current state could not be read model={Model} " +
                 "connector_id={ConnectorId}: {Error}", modelName, connectorId, ex.Message);
-            return;
+            return OdooClaimState.Absent;
         }
 
         logger.LogWarning(
             "Odoo claim ownership lost before the mark — nothing was overwritten current_state={State} " +
             "model={Model} record={RecordId} connector_id={ConnectorId}",
             state, modelName, recordId, connectorId);
+        return state;
     }
 
     /// <summary>
@@ -500,4 +720,31 @@ public sealed record MultiModelSyncOutcome(
     IReadOnlyList<OdooModelSyncResult>   Models,
     IReadOnlyList<OdooSkippedModelResult> SkippedModels,
     IReadOnlyList<string>            Warnings,
-    bool                             FallbackMode);
+    bool                             FallbackMode)
+{
+    /// <summary>
+    /// Records held by another live worker. Not terminal, so NOT counted as duplicates — and not a public field;
+    /// it surfaces only through warnings.
+    /// </summary>
+    public int TotalInFlight { get; init; }
+
+    /// <summary>
+    /// THE RUN STATUS (Item 11, O1b). Models skipped for having no adapter are not enabled and do not count.
+    /// success only if every enabled model succeeded; skipped when every enabled model was skipped for
+    /// contention; failed when every non-skipped model failed and nothing was dispatched; partial_success
+    /// otherwise. A run with no enabled model at all has nothing left undone and is success.
+    /// </summary>
+    public string DecideRunStatus()
+    {
+        var statuses = Models.Select(m => m.Status)
+            .Concat(SkippedModels.Where(s => s.Reason == SkipReason.Contention).Select(_ => "skipped"))
+            .ToList();
+
+        if (statuses.Count == 0 || statuses.All(s => s == "success")) return "success";
+        if (statuses.All(s => s == "skipped")) return "skipped";
+
+        var attempted = statuses.Where(s => s != "skipped").ToList();
+        if (attempted.All(s => s == "failed") && TotalDispatched == 0) return "failed";
+        return "partial_success";
+    }
+}

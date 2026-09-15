@@ -23,10 +23,13 @@ public sealed class OdooConnectorServiceTests
 
     // ── Test data ─────────────────────────────────────────────────────────────
 
+    // Both write_dates sit inside the 30-minute overlap below the newest one (Item 11, O1b): a repeated sync
+    // re-reads exactly these two versions from its source watermark, so the claims must absorb both. A record
+    // older than the overlap is not re-read at all; OdooPagedSyncTests pins that separately.
     private static readonly IReadOnlyList<OdooSaleOrder> TwoOrders =
     [
         new OdooSaleOrder(Id: 1042, Name: "SO/2026/01042", State: "sale",
-            DateOrder: "2026-06-01 09:15:00", WriteDate: "2026-06-01 09:15:00",
+            DateOrder: "2026-06-01 09:15:00", WriteDate: "2026-06-02 09:45:00",
             PartnerId: 87, PartnerName: "Acme Industries Ltd",
             AmountTotal: 45600.0, Currency: "USD", Warehouse: "Main Warehouse",
             TeamName: "Enterprise Sales", Salesperson: "", LineCount: 2),
@@ -1413,7 +1416,7 @@ file sealed class FakeOdooApiClient(
     public Task<OdooFetchRecordsResult> FetchRecordsAsync(
         string db, int uid, string apiKey,
         string model, IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-        int limit = 50, CancellationToken ct = default)
+        int limit, string order, CancellationToken ct = default)
     {
         if (fetchError is not null)
             return Task.FromResult(new OdooFetchRecordsResult(false, [], fetchError));
@@ -1433,7 +1436,7 @@ file sealed class FakeOdooApiClient(
                 ["create_date"] = o.DateOrder,
             }).ToList();
         LastRequestedFields = fields;
-        return Task.FromResult(new OdooFetchRecordsResult(true, records, null));
+        return Task.FromResult(OdooFakeSearch.Apply(records, domain, limit, order));
     }
 }
 

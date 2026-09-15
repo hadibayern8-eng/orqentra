@@ -291,7 +291,7 @@ public sealed class OdooMultiModelSyncTests
             new OdooSyncRunModel(
                 runId, OrgId, connId, "sale.order",
                 "success", 3, 3, 0, 0, null,
-                syncedAt - TimeSpan.FromSeconds(5), syncedAt, null),
+                syncedAt - TimeSpan.FromSeconds(5), syncedAt, null, OdooModelStateOwnership.Absent),
         };
 
         await history.SaveModelRunsAsync(runs);
@@ -312,7 +312,7 @@ public sealed class OdooMultiModelSyncTests
             new OdooSyncRunModel(
                 runId, OrgId, connId, "account.move",
                 "failed", 0, 0, 0, 1, null,
-                DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, "fetch error"),
+                DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, "fetch error", OdooModelStateOwnership.Absent),
         };
 
         await history.SaveModelRunsAsync(runs);
@@ -422,7 +422,7 @@ file sealed class MultiModelFakeApiClient(int orderCount = 2, string? fetchError
     public Task<OdooFetchRecordsResult> FetchRecordsAsync(
         string db, int uid, string apiKey,
         string model, IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-        int limit = 50, CancellationToken ct = default)
+        int limit, string order, CancellationToken ct = default)
     {
         if (fetchError is not null)
             return Task.FromResult(new OdooFetchRecordsResult(false, [], fetchError));
@@ -441,7 +441,7 @@ file sealed class MultiModelFakeApiClient(int orderCount = 2, string? fetchError
                     ["amount_total"] = (double)(i * 1000),
                     ["create_date"]  = "2026-01-10 08:00:00",
                 }).ToList();
-        return Task.FromResult(new OdooFetchRecordsResult(true, records, null));
+        return Task.FromResult(OdooFakeSearch.Apply(records, domain, limit, order));
     }
 }
 

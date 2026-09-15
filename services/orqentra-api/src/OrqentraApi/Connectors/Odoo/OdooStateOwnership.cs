@@ -125,6 +125,44 @@ public sealed record OdooModelStateWrite(
     Guid?           LastRunId,
     string          Status);
 
+/// <summary>
+/// THE MODEL-STATE GENERATION A WORKER STILL OWNS WHEN ITS RUN COMPLETES (Item 11, O1b).
+///
+/// A worker may mutate odoo_model_sync_state only with the exact generation it owns: the absence it observed
+/// (a first-writer insert), the version it read, or the version its latest successful compare-and-set returned.
+/// Once a compare-and-set is lost — or a write's outcome is unknown — ownership is gone for the rest of the run.
+/// A worker that lost ownership still records its per-model run history, but it never re-reads the row to
+/// reacquire a newer generation for an informational completion write: that would move the version a winning
+/// worker is holding and make the winner lose its next legitimate compare-and-set. Nothing represents "not
+/// tracked": the completion write treats anything but an owned generation as lost.
+/// </summary>
+public sealed record OdooModelStateOwnership
+{
+    private OdooModelStateOwnership(bool owned, long? version, string? lastSeenWriteDate)
+    {
+        Owned = owned;
+        Version = version;
+        LastSeenWriteDate = lastSeenWriteDate;
+    }
+
+    /// <summary>False once the worker lost (or cannot confirm) its generation. Nothing may be written.</summary>
+    public bool Owned { get; }
+
+    /// <summary>The owned version; null when the worker observed no row and may only first-insert.</summary>
+    public long? Version { get; }
+
+    /// <summary>The row's cursor at the owned generation, carried unchanged by a completion write.</summary>
+    public string? LastSeenWriteDate { get; }
+
+    public static OdooModelStateOwnership Lost { get; } = new(false, null, null);
+
+    /// <summary>The worker observed no row: its only permitted state write is the version-1 insert.</summary>
+    public static OdooModelStateOwnership Absent { get; } = new(true, null, null);
+
+    public static OdooModelStateOwnership AtVersion(long version, string? lastSeenWriteDate) =>
+        new(true, version, lastSeenWriteDate);
+}
+
 /// <summary>Persisted model-state status values that are not run outcomes.</summary>
 public static class OdooModelStateStatus
 {

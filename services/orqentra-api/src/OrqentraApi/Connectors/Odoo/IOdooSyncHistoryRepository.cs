@@ -85,9 +85,9 @@ public interface IOdooSyncHistoryRepository
         CancellationToken ct = default);
 
     /// <summary>
-    /// Returns the timestamp of the last successful sync for a specific model and connector.
-    /// Used for incremental sync — only fetch records with write_date >= this value.
-    /// Returns null when no successful sync exists (triggers a full snapshot).
+    /// Returns the timestamp of the last successful sync for a specific model and connector, or null.
+    /// INFORMATIONAL ONLY since Item 11, O1b: Sync never reads it as a cursor. The source cursor is the raw
+    /// Odoo write_date in <see cref="OdooModelSyncState.LastSeenWriteDate"/>.
     /// </summary>
     Task<DateTimeOffset?> GetLastSuccessfulModelSyncAtAsync(
         string organizationId, Guid connectorId, string modelName,
@@ -97,10 +97,15 @@ public interface IOdooSyncHistoryRepository
     /// Persists per-model sync results to odoo_sync_run_models and records odoo_model_sync_state for
     /// models that completed. Called once after all models have been synced in a run.
     ///
-    /// VERSION-FENCED SINCE O1a. The state write reads the row and then either inserts version 1 or
-    /// advances the version it read; it never overwrites a row somebody else changed in between. A lost
-    /// write is logged and skipped — never retried blindly — and the fields it writes are exactly the
-    /// pre-O1a ones, so the incremental cursor this run reads next time is unchanged.
+    /// VERSION-FENCED SINCE O1a. The per-model history row is always written. The completion state write never
+    /// overwrites a row somebody else changed, never moves the cursor, and a lost write is logged and skipped —
+    /// never retried.
+    ///
+    /// OWNED GENERATION ONLY (Item 11, O1b). Every run carries the required
+    /// <see cref="OdooSyncRunModel.StateOwnership"/>, and the state write uses exactly that generation — the
+    /// version-1 insert for an observed absence, or a compare-and-set on the owned version. A run that does not own
+    /// a generation (<see cref="OdooModelStateOwnership.Lost"/>, or no ownership at all) writes NO state. The row is
+    /// never read here: state ownership is never reacquired.
     /// </summary>
     Task SaveModelRunsAsync(
         IReadOnlyList<OdooSyncRunModel> modelRuns,

@@ -811,7 +811,7 @@ internal sealed class SyncLiveOdooClient(Action? beforeAuthenticate) : IOdooApiC
     public Task<OdooFetchRecordsResult> FetchRecordsAsync(
         string db, int uid, string apiKey, string model,
         IReadOnlyList<object[]>? domain, IReadOnlyList<string> fields,
-        int limit = 50, CancellationToken ct = default)
+        int limit, string order, CancellationToken ct = default)
         => Task.FromResult(new OdooFetchRecordsResult(true, [], null));
 }
 
