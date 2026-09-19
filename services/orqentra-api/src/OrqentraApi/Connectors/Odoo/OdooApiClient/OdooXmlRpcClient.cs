@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text;
 using System.Xml.Linq;
 
+using OrqentraApi.Connectors.Odoo.Outbound;
+
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
@@ -258,10 +260,14 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
 
     private async Task<XDocument> PostXmlAsync(string url, XDocument body, CancellationToken ct)
     {
-        var client  = httpClientFactory.CreateClient("odoo");
+        var client  = httpClientFactory.CreateClient(OdooOutboundClient.Name);
         var xmlText = body.ToString(SaveOptions.DisableFormatting);
-        using var content  = new StringContent(xmlText, Encoding.UTF8, "text/xml");
-        using var response = await client.PostAsync(url, content, ct);
+        using var content = new StringContent(xmlText, Encoding.UTF8, "text/xml");
+        // The request is built explicitly so it can declare its destination (Item 11, O2a); PostAsync has
+        // nowhere to carry that declaration, and an undeclared Odoo request is refused by the guard.
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        OdooOutboundDeclaration.Declare(request, baseUrl);
+        using var response = await client.SendAsync(request, ct);
 
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException(

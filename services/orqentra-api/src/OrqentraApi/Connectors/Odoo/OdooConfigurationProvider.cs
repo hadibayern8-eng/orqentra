@@ -205,10 +205,24 @@ public sealed class OdooConfigurationProvider : IConnectorConfigurationProvider
             var notCanonical =
                 !string.Equals(OdooUrlNormalizer.Normalize(raw), raw, StringComparison.Ordinal);
 
-            var carriesMoreThanAHost = Uri.TryCreate(raw, UriKind.Absolute, out var parsed)
-                && (parsed.AbsolutePath.Trim('/').Length > 0
+            var parsedOk = Uri.TryCreate(raw, UriKind.Absolute, out var parsed);
+
+            var carriesMoreThanAHost = parsedOk
+                && (parsed!.AbsolutePath.Trim('/').Length > 0
                     || !string.IsNullOrEmpty(parsed.Query)
                     || !string.IsNullOrEmpty(parsed.Fragment));
+
+            // ITEM 11, O2a — USERINFO IS REFUSED, NEVER STRIPPED. "https://user:secret@host" is a credential
+            // written into a NON-SECRET field: it would be stored in the clear, returned by the configuration
+            // read, and sent on every request line. Quietly repairing it would hide that the operator pasted a
+            // secret into the wrong place, so the save is refused instead. Runtime refuses it again — a row
+            // written before this rule existed must not execute just because it is already stored.
+            if (parsedOk && !string.IsNullOrEmpty(parsed!.UserInfo))
+            {
+                errors.Add(new ConnectorConfigurationError(Keys.Url,
+                    "Provide the Odoo instance base URL without embedded credentials. A username or password "
+                    + "in the URL is not a credential store; configure the API key field instead."));
+            }
 
             if (notCanonical || carriesMoreThanAHost)
             {

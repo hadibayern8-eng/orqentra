@@ -1,6 +1,8 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
+using OrqentraApi.Connectors.Odoo.Outbound;
+
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
@@ -19,11 +21,11 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
     {
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/res.users/me");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooAuthResult(false, 0, null,
                     $"JSON-2 authentication failed: HTTP {(int)resp.StatusCode}");
@@ -49,12 +51,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         try
         {
             // Odoo 17+ REST: GET /api/<model>/fields returns a JSON object keyed by field name
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}/fields?attributes=string");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new HashSet<string>(StringComparer.Ordinal);
 
@@ -85,11 +87,11 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
             var url = $"{baseUrl}/api/sale.order?fields={Uri.EscapeDataString(fieldsCsv)}" +
                       $"&limit={limit}&order=id+desc";
 
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchResult(false, null,
                     $"Odoo returned HTTP {(int)resp.StatusCode}");
@@ -118,12 +120,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         IReadOnlySet<string> fields;
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}/fields?attributes=string");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model not found");
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
@@ -148,12 +150,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         // Step 2: verify read access via a 1-record fetch
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}?fields=id&limit=1");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
                 resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 return new ModelDiscoveryInfo(model, true, false, fields,
@@ -176,12 +178,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
 
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/res.users/{uid}?fields=tz,lang");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.IsSuccessStatusCode)
             {
                 var body = await resp.Content.ReadAsStringAsync(ct);
@@ -198,12 +200,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
 
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/res.company?fields=name&limit=1");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.IsSuccessStatusCode)
             {
                 var body = await resp.Content.ReadAsStringAsync(ct);
@@ -338,12 +340,12 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 url += $"&domain={Uri.EscapeDataString(domainJson)}";
             }
 
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchRecordsResult(false, [],
                     $"Odoo returned HTTP {(int)resp.StatusCode}");
@@ -411,4 +413,16 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         // Generic array
         return arr.Select(JsonValueToObject).ToArray();
     }
+
+    /// <summary>
+    /// EVERY request declares the destination it intends (Item 11, O2a). The outbound guard refuses a request
+    /// that declares none, so a future code path that forgets this fails closed instead of dialling unchecked.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendGuardedAsync(
+        HttpClient client, HttpRequestMessage request, CancellationToken ct)
+    {
+        OdooOutboundDeclaration.Declare(request, baseUrl);
+        return await client.SendAsync(request, ct);
+    }
+
 }

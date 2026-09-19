@@ -247,11 +247,26 @@ Business Central OAuth slice, which was the first connector to contact a vendor 
 | A bounded extraction is re-proven per record | Query validation alone is not the boundary. Every record a paged read returns is re-checked against the operation's own bounds and ordering invariant, so a source that ignores, reorders or widens the requested window ends the read instead of silently enlarging what leaves the tenant. |
 | Source projections are allowlists, and PII is excluded by construction | A connector selects named fields, never "everything the resource exposes": sources support extensions, so an open projection widens what leaves a tenant the moment somebody installs an app. Personal data — names, contacts, addresses, phone numbers, email, and free-text descriptions — is excluded from the projection itself rather than filtered later, so it never enters the process. Pseudonymous identifiers may be selected where entity resolution genuinely needs them. Record identifiers may appear in an event payload and in an idempotency preimage, but never in an ordinary log line. |
 
-**This does NOT resolve the legacy Odoo SSRF debt.** Odoo's configuration still carries an
-operator-supplied instance URL, and `docs/06_CONNECTOR_FRAMEWORK.md` still records
-SSRF / private-host / DNS-rebinding validation on connector URLs as carried debt. The rules above
-constrain connectors whose destination is fixed by the vendor; they say nothing about a connector
-whose host is tenant input.
+**The rules above constrain connectors whose destination is fixed by the vendor. A connector whose HOST IS
+TENANT INPUT is governed by the table below** (Item 11, O2a), which Odoo is the first connector to implement.
+
+### Connectors whose destination is tenant configuration
+
+| Rule | Detail |
+|------|--------|
+| Tenant input selects the destination; only an OPERATOR authorizes a private one | A tenant may configure which instance to read. It may never authorize reach into a private network: private destinations execute only when operator-owned application configuration names that destination, never a connector row field or anything derived from the organization, role or request. The allowlist is empty by default. |
+| A private authorization is an EXACT ENDPOINT: host or address AND port | The allowlist grants an exception to the private-network deny boundary, so least privilege applies to the service, not the machine: `10.20.30.40:8069` authorizes Odoo there and NOT `:22`, `:5432`, `:6379` or `:8200`, and a host authorization never covers unrelated services on the same box. A portless entry is INVALID configuration — never "any port", never a scheme default, never a guess — and the deployment stops at startup rather than starting broader than intended. Matching is exact on both halves: canonical host or normalized address, and the request's effective port (its own, or the scheme default its URI implies). No CIDR, no wildcard, no suffix or subdomain inheritance, no port fallback. |
+| Runtime is authoritative, save time is a courtesy | Save-time validation refuses new unsafe shapes, but every request is judged again at the transport boundary: DNS moves, allowlists change, and stored rows predate the rule. A row that is already stored is never grandfathered, and never silently rewritten. |
+| No credentials in the URL | Userinfo is REFUSED at save time and at runtime, never stripped: a secret pasted into a non-secret field would otherwise be stored in the clear, returned by the configuration read and sent on every request line. |
+| Every resolved address is classified, and the strictest answer decides | One resolution per request, ALL answers judged. Loopback, unspecified, link-local (including every cloud metadata address), multicast and broadcast are refused whatever an operator listed; IPv4-mapped IPv6 is normalized first. One forbidden answer refuses the whole destination — picking the convenient public answer is the rebinding trick, not a mitigation. |
+| The validated address is the address dialled | The connection is pinned to the address the policy classified (`SocketsHttpHandler.ConnectCallback`), so no second, unchecked resolution can rebind it. The request URI keeps its host name, so SNI and certificate hostname validation stay at platform defaults. |
+| Orqentra's own CONFIGURED dependencies are never a destination | The protected set is DERIVED from the service's own configuration — database, secret store, event store, ingest, pipeline stages, broker — not from a hard-coded list of development host names, and it outranks the operator allowlist: an operator cannot authorize them even by exact endpoint. It is derived, so it covers what THIS service configures. A dependency it holds no endpoint for is not in that set, and the honest statement is narrower: tenant input can never reach it, while an operator who names that exact host and port deliberately can. That is the operator's decision to make, and it is why entries are exact endpoints rather than hosts. |
+| Plain HTTP is not a tenant's decision | HTTPS is the norm. HTTP executes only for an allowlisted PRIVATE destination, and only when the operator has additionally switched insecure HTTP on; that switch defaults to off and no tenant input can change it. TLS validation is never weakened for either. |
+| Redirects, cookies and proxies are off | `AllowAutoRedirect = false` (any 3xx is a sanitized failure, `Location` never dereferenced or logged), `UseCookies = false` (no handler-wide container replaying one tenant's session for another), `UseProxy = false` (an ambient proxy would be an unvalidated second path around the destination decision). |
+| A refusal names a class, never a value | The refusal message and the log line carry a classification only — never the URL, host, port, resolved address, userinfo, redirect target or vendor text. |
+
+**Odoo's legacy SSRF debt is closed by O2a for the destination boundary.** What remains outside it is transport
+bounds (timeouts, byte caps) and the broader error-surface cleanup, tracked as O2b and O2c.
 
 ---
 

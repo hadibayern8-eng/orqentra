@@ -17,6 +17,7 @@ using OrqentraApi.Connectors.Framework.Reads;
 using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Filters;
 using OrqentraApi.Middleware;
@@ -479,6 +480,14 @@ public static class OrqentraApiServiceRegistration
             var vaultOptions = sp.GetRequiredService<IOptions<VaultClientOptions>>().Value;
             client.Timeout = vaultOptions.ResolveRequestTimeout();
         });
+
+        // ── The Odoo outbound boundary (Item 11, O2a) ────────────────────────────────
+        //
+        // Odoo is the connector whose destination is TENANT configuration, so its transport is composed behind a
+        // destination guard rather than left to the default factory. The composition lives with that guard, in
+        // OdooOutboundRegistration: Business Central's structure tests make whole-file claims about THIS file's
+        // transport, and those claims are about Business Central.
+        services.AddOdooOutbound(configuration);
 
         // Odoo connector — API client factory (singleton; stateless) + scoped services.
         services.AddSingleton<IOdooApiClientFactory, OdooApiClientFactory>();

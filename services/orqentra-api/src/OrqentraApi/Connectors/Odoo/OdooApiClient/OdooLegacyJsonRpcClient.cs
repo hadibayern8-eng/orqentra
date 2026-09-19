@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
 
+using OrqentraApi.Connectors.Odoo.Outbound;
+
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
@@ -21,11 +23,11 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
     {
         try
         {
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/res.users/me");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.IsSuccessStatusCode)
                 return new OdooAuthResult(true, 0, null, null);
 
@@ -65,13 +67,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
             };
 
             var json    = JsonSerializer.Serialize(body, JsonOpts);
-            var client  = httpClientFactory.CreateClient("odoo");
+            var client  = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new HashSet<string>(StringComparer.Ordinal);
 
@@ -131,13 +133,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
                 },
             };
             var json    = JsonSerializer.Serialize(bodyObj, JsonOpts);
-            var client  = httpClientFactory.CreateClient("odoo");
+            var client  = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new ModelDiscoveryInfo(model, true, false, fields,
                     $"Read access denied: HTTP {(int)resp.StatusCode}");
@@ -185,13 +187,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
                 },
             };
             var json   = JsonSerializer.Serialize(bodyObj, JsonOpts);
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.IsSuccessStatusCode)
             {
                 var respBody = await resp.Content.ReadAsStringAsync(ct);
@@ -232,13 +234,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
                 },
             };
             var json   = JsonSerializer.Serialize(bodyObj, JsonOpts);
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (resp.IsSuccessStatusCode)
             {
                 var respBody = await resp.Content.ReadAsStringAsync(ct);
@@ -292,13 +294,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
             var json = JsonSerializer.Serialize(body, JsonOpts);
             using var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = content;
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchResult(false, null, $"Odoo returned HTTP {(int)resp.StatusCode}");
 
@@ -423,13 +425,13 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
             };
 
             var json   = JsonSerializer.Serialize(body, JsonOpts);
-            var client = httpClientFactory.CreateClient("odoo");
+            var client = httpClientFactory.CreateClient(OdooOutboundClient.Name);
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{baseUrl}/web/dataset/call_kw");
             req.Headers.Add("Authorization", $"Bearer {apiKey}");
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await SendGuardedAsync(client, req, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchRecordsResult(false, [],
                     $"Odoo returned HTTP {(int)resp.StatusCode}");
@@ -464,4 +466,16 @@ public sealed class OdooLegacyJsonRpcClient(string baseUrl, IHttpClientFactory h
             return new OdooFetchRecordsResult(false, [], $"Legacy JSON-RPC error: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// EVERY request declares the destination it intends (Item 11, O2a). The outbound guard refuses a request
+    /// that declares none, so a future code path that forgets this fails closed instead of dialling unchecked.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendGuardedAsync(
+        HttpClient client, HttpRequestMessage request, CancellationToken ct)
+    {
+        OdooOutboundDeclaration.Declare(request, baseUrl);
+        return await client.SendAsync(request, ct);
+    }
+
 }

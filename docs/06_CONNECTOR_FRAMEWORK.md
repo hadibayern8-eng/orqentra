@@ -1252,6 +1252,8 @@ legacy-snapshot cleanup utility. No V038 was created for either step.
 - `GlobalSearch.test.tsx` hangs a Vitest worker and is excluded from suite runs.
 - 13 pre-existing TypeScript errors across 5 files.
 - SSRF / private-host / DNS-rebinding validation on connector URLs.
+  **[CLOSED for Odoo by Item 11, O2a — see "Item 11, O2a" at the end of this document. Any future connector
+  whose host is tenant input inherits the rule table in `docs/08_SECURITY_RULES.md`.]**
 - Secret-field `MaxLength` is not enforced.
 ---
 
@@ -5256,6 +5258,64 @@ effect on event-time normalization, stale `running` row cleanup, Connector Sched
   completion write — once in the orchestrator, once in the repository (the controlled race fails: the winner's generation
   moved from 2 to 3); the null-ownership read-latest-then-advance fallback restored in the repository; the ownership
   field made optional and nullable again; and both together.
+
+## Item 11, O2a — Odoo destination, redirect and SSRF boundary
+
+**The problem.** Odoo is the connector whose destination IS tenant configuration, so "we built the URL
+ourselves" was never true for it. Until O2a the named `"odoo"` HTTP client was never registered at all: every
+Odoo call ran on HttpClient defaults — redirects followed up to 50 hops, cookies kept in a handler shared by
+every tenant, the ambient proxy inherited — against any host a tenant typed, with no address policy at all.
+
+**The boundary.** One dedicated named client, one guard handler, one decision:
+
+- **`OdooOutboundOptions`** (`Connectors:Odoo:Outbound`) — operator-owned, application configuration only:
+  `AllowedPrivateDestinations` and `AllowInsecureHttpForAllowedPrivateDestinations`. Empty and false by default,
+  validated at startup so a malformed entry stops the service rather than silently authorizing or dropping a
+  destination. No database table, no connector row field, no secret, nothing tenant-reachable.
+  **Every entry is an EXACT ENDPOINT — host or address AND port**: `odoo.internal.acme.com:8069`,
+  `odoo.internal.acme.com:443`, `10.20.30.40:8069`, `[fd00::15]:8069`. A portless entry is invalid configuration
+  and is never read as "any port" or a scheme default: authorizing Odoo on one port must not authorize SSH,
+  PostgreSQL, Redis or Vault on the same machine. `https://host` matches an entry of `host:443` because 443 is
+  that URI's effective port; it does not match `host:8443`. No CIDR, no wildcard, no suffix or subdomain
+  inheritance, no port fallback.
+- **`OdooAddressRules`** — pure classification: public, private, or always denied. Loopback, unspecified,
+  link-local (cloud metadata included), multicast, broadcast and non-IP families are always denied; RFC1918,
+  CGNAT, IPv6 ULA and site-local are private. IPv4-mapped IPv6 is normalized before anything is decided.
+- **`OdooProtectedDestinations`** — Orqentra's own dependencies, DERIVED from this service's configuration
+  (PostgreSQL connection string, `Vault:Address`, ClickHouse URL, `Connectors:IngestBaseUrl`, `Odoo:IngestUrl`,
+  the pipeline stage base URLs, the Kafka bootstrap list). It outranks the operator allowlist — these cannot be
+  authorized even by an exact entry. Being derived, it covers what this service configures: `orqentra-api` holds
+  no Redis or IAM endpoint, so those are not in the set. Tenant input still cannot reach them (they are private,
+  and only an operator authorizes private), but an operator who names that exact host and port deliberately can.
+- **`OdooDestinationPolicy`** — shape, then one resolution, then the strictest address class, then
+  infrastructure, then the allowlist, then the scheme. It returns either a refusal CLASS or one pinned endpoint.
+- **`OdooOutboundGuardHandler`** — on the `"odoo"` client, so test connection, discovery, sync, backfill and the
+  scheduler all traverse it and no executor holds a bypass. A request that declares no destination is refused,
+  as is one that wandered off its declared origin. Any 3xx is refused without reading or logging `Location`.
+- **`OdooOutboundConnection.ConnectAsync`** — the socket dials the pinned address, so a second resolution cannot
+  rebind the connection. The URI keeps its host name, so TLS validation is unchanged and stays at platform
+  defaults.
+
+**Save time.** The Odoo configuration provider now refuses a URL carrying userinfo — refused, not stripped —
+alongside the existing scheme, path, query, fragment and canonical-form rules. Stored rows are never rewritten;
+runtime judges them again and fails closed.
+
+**What O2a deliberately does not do.** No response byte cap, no `ResponseHeadersRead`, no per-operation deadline,
+no content-type enforcement, no broad `ex.Message` cleanup, no retry engine — O2b and O2c own those. No
+migration, no grant, no schema, no persisted flag: V040 stays absent.
+
+**Evidence.** 70 O2a tests over the real guard and real policy with only DNS and the socket faked: public
+HTTPS reached and pinned; public HTTP refused; private refused, then allowed by exact operator entry, with port,
+lookalike-host and subdomain cases; IPv6 ULA; IPv4-mapped allowlist entries; ten always-denied addresses refused
+even when the host is allowlisted and insecure HTTP is on; IP literals classified with no resolution; mixed DNS
+answers refused on the forbidden one; resolution failure and empty answers refused; rebinding proven against a
+resolver that answers public then private; undeclared and off-origin requests refused; userinfo refused with
+nothing echoed; five redirect statuses refused with the target receiving zero requests; Orqentra dependencies
+refused by name and by address; exact-endpoint authorization — one authorized port never authorizing `:22`,
+`:5432`, `:6379`, `:8200` or `:443` on the same host, the HTTPS default-port form, an IPv6 endpoint, plain HTTP
+bound to its exact port, and a portless entry stopping the deployment; operator entry validation. Plus
+composition tests that pin the registration
+itself — redirects, cookies and proxy off, connect callback present, guard in the chain, TLS callback absent.
 
 **Status:** Item 11 **IN PROGRESS**. O1 **IMPLEMENTED LOCALLY, NOT PUSHED**. O1a — **DONE LOCALLY** (`a98c980`), **NOT
 PUSHED**. **O1b — Paged Extraction, Source-Derived Cursor and H1 Reconciliation: IMPLEMENTED AND TESTED, PENDING

@@ -163,6 +163,27 @@ domain, order or limit makes every paging assertion pass for a scanner that does
 - **Probe the paging guards** the same way as ownership guards: remove the page loop, the explicit order, the cutoff, the
   keyset, the terminal-prefix rule, the ceiling status — each must fail a test.
 
+### An outbound destination guard is proven by what never left the process
+
+A destination control is not proven by an exception type. It is proven by a recorder sitting BENEATH the real
+guard receiving ZERO requests, because that is the only evidence that the credential in the body or the
+`Authorization` header never reached the forbidden host. The same shape covers redirects: the redirect target
+must record no request at all.
+
+- **Fake the resolver, not the policy.** DNS is a seam so a test can answer public, private, loopback, mixed,
+  IPv4-mapped, empty or failing — deterministically, with no Internet and no machine state.
+- **Rebinding needs a resolver that changes its mind.** Answer public first and private afterwards, then assert
+  the connection still uses the first, validated address.
+- **Documentation ranges stand in for the public Internet** (203.0.113.0/24, 198.51.100.0/24): routable-looking,
+  never actually routed.
+- **Pin the registration too.** A handler setting is only true if the composition root sets it, so assert the
+  composed pipeline — redirects, cookies, proxy, connect callback, guard presence — not a copy of it.
+- **Probe every control**: redirects enabled, cookies enabled, proxy enabled, pinning removed, validation
+  bypassed, one forbidden DNS answer ignored, private accepted without the operator, loopback demoted, plain
+  HTTP allowed, userinfo accepted. Each must fail a named test.
+
+Worked example — Item 11, O2a: `OdooOutboundGuardTests` and `OdooOutboundCompositionTests`.
+
 Worked example — Item 11, O1b: `StatefulOdooSource` and `OdooFakeSearch` (tests/Connectors/OdooFakeSource.cs),
 `OdooPagedSyncTests`, `OdooPagedBackfillTests`, `OdooPagedExtractionTests` and, against real PostgreSQL,
 `OdooPagedSyncRlsTests`.
