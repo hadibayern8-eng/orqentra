@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
 
 using OrqentraApi.Connectors.Odoo.Outbound;
@@ -13,7 +14,11 @@ namespace OrqentraApi.Connectors.Odoo;
 ///   POST /xmlrpc/2/object → execute_kw()
 /// Authentication uses the Odoo API key (or password) directly — no session needed.
 /// </summary>
-public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClientFactory) : IOdooApiClient
+public sealed class OdooXmlRpcClient(
+    string baseUrl,
+    IHttpClientFactory httpClientFactory,
+    OdooHttpDeadlines deadlines,
+    OdooResponseLimits limits) : IOdooApiClient
 {
     public string ApiMode => OdooApiMode.XmlRpc;
 
@@ -29,15 +34,15 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
             try
             {
                 var verXml  = BuildCall("version");
-                var verResp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/common", verXml, ct);
+                var verResp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/common", verXml, deadlines.Auth, limits.Auth, ct);
                 version = ExtractVersion(verResp);
             }
-            catch { /* non-fatal — proceed without version info */ }
+            catch (Exception ex) when (ex is not OperationCanceledException) { /* non-fatal — proceed without version info */ }
 
             // authenticate(db, user, apiKey, {}) → int uid or boolean False
             var authXml  = BuildCall("authenticate",
                 Str(db), Str(username), Str(apiKey), EmptyStruct());
-            var authResp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/common", authXml, ct);
+            var authResp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/common", authXml, deadlines.Auth, limits.Auth, ct);
             var uid      = ExtractUid(authResp);
 
             if (uid <= 0)
@@ -54,7 +59,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
         {
             return new OdooAuthResult(false, 0, null, ex.Message);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooAuthResult(false, 0, null, $"XML-RPC error: {ex.Message}");
         }
@@ -72,10 +77,10 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Arr(),
                 Struct(("attributes", Arr(Str("string")))));
 
-            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             return ParseFieldNames(response);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Return empty to signal the caller to fall back to requesting all fields
             return new HashSet<string>(StringComparer.Ordinal);
@@ -100,7 +105,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                     ("limit",  Int(limit)),
                     ("order",  Str("id desc"))));
 
-            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.DataPage, limits.DataPage, ct);
             var orders   = ParseSaleOrders(response);
             return new OdooFetchResult(true, orders, null);
         }
@@ -112,7 +117,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
         {
             return new OdooFetchResult(false, null, ex.Message);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooFetchResult(false, null, $"XML-RPC error: {ex.Message}");
         }
@@ -134,7 +139,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Arr(),
                 Struct(("attributes", Arr(Str("string")))));
 
-            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             fields = ParseFieldNames(resp);
 
             if (fields.Count == 0)
@@ -151,7 +156,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
             return new ModelDiscoveryInfo(model, true, false, emptyFields,
                 $"Access denied: {msg}");
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new ModelDiscoveryInfo(model, false, false, emptyFields, "Discovery failed");
         }
@@ -166,7 +171,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Struct(
                     ("fields", Arr(Str("id"))),
                     ("limit",  Int(1))));
-            await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             return new ModelDiscoveryInfo(model, true, true, fields, null);
         }
         catch (OdooXmlRpcFaultException ex)
@@ -174,7 +179,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
             return new ModelDiscoveryInfo(model, true, false, fields,
                 $"Read access denied: {ex.Message}");
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // search_read failed but fields_get succeeded — treat as partial access
             return new ModelDiscoveryInfo(model, true, false, fields, "Read access check failed");
@@ -197,7 +202,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Struct(
                     ("fields", Arr(Str("tz"), Str("lang"))),
                     ("limit",  Int(1))));
-            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             var rows = ParseRawStructList(resp);
             if (rows.Count > 0)
             {
@@ -207,7 +212,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 if (string.IsNullOrEmpty(userLang)) userLang = null;
             }
         }
-        catch { /* non-fatal */ }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* non-fatal */ }
 
         try
         {
@@ -218,7 +223,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 Struct(
                     ("fields", Arr(Str("name"))),
                     ("limit",  Int(1))));
-            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var resp = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             var rows = ParseRawStructList(resp);
             if (rows.Count > 0)
             {
@@ -226,7 +231,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                 if (string.IsNullOrEmpty(company)) company = null;
             }
         }
-        catch { /* non-fatal */ }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* non-fatal */ }
 
         return new OdooContextInfo(userTz, userLang, company);
     }
@@ -258,25 +263,65 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
 
     // ── HTTP transport ────────────────────────────────────────────────────────
 
-    private async Task<XDocument> PostXmlAsync(string url, XDocument body, CancellationToken ct)
+    /// <summary>
+    /// THE ONE XML-RPC EXCHANGE (Item 11, O2a/O2b). It declares its destination for the outbound guard, runs
+    /// under ONE deadline covering headers and body, and parses at most <paramref name="maxBytes"/> of response
+    /// — from the pooled BYTES, through a reader that refuses a DTD, never from an unbounded string.
+    /// </summary>
+    private async Task<XDocument> PostXmlAsync(
+        string url, XDocument body, TimeSpan deadline, int maxBytes, CancellationToken ct)
     {
         var client  = httpClientFactory.CreateClient(OdooOutboundClient.Name);
         var xmlText = body.ToString(SaveOptions.DisableFormatting);
         using var content = new StringContent(xmlText, Encoding.UTF8, "text/xml");
-        // The request is built explicitly so it can declare its destination (Item 11, O2a); PostAsync has
-        // nowhere to carry that declaration, and an undeclared Odoo request is refused by the guard.
         using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
-        OdooOutboundDeclaration.Declare(request, baseUrl);
-        using var response = await client.SendAsync(request, ct);
 
-        if (!response.IsSuccessStatusCode)
+        var outcome = await OdooTransport.SendAsync(
+            client, request, baseUrl, deadline, maxBytes, OdooTransportMessages.SourceTimedOut, ct);
+
+        if (!outcome.IsSuccess)
+        {
+            outcome.Body?.Dispose();
             throw new HttpRequestException(
-                $"XML-RPC endpoint returned HTTP {(int)response.StatusCode}");
+                $"XML-RPC endpoint returned HTTP {(int)outcome.Status}");
+        }
 
-        var responseXml = await response.Content.ReadAsStringAsync(ct);
-        var doc         = XDocument.Parse(responseXml);
+        if (outcome.BodyTooLarge) throw new OdooTransportException(OdooTransportMessages.SourceResponseTooLarge);
+
+        // The lease owns the bytes; XDocument.Load copies what it keeps, so the lease is released here.
+        using var bounded = outcome.Body!;
+        var doc = LoadHardened(bounded);
         CheckForFault(doc);
         return doc;
+    }
+
+    /// <summary>
+    /// XML-RPC parsed with DTDs PROHIBITED and no resolver. A source that answers with a doctype — an entity
+    /// expansion or an external entity pointing at a file or an internal address — fails closed here rather
+    /// than being handed to a parser that might fetch it.
+    /// </summary>
+    private static XDocument LoadHardened(OdooBoundedBody bounded)
+    {
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver   = null,
+            CloseInput    = true,
+        };
+
+        using var stream = bounded.OpenRead();
+        using var reader = XmlReader.Create(stream, settings);
+        try
+        {
+            return XDocument.Load(reader);
+        }
+        catch (XmlException)
+        {
+            // A REFUSED DOCTYPE AND A MALFORMED DOCUMENT REPORT IDENTICALLY, as one fixed string. The parser
+            // names the offending construct, its line and its column, and none of that belongs in an
+            // operator-facing error a tenant can provoke.
+            throw new OdooTransportException(OdooTransportMessages.SourceResponseUnreadable);
+        }
     }
 
     // ── Response parsing ──────────────────────────────────────────────────────
@@ -543,7 +588,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
                     ("limit",  Int(limit)),
                     ("order",  Str(order))));
 
-            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, ct);
+            var response = await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.DataPage, limits.DataPage, ct);
             var records  = ParseRawStructListAsDict(response);
             return new OdooFetchRecordsResult(true, records, null);
         }
@@ -555,7 +600,7 @@ public sealed class OdooXmlRpcClient(string baseUrl, IHttpClientFactory httpClie
         {
             return new OdooFetchRecordsResult(false, [], $"Cannot reach Odoo: {ex.Message}");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooFetchRecordsResult(false, [], $"XML-RPC error: {ex.Message}");
         }

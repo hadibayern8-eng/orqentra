@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using FluentAssertions;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -201,7 +202,8 @@ public sealed class OdooXmlRpcClientTests
         var handlers = responses
             .Select(r => new FakeXmlRpcHandler(r.Body, r.Status))
             .ToArray();
-        return new OdooXmlRpcClient(BaseUrl, new SequencedFakeHttpClientFactory(handlers));
+        return new OdooXmlRpcClient(BaseUrl, new SequencedFakeHttpClientFactory(handlers),
+            OdooHttpDeadlines.Default, OdooResponseLimits.Default);
     }
 
     // ── Authenticate tests ────────────────────────────────────────────────────

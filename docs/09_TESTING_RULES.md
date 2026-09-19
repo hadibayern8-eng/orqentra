@@ -184,6 +184,28 @@ must record no request at all.
 
 Worked example — Item 11, O2a: `OdooOutboundGuardTests` and `OdooOutboundCompositionTests`.
 
+Worked example — Item 11, O2b: `OdooTransportBoundsTests` and `OdooOperationBudgetTests`. A bound is proven by
+behaviour under a MILLISECOND version of the real value, driven through the real transport, and never by reading
+a constant back. Three rules this slice adds:
+
+- **A timing test must fail rather than hang.** Every exchange is awaited inside a safety window; if the bound
+  regresses, the window ends the test with a message instead of stalling the suite until the runner gives up.
+- **Measure the bound where it is applied.** The deadline matrix records, inside the fake handler, how long the
+  exchange's own token let it wait — so each call reports the deadline it was given, rather than the total of
+  however many round trips a client method happens to make.
+- **A budget test asserts the classification, not only the timing.** A caller's cancellation, our own deadline
+  and an enclosing budget end the same call in the same place; the tests separate them by outcome — propagated,
+  fixed-message failure, or partial-with-what-was-read.
+
+Probes: 31, one per guarantee — the linked deadline, the body under that deadline, the declared-length refusal,
+the cap + 1 detector, buffer clearing on three release paths, caller-versus-deadline classification, the unread
+success body, the bounded rejection body, the prohibited doctype and its fixed text, the sync budget as a token,
+the budget-clamped dispatch, the budgeted status, the probe under budget, the discovery
+budget and its per-call clamp, omitted models, the caller-cancel path, both ingest-client registrations, the
+literal-name ban, the backfill equivalents, and the three dispatch-claim transitions (ambiguous stays owned,
+impossible is released, never-sent is never held). Each was detected by its named test and restored byte-identically,
+verified by SHA-256.
+
 Worked example — Item 11, O1b: `StatefulOdooSource` and `OdooFakeSearch` (tests/Connectors/OdooFakeSource.cs),
 `OdooPagedSyncTests`, `OdooPagedBackfillTests`, `OdooPagedExtractionTests` and, against real PostgreSQL,
 `OdooPagedSyncRlsTests`.

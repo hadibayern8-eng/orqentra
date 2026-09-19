@@ -5317,7 +5317,113 @@ bound to its exact port, and a portless entry stopping the deployment; operator 
 composition tests that pin the registration
 itself — redirects, cookies and proxy off, connect callback present, guard in the chain, TLS callback absent.
 
-**Status:** Item 11 **IN PROGRESS**. O1 **IMPLEMENTED LOCALLY, NOT PUSHED**. O1a — **DONE LOCALLY** (`a98c980`), **NOT
-PUSHED**. **O1b — Paged Extraction, Source-Derived Cursor and H1 Reconciliation: IMPLEMENTED AND TESTED, PENDING
-REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O2–O6 NOT STARTED. Connector Scheduler
-Identity: NOT STARTED. Item 12: NOT STARTED.
+**Status (as at O2a):** superseded by the next section — O1 and O2a are pushed and O2b is implemented.
+
+---
+
+## Item 11, O2b — Odoo transport bounds: deadlines, byte ceilings and operation budgets
+
+**The problem.** O2a decided WHERE Odoo may connect. It deliberately left HOW LONG a connection may run and HOW
+MUCH it may return, and both were unbounded in practice:
+
+- The ingest dispatch resolved the named client `"ingest"`, which **was never registered**. An unregistered name
+  yields HttpClient's 100-second default, so O1's claim-lease arithmetic was sized against a bound nobody chose.
+- Every source response was read with `ReadAsStringAsync` — no cap, no streaming. A hostile or broken Odoo could
+  return gigabytes and the process would materialise them.
+- XML-RPC responses were parsed with `XDocument.Parse`, which permits a DTD.
+- O1's 10-minute model budget was checked only BETWEEN pages, so one page — or one record's dispatch — already in
+  flight could run indefinitely. Discovery, which walks a 46-model catalogue, had no budget at all.
+
+**One exchange, one deadline, one ceiling.** `OdooTransport` is the single path every Odoo request takes:
+
+- **ONE linked `CancellationTokenSource` per exchange**, cancelled after the category deadline, covering DNS,
+  connect, TLS, send, headers AND every byte of the body. Both named clients carry
+  `HttpClient.Timeout = Timeout.InfiniteTimeSpan` because a second timer would race the first to classify the
+  same stall — and because under `ResponseHeadersRead` that timeout stops governing at the headers anyway.
+  **That was measured on this runtime, not assumed:** with a 2-second `HttpClient.Timeout` and
+  `ResponseHeadersRead`, a stalled body was still being read twelve seconds later; with the same timeout and
+  `ResponseContentRead` it was cancelled at 2.0 s; with an infinite timeout and a linked 2-second deadline it was
+  cancelled at 2.0 s.
+- **Deadlines by call category** (`OdooHttpDeadlines`): authentication 15 s, metadata 30 s, data page 60 s,
+  ingest dispatch 15 s, and the whole discovery operation 5 minutes.
+- **Byte ceilings by category** (`OdooResponseLimits`): authentication 256 KiB, metadata 4 MiB, data page 8 MiB,
+  ingest failure body 64 KiB. A declared over-limit `Content-Length` is refused before a byte is read; the
+  stream is then read into at most cap + 1 bytes, so a chunked body that declares nothing — or a peer that lies
+  about its length — is caught by what actually arrives. Exactly the cap is accepted; one byte more is not.
+  Automatic decompression is off on both clients, so a ceiling is measured against the bytes on the wire.
+- **Pooled memory, returned cleared.** A bounded body is a lease over a pooled array (`OdooBoundedBody`). The
+  parser borrows it and the caller disposes it once it has projected what it needs; the array goes back to the
+  pool with `clearArray: true` on every path — success, refusal and abandonment — because a response body holds
+  tenant records, metadata and authentication answers, and the next renter must not find them.
+- **Odoo's own ingest client** (`"odoo-ingest"`): infinite timeout, redirects, cookies, proxy and decompression
+  off. It exists separately because the shared `"connector-ingest"` client carries a 15-second
+  `HttpClient.Timeout` that Business Central's dispatcher depends on, and that client is untouched. An accepted
+  dispatch never reads the response body; a rejection is read only under the 64 KiB diagnostic cap.
+- **XML is parsed with DTDs prohibited and no resolver.** Any doctype — an internal expansion as much as an
+  external entity pointing at a file or a metadata address — fails closed, and reports as one fixed string
+  rather than the parser's own text, which names the construct, the line and the column.
+
+**Budgets bound work already in flight.** An enclosing budget is now a TOKEN as well as a check, linked to the
+caller's, so the effective bound of every exchange under it is `min(category deadline, remaining budget)`:
+
+- **Sync** — O1's 10-minute model budget covers the cutoff probe, every page, every cohort read and every ingest
+  dispatch. A budget that ends a read reports exactly what O1 reports between pages: `partial_success`, the same
+  warning, no source-health failure, and the terminal prefix already persisted stands.
+- **Backfill** — the same budget over the probe, the pages and each republish.
+- **Discovery** — a 5-minute operation budget over the whole catalogue walk. No model call is started after it
+  expires, and a model that was never attempted is **omitted from the snapshot**, never recorded as unavailable:
+  Orqentra running out of time is not a statement that the tenant's Odoo lacks the model. The snapshot is
+  `partial` with one fixed message, it is still persisted (the write keeps the caller's token), and discovery
+  writes no connector health at all — so a budget expiry cannot move a connector's health.
+
+**Whose token fired decides what it means.** A caller's cancellation propagates untouched and is never reported
+as a source failure. Our own deadline becomes a fixed-message `OdooTransportException`. An enclosing budget is
+classified by the caller that owns it.
+
+**And for a dispatch, WHAT CAN HAVE REACHED INGEST decides the claim** — a distinction the first O2b
+implementation got wrong and this review corrected. Three outcomes, three transitions:
+
+| Outcome | What is known | Claim |
+|---------|---------------|-------|
+| The caller or the model budget ends it BEFORE the send starts | nothing was transmitted | RELEASED at once, so the next run reclaims it immediately |
+| A connect-phase failure — DNS, TCP, TLS, proxy tunnel (`HttpRequestError`) | delivery was impossible: no request byte could be written | marked failed, retried on the next run |
+| Anything after the send may have started — our own 15-second deadline above all | AMBIGUOUS: ingest answers 202 once it has *enqueued*, so a slow answer and a lost one are indistinguishable | left OWNED for lease recovery, counted as a failed record |
+
+A timeout is not evidence of non-delivery. Marking such a record failed would write a fact Orqentra does not
+have and make it immediately re-dispatchable — and duplicate suppression downstream is `orqentra-validate`'s
+one-hour Redis `SETNX` window, which is a mitigation, not an exactly-once guarantee. O1a's rule governs: a fenced
+claim is never marked on a guess.
+
+**The lease arithmetic gets tighter, not looser.** `OdooClaimLease.AssumedIngestTimeout` is now the explicit
+Ingest deadline (15 s) instead of the accidental 100 s, so `MaxExpectedRecordOwnership` falls from 205 s to 120 s
+against an unchanged 15-minute lease: `900 ≥ 3 × 120` with far more margin than before.
+
+**What O2b deliberately does not do.** No content-type enforcement, no retry or backoff engine, no circuit
+breaker, no request-size cap, no broad `ex.Message` cleanup beyond the strings O2b itself introduces, and no
+operator-configurable bound — a ceiling somebody can raise from configuration is not a ceiling. The deadlines and
+limits are injected only so tests can drive millisecond and byte-sized values through the real production path.
+O2c owns the remaining error surface. No migration, no grant, no schema, no persisted flag: V040 stays absent.
+
+**Evidence.** 46 new tests — 25 in `OdooTransportBoundsTests`, 14 in `OdooOperationBudgetTests`, 7 added to
+`OdooOutboundCompositionTests` — plus two lease-bound tests rewritten to the explicit deadline and two
+executor-shape tests updated for the injected bounds, measured against a clean `a9b9580` worktree by test
+discovery (3408 → 3454 cases, +46, nothing removed): the deadline matrix per category measured where the deadline is applied rather than
+inferred from a method's duration; a body that stalls after its headers (the measured gap) ended at its deadline;
+caller cancellation never classified as a source timeout; declared-length refusal proven by a body that was never
+read; chunked over-cap refusal; the cap exact at 63/64/65 bytes; pooled buffers proven returned AND zeroed on
+success, refusal and abandonment; ingest success bodies never read, rejections bounded, ingest timeouts and
+enclosing budgets separated; XML doctypes refused with nothing resolved and no parser text leaked; oversize pages
+refused in all three dialects; the discovery budget partial, omitting, persisted and never triggered by a
+cancelled caller, which persists nothing;
+the three dispatch-claim transitions — released when nothing was sent, failed when delivery was impossible,
+owned when it is ambiguous; the per-call clamp proven by one model slower than the whole budget; sync and backfill budgets
+proven over both a stalled read and a stalled dispatch, including the claim left owned when delivery is
+ambiguous; composition tests pinning both clients and the untouched `"connector-ingest"` bound; and a structural
+test refusing any Odoo source file that names an HTTP client by literal. Every test ends inside a safety window
+that FAILS rather than letting the suite hang. 31 probes — one per guarantee, each restored byte-identically and
+verified by SHA-256 — were all detected by their named test.
+
+**Status:** Item 11 **IN PROGRESS**. **O1 — DONE AND PUSHED** (`a98c980` + `d09c962`). **O2a — Odoo destination,
+redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transport bounds: IMPLEMENTED AND TESTED,
+PENDING REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O2c and O3–O6 NOT STARTED.
+Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.

@@ -1,5 +1,6 @@
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
@@ -30,9 +31,13 @@ public sealed class OdooDiscoveryExecutor(
     ISecretStore secretStore,
     IOdooApiClientFactory apiClientFactory,
     IOdooDiscoveryRepository discoveryRepo,
-    ILogger<OdooDiscoveryExecutor> logger)
+    ILogger<OdooDiscoveryExecutor> logger,
+    OdooHttpDeadlines? httpDeadlines = null)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>
 {
+    /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond budgets.</summary>
+    private readonly OdooHttpDeadlines _deadlines = httpDeadlines ?? OdooHttpDeadlines.Default;
+
     /// <summary>
     /// The canonical persisted identity, compared ORDINALLY against the persisted
     /// <c>source_system</c> by the orchestrator before this executor is ever invoked.
@@ -217,13 +222,52 @@ public sealed class OdooDiscoveryExecutor(
         var connTz   = runtime.Timezone;
         var connFmt  = runtime.DateFormat;
 
+        // ── THE DISCOVERY OPERATION BUDGET (Item 11, O2b) ─────────────────────
+        //
+        // Discovery walks a catalogue of 46 models, each its own exchange. Per-call deadlines bound each one,
+        // but thirty slow-but-legal answers still add up to an operation that runs for half an hour. ONE budget
+        // linked to the caller's token therefore bounds the whole walk, and because every call links to it the
+        // effective bound of each is min(its category deadline, what is left of the budget).
+        //
+        // WHOSE TOKEN FIRED DECIDES WHAT IT MEANS. The caller's cancellation propagates. The budget is
+        // Orqentra's own limit — never an Odoo fault — so it never invents a per-model error, never writes
+        // source health (discovery writes none at all) and simply stops.
+        //
+        // DATABASE WORK KEEPS THE CALLER'S TOKEN: a partial snapshot must still be persisted after the budget
+        // has gone, or the walk that did happen is thrown away.
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        operation.CancelAfter(_deadlines.DiscoveryOperation);
+        var opCt = operation.Token;
+
         // Resolve real API mode (first successful auth wins)
-        var (client, resolvedMode) = await ResolveClientAsync(url, db, username, apiKey, apiMode, ct);
+        IOdooApiClient? client;
+        string? resolvedMode;
+        try
+        {
+            (client, resolvedMode) = await ResolveClientAsync(url, db, username, apiKey, apiMode, opCt);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // The budget ended the walk before a dialect was even resolved: nothing was discovered.
+            return OdooDiscoverySnapshotFactory.Failed(organizationId, connectorId,
+                OdooTransportMessages.DiscoveryBudgetExhausted);
+        }
+
         if (client is null)
             return OdooDiscoverySnapshotFactory.Failed(organizationId, connectorId,
                 $"Cannot authenticate — check URL, database, username, and API key");
 
-        var authResult = await client.AuthenticateAsync(db, username, apiKey, ct);
+        OdooAuthResult authResult;
+        try
+        {
+            authResult = await client.AuthenticateAsync(db, username, apiKey, opCt);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return OdooDiscoverySnapshotFactory.Failed(organizationId, connectorId,
+                OdooTransportMessages.DiscoveryBudgetExhausted);
+        }
+
         if (!authResult.Success)
             return OdooDiscoverySnapshotFactory.Failed(organizationId, connectorId,
                 $"Authentication failed: {authResult.Error}");
@@ -233,19 +277,41 @@ public sealed class OdooDiscoveryExecutor(
 
         // Read contextual info (timezone, lang, company)
         OdooContextInfo ctx;
-        try { ctx = await client.GetContextInfoAsync(db, uid, apiKey, ct); }
+        try { ctx = await client.GetContextInfoAsync(db, uid, apiKey, opCt); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { ctx = new OdooContextInfo(null, null, null); }
 
         var effectiveTz = connTz ?? ctx.UserTimezone;
 
         // Discover all models
         var discoveryResults = new Dictionary<string, ModelDiscoveryInfo>(StringComparer.Ordinal);
+        var budgetExhausted = false;
         foreach (var spec in Catalog)
         {
+            // THE CALLER FIRST. Its token also cancels the operation token, so asking the budget first would
+            // report a caller who went away as an incomplete walk — and hand back a snapshot nobody asked for.
+            ct.ThrowIfCancellationRequested();
+
+            // NO CALL IS STARTED AFTER THE BUDGET HAS GONE, and an unattempted model is OMITTED rather than
+            // recorded as unavailable: Orqentra ran out of its own time, which says nothing about the model.
+            if (opCt.IsCancellationRequested) { budgetExhausted = true; break; }
+
             try
             {
-                var info = await client.DiscoverModelAsync(db, uid, apiKey, spec.Model, ct);
+                var info = await client.DiscoverModelAsync(db, uid, apiKey, spec.Model, opCt);
                 discoveryResults[spec.Model] = info;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // THE CALLER went away. Not a discovery outcome at all.
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                // THE BUDGET ended this model's call in flight. The model is left unrecorded, exactly like the
+                // ones never attempted, and the walk stops.
+                budgetExhausted = true;
+                break;
             }
             catch (Exception ex)
             {
@@ -275,8 +341,10 @@ public sealed class OdooDiscoveryExecutor(
             DateFormat      = connFmt,
             Modules         = [],
             SyncPlan        = syncPlan,
-            Status          = "success",
-            Error           = null,
+            // A BUDGETED WALK IS NOT A FAILED ONE. What was discovered stands and is persisted; the snapshot
+            // says plainly that it is incomplete, with a fixed message that names no host and no model.
+            Status          = budgetExhausted ? OdooDiscoverySnapshotFactory.PartialStatus : "success",
+            Error           = budgetExhausted ? OdooTransportMessages.DiscoveryBudgetExhausted : null,
             DiscoveredAt    = DateTimeOffset.UtcNow,
         };
 
@@ -317,7 +385,12 @@ public sealed class OdooDiscoveryExecutor(
             var modelResults = new List<OdooDiscoveryModelResult>();
             foreach (var spec in group)
             {
-                discovered.TryGetValue(spec.Model, out var info);
+                // AN UNATTEMPTED MODEL IS OMITTED (Item 11, O2b). A walk that stopped at its own budget reached
+                // only part of the catalogue, and recording the rest as unavailable would turn Orqentra running
+                // out of time into a claim that the tenant's Odoo does not have those models. A model that WAS
+                // attempted and failed is present with its reason, exactly as before.
+                if (!discovered.TryGetValue(spec.Model, out var info)) continue;
+
                 var available   = info?.Exists    == true;
                 var accessible  = info?.Accessible == true;
                 var fields      = info?.AvailableFields ?? new HashSet<string>(StringComparer.Ordinal);
@@ -351,6 +424,9 @@ public sealed class OdooDiscoveryExecutor(
                 if (result.SyncEnabledRecommended)
                     recommended.Add(spec.Model);
             }
+
+            // A domain none of whose models were reached is omitted whole, for the same reason.
+            if (modelResults.Count == 0) continue;
 
             var accessibleCount = modelResults.Count(m => m.Accessible);
             string domainStatus;

@@ -264,9 +264,18 @@ TENANT INPUT is governed by the table below** (Item 11, O2a), which Odoo is the 
 | Plain HTTP is not a tenant's decision | HTTPS is the norm. HTTP executes only for an allowlisted PRIVATE destination, and only when the operator has additionally switched insecure HTTP on; that switch defaults to off and no tenant input can change it. TLS validation is never weakened for either. |
 | Redirects, cookies and proxies are off | `AllowAutoRedirect = false` (any 3xx is a sanitized failure, `Location` never dereferenced or logged), `UseCookies = false` (no handler-wide container replaying one tenant's session for another), `UseProxy = false` (an ambient proxy would be an unvalidated second path around the destination decision). |
 | A refusal names a class, never a value | The refusal message and the log line carry a classification only — never the URL, host, port, resolved address, userinfo, redirect target or vendor text. |
+| One exchange is bounded by ONE deadline, and it is not `HttpClient.Timeout` | A streamed response (`ResponseHeadersRead`) leaves `HttpClient.Timeout` governing only up to the headers — measured on this runtime, a 2-second client timeout was still reading a stalled body twelve seconds later. Each request therefore links its own cancellation source to the caller's and cancels it after the category deadline, covering DNS, connect, TLS, send, headers and every byte of the body. The named client carries an infinite timeout, because two timers racing to classify one stall is a bug, not redundancy. |
+| Bounds are ceilings, not tuning knobs | Deadlines and byte caps are fixed in code and bound to the call category (authentication, metadata, data page, dispatch). Nothing binds them from appsettings, environment, tenant configuration or a connector row: a limit an operator can raise is not a limit. They are injected only so tests can drive millisecond and byte-sized values through the real path. |
+| An enclosing operation budget bounds work ALREADY IN FLIGHT | A budget checked only between units cannot stop the unit that is running, which is exactly where a slow source spends its time. The budget is a token linked to the caller's, so every exchange beneath it is bounded by `min(category deadline, remaining budget)`, and no call is started after it expires. |
+| A budget expiry is Orqentra's limit, never a source fault | It writes no source-health failure, invents no per-source error, and never records what was not attempted as unavailable — an unreached resource is OMITTED from the result, which is reported as partial with fixed text. Whose token fired decides the classification: a cancelled caller propagates, our deadline is a fixed-message transport failure, a budget is partial. |
+| Pooled response memory is returned cleared | A body read into a pooled buffer holds tenant records, metadata or authentication answers. Every release path — success, over-cap refusal and an abandoned read — returns the array with clearing on, so the next renter cannot read it. |
+| A vendor XML response is parsed with DTDs prohibited | No doctype is processed and no resolver is configured, so entity expansion and external entities are refused before they can be resolved. The refusal reports as a fixed string: the parser's own message names the construct, line and column of attacker-supplied content. |
 
-**Odoo's legacy SSRF debt is closed by O2a for the destination boundary.** What remains outside it is transport
-bounds (timeouts, byte caps) and the broader error-surface cleanup, tracked as O2b and O2c.
+**Odoo's legacy SSRF debt is closed by O2a for the destination boundary, and its transport bounds by O2b**
+(one linked deadline per exchange, per-category byte ceilings, pooled bodies cleared on return, DTDs prohibited,
+and the sync, backfill and discovery budgets extended over work in flight). What remains is the broader
+error-surface cleanup — the URL-bearing diagnostics and raw `ex.Message` paths that predate these slices —
+tracked as O2c.
 
 ---
 

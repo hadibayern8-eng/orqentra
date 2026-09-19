@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Events;
@@ -86,7 +87,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg         = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -125,7 +126,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory   = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(ingestHandler),
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(ingestHandler),
             });
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -659,7 +660,7 @@ public sealed class OdooConnectorServiceTests
         var ingestHttp  = new System.Net.Http.HttpClient(
             new FakeHttpMessageHandler(IngestSuccessResponse));
         var httpFactory2 = new NamedFakeHttpClientFactory(
-            new Dictionary<string, System.Net.Http.HttpClient> { ["ingest"] = ingestHttp });
+            new Dictionary<string, System.Net.Http.HttpClient> { [OdooIngestClient.Name] = ingestHttp });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
         var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
@@ -920,7 +921,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -954,7 +955,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -1049,7 +1050,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(slowHandler),
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(slowHandler),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
@@ -1096,7 +1097,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse, HttpStatusCode.OK)),
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -1168,7 +1169,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -1199,7 +1200,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -1264,7 +1265,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                ["ingest"] = new System.Net.Http.HttpClient(
+                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();

@@ -19,6 +19,14 @@ namespace OrqentraApi.Connectors.Odoo;
 internal static class OdooDiscoverySnapshotFactory
 {
     /// <summary>
+    /// THE STATUS OF AN INCOMPLETE BUT HONEST WALK (Item 11, O2b). Discovery that stopped at its own operation
+    /// budget is neither "success" (models were never attempted) nor "failed" (what was read is real and the
+    /// sync plan built from it is usable). Sync's fallback treats only "failed" as no snapshot at all, so a
+    /// partial snapshot is used for the models it does contain.
+    /// </summary>
+    public const string PartialStatus = "partial";
+
+    /// <summary>
     /// A failed snapshot carrying a SAFE operator-facing reason. The error text is either the
     /// generic layer's own bounded diagnostic or one of the source's fixed strings — never a
     /// credential, a configuration value, or internal exception text.

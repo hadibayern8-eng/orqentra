@@ -5,6 +5,7 @@ using System.Text.Json;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
@@ -256,7 +257,7 @@ public sealed class OdooConnectorService(
     {
         var rawRecords = BuildMockRecords(connectorId.ToString(), organizationId);
         var ingestUrl  = IngestBaseUrl();
-        var httpClient = httpClientFactory.CreateClient("ingest");
+        var httpClient = httpClientFactory.CreateClient(OdooIngestClient.Name);
 
         var dispatched        = 0;
         var duplicatesSkipped = 0;
@@ -280,11 +281,19 @@ public sealed class OdooConnectorService(
             try
             {
                 var json = JsonSerializer.Serialize(rec.Event, JsonOpts);
-                using var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                using var response = await httpClient.PostAsync(
-                    $"{ingestUrl}/v1/events", content, ct);
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"{ingestUrl}/v1/events")
+                {
+                    Content = content,
+                };
 
-                if (response.IsSuccessStatusCode)
+                // BOUNDED LIKE EVERY OTHER ODOO DISPATCH (Item 11, O2b). This path is unreachable, but the
+                // client it resolves has no timeout of its own, so it does not get to be the one exception.
+                var response = await OdooTransport.SendIngestAsync(
+                    httpClient, request, OdooHttpDeadlines.Default.Ingest,
+                    OdooTransportMessages.IngestTimedOut, ct);
+
+                if (response.IsSuccess)
                 {
                     await historyRepository.MarkDispatchedAsync(organizationId, connectorId, key, claimToken, ct);
                     dispatched++;

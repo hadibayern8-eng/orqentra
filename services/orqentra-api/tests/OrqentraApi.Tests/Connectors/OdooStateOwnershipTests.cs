@@ -12,6 +12,7 @@ using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Events;
@@ -42,11 +43,13 @@ public sealed class OdooStateOwnershipTests
     }
 
     [Fact]
-    public void TheIngestClientTimeout_IsWithinTheLeaseAssumption()
+    public void TheIngestDispatchBound_IsAnExplicitDeadline_NotAnInheritedDefault()
     {
-        // The "ingest" client is not configured, so it carries HttpClient's default timeout. If someone
-        // configures it longer, the lease arithmetic above stops being true and this fails.
-        new HttpClient().Timeout.Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedIngestTimeout);
+        // BEFORE Item 11, O2b this WAS HttpClient's default: the dispatch resolved the name "ingest", which
+        // matched no registration, so the lease arithmetic above rested on 100 seconds nobody had chosen. The
+        // bound is now the deadline every dispatch links, stated in one place and tighter than what it replaced.
+        OdooClaimLease.AssumedIngestTimeout.Should().Be(OdooHttpDeadlines.Default.Ingest);
+        OdooClaimLease.AssumedIngestTimeout.Should().BeLessThan(new HttpClient().Timeout);
     }
 
     [Fact]
@@ -679,18 +682,28 @@ public sealed class OdooStateOwnershipTests
 
 /// <summary>
 /// THE LEASE ARITHMETIC AGAINST THE COMPOSED HOST. OdooClaimLease.MaxExpectedRecordOwnership is only true
-/// while the real "ingest" client and the database driver keep the bounds it assumes; if either is raised,
-/// a healthy slow worker could lose its claim to a reclaimer, and this fails first.
+/// while the ingest dispatch and the database driver keep the bounds it assumes; if either is raised, a
+/// healthy slow worker could lose its claim to a reclaimer, and this fails first.
+///
+/// THE DISPATCH BOUND IS NOW EXPLICIT (Item 11, O2b). It used to be the 100-second default of an
+/// UNREGISTERED client name — a bound nobody chose, inherited by accident, and silently re-inheritable by
+/// the next call site that typed a name. It is now the Ingest deadline every dispatch links, and the lease
+/// is sized against exactly that value.
 /// </summary>
 public sealed class OdooClaimLeaseCompositionTests(ApiWebApplicationFactory factory)
     : IClassFixture<ApiWebApplicationFactory>
 {
     [Fact]
-    public void TheComposedIngestClient_DoesNotExceedTheAssumedTimeout()
+    public void TheDispatchBound_IsTheExplicitIngestDeadline_NotAClientTimeout()
     {
         var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
 
-        clients.CreateClient("ingest").Timeout.Should().BeLessThanOrEqualTo(OdooClaimLease.AssumedIngestTimeout);
+        // What the lease assumes IS what a dispatch is given: one value, in one place.
+        OdooClaimLease.AssumedIngestTimeout.Should().Be(OdooHttpDeadlines.Default.Ingest);
+
+        // And the client itself imposes nothing — under ResponseHeadersRead its timeout would not bound the
+        // body anyway, and a second timer would only race the deadline to classify the same stall.
+        clients.CreateClient(OdooIngestClient.Name).Timeout.Should().Be(Timeout.InfiniteTimeSpan);
     }
 
     [Fact]

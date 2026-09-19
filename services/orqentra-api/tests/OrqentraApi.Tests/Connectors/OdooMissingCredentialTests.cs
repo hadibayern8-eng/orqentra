@@ -3,6 +3,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Events;
@@ -80,7 +81,7 @@ public sealed class OdooMissingCredentialTests
 
         var ingestHandler = new CountingHttpMessageHandler(IngestSuccessResponse);
         var httpFactory   = new MapHttpClientFactory(
-            new Dictionary<string, HttpClient> { ["ingest"] = new(ingestHandler) });
+            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(ingestHandler) });
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = new OdooModelSyncOrchestrator(
@@ -441,7 +442,7 @@ public sealed class OdooMissingCredentialTests
         await ConfigureThenRemoveSecretAsync(h);
 
         var httpFactory = new MapHttpClientFactory(
-            new Dictionary<string, HttpClient> { ["ingest"] = new(h.IngestHandler) });
+            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(h.IngestHandler) });
 
         var backfill = D5TestWiring.BuildBackfillService(
             h.Repo, h.Store, h.OdooFactory, new NoOpDiscoveryRepository(), h.History,

@@ -1,7 +1,9 @@
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using OrqentraApi.Connectors.Odoo.Adapters;
+using OrqentraApi.Connectors.Odoo.Outbound;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -23,8 +25,10 @@ public sealed class OdooModelSyncOrchestrator(
     IHttpClientFactory         httpClientFactory,
     IConfiguration             configuration,
     ILogger<OdooModelSyncOrchestrator> logger,
-    TimeProvider?              timeProvider = null,
-    OdooScanLimits?            scanLimits   = null)
+    TimeProvider?              timeProvider   = null,
+    OdooScanLimits?            scanLimits     = null,
+    OdooHttpDeadlines?         httpDeadlines  = null,
+    OdooResponseLimits?        responseLimits = null)
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
@@ -41,6 +45,10 @@ public sealed class OdooModelSyncOrchestrator(
 
     private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
     private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
+
+    /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond deadlines.</summary>
+    private readonly OdooHttpDeadlines  _deadlines  = httpDeadlines  ?? OdooHttpDeadlines.Default;
+    private readonly OdooResponseLimits _bodyLimits = responseLimits ?? OdooResponseLimits.Default;
 
     // ── Entry point ───────────────────────────────────────────────────────────
 
@@ -87,7 +95,10 @@ public sealed class OdooModelSyncOrchestrator(
         var modelResults   = new List<OdooModelSyncResult>();
         var skippedModels  = new List<OdooSkippedModelResult>();
         var syncRunModels  = new List<OdooSyncRunModel>();
-        var httpClient     = httpClientFactory.CreateClient("ingest");
+        // ODOO OWNS ITS INGEST CLIENT (Item 11, O2b): an infinite client timeout, because every dispatch
+        // carries its own explicit deadline. The shared "connector-ingest" client keeps the 15-second timeout
+        // Business Central depends on and is deliberately left alone.
+        var httpClient     = httpClientFactory.CreateClient(OdooIngestClient.Name);
 
         var totalFetched    = 0;
         var totalDispatched = 0;
@@ -270,8 +281,35 @@ public sealed class OdooModelSyncOrchestrator(
             apiClient, db, uid, apiKey, modelName,
             OdooPagedExtraction.WithScanFields(adapter.BuildFieldList(availableFields)));
 
+        // ── THE MODEL BUDGET, AS A TOKEN (Item 11, O2b) ───────────────────────
+        //
+        // O1 checks the 10-minute budget BETWEEN pages, which cannot bound work already in flight: one page of
+        // 200 rows, each dispatching to ingest, used to be able to run far past it. The same budget is therefore
+        // also a token, linked to the caller's: every source exchange and every ingest dispatch links its own
+        // category deadline to it, so the effective bound is min(category deadline, remaining budget) and no
+        // single exchange can outlive the model. Database work keeps the caller's token — a state write must not
+        // be abandoned half-way merely because the source ran slowly.
+        using var modelBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        modelBudget.CancelAfter(_limits.ModelTimeBudget);
+        var sourceCt = modelBudget.Token;
+        var budgetExhausted = false;
+
         // ── THE SOURCE-DERIVED CUTOFF ─────────────────────────────────────────
-        var probe = await OdooWindowScanner.ProbeAsync(source, lower, upperExclusive: null, ct);
+        OdooCutoffProbe probe;
+        try
+        {
+            probe = await OdooWindowScanner.ProbeAsync(source, lower, upperExclusive: null, sourceCt);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // The model budget expired during the probe: Orqentra ran out of its own time, which is not a
+            // statement about Odoo. No progress was possible, so the model simply stops.
+            warnings.Add(
+                $"Model '{modelName}': the sync stopped at the time budget before it could read anything; it " +
+                "resumes on the next sync.");
+            return Finish("failed", 0, 0, 0, 0, 0, null);
+        }
+
         if (!probe.Success)
         {
             logger.LogWarning(
@@ -299,7 +337,9 @@ public sealed class OdooModelSyncOrchestrator(
         var failed     = 0;
         var inFlight   = 0;
 
-        await foreach (var batch in scanner.ReadAsync(ct))
+        try
+        {
+        await foreach (var batch in scanner.ReadAsync(sourceCt))
         {
             foreach (var row in batch.Rows)
             {
@@ -308,7 +348,7 @@ public sealed class OdooModelSyncOrchestrator(
 
                 var outcome = await ProcessRowAsync(
                     connectorId, organizationId, adapter, row.Record,
-                    connectorTimezone, dateFormat, ingestBaseUrl, httpClient, ct);
+                    connectorTimezone, dateFormat, ingestBaseUrl, httpClient, ct, sourceCt);
 
                 switch (outcome)
                 {
@@ -371,6 +411,14 @@ public sealed class OdooModelSyncOrchestrator(
             watermarkAdvanced = true;
             ownership         = OdooModelStateOwnership.AtVersion(written.Value, OdooSourceTime.ToSource(candidate));
         }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // ORQENTRA'S OWN BUDGET, NOT AN ODOO FAULT. The model budget ended an exchange in flight, which is
+            // exactly what O1 reports when the budget is caught between pages — same status, same warning, no
+            // source-health failure, and the terminal prefix already persisted stands.
+            budgetExhausted = true;
+        }
 
         // ── STATUS (first matching rule) ──────────────────────────────────────
         var progress = dispatched > 0 || watermarkAdvanced;
@@ -402,7 +450,7 @@ public sealed class OdooModelSyncOrchestrator(
                         $"Model '{modelName}': another sync or a reset changed this model's state; this run " +
                         "stopped the model without overwriting it.");
                 }
-                else if (scanner.Stop is OdooScanStop.PageCeiling or OdooScanStop.TimeBudget)
+                else if (scanner.Stop is OdooScanStop.PageCeiling or OdooScanStop.TimeBudget || budgetExhausted)
                 {
                     status = "partial_success";
                     var limit = scanner.Stop == OdooScanStop.PageCeiling ? "page ceiling" : "time budget";
@@ -460,12 +508,17 @@ public sealed class OdooModelSyncOrchestrator(
         Failed,
     }
 
+    /// <summary>
+    /// One record. <paramref name="ct"/> owns the claim and the marks — database work O1 must be able to finish
+    /// — while <paramref name="dispatchCt"/> is the same token clamped by the model budget (Item 11, O2b), so a
+    /// slow ingest cannot run past the model's own time.
+    /// </summary>
     private async Task<RowOutcome> ProcessRowAsync(
         Guid connectorId, string organizationId,
         IOdooModelSyncAdapter adapter, IReadOnlyDictionary<string, object?> record,
         string? connectorTimezone, string? dateFormat,
         string ingestBaseUrl, HttpClient httpClient,
-        CancellationToken ct)
+        CancellationToken ct, CancellationToken dispatchCt)
     {
         var modelName = adapter.ModelName;
 
@@ -519,72 +572,122 @@ public sealed class OdooModelSyncOrchestrator(
 
         var claimToken = claim.ClaimToken!.Value;
 
-        // CANCELLED BEFORE THE DISPATCH STARTED: nothing was sent, so the owned claim is released with a
-        // fresh bounded cleanup token and the cancellation propagates.
-        if (ct.IsCancellationRequested)
+        // ENDED BEFORE THE DISPATCH STARTED: the caller went away, or the model budget ran out, BEFORE a
+        // single byte could be sent. Nothing was delivered and we know it, so the owned claim is released with
+        // a fresh bounded cleanup token — leaving it owned would make the next run wait out a 15-minute lease
+        // for a record nobody ever tried to send.
+        if (ct.IsCancellationRequested || dispatchCt.IsCancellationRequested)
         {
             await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
             ct.ThrowIfCancellationRequested();
+            dispatchCt.ThrowIfCancellationRequested();
         }
 
-        HttpResponseMessage response;
+        // -- THE DISPATCH, BOUNDED (Item 11, O2b) -----------------------------
+        // ONE deadline covers DNS, connect, TLS, the request body and the response headers, and it starts
+        // BEFORE the send. The token is the model budget's, so the effective bound is whichever of the two ends
+        // first: a stalled ingest can no longer hold one record - and with it one claim - open indefinitely.
+        OdooExchangeOutcome dispatch;
         try
         {
             var json = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
             using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            response = await httpClient.PostAsync($"{ingestBaseUrl}/v1/events", content, ct);
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{ingestBaseUrl}/v1/events")
+            {
+                Content = content,
+            };
+
+            dispatch = await OdooTransport.SendIngestAsync(
+                httpClient, request, _deadlines.Ingest, OdooTransportMessages.IngestTimedOut, dispatchCt);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || dispatchCt.IsCancellationRequested)
         {
-            // CANCELLED DURING THE DISPATCH: delivery is ambiguous, so the claim is deliberately left
-            // claimed for lease recovery rather than falsely marked failed.
+            // CANCELLED DURING THE DISPATCH - by the caller, or by the model's own time budget. Delivery is
+            // ambiguous either way, so the claim is deliberately left claimed for lease recovery rather than
+            // falsely marked failed, and the cancellation propagates for the caller to classify.
             throw;
         }
         catch (Exception ex)
         {
-            // A transport failure or the client's own timeout (not the caller's cancellation).
+            // TWO VERY DIFFERENT FAILURES ARRIVE HERE, AND THEY MUST NOT SHARE AN OUTCOME.
+            //
+            // A CONNECT-PHASE failure — DNS, the TCP connection, the TLS handshake, a proxy tunnel — happens
+            // before one request byte can be written. Delivery is IMPOSSIBLE, we know it, and the claim is
+            // marked failed so the very next run retries it. That is also the common shape of "ingest is down",
+            // where making every record wait out a 15-minute lease would stall the connector.
+            //
+            // OUR OWN 15-SECOND DEADLINE IS NOT THAT. It fires because no RESPONSE arrived in time, which says
+            // nothing about whether the request was transmitted and accepted: ingest answers 202 after it has
+            // enqueued, and a slow answer is indistinguishable from a lost one. Marking such a record failed
+            // would record a fact we do not have AND make it immediately re-dispatchable — and duplicate
+            // suppression downstream is a one-hour Redis window, not an exactly-once guarantee. So the claim
+            // stays OWNED for lease recovery, exactly as for a cancellation mid-dispatch (O1a: a fenced claim
+            // is never marked on a guess). The record is still COUNTED as failed, because it is not confirmed.
             logger.LogError(
-                "Dispatch threw model={Model} record={RecordId}: {Error}",
-                modelName, mapped.RecordId, ex.Message);
+                "Dispatch threw model={Model} record={RecordId} delivery={Delivery}: {Error}",
+                modelName, mapped.RecordId, ProvablyNeverSent(ex) ? "impossible" : "ambiguous", ex.Message);
+
+            if (ProvablyNeverSent(ex))
+                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+
+            return RowOutcome.Failed;
+        }
+
+        // ACCEPTANCE IS THE STATUS. A successful ingest body is never read: the connector has no use for the
+        // bytes, and a body not read is one fewer unbounded stream.
+        if (!dispatch.IsSuccess)
+        {
+            logger.LogWarning(
+                "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
+                modelName, mapped.RecordId, (int)dispatch.Status);
             await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
             return RowOutcome.Failed;
         }
 
-        using (response)
+        bool marked;
+        try
         {
-            if (!response.IsSuccessStatusCode)
-            {
-                logger.LogWarning(
-                    "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
-                    modelName, mapped.RecordId, (int)response.StatusCode);
-                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
-                return RowOutcome.Failed;
-            }
-
-            bool marked;
-            try
-            {
-                marked = await historyRepository.MarkDispatchedAsync(
-                    organizationId, connectorId, key, claimToken, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                // The mark itself failed (a database error). Counted as a failed record, exactly as before
-                // O1a — but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
-                logger.LogError(
-                    "Marking dispatched failed model={Model} record={RecordId}: {Error}",
-                    modelName, mapped.RecordId, ex.Message);
-                return RowOutcome.Failed;
-            }
-
-            if (marked)
-                return RowOutcome.Dispatched;
-
-            // Ownership was lost before the mark. Terminal only if somebody else finished this version.
-            var current = await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
-            return current == OdooClaimState.Dispatched ? RowOutcome.Dispatched : RowOutcome.DispatchedUnconfirmed;
+            marked = await historyRepository.MarkDispatchedAsync(
+                organizationId, connectorId, key, claimToken, ct);
         }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // The mark itself failed (a database error). Counted as a failed record, exactly as before
+            // O1a - but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
+            logger.LogError(
+                "Marking dispatched failed model={Model} record={RecordId}: {Error}",
+                modelName, mapped.RecordId, ex.Message);
+            return RowOutcome.Failed;
+        }
+
+        if (marked)
+            return RowOutcome.Dispatched;
+
+        // Ownership was lost before the mark. Terminal only if somebody else finished this version.
+        var current = await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
+        return current == OdooClaimState.Dispatched ? RowOutcome.Dispatched : RowOutcome.DispatchedUnconfirmed;
     }
+
+    /// <summary>
+    /// DID THIS DISPATCH PROVABLY NEVER REACH THE NETWORK?
+    ///
+    /// Only a CONNECT-PHASE failure proves it: name resolution, the connection itself, the TLS handshake and a
+    /// proxy tunnel all fail before any request byte can be written, and .NET reports each of them as a typed
+    /// <see cref="HttpRequestError"/>. Everything else — our own deadline, a protocol fault, an unexpected
+    /// exception — leaves delivery ambiguous, and an ambiguous record keeps its claim.
+    ///
+    /// Deliberately a CLOSED list of proofs rather than a list of suspicions: an error this method does not
+    /// recognise is treated as ambiguous, which is the safe direction.
+    /// </summary>
+    private static bool ProvablyNeverSent(Exception ex) =>
+        ex is not OdooTransportException
+        && ex is HttpRequestException
+        {
+            HttpRequestError: HttpRequestError.NameResolutionError
+                           or HttpRequestError.ConnectionError
+                           or HttpRequestError.SecureConnectionError
+                           or HttpRequestError.ProxyTunnelError,
+        };
 
     // ── Claim ownership helpers (O1a) ─────────────────────────────────────────
 

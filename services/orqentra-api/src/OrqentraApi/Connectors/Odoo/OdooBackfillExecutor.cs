@@ -4,6 +4,7 @@ using System.Text.Json;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Adapters;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 
@@ -51,13 +52,19 @@ public sealed class OdooBackfillExecutor(
     IConfiguration appConfiguration,
     ILogger<OdooBackfillExecutor> logger,
     TimeProvider? timeProvider = null,
-    OdooScanLimits? scanLimits = null)
+    OdooScanLimits? scanLimits = null,
+    OdooHttpDeadlines? httpDeadlines = null,
+    OdooResponseLimits? responseLimits = null)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
     private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
     private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
+
+    /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond deadlines.</summary>
+    private readonly OdooHttpDeadlines  _deadlines  = httpDeadlines  ?? OdooHttpDeadlines.Default;
+    private readonly OdooResponseLimits _bodyLimits = responseLimits ?? OdooResponseLimits.Default;
 
     /// <summary>
     /// The canonical persisted identity, compared ORDINALLY against the persisted <c>source_system</c>
@@ -208,7 +215,8 @@ public sealed class OdooBackfillExecutor(
         var requestedFrom = request.From;
         var toDate        = request.To;
 
-        var httpClient   = httpClientFactory.CreateClient("ingest");
+        // ODOO OWNS ITS INGEST CLIENT (Item 11, O2b): infinite client timeout, explicit per-dispatch deadline.
+        var httpClient   = httpClientFactory.CreateClient(OdooIngestClient.Name);
         var ingestUrl    = IngestBaseUrl();
         var modelResults = new List<OdooBackfillModelResult>();
 
@@ -340,7 +348,29 @@ public sealed class OdooBackfillExecutor(
         var fieldList = OdooPagedExtraction.WithScanFields(adapter.BuildFieldList(plan.FieldsFor(modelName)));
         var source    = new OdooScanSource(client, db, uid, apiKey, modelName, fieldList);
 
-        var probe = await OdooWindowScanner.ProbeAsync(source, lower, upper, ct);
+        // ── THE MODEL BUDGET, AS A TOKEN (Item 11, O2b) ───────────────────────
+        // The scanner checks the budget BETWEEN pages, which cannot bound a page already in flight or a record
+        // already being dispatched. The same budget is therefore also a token linked to the caller's: every
+        // source read and every republish runs under min(category deadline, remaining budget).
+        using var modelBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        modelBudget.CancelAfter(_limits.ModelTimeBudget);
+        var sourceCt = modelBudget.Token;
+        var budgetExhausted = false;
+
+        OdooCutoffProbe probe;
+        try
+        {
+            probe = await OdooWindowScanner.ProbeAsync(source, lower, upper, sourceCt);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // ORQENTRA'S OWN BUDGET, NOT AN ODOO FAULT, and nothing was read.
+            warnings.Add(
+                $"Model '{modelName}': backfill stopped at the time budget before it could read anything; " +
+                "run it again or narrow the range.");
+            return (Failed(BudgetExhaustedBeforeAnyRead), warnings);
+        }
+
         if (!probe.Success)
         {
             logger.LogWarning(
@@ -364,7 +394,9 @@ public sealed class OdooBackfillExecutor(
         {
             var scanner = new OdooWindowScanner(source, lower, cutoff, _limits, _clock, budgetStart);
 
-            await foreach (var batch in scanner.ReadAsync(ct))
+            try
+            {
+            await foreach (var batch in scanner.ReadAsync(sourceCt))
             {
                 // Map the page first: rebuild_missing_events needs the page's event-time span for its lookup.
                 var mappedRows = new List<(AdapterEvent Event, string Json, DateTimeOffset? EventTime)>(batch.Rows.Count);
@@ -432,25 +464,44 @@ public sealed class OdooBackfillExecutor(
                     try
                     {
                         using var c = new StringContent(json, Encoding.UTF8, "application/json");
-                        using var r = await httpClient.PostAsync($"{ingestUrl}/v1/events", c, ct);
+                        using var q = new HttpRequestMessage(HttpMethod.Post, $"{ingestUrl}/v1/events")
+                        {
+                            Content = c,
+                        };
 
-                        if (r.IsSuccessStatusCode)
+                        // ONE DEADLINE for the whole dispatch, clamped by the model budget. A REJECTION BODY is
+                        // read only under the 64 KiB diagnostic cap - it explains a refusal, it is not a payload.
+                        var r = await OdooTransport.SendIngestAsync(
+                            httpClient, q, _deadlines.Ingest, OdooTransportMessages.IngestTimedOut,
+                            sourceCt, _bodyLimits.IngestFailure);
+
+                        using (r.Body)
                         {
-                            await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
-                            republished++;
+                            if (r.IsSuccess)
+                            {
+                                await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
+                                republished++;
+                            }
+                            else
+                            {
+                                var bodySnippet = r.BodyTooLarge
+                                    ? OdooTransportMessages.IngestResponseTooLarge
+                                    : Snippet(r.Body);
+                                var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.Status} - {bodySnippet}";
+                                logger.LogWarning(
+                                    "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
+                                    modelName, mapped.RecordId, (int)r.Status, bodySnippet);
+                                firstError ??= errMsg;
+                                if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
+                                failed++;
+                            }
                         }
-                        else
-                        {
-                            var body = await r.Content.ReadAsStringAsync(ct);
-                            var bodySnippet = body.Length > 200 ? body[..200] : body;
-                            var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.StatusCode} — {bodySnippet}";
-                            logger.LogWarning(
-                                "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
-                                modelName, mapped.RecordId, (int)r.StatusCode, bodySnippet);
-                            firstError ??= errMsg;
-                            if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                            failed++;
-                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested || sourceCt.IsCancellationRequested)
+                    {
+                        // The caller, or the model's own budget. Backfill dispatches without a prior claim, so an
+                        // ambiguous republish leaves nothing to unwind: the record is simply not counted.
+                        throw;
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
@@ -465,8 +516,17 @@ public sealed class OdooBackfillExecutor(
                 }
             }
 
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                budgetExhausted = true;
+            }
+
             stop      = scanner.Stop;
             scanError = scanner.Error;
+
+            // A BUDGET THAT ENDED AN EXCHANGE IN FLIGHT IS THE SAME STOP the scanner records between pages.
+            if (budgetExhausted) stop = OdooScanStop.TimeBudget;
         }
 
         string status;
@@ -507,6 +567,22 @@ public sealed class OdooBackfillExecutor(
             DetectedFrom         = detectedFrom,
         };
         return (result, warnings);
+    }
+
+    /// <summary>What a model reports when its time budget ended the very first read.</summary>
+    private const string BudgetExhaustedBeforeAnyRead =
+        "The backfill stopped at its time budget before it could read anything.";
+
+    /// <summary>
+    /// A BOUNDED REJECTION SNIPPET. The body already fitted under the 64 KiB diagnostic cap; only its first
+    /// 200 characters are carried into a message, exactly as before, and invalid bytes are replaced rather
+    /// than throwing.
+    /// </summary>
+    private static string Snippet(OdooBoundedBody? body)
+    {
+        if (body is null) return string.Empty;
+        var text = Encoding.UTF8.GetString(body.Memory.Span);
+        return text.Length > 200 ? text[..200] : text;
     }
 
     /// <summary>

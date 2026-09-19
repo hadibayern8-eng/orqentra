@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -14,10 +15,15 @@ namespace OrqentraApi.Connectors.Odoo.Outbound;
 /// invariant. The root keeps one call, and every Odoo-specific transport decision stays next to the guard that
 /// enforces it.
 ///
-/// WHAT IT COMPOSES. The named client every Odoo source call uses, with the three ambient behaviours that would
-/// otherwise route around the destination decision turned off, the connection pinned to the validated address,
-/// and the destination guard in front. Certificate validation is untouched: no callback, no pinning, no protocol
-/// list. Timeouts and response bounds are NOT here — O2b owns them.
+/// WHAT IT COMPOSES. The two named clients Odoo uses — the source client and its own ingest client — with the
+/// three ambient behaviours that would otherwise route around the destination decision turned off, the source
+/// connection pinned to the validated address, and the destination guard in front of the source client.
+/// Certificate validation is untouched: no callback, no pinning, no protocol list.
+///
+/// BOTH CLIENTS HAVE AN INFINITE HttpClient.Timeout (Item 11, O2b). Odoo streams with ResponseHeadersRead, under
+/// which that timeout stops governing once the headers arrive — measured on this runtime: a 2-second timeout was
+/// still reading a stalled body 12 seconds later. Each exchange therefore carries ONE linked deadline of its own
+/// (see OdooTransport); a second timer here would race it to classify the same stall.
 /// </summary>
 public static class OdooOutboundRegistration
 {
@@ -34,7 +40,10 @@ public static class OdooOutboundRegistration
         services.AddSingleton<OdooDestinationPolicy>();
         services.AddTransient<OdooOutboundGuardHandler>();
 
-        services.AddHttpClient(OdooOutboundClient.Name)
+        services.AddSingleton(OdooHttpDeadlines.Default);
+        services.AddSingleton(OdooResponseLimits.Default);
+
+        services.AddHttpClient(OdooOutboundClient.Name, client => client.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {
                 // A redirect is the one mechanism that moves a request off the destination the policy approved.
@@ -47,8 +56,31 @@ public static class OdooOutboundRegistration
                 // The socket dials the address the policy classified; the URI keeps its host name, so SNI and
                 // certificate hostname validation stay exactly as the platform does them.
                 ConnectCallback = OdooOutboundConnection.ConnectAsync,
+                // Stated rather than inherited: the response ceilings are measured against the bytes that
+                // arrive, so a compressed body can never expand past a cap after it was admitted.
+                AutomaticDecompression = DecompressionMethods.None,
             })
             .AddHttpMessageHandler<OdooOutboundGuardHandler>();
+
+        // ── Odoo's own ingest client (Item 11, O2b) ──────────────────────────────
+        //
+        // An INTERNAL destination, addressed from application configuration only — no tenant input reaches it,
+        // so it carries no destination guard and no DNS pinning. It exists separately from the generic
+        // "connector-ingest" client because Odoo owns an explicit per-dispatch deadline, which needs an infinite
+        // client timeout, and another connector depends on that client's 15-second timeout exactly as it is.
+        //
+        // The ambient behaviours are still turned off deliberately: an internal service that answered 3xx must
+        // never cause a raw-event POST to be replayed somewhere else, a shared cookie container has no business
+        // on a dispatch path, and an ambient proxy would be an unvalidated hop. Decompression stays off, so the
+        // response-size ceiling is measured against the bytes that actually arrive.
+        services.AddHttpClient(OdooIngestClient.Name, client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect      = false,
+                UseCookies             = false,
+                UseProxy               = false,
+                AutomaticDecompression = DecompressionMethods.None,
+            });
 
         return services;
     }

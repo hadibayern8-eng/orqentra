@@ -433,6 +433,11 @@ public sealed class OperationalExecutionStructureTests
             typeof(IOdooApiClientFactory),              // reach the source
             typeof(IOdooDiscoveryRepository),           // persist the snapshot it produced
             typeof(Microsoft.Extensions.Logging.ILogger<>),
+            // Item 11, O2b: the transport bounds the catalogue walk runs under. An optional VALUE — not a
+            // service, not a repository, not a policy — carrying the operation budget and the per-call
+            // deadlines. It is injected so a test can use millisecond values, never so anything can be
+            // configured: nothing binds it from appsettings, a tenant or a connector row.
+            typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooHttpDeadlines),
         }, "the executor owns source execution and nothing about admission");
     }
 
@@ -466,6 +471,10 @@ public sealed class OperationalExecutionStructureTests
             // concerns — the system clock and the approved limits in production — never admission or planning.
             typeof(TimeProvider),
             typeof(OdooScanLimits),
+            // Item 11, O2b: the transport bounds every source read and every republish runs under. Optional
+            // VALUES, like the limits above — source-execution concerns, never admission or planning.
+            typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooHttpDeadlines),
+            typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooResponseLimits),
         }, "the executor owns source execution and nothing about admission or planning");
     }
 

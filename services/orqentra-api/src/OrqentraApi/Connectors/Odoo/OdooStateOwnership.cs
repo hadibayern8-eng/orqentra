@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Odoo.Outbound;
+
 namespace OrqentraApi.Connectors.Odoo;
 
 /// <summary>
@@ -31,8 +33,13 @@ public static class OdooClaimLease
     /// </summary>
     public static readonly TimeSpan Duration = TimeSpan.FromMinutes(15);
 
-    /// <summary>The ingest dispatch bound: the default <see cref="HttpClient.Timeout"/> the unconfigured "ingest" client uses.</summary>
-    public static readonly TimeSpan AssumedIngestTimeout = TimeSpan.FromSeconds(100);
+    /// <summary>
+    /// The ingest dispatch bound. SINCE O2b THIS IS THE PRODUCTION DEADLINE ITSELF, not a guess about a client
+    /// timeout: Odoo's ingest client carries an INFINITE <see cref="HttpClient.Timeout"/> and every dispatch is
+    /// bounded by <see cref="OdooHttpDeadlines.Ingest"/>. Referencing that value directly is what keeps this
+    /// arithmetic true — a changed deadline cannot drift away from the lease that depends on it.
+    /// </summary>
+    public static TimeSpan AssumedIngestTimeout => OdooHttpDeadlines.Default.Ingest;
 
     /// <summary>Npgsql's default connection-open bound, which a mark may wait on under pool pressure.</summary>
     public static readonly TimeSpan AssumedDatabaseConnectTimeout = TimeSpan.FromSeconds(15);

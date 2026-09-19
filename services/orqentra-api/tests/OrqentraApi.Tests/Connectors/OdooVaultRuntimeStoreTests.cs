@@ -3,6 +3,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Events;
@@ -65,7 +66,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var ingest      = new CountingIngestHandler(IngestSuccessResponse);
         var httpFactory = new VaultRuntimeHttpClientFactory(
-            new Dictionary<string, HttpClient> { ["ingest"] = new(ingest) });
+            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(ingest) });
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = new OdooModelSyncOrchestrator(
@@ -432,7 +433,7 @@ public sealed class OdooVaultRuntimeStoreTests
     private static OdooConnectorService RebuildServiceWithVault(Harness h, FakeVaultClient vault)
     {
         var httpFactory = new VaultRuntimeHttpClientFactory(
-            new Dictionary<string, HttpClient> { ["ingest"] = new(h.Ingest) });
+            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(h.Ingest) });
         var orchestrator = new OdooModelSyncOrchestrator(
             h.History, new VaultRuntimeNoOpDiscoveryRepo(), httpFactory, h.Config,
             NullLogger<OdooModelSyncOrchestrator>.Instance);

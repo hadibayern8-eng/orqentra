@@ -10,7 +10,11 @@ namespace OrqentraApi.Connectors.Odoo;
 /// Uses the REST API at /api/... with Bearer token authentication.
 /// Falls back gracefully on older Odoo versions that don't support this endpoint.
 /// </summary>
-public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClientFactory) : IOdooApiClient
+public sealed class OdooJson2Client(
+    string baseUrl,
+    IHttpClientFactory httpClientFactory,
+    OdooHttpDeadlines deadlines,
+    OdooResponseLimits limits) : IOdooApiClient
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
@@ -25,13 +29,14 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/res.users/me");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
+            using var resp = await ExchangeAsync(client, req, deadlines.Auth, limits.Auth, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooAuthResult(false, 0, null,
                     $"JSON-2 authentication failed: HTTP {(int)resp.StatusCode}");
+            if (resp.BodyTooLarge)
+                return new OdooAuthResult(false, 0, null, OdooTransportMessages.SourceResponseTooLarge);
 
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(body);
+            using var doc = JsonDocument.Parse(resp.Bytes);
             var uid = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetInt32() : 0;
             return new OdooAuthResult(true, uid, null, null);
         }
@@ -39,7 +44,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
         {
             return new OdooAuthResult(false, 0, null, $"Cannot reach Odoo: {ex.Message}");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooAuthResult(false, 0, null, $"JSON-2 error: {ex.Message}");
         }
@@ -56,12 +61,11 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}/fields?attributes=string");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
+            if (!resp.IsSuccessStatusCode || resp.BodyTooLarge)
                 return new HashSet<string>(StringComparer.Ordinal);
 
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(body);
+            using var doc = JsonDocument.Parse(resp.Bytes);
 
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 return new HashSet<string>(StringComparer.Ordinal);
@@ -70,7 +74,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 doc.RootElement.EnumerateObject().Select(p => p.Name),
                 StringComparer.Ordinal);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new HashSet<string>(StringComparer.Ordinal);
         }
@@ -91,20 +95,21 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
+            using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchResult(false, null,
                     $"Odoo returned HTTP {(int)resp.StatusCode}");
+            if (resp.BodyTooLarge)
+                return new OdooFetchResult(false, null, OdooTransportMessages.SourceResponseTooLarge);
 
-            var body   = await resp.Content.ReadAsStringAsync(ct);
-            var orders = ParseOrders(body);
+            var orders = ParseOrders(resp.Bytes);
             return new OdooFetchResult(true, orders, null);
         }
         catch (HttpRequestException ex)
         {
             return new OdooFetchResult(false, null, $"Cannot reach Odoo: {ex.Message}");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooFetchResult(false, null, $"JSON-2 error: {ex.Message}");
         }
@@ -125,7 +130,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}/fields?attributes=string");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
+            using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model not found");
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
@@ -136,13 +141,16 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 return new ModelDiscoveryInfo(model, false, false, emptyFields,
                     $"HTTP {(int)resp.StatusCode}");
 
-            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (resp.BodyTooLarge)
+                return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                    OdooTransportMessages.SourceResponseTooLarge);
+
             fields = await GetAvailableFieldsAsync(db, uid, apiKey, model, ct);
 
             if (fields.Count == 0)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model returned no fields");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new ModelDiscoveryInfo(model, false, false, emptyFields, ex.Message);
         }
@@ -155,7 +163,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 $"{baseUrl}/api/{Uri.EscapeDataString(model)}?fields=id&limit=1");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
+            using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
                 resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 return new ModelDiscoveryInfo(model, true, false, fields,
@@ -163,7 +171,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
 
             return new ModelDiscoveryInfo(model, true, true, fields, null);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new ModelDiscoveryInfo(model, true, false, fields, "Read access check failed");
         }
@@ -183,11 +191,10 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 $"{baseUrl}/api/res.users/{uid}?fields=tz,lang");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
-            if (resp.IsSuccessStatusCode)
+            using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
+            if (resp.IsSuccessStatusCode && !resp.BodyTooLarge)
             {
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                using var doc = JsonDocument.Parse(body);
+                using var doc = JsonDocument.Parse(resp.Bytes);
                 if (doc.RootElement.TryGetProperty("tz", out var tzEl) &&
                     tzEl.ValueKind == JsonValueKind.String)
                     userTz = tzEl.GetString();
@@ -196,7 +203,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                     userLang = langEl.GetString();
             }
         }
-        catch { /* non-fatal */ }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* non-fatal */ }
 
         try
         {
@@ -205,11 +212,10 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 $"{baseUrl}/api/res.company?fields=name&limit=1");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
-            if (resp.IsSuccessStatusCode)
+            using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
+            if (resp.IsSuccessStatusCode && !resp.BodyTooLarge)
             {
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                using var doc = JsonDocument.Parse(body);
+                using var doc = JsonDocument.Parse(resp.Bytes);
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var el in doc.RootElement.EnumerateArray())
@@ -223,7 +229,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
                 }
             }
         }
-        catch { /* non-fatal */ }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* non-fatal */ }
 
         return new OdooContextInfo(
             string.IsNullOrEmpty(userTz)   ? null : userTz,
@@ -233,7 +239,7 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
 
     // ── JSON response parsing ─────────────────────────────────────────────────
 
-    private static IReadOnlyList<OdooSaleOrder> ParseOrders(string body)
+    private static IReadOnlyList<OdooSaleOrder> ParseOrders(ReadOnlyMemory<byte> body)
     {
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
@@ -345,27 +351,28 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
             req.Headers.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
 
-            using var resp = await SendGuardedAsync(client, req, ct);
+            using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
                 return new OdooFetchRecordsResult(false, [],
                     $"Odoo returned HTTP {(int)resp.StatusCode}");
+            if (resp.BodyTooLarge)
+                return new OdooFetchRecordsResult(false, [], OdooTransportMessages.SourceResponseTooLarge);
 
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            var records = ParseGenericRecords(body);
+            var records = ParseGenericRecords(resp.Bytes);
             return new OdooFetchRecordsResult(true, records, null);
         }
         catch (HttpRequestException ex)
         {
             return new OdooFetchRecordsResult(false, [], $"Cannot reach Odoo: {ex.Message}");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new OdooFetchRecordsResult(false, [], $"JSON-2 error: {ex.Message}");
         }
     }
 
     private static IReadOnlyList<IReadOnlyDictionary<string, object?>> ParseGenericRecords(
-        string body)
+        ReadOnlyMemory<byte> body)
     {
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
@@ -415,14 +422,28 @@ public sealed class OdooJson2Client(string baseUrl, IHttpClientFactory httpClien
     }
 
     /// <summary>
-    /// EVERY request declares the destination it intends (Item 11, O2a). The outbound guard refuses a request
-    /// that declares none, so a future code path that forgets this fails closed instead of dialling unchecked.
+    /// EVERY request declares its destination (Item 11, O2a) and runs under ONE deadline covering headers and
+    /// body, with the body read under a hard cap (Item 11, O2b). The lease is disposed by the caller's
+    /// <c>using</c>, after it has finished with any <see cref="JsonDocument"/> parsed over those bytes.
     /// </summary>
-    private async Task<HttpResponseMessage> SendGuardedAsync(
-        HttpClient client, HttpRequestMessage request, CancellationToken ct)
+    private async Task<Exchange> ExchangeAsync(
+        HttpClient client, HttpRequestMessage request, TimeSpan deadline, int maxBytes, CancellationToken ct)
     {
-        OdooOutboundDeclaration.Declare(request, baseUrl);
-        return await client.SendAsync(request, ct);
+        var outcome = await OdooTransport.SendAsync(
+            client, request, baseUrl, deadline, maxBytes, OdooTransportMessages.SourceTimedOut, ct);
+        return new Exchange(outcome.Status, outcome.Body, outcome.BodyTooLarge);
+    }
+
+    /// <summary>One bounded exchange. Disposing it returns the pooled body bytes, cleared.</summary>
+    private readonly record struct Exchange(
+        System.Net.HttpStatusCode StatusCode, OdooBoundedBody? Body, bool BodyTooLarge) : IDisposable
+    {
+        public bool IsSuccessStatusCode => (int)StatusCode is >= 200 and <= 299;
+
+        /// <summary>The body bytes. Valid until this exchange is disposed — parse, project, then dispose.</summary>
+        public ReadOnlyMemory<byte> Bytes => Body?.Memory ?? ReadOnlyMemory<byte>.Empty;
+
+        public void Dispose() => Body?.Dispose();
     }
 
 }

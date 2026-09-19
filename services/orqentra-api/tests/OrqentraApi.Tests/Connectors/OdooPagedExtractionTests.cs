@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Odoo.Outbound;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -234,7 +235,8 @@ public sealed class OdooPagedExtractionTests
         var http = new CapturingHttp("""
             <?xml version="1.0"?><methodResponse><params><param><value><array><data></data></array></value></param></params></methodResponse>
             """);
-        var client = new OdooXmlRpcClient("https://odoo.example.com", http);
+        var client = new OdooXmlRpcClient("https://odoo.example.com", http,
+            OdooHttpDeadlines.Default, OdooResponseLimits.Default);
 
         var result = await client.FetchRecordsAsync("db", 7, "key", "sale.order",
             [["write_date", ">=", "2026-03-01 00:00:00"], ["id", ">", 200]], ["id", "write_date"],
@@ -253,7 +255,8 @@ public sealed class OdooPagedExtractionTests
     public async Task TheLegacyJsonRpcClient_SendsTheRequestedOrder()
     {
         var http = new CapturingHttp("""{"jsonrpc":"2.0","id":1,"result":[]}""");
-        var client = new OdooLegacyJsonRpcClient("https://odoo.example.com", http);
+        var client = new OdooLegacyJsonRpcClient("https://odoo.example.com", http,
+            OdooHttpDeadlines.Default, OdooResponseLimits.Default);
 
         var result = await client.FetchRecordsAsync("db", 7, "key", "sale.order",
             [["id", ">", 5]], ["id", "write_date"], 200, OdooSourceOrder.IdAsc);
@@ -273,7 +276,8 @@ public sealed class OdooPagedExtractionTests
     public async Task AnUnsupportedOrder_IsRefusedBeforeAnyRequest(string mode)
     {
         var http = new CapturingHttp("{}");
-        var client = new OdooApiClientFactory(http).Create("https://odoo.example.com", mode);
+        var client = new OdooApiClientFactory(http, OdooHttpDeadlines.Default, OdooResponseLimits.Default)
+            .Create("https://odoo.example.com", mode);
 
         var result = await client.FetchRecordsAsync("db", 7, "key", "sale.order", null, ["id"], 10, "name asc");
 
@@ -285,7 +289,8 @@ public sealed class OdooPagedExtractionTests
     public async Task TheJson2Client_RefusesThePagingOrders_BeforeAnyRequest()
     {
         var http = new CapturingHttp("[]");
-        var client = new OdooJson2Client("https://odoo.example.com", http);
+        var client = new OdooJson2Client("https://odoo.example.com", http,
+            OdooHttpDeadlines.Default, OdooResponseLimits.Default);
 
         var result = await client.FetchRecordsAsync("db", 7, "key", "sale.order", null, ["id"], 200, OdooSourceOrder.WriteDateAscIdAsc);
 

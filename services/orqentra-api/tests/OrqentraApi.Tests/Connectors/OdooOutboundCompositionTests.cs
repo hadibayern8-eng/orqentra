@@ -1,9 +1,12 @@
+using System.Net;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Outbound;
 
@@ -33,6 +36,113 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
         handler.ConnectCallback.Should().NotBeNull("the socket must dial the address the policy validated");
         handler.SslOptions.RemoteCertificateValidationCallback.Should().BeNull(
             "certificate validation stays at platform defaults");
+    }
+
+    [Fact]
+    public void TheOdooClient_DecompressesNothing_SoTheCeilingsCountWhatArrives()
+    {
+        var (primary, _) = BuildPipeline();
+
+        primary.Should().BeOfType<SocketsHttpHandler>()
+            .Which.AutomaticDecompression.Should().Be(DecompressionMethods.None,
+                "a ceiling measured against compressed bytes is not a ceiling");
+    }
+
+    // ── ITEM 11, O2b — ODOO'S OWN INGEST CLIENT ───────────────────────────────
+
+    [Fact]
+    public void TheOdooIngestClient_IsRegistered_WithTheSameAmbientBehavioursOff()
+    {
+        var (primary, additional) = BuildPipeline(OdooIngestClient.Name);
+
+        var handler = primary.Should().BeOfType<SocketsHttpHandler>(
+            "an unregistered name silently yields HttpClient's defaults").Subject;
+        handler.AllowAutoRedirect.Should().BeFalse("a 3xx must never replay a raw-event POST elsewhere");
+        handler.UseCookies.Should().BeFalse();
+        handler.UseProxy.Should().BeFalse();
+        handler.AutomaticDecompression.Should().Be(DecompressionMethods.None);
+
+        additional.Should().BeEmpty(
+            "the destination guard governs the TENANT's Odoo, not Orqentra's own internal ingest");
+    }
+
+    [Fact]
+    public void TheOdooIngestClient_CarriesNoTimeoutOfItsOwn()
+    {
+        var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
+
+        // Every dispatch carries ONE linked deadline covering headers AND body; a second timer here would
+        // race it to classify the same stall, and under ResponseHeadersRead it would not bound the body.
+        clients.CreateClient(OdooIngestClient.Name).Timeout.Should().Be(Timeout.InfiniteTimeSpan);
+    }
+
+    [Fact]
+    public void TheSharedConnectorIngestClient_IsUntouched()
+    {
+        var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
+
+        // Business Central's dispatcher depends on exactly this bound. Odoo got its own client precisely so
+        // that this one did not have to change.
+        clients.CreateClient(ConnectorRawEventDispatcher.ClientName).Timeout
+            .Should().Be(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public void TheTransportBounds_AreResolvable_AndAreTheProductionValues()
+    {
+        using var scope = factory.Services.CreateScope();
+
+        scope.ServiceProvider.GetRequiredService<OdooHttpDeadlines>().Should().Be(OdooHttpDeadlines.Default);
+        scope.ServiceProvider.GetRequiredService<OdooResponseLimits>().Should().Be(OdooResponseLimits.Default);
+    }
+
+    [Fact]
+    public async Task TheSyncDispatch_ResolvesOdoosOwnIngestClient()
+    {
+        var names = new NameRecordingClientFactory();
+
+        await new OdooModelSyncOrchestrator(
+                new InMemoryOdooSyncHistoryRepository(), new FixedDiscovery(null), names,
+                new ConfigurationBuilder().Build(),
+                NullLogger<OdooModelSyncOrchestrator>.Instance)
+            .RunAsync(Guid.NewGuid(), Guid.NewGuid(), "0f2c0000-0000-4000-8000-00000000000c",
+                new StatefulOdooSource(), 7, "fixture-key", "db", null, null, "http://ingest.invalid",
+                CancellationToken.None);
+
+        names.Names.Should().Equal([OdooIngestClient.Name],
+            "the generic client's 15-second timeout would silently re-bound every Odoo dispatch");
+    }
+
+    /// <summary>
+    /// NO ODOO PATH MAY NAME AN INGEST CLIENT IN A STRING. The dispatch bound is part of the O1 lease
+    /// arithmetic, and a call site that types its own name — or reaches the unregistered "ingest" name this
+    /// slice removed, whose silent 100-second default the lease used to be sized against — puts that
+    /// arithmetic back at the mercy of a literal.
+    /// </summary>
+    [Fact]
+    public void NoOdooSourceFile_ResolvesAnHttpClientByLiteralName()
+    {
+        var odoo = Path.Combine(RepositoryRoot(), "services/orqentra-api/src/OrqentraApi/Connectors/Odoo");
+
+        var offenders = Directory.EnumerateFiles(odoo, "*.cs", SearchOption.AllDirectories)
+            .SelectMany(f => File.ReadLines(f)
+                .Select((line, i) => (File: Path.GetFileName(f), Number: i + 1, Text: line))
+                .Where(l => l.Text.Contains("CreateClient(\"")))
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "every Odoo client is resolved through a named constant: {0}",
+            string.Join(", ", offenders.Select(o => $"{o.File}:{o.Number}")));
+    }
+
+    private static string RepositoryRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, ".git")))
+            dir = dir.Parent;
+
+        dir.Should().NotBeNull("the test must be able to locate the repository root");
+        return dir!.FullName;
     }
 
     [Fact]
@@ -78,17 +188,19 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
     }
 
     /// <summary>Runs the registered configuration actions against a builder and returns the composed pipeline.</summary>
-    private (HttpMessageHandler Primary, IList<DelegatingHandler> Additional) BuildPipeline()
+    private (HttpMessageHandler Primary, IList<DelegatingHandler> Additional) BuildPipeline(
+        string? name = null)
     {
+        name ??= OdooOutboundClient.Name;
         using var scope = factory.Services.CreateScope();
         var options = scope.ServiceProvider
             .GetRequiredService<IOptionsMonitor<HttpClientFactoryOptions>>()
-            .Get(OdooOutboundClient.Name);
+            .Get(name);
 
         options.HttpMessageHandlerBuilderActions.Should().NotBeEmpty(
             "an unregistered name silently yields a default client");
 
-        var builder = new CapturingHandlerBuilder(scope.ServiceProvider) { Name = OdooOutboundClient.Name };
+        var builder = new CapturingHandlerBuilder(scope.ServiceProvider) { Name = name };
         foreach (var action in options.HttpMessageHandlerBuilderActions) action(builder);
         return (builder.PrimaryHandler, builder.AdditionalHandlers);
     }
@@ -100,6 +212,24 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
         public override IList<DelegatingHandler> AdditionalHandlers { get; } = [];
         public override IServiceProvider Services { get; } = services;
         public override HttpMessageHandler Build() => PrimaryHandler;
+    }
+
+    /// <summary>Records which named client each caller asked for, and answers with a client that never dials.</summary>
+    private sealed class NameRecordingClientFactory : IHttpClientFactory
+    {
+        public List<string> Names { get; } = [];
+
+        public HttpClient CreateClient(string name)
+        {
+            Names.Add(name);
+            return new HttpClient(new RefusingHandler());
+        }
+
+        private sealed class RefusingHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+                => throw new InvalidOperationException("this fixture dispatches nothing");
+        }
     }
 }
 
