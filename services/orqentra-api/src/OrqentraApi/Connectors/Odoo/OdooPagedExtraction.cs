@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using OrqentraApi.Connectors.Odoo.Outbound;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -361,7 +362,11 @@ public sealed class OdooWindowScanner
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            return (null, OdooScanStop.SourceError, ex.Message);
+            // O2c: OdooScanStop already carries the meaning — this is the only place the scan ever attached a
+            // free-form string to it, and the string was whatever .NET or Odoo happened to say. The classified
+            // sentence replaces it; `result.Error` on the line below is already one of the fixed catalog
+            // sentences, because the clients now produce nothing else.
+            return (null, OdooScanStop.SourceError, OdooFailure.FromException(ex).Message);
         }
 
         ct.ThrowIfCancellationRequested();

@@ -30,9 +30,12 @@ public sealed class OdooJson2Client(
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
             using var resp = await ExchangeAsync(client, req, deadlines.Auth, limits.Auth, ct);
+            // THE STATUS DECIDES, AND THEN THE STATUS STOPS. It classifies the answer and does not travel
+            // into the sentence: a number in an operator's face is not an action, and O2c keeps the status as
+            // a structured log property instead.
             if (!resp.IsSuccessStatusCode)
                 return new OdooAuthResult(false, 0, null,
-                    $"JSON-2 authentication failed: HTTP {(int)resp.StatusCode}");
+                    OdooFailureMessages.AuthenticationRejected);
             if (resp.BodyTooLarge)
                 return new OdooAuthResult(false, 0, null, OdooTransportMessages.SourceResponseTooLarge);
 
@@ -40,13 +43,9 @@ public sealed class OdooJson2Client(
             var uid = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetInt32() : 0;
             return new OdooAuthResult(true, uid, null, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooAuthResult(false, 0, null, $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooAuthResult(false, 0, null, $"JSON-2 error: {ex.Message}");
+            return new OdooAuthResult(false, 0, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -97,21 +96,16 @@ public sealed class OdooJson2Client(
 
             using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
-                return new OdooFetchResult(false, null,
-                    $"Odoo returned HTTP {(int)resp.StatusCode}");
+                return new OdooFetchResult(false, null, OdooFailureMessages.SourceRequestRefused);
             if (resp.BodyTooLarge)
                 return new OdooFetchResult(false, null, OdooTransportMessages.SourceResponseTooLarge);
 
             var orders = ParseOrders(resp.Bytes);
             return new OdooFetchResult(true, orders, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchResult(false, null, $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchResult(false, null, $"JSON-2 error: {ex.Message}");
+            return new OdooFetchResult(false, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -131,15 +125,18 @@ public sealed class OdooJson2Client(
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
             using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
+            // The available/accessible booleans are the TRUTH this probe reports, and they are unchanged.
+            // Only the accompanying sentence lost its status number.
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
-                return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model not found");
+                return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                    OdooFailureMessages.ModelNotAvailable);
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
                 resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 return new ModelDiscoveryInfo(model, true, false, emptyFields,
-                    $"Access denied: HTTP {(int)resp.StatusCode}");
+                    OdooFailureMessages.ModelAccessDenied);
             if (!resp.IsSuccessStatusCode)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields,
-                    $"HTTP {(int)resp.StatusCode}");
+                    OdooFailureMessages.SourceRequestRefused);
 
             if (resp.BodyTooLarge)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields,
@@ -148,11 +145,13 @@ public sealed class OdooJson2Client(
             fields = await GetAvailableFieldsAsync(db, uid, apiKey, model, ct);
 
             if (fields.Count == 0)
-                return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model returned no fields");
+                return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                    OdooFailureMessages.ModelNotAvailable);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ModelDiscoveryInfo(model, false, false, emptyFields, ex.Message);
+            return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                OdooFailure.FromException(ex).Message);
         }
 
         // Step 2: verify read access via a 1-record fetch
@@ -167,13 +166,14 @@ public sealed class OdooJson2Client(
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden ||
                 resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 return new ModelDiscoveryInfo(model, true, false, fields,
-                    $"Read access denied: HTTP {(int)resp.StatusCode}");
+                    OdooFailureMessages.ModelAccessDenied);
 
             return new ModelDiscoveryInfo(model, true, true, fields, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ModelDiscoveryInfo(model, true, false, fields, "Read access check failed");
+            return new ModelDiscoveryInfo(model, true, false, fields,
+                OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -353,21 +353,16 @@ public sealed class OdooJson2Client(
 
             using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
-                return new OdooFetchRecordsResult(false, [],
-                    $"Odoo returned HTTP {(int)resp.StatusCode}");
+                return new OdooFetchRecordsResult(false, [], OdooFailureMessages.SourceRequestRefused);
             if (resp.BodyTooLarge)
                 return new OdooFetchRecordsResult(false, [], OdooTransportMessages.SourceResponseTooLarge);
 
             var records = ParseGenericRecords(resp.Bytes);
             return new OdooFetchRecordsResult(true, records, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchRecordsResult(false, [], $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchRecordsResult(false, [], $"JSON-2 error: {ex.Message}");
+            return new OdooFetchRecordsResult(false, [], OdooFailure.FromException(ex).Message);
         }
     }
 

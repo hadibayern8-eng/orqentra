@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
@@ -45,9 +46,11 @@ public sealed class OdooConnectionTester(
 {
     // Deliberately describes the operator action without naming the backing store implementation
     // (PostgreSQL/Vault) to the caller. Internal because the sync path reports the same condition.
-    internal const string MissingCredentialMessage =
-        "Odoo connector credential is missing from the secret store. " +
-        "Reconfigure the connector with a valid API key.";
+    //
+    // O2c MOVED THE TEXT, NOT THE MEANING. The sentence now lives in the one Odoo failure catalog with every
+    // other fixed sentence, and this stays as the name the tester and the sync path already call it by — an
+    // alias, so there is exactly one string and no second copy to drift.
+    internal const string MissingCredentialMessage = OdooFailureMessages.CredentialMissing;
 
     public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
@@ -181,7 +184,7 @@ public sealed class OdooConnectionTester(
         // BOTH DIALECTS REFUSED — a source reachability failure, so it feeds the streak and the
         // status follows the threshold rather than jumping straight to failed. One refused test does
         // not make a connector broken; ten do.
-        var errorMsg = BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error);
+        var errorMsg = AuthFailureMessage(xmlAuth.Error, j2Auth.Error);
         await health.RecordSourceUnreachableAsync(organizationId, connectorId, errorMsg, ct);
         return new OdooTestResult(
             Success: false, Message: errorMsg,
@@ -210,7 +213,7 @@ public sealed class OdooConnectionTester(
                 OdooVersion: auth.OdooVersion);
         }
 
-        var err = auth.Error ?? "Connection failed";
+        var err = auth.Error ?? OdooFailureMessages.SourceUnreachable;
         await health.RecordSourceUnreachableAsync(organizationId, connectorId, err, ct);
         return new OdooTestResult(
             Success: false, Message: err,
@@ -237,15 +240,31 @@ public sealed class OdooConnectionTester(
         return $"Connected using {modeLabel}{versionPart}";
     }
 
-    /// <summary>Shared with the sync path's client resolution, which reports the same failure.</summary>
-    internal static string BuildDiagnosticError(
-        string url, string? xmlRpcError, string? json2Error)
-    {
-        var parts = new List<string> { $"Cannot connect to Odoo at {url}." };
-        if (!string.IsNullOrEmpty(xmlRpcError))
-            parts.Add($"XML-RPC: {xmlRpcError}");
-        if (!string.IsNullOrEmpty(json2Error))
-            parts.Add($"JSON-2: {json2Error}");
-        return string.Join(" ", parts);
-    }
+    /// <summary>
+    /// ITEM 11, O2c — THE AUTO-DETECT FAILURE, AS ONE FIXED SENTENCE. Shared with the sync path's client
+    /// resolution, which reports the same failure.
+    ///
+    /// It REPLACES <c>BuildDiagnosticError</c>, which built "Cannot connect to Odoo at {url}. XML-RPC: {vendor}
+    /// JSON-2: {vendor}" and sent it to the Test Connection response, to <c>connectors.last_error</c> and to
+    /// <c>odoo_sync_runs.error_message</c> — the tenant's instance URL and two vendor strings, persisted and
+    /// rendered. Note the SIGNATURE: there is no url parameter any more, so the leak is unexpressible here
+    /// rather than merely absent.
+    ///
+    /// It CHOOSES, it never concatenates. Both inputs are already fixed sentences from the catalog, and the
+    /// more specific one is the one an operator can act on: "Odoo rejected the connector credentials" beats
+    /// "Odoo could not be reached", and XML-RPC is preferred on a tie because it is the dialect auto-detect
+    /// tries first and the only one paged extraction is verified for.
+    /// </summary>
+    internal static string AuthFailureMessage(string? xmlRpcError, string? json2Error)
+        => Specific(xmlRpcError)
+           ?? Specific(json2Error)
+           ?? OdooFailureMessages.SourceUnreachable;
+
+    /// <summary>Null for a sentence that says only "something went wrong", so the other dialect can speak.</summary>
+    private static string? Specific(string? message)
+        => string.IsNullOrEmpty(message)
+           || message == OdooFailureMessages.SourceUnreachable
+           || message == OdooFailureMessages.Unclassified
+            ? null
+            : message;
 }

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
@@ -200,11 +201,22 @@ public sealed class OdooLegacyAdoptionService(
                 row.CredentialRef, VaultEnvironmentSegment.Resolve(appConfiguration),
                 Guid.Parse(organizationId), connectorId);
         }
+        // ITEM 11, O2c — NO EXCEPTION OBJECT HERE EITHER, AND THE REASON IS WORTH KEEPING.
+        //
+        // This was the one site O2c first proposed to keep: the catch is narrowly typed, and every CURRENT
+        // throw of CredentialReferenceException is fixed text or the environment segment from the approved
+        // ValidEnvironments set. The pre-commit review rejected that proof as not airtight, and it was right —
+        // the TYPE exposes `CredentialReferenceException(string)` and `CredentialReferenceException(string,
+        // Exception)`, so arbitrary caller text and an arbitrary inner exception are structurally possible, and
+        // `ToString()` prints inner exceptions. "Every throw site today is safe" is a convention a future
+        // constructor call can break silently; a classification cannot be broken that way.
+        //
+        // The Odoo connector now logs ZERO exception objects.
         catch (CredentialReferenceException ex)
         {
-            logger.LogWarning(ex,
-                "Adoption refused — credential reference unusable connector_id={ConnectorId} org={OrgId}",
-                connectorId, organizationId);
+            logger.LogWarning(
+                "Adoption refused — credential reference unusable connector_id={ConnectorId} org={OrgId} kind={Kind}",
+                connectorId, organizationId, OdooFailure.FromException(ex).Kind);
             return Adopt(OdooAdoptionStatus.CredentialReferenceInvalid);
         }
 
@@ -222,11 +234,15 @@ public sealed class OdooLegacyAdoptionService(
                 secretOperations: [],
                 ct);
         }
+        // O2c: NO EXCEPTION OBJECT. This catches Exception, so what arrives is whatever the audit
+        // repository's stack throws — a PostgresException's ToString() carries the server message and, through
+        // its own properties, statement detail. An unbounded catch cannot be proven safe, and "it is an
+        // internal path" is an assertion, not a proof.
         catch (Exception ex)
         {
-            logger.LogError(ex,
-                "Adoption refused — audit unavailable connector_id={ConnectorId} org={OrgId}",
-                connectorId, organizationId);
+            logger.LogError(
+                "Adoption refused — audit unavailable connector_id={ConnectorId} org={OrgId} kind={Kind}",
+                connectorId, organizationId, OdooFailure.FromException(ex).Kind);
             return Adopt(OdooAdoptionStatus.AuditUnavailable);
         }
 
@@ -243,11 +259,16 @@ public sealed class OdooLegacyAdoptionService(
         {
             hasSecret = await secrets.HasSecretAsync(reference, ApiKeyField, ct);
         }
+        // O2c: NO EXCEPTION OBJECT — and this is the sharpest of the six. The call reaches Vault, and
+        // VaultSharpClient wraps a VaultApiException as "Vault read failed (HTTP nnn): {ex.Message}" with the
+        // vendor exception as its INNER. ex.ToString() prints inner exceptions, so the Vault API's own error
+        // text — which can name the path — would land in the log through the exception object even though the
+        // template here is clean.
         catch (Exception ex)
         {
-            logger.LogError(ex,
-                "Adoption refused — secret store unavailable connector_id={ConnectorId} org={OrgId}",
-                connectorId, organizationId);
+            logger.LogError(
+                "Adoption refused — secret store unavailable connector_id={ConnectorId} org={OrgId} kind={Kind}",
+                connectorId, organizationId, OdooFailure.FromException(ex).Kind);
             await CompleteAsync(organizationId, connectorId, actor,
                 OdooAdoptionAuditActions.AdoptionCompleted, "secret_store_unavailable", null, ct);
             return Adopt(OdooAdoptionStatus.SecretStoreUnavailable);
@@ -351,11 +372,12 @@ public sealed class OdooLegacyAdoptionService(
                 secretOperations: [],
                 ct);
         }
+        // O2c: NO EXCEPTION OBJECT. Same unbounded audit-repository catch as adoption's.
         catch (Exception ex)
         {
-            logger.LogError(ex,
-                "Activation refused — audit unavailable connector_id={ConnectorId} org={OrgId}",
-                connectorId, organizationId);
+            logger.LogError(
+                "Activation refused — audit unavailable connector_id={ConnectorId} org={OrgId} kind={Kind}",
+                connectorId, organizationId, OdooFailure.FromException(ex).Kind);
             return Activation(OdooActivationStatus.AuditUnavailable);
         }
 
@@ -444,11 +466,12 @@ public sealed class OdooLegacyAdoptionService(
                 markerCleared: null,
                 ct);
         }
+        // O2c: NO EXCEPTION OBJECT. Same unbounded audit-repository catch.
         catch (Exception ex)
         {
-            logger.LogError(ex,
-                "Adoption/activation completion audit failed connector_id={ConnectorId} action={Action}",
-                connectorId, action);
+            logger.LogError(
+                "Adoption/activation completion audit failed connector_id={ConnectorId} action={Action} kind={Kind}",
+                connectorId, action, OdooFailure.FromException(ex).Kind);
         }
     }
 

@@ -5347,7 +5347,9 @@ MUCH it may return, and both were unbounded in practice:
 - **Deadlines by call category** (`OdooHttpDeadlines`): authentication 15 s, metadata 30 s, data page 60 s,
   ingest dispatch 15 s, and the whole discovery operation 5 minutes.
 - **Byte ceilings by category** (`OdooResponseLimits`): authentication 256 KiB, metadata 4 MiB, data page 8 MiB,
-  ingest failure body 64 KiB. A declared over-limit `Content-Length` is refused before a byte is read; the
+  and an ingest-failure ceiling of 64 KiB that O2c later made DORMANT — see the O2c section: no Odoo caller asks
+  for a dispatch response body any more, so that fourth ceiling now bounds nothing this connector reads. The
+  three source ceilings are live. A declared over-limit `Content-Length` is refused before a byte is read; the
   stream is then read into at most cap + 1 bytes, so a chunked body that declares nothing — or a peer that lies
   about its length — is caught by what actually arrives. Exactly the cap is accepted; one byte more is not.
   Automatic decompression is off on both clients, so a ceiling is measured against the bytes on the wire.
@@ -5358,7 +5360,9 @@ MUCH it may return, and both were unbounded in practice:
 - **Odoo's own ingest client** (`"odoo-ingest"`): infinite timeout, redirects, cookies, proxy and decompression
   off. It exists separately because the shared `"connector-ingest"` client carries a 15-second
   `HttpClient.Timeout` that Business Central's dispatcher depends on, and that client is untouched. An accepted
-  dispatch never reads the response body; a rejection is read only under the 64 KiB diagnostic cap.
+  dispatch never reads the response body; at the time of O2b a rejection was read under a 64 KiB diagnostic cap,
+  and **O2c removed that read entirely** — every Odoo caller now leaves `failureBodyMaxBytes` at 0, so a
+  rejection's body is never read either.
 - **XML is parsed with DTDs prohibited and no resolver.** Any doctype — an internal expansion as much as an
   external entity pointing at a file or a metadata address — fails closed, and reports as one fixed string
   rather than the parser's own text, which names the construct, the line and the column.
@@ -5486,7 +5490,120 @@ classification: a broad `ConnectionError`, a nested socket error accepted as dir
 restored as the acknowledgement in sync AND in backfill, a non-202 recording a dispatch in either path, a
 generic 4xx or 5xx special case reintroduced, and the backfill success fixture set back to 200.
 
+### Item 11, O2c — the Odoo error surface
+
+**The problem was not a few log statements.** A single helper, `BuildDiagnosticError(url, xmlRpcError,
+json2Error)`, built `"Cannot connect to Odoo at {url}. XML-RPC: {vendor} JSON-2: {vendor}"` and sent it to the
+Test Connection response, to `connectors.last_error` — which the dashboard renders in a tooltip — and, through
+its only other caller, to `odoo_sync_runs.error_message` and the sync result. `OdooXmlRpcClient` threw with the
+ENTIRE vendor `faultString`, bounded only by O2b's 4 MiB metadata ceiling, and that string became the
+authentication error and the per-model `access_error` persisted inside a discovery snapshot's `sync_plan` JSONB.
+Backfill interpolated the resolve error into an `InvalidOperationException`, which `GlobalExceptionFilter` maps
+to **409 CONFLICT with the message verbatim** — publishing the tenant's Odoo URL and two vendor strings as an
+HTTP response body. Backfill also put Orqentra's own ingest response body into the returned error and a log
+line. Discovery's `warnings[]` array was a fourth public sink carrying the same vendor text as `error`.
+
+**What the audit CLEARED, and it matters.** The API key never reached a log, a message or a response: it exists
+only as a request credential. No Odoo log template named a URL, database, username or credential reference. The
+model adapters use `TryParse` and are contractually non-throwing, so no source record reached an error string.
+JSON-2 and legacy JSON-RPC already classified HTTP failures by status alone. Read-only measurement of the
+development database found **zero** URL-shaped and **zero** traceback-shaped values in any historical error
+column, and the gitignored local logs contained no Odoo-shaped error line — so there was future leakage to
+prevent and no historical exposure to remediate.
+
+**`OdooFailureKind` + `OdooFailureMessages` + `OdooFailure`.** Fifteen kinds, each with a current producer:
+`CredentialMissing`, `AuthenticationRejected`, `AccessDenied`, `ModelAccessDenied`, `ModelNotAvailable`,
+`SourceUnreachable`, `SourceTimedOut`, `SourceRequestRefused`, `ResponseTooLarge`, `ResponseMalformed`,
+`DestinationRefused`, `IngestNotAcknowledged`, `MappingFailed`, `StateWriteFailed`, `Unclassified`. The catalog
+DELEGATES rather than duplicates: O2b's transport text and O2a's six refusal texts are already fixed and already
+correct, so the kinds that mean those facts resolve to those constants. `OdooFailure` is a CLASS and not a
+record — a record's `with { Message = … }` would be the escape hatch the type exists to remove — with a private
+constructor, no `Details` field, no metadata dictionary, no status property, and no factory that accepts a
+string.
+
+**THE WHOLE MODEL IS `internal`.** `OdooFailureKind`, `OdooFailureMessages`, `OdooFailure` and
+`OdooXmlRpcFaultClass` are assembly-private: no assembly outside `OrqentraApi` consumes them, and a NAMESPACE IS
+NOT AN ACCESSIBILITY BOUNDARY, so being used from both `Connectors.Odoo` and `Connectors.Odoo.Outbound` never
+required `public`. `OdooXmlRpcFaultException` keeps the public type visibility it had before O2c — callers may
+catch it, and narrowing that is a compatibility change beyond this slice — but its constructor and its
+classification property are internal, so O2c adds **no public C# surface at all**. The test assembly reaches the
+catalog by reflection; this repository has no `InternalsVisibleTo` and O2c does not add one, because "the test
+project cannot see it" is a fact about the test project, not a reason to widen a production assembly. Three
+permanent tests enforce this, including one that scans every EXPORTED type in the assembly for a public or
+protected signature mentioning an internal classification type.
+
+**The classification happens where the detail arrives.** `CheckForFault` reads the `faultString` once, decides
+between `ModelNotFound`, `AccessDenied` and `Unclassified`, and throws with the CLASS: `OdooXmlRpcFaultException`
+no longer has a constructor a fault string could be passed to. Legacy JSON-RPC does not read `error.message` at
+all — the PRESENCE of the error member is the whole classification — and still never touches `data` or `debug`.
+`BuildDiagnosticError` is deleted; `AuthFailureMessage(xmlRpcError, json2Error)` replaces it and CHOOSES the
+more specific of two fixed sentences rather than concatenating, with no `url` parameter, so the leak is
+unexpressible rather than merely absent.
+
+**Backfill's ingest body is not read** — and neither is any other Odoo dispatch's. All three Odoo callers of
+`SendIngestAsync` (the sync orchestrator, backfill, and the unreachable mock path) leave `failureBodyMaxBytes` at
+its default of 0, so the transport returns the status and nothing else, and backfill no longer takes
+`OdooResponseLimits` at all. **O2b's 64 KiB ingest-failure ceiling is therefore DORMANT for Odoo**: it still
+exists in `OdooResponseLimits.Default` and still bounds nothing, because zero bytes of a dispatch response are
+read anywhere in this connector. `OdooTransportMessages.IngestResponseTooLarge` was removed for the same reason —
+nothing could produce it. The status survives as a structured log integer because it is the input the exact-202
+rule is decided from. The sentence says "did not acknowledge", never "failed to send": O2b proved a received
+answer cannot establish non-delivery.
+
+**Seven exception-object log sites, ALL SEVEN converted.** Six were unbounded `catch (Exception)` blocks over
+audit writes, a Vault existence check, a repository enumeration and the scheduler's whole per-connector
+execution. The Vault one is the sharpest: `VaultSharpClient` wraps a `VaultApiException` as its INNER, and
+`ex.ToString()` prints inner exceptions, so the Vault API's own error text would have reached the log through the
+object even though the template was clean.
+
+The seventh — `OdooLegacyAdoptionService`'s narrowly-typed `catch (CredentialReferenceException)` — was first
+proposed as a keeper, on the ground that the type has one producer whose every throw is fixed text or an approved
+environment segment. **The pre-commit review rejected that proof and was right.** `CredentialReferenceException`
+exposes `(string)` and `(string, Exception)` constructors, so arbitrary caller text and an arbitrary inner
+exception are structurally possible; "every throw site is safe today" is a convention a future constructor call
+breaks silently, while "there is no exception object in the call" is a property. **The Odoo connector now logs
+zero exception objects**, and the rule in `docs/08_SECURITY_RULES.md` records what a proof would have had to
+look like.
+
+**What O2c deliberately does not do.** No public JSON field, no DTO shape change, no new error code, no OpenAPI
+change, no HTTP status change — the backfill authentication failure still throws `InvalidOperationException` and
+still answers 409, with a fixed message. No `GlobalExceptionFilter` change: its `ioe.Message` / `ae.Message` /
+`knfe.Message` pass-through is a PLATFORM-WIDE exposure and stays **Item 12 debt**, closed at the Odoo end by
+Odoo no longer throwing anything unsafe into it. No generic framework abstraction, no Business Central change,
+no frontend change — the dashboard already branches on status fields and renders message fields, so shorter
+sentences need no edit. No migration, grant, schema or RLS change: **V040 stays absent.** No historical row is
+modified.
+
+**Evidence.** 31 new tests in `OdooErrorSurfacePrivacyTests`, plus four fixture assertions inverted because they
+pinned the leaky behaviour and one executor-shape test updated for the removed dependency. Sentinels for the API
+key, URL, host, database, username, PII, a traceback-shaped vendor fault, the internal ingest destination and
+the credential-reference prefix are injected through XML-RPC faults, legacy JSON-RPC error objects, a malformed
+JSON document, auto-detect failure, a per-model discovery failure, a non-acknowledged backfill dispatch and the
+backfill authentication throw — and asserted absent from results, persisted health, snapshot errors, per-model
+`access_error`, discovery warnings, the serialized sync plan, backfill model errors, the exception that becomes
+a 409, and every channel of a captured log record including the exception object.
+
+TWO OF THEM ASSERT AT THE DURABLE WRITE BOUNDARY, which the pre-commit review required and the first
+implementation lacked: a REAL `OdooXmlRpcClient` parses a REAL fault document carrying a traceback-shaped
+sentinel, the REAL `OdooSyncExecutor` and the REAL `OdooModelSyncOrchestrator` run it to completion, and the
+assertions read the exact values handed to `FinishRunAsync` and `SaveModelRunsAsync` — the values that become
+`odoo_sync_runs.error_message` and `odoo_sync_run_models.error`. A client result asserted before the repository
+call would not have proven the durable column.
+
+The backfill body test answers with a stream that THROWS when read, so non-collection is proven rather than
+described; the XML-RPC request test first proves the API key genuinely IS in the request document before proving
+no failure sink shows it. 16 probes
+— raw `ex.Message` back in a log, the exception object back on the scheduler's catch, the faultString back in an
+auth result and in a model probe, the same faultString driven into each of the two DURABLE columns, the 64 KiB
+diagnostic body restored, the URL-bearing diagnostic restored, the configuration logged, the credential
+reference surfaced, a parser exception message surfaced, the internal ingest destination named, the API key
+logged, the exception object restored on the adoption log, the classification made public again, and the
+closed fault class exposed through a public constructor — were all DETECTED by their named test and restored
+byte-identically by SHA-256.
+
 **Status:** Item 11 **IN PROGRESS**. **O1 — DONE AND PUSHED** (`a98c980` + `d09c962`). **O2a — Odoo destination,
-redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transport bounds: IMPLEMENTED AND TESTED,
-PENDING REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O2c and O3–O6 NOT STARTED.
-Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.
+redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transport bounds: DONE AND PUSHED**
+(`6aea5be` + `624fd08` + `7a07912`). **O2c — Odoo privacy and error surface: IMPLEMENTED AND TESTED, PENDING
+REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O3–O6 NOT STARTED. Connector
+Scheduler Identity: NOT STARTED. Item 12: NOT STARTED — and it now owns the `GlobalExceptionFilter` message
+pass-through and the question of a source-neutral safe-failure contract.

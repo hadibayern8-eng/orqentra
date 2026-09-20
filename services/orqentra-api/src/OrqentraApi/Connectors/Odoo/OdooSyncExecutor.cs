@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
 
@@ -203,9 +204,12 @@ public sealed class OdooSyncExecutor(
 
             if (resolveError is not null)
             {
+                // O2c: resolveError is now one of the fixed catalog sentences, but a log template with an
+                // error placeholder is the shape a raw value gets appended to next. The run row below still
+                // persists the sentence; the log carries the fact and the ids.
                 logger.LogError(
-                    "Odoo API resolution failed connector_id={ConnectorId}: {Error}",
-                    connectorId, resolveError);
+                    "Odoo API resolution failed connector_id={ConnectorId} org={OrgId}",
+                    connectorId, organizationId);
                 // THE SOURCE DID NOT ANSWER. This feeds the reachability streak, so one refused sync
                 // leaves the connector healthy and it degrades only once the failures persist.
                 await health.RecordSourceUnreachableAsync(
@@ -259,9 +263,11 @@ public sealed class OdooSyncExecutor(
                 }
                 catch (Exception ex)
                 {
+                    // O2c: the classification, never the exception's own words. This probe reads an internal
+                    // store, and its exception text names Orqentra's own dependencies to every log reader.
                     logger.LogWarning(
-                        "Stale dispatch check failed connector={ConnectorId}: {Error}",
-                        connectorId, ex.Message);
+                        "Stale dispatch check failed connector={ConnectorId} kind={Kind}",
+                        connectorId, OdooFailure.FromException(ex).Kind);
                 }
             }
 
@@ -358,8 +364,8 @@ public sealed class OdooSyncExecutor(
         catch (Exception ex)
         {
             logger.LogWarning(
-                "Could not finalize an abandoned Odoo sync run; it may remain 'running' run_id={RunId}: {Error}",
-                syncRunId, ex.GetType().Name);
+                "Could not finalize an abandoned Odoo sync run; it may remain 'running' run_id={RunId} kind={Kind}",
+                syncRunId, OdooFailure.FromException(ex).Kind);
         }
     }
 
@@ -411,7 +417,10 @@ public sealed class OdooSyncExecutor(
             return (j2Client, j2Auth.Uid, null);
         }
 
-        return (null, 0, OdooConnectionTester.BuildDiagnosticError(url, xmlAuth.Error, j2Auth.Error));
+        // O2c: the SAME fixed sentence the tester reports for the same fact, and no URL. This value reaches
+        // connectors.last_error AND odoo_sync_runs.error_message AND the sync result, so it was the single
+        // widest-reaching leak in the connector.
+        return (null, 0, OdooConnectionTester.AuthFailureMessage(xmlAuth.Error, j2Auth.Error));
     }
 
     /// <summary>

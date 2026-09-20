@@ -4,9 +4,13 @@ namespace OrqentraApi.Connectors.Odoo.Outbound;
 /// ITEM 11, O2b — THE FIXED TEXT O2b ITSELF INTRODUCES.
 ///
 /// A closed set, chosen from a switch, never composed from a value: no URL, host, port, address, vendor body,
-/// exception text or credential appears in any of them. The BROADER error-surface cleanup — the URL-bearing
-/// diagnostic and the raw <c>ex.Message</c> paths that predate this slice — stays O2c's work; O2b only promises
-/// that what O2b adds leaks nothing.
+/// exception text or credential appears in any of them.
+///
+/// O2c COMPLETED THE CLEANUP THESE ANTICIPATED and adopted them: the internal failure catalog delegates here
+/// rather than authoring a second sentence for the same fact, and the internal transport classifier maps each
+/// constant below to a failure kind. O2c also rewrote the
+/// dispatch text: naming "ingest" told a tenant which internal service answered, which is an internal-topology
+/// disclosure, so the dispatch sentences are now neutral. The constant NAMES stay — they are internal.
 /// </summary>
 public static class OdooTransportMessages
 {
@@ -19,11 +23,12 @@ public static class OdooTransportMessages
     public const string SourceResponseUnreadable =
         "The Odoo response could not be read.";
 
+    /// <summary>
+    /// A dispatch deadline fired. It is AMBIGUOUS — O2b proved a timeout does not prove non-delivery — so the
+    /// sentence says only that no acknowledgement arrived, and it names no internal service.
+    /// </summary>
     public const string IngestTimedOut =
-        "Dispatching the record to ingest timed out.";
-
-    public const string IngestResponseTooLarge =
-        "The ingest response exceeded the size this connector will read.";
+        "The platform did not acknowledge the event within the dispatch deadline.";
 
     /// <summary>Discovery ran out of its own operation budget. It is not a statement about Odoo.</summary>
     public const string DiscoveryBudgetExhausted =

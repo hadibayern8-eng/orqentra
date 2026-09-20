@@ -54,8 +54,7 @@ public sealed class OdooBackfillExecutor(
     ILogger<OdooBackfillExecutor> logger,
     TimeProvider? timeProvider = null,
     OdooScanLimits? scanLimits = null,
-    OdooHttpDeadlines? httpDeadlines = null,
-    OdooResponseLimits? responseLimits = null)
+    OdooHttpDeadlines? httpDeadlines = null)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -64,8 +63,14 @@ public sealed class OdooBackfillExecutor(
     private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
 
     /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond deadlines.</summary>
-    private readonly OdooHttpDeadlines  _deadlines  = httpDeadlines  ?? OdooHttpDeadlines.Default;
-    private readonly OdooResponseLimits _bodyLimits = responseLimits ?? OdooResponseLimits.Default;
+    private readonly OdooHttpDeadlines _deadlines = httpDeadlines ?? OdooHttpDeadlines.Default;
+
+    // O2c REMOVED THE RESPONSE-LIMIT DEPENDENCY ENTIRELY. This executor used to hold OdooResponseLimits for
+    // exactly one purpose: the 64 KiB cap under which it read an unacknowledged dispatch's response body for
+    // diagnostics. That body is Orqentra's own internal answer — O2b bounded its SIZE and left its CONTENT to
+    // this slice — and putting it in a tenant-visible error made a connector failure an internal-topology
+    // oracle. It is no longer read, so the cap is no longer needed, so the field is gone: "backfill cannot
+    // surface an internal response body" is now a property of what this class HOLDS, not of how it behaves.
 
     /// <summary>
     /// The canonical persisted identity, compared ORDINALLY against the persisted <c>source_system</c>
@@ -209,8 +214,20 @@ public sealed class OdooBackfillExecutor(
 
         if (resolveError is not null)
         {
-            throw new InvalidOperationException(
-                $"Could not authenticate with Odoo: {resolveError}");
+            // ITEM 11, O2c — THE CONFIRMED PATH INTO THE GLOBAL FILTER, CLOSED AT THIS END.
+            //
+            // GlobalExceptionFilter maps InvalidOperationException to 409 CONFLICT and returns ioe.Message
+            // VERBATIM. This throw used to interpolate the resolve error, which was
+            // "Cannot connect to Odoo at {url}. XML-RPC: {vendor} JSON-2: {vendor}" — so a backfill against an
+            // unreachable instance published the tenant's Odoo URL and two vendor strings as an HTTP response
+            // body.
+            //
+            // THE ROUTE AND THE STATUS DO NOT MOVE. It is still an InvalidOperationException and still answers
+            // 409; O2c's contract is privacy, not a status change, and turning this into a success envelope to
+            // sanitize it would be a contract change smuggled in under a privacy fix. What changed is that the
+            // message is now a fixed catalog sentence, so the filter has nothing unsafe left to pass through.
+            // The filter's own message pass-through is platform-wide and stays Item 12 debt.
+            throw new InvalidOperationException(resolveError);
         }
 
         var requestedFrom = request.From;
@@ -375,8 +392,8 @@ public sealed class OdooBackfillExecutor(
         if (!probe.Success)
         {
             logger.LogWarning(
-                "Backfill cutoff probe failed model={Model} connector={ConnectorId}: {Error}",
-                modelName, connectorId, probe.Error);
+                "Backfill cutoff probe failed model={Model} connector={ConnectorId} stop={Stop}",
+                modelName, connectorId, probe.Failure);
             return (Failed(probe.Error), warnings);
         }
 
@@ -410,17 +427,19 @@ public sealed class OdooBackfillExecutor(
                         mapped = adapter.MapRecord(
                             row.Record, connectorId.ToString(), organizationId, connTz, connFmt);
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
+                        // A mapper that throws quotes the VALUE it could not parse, which is tenant business
+                        // data. The classification says everything an operator can act on.
                         logger.LogWarning(
-                            "Backfill MapRecord threw model={Model} connector={ConnectorId}: {Error}",
-                            modelName, connectorId, ex.Message);
-                        firstError ??= $"MapRecord error: {ex.Message}";
+                            "Backfill MapRecord threw model={Model} connector={ConnectorId} kind={Kind}",
+                            modelName, connectorId, OdooFailureKind.MappingFailed);
+                        firstError ??= OdooFailureMessages.MappingFailed;
                         failed++;
                         continue;
                     }
 
-                    if (mapped is null) { firstError ??= "Adapter returned null for a record"; failed++; continue; }
+                    if (mapped is null) { firstError ??= OdooFailureMessages.MappingFailed; failed++; continue; }
 
                     var element = JsonSerializer.SerializeToElement(mapped.Payload, JsonOpts);
                     DateTimeOffset? eventTime =
@@ -470,12 +489,18 @@ public sealed class OdooBackfillExecutor(
                             Content = c,
                         };
 
-                        // ONE DEADLINE for the whole dispatch, clamped by the model budget. A REJECTION BODY is
-                        // read only under the 64 KiB diagnostic cap - it explains a refusal, it is not a payload.
+                        // ONE DEADLINE for the whole dispatch, clamped by the model budget (Item 11, O2b).
+                        //
+                        // AND NO RESPONSE BODY AT ALL (Item 11, O2c). failureBodyMaxBytes is left at its default
+                        // of 0, which makes SendIngestAsync return the status and nothing else: the body is never
+                        // read, never decoded, never allocated. That is non-collection rather than redaction —
+                        // there is no string to sanitize because no string is ever produced.
                         var r = await OdooTransport.SendIngestAsync(
                             httpClient, q, _deadlines.Ingest, OdooTransportMessages.IngestTimedOut,
-                            sourceCt, _bodyLimits.IngestFailure);
+                            sourceCt);
 
+                        // r.Body is always null now; the using stays so the disposal discipline survives any
+                        // future change that asks for a body again.
                         using (r.Body)
                         {
                             // EXACTLY 202, FOR THE SAME REASON AS SYNC (Item 11, O2b). Ingest answers 202 only
@@ -491,18 +516,18 @@ public sealed class OdooBackfillExecutor(
                             else
                             {
                                 // NOT ACKNOWLEDGED — which is not the same as refused. A 4xx may come from an
-                                // intermediary rather than from ingest, and a 5xx may follow a send the broker
-                                // actually persisted, so nothing is written either way: the record is counted
-                                // as failed and stays republishable.
-                                var bodySnippet = r.BodyTooLarge
-                                    ? OdooTransportMessages.IngestResponseTooLarge
-                                    : Snippet(r.Body);
-                                var errMsg = $"Ingest did not acknowledge record {mapped.RecordId}: HTTP {(int)r.Status} - {bodySnippet}";
+                                // intermediary rather than from the platform, and a 5xx may follow a send the
+                                // broker actually persisted, so nothing is written either way: the record is
+                                // counted as failed and stays republishable. The SENTENCE must not imply
+                                // otherwise, which is why it says "did not acknowledge" and not "failed to
+                                // send". The STATUS stays, as a structured integer in a protected log, because
+                                // it is the input the exact-202 rule is decided from; it is not in the sentence
+                                // and it names no internal service.
                                 logger.LogWarning(
-                                    "Backfill ingest did not acknowledge model={Model} record={RecordId}: " +
-                                    "HTTP {Status} body={Body}",
-                                    modelName, mapped.RecordId, (int)r.Status, bodySnippet);
-                                firstError ??= errMsg;
+                                    "Backfill dispatch was not acknowledged model={Model} connector={ConnectorId} " +
+                                    "status={Status} kind={Kind}",
+                                    modelName, connectorId, (int)r.Status, OdooFailureKind.IngestNotAcknowledged);
+                                firstError ??= OdooFailureMessages.IngestNotAcknowledged;
                                 if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
                                 failed++;
                             }
@@ -514,13 +539,15 @@ public sealed class OdooBackfillExecutor(
                         // ambiguous republish leaves nothing to unwind: the record is simply not counted.
                         throw;
                     }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    catch (Exception) when (!ct.IsCancellationRequested)
                     {
-                        var errMsg = $"Dispatch exception for record {mapped.RecordId}: {ex.Message}";
+                        // ALWAYS IngestNotAcknowledged, never a source classification. A socket error on THIS
+                        // exchange is a platform-side fact; reporting "Odoo could not be reached" would send an
+                        // operator to look at the wrong system entirely.
                         logger.LogError(
-                            "Backfill dispatch threw model={Model} record={RecordId}: {Error}",
-                            modelName, mapped.RecordId, ex.Message);
-                        firstError ??= errMsg;
+                            "Backfill dispatch threw model={Model} connector={ConnectorId} kind={Kind}",
+                            modelName, connectorId, OdooFailureKind.IngestNotAcknowledged);
+                        firstError ??= OdooFailureMessages.IngestNotAcknowledged;
                         if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
                         failed++;
                     }
@@ -589,13 +616,6 @@ public sealed class OdooBackfillExecutor(
     /// 200 characters are carried into a message, exactly as before, and invalid bytes are replaced rather
     /// than throwing.
     /// </summary>
-    private static string Snippet(OdooBoundedBody? body)
-    {
-        if (body is null) return string.Empty;
-        var text = Encoding.UTF8.GetString(body.Memory.Span);
-        return text.Length > 200 ? text[..200] : text;
-    }
-
     /// <summary>
     /// The ClickHouse lookup window for one page: the page's own event-time span, clipped to the requested range.
     /// The lookup compares whole days of event_time, so clipping is decided by day; the bounds passed are the exact
@@ -671,7 +691,9 @@ public sealed class OdooBackfillExecutor(
         {
             var c = apiClientFactory.Create(url, modeToTry);
             var a = await c.AuthenticateAsync(db, username, apiKey, ct);
-            return a.Success ? (c, a.Uid, null) : (null, 0, a.Error ?? "Authentication failed");
+            return a.Success
+                ? (c, a.Uid, null)
+                : (null, 0, a.Error ?? OdooFailureMessages.AuthenticationRejected);
         }
 
         var xmlC = apiClientFactory.Create(url, OdooApiMode.XmlRpc);
@@ -682,7 +704,9 @@ public sealed class OdooBackfillExecutor(
         var j2A = await j2C.AuthenticateAsync(db, username, apiKey, ct);
         if (j2A.Success) return (j2C, j2A.Uid, null);
 
-        return (null, 0, $"Auth failed. XmlRpc: {xmlA.Error}. Json2: {j2A.Error}");
+        // O2c: the SAME chooser the tester and the sync path use — one fixed sentence, never two
+        // concatenated, and never a dialect label a tenant has no use for.
+        return (null, 0, OdooConnectionTester.AuthFailureMessage(xmlA.Error, j2A.Error));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

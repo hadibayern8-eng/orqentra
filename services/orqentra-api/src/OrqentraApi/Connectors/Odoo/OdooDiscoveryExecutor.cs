@@ -268,9 +268,11 @@ public sealed class OdooDiscoveryExecutor(
                 OdooTransportMessages.DiscoveryBudgetExhausted);
         }
 
+        // O2c: the client already returned a FIXED sentence, so discovery reports that sentence rather than
+        // prefixing it — a prefix is a composition, and a composition is where a raw value gets appended next.
         if (!authResult.Success)
             return OdooDiscoverySnapshotFactory.Failed(organizationId, connectorId,
-                $"Authentication failed: {authResult.Error}");
+                authResult.Error ?? OdooFailureMessages.AuthenticationRejected);
 
         var uid     = authResult.Uid;
         var version = authResult.OdooVersion;
@@ -315,13 +317,17 @@ public sealed class OdooDiscoveryExecutor(
             }
             catch (Exception ex)
             {
+                // O2c: ONE classification feeds both sinks. The per-model result keeps the truth it always
+                // carried — attempted, unavailable, inaccessible — and loses only the exception's own words,
+                // which for an XML-RPC fault was a Python traceback headed for a JSONB column and a tooltip.
+                var failure = OdooFailure.FromException(ex);
                 discoveryResults[spec.Model] = new ModelDiscoveryInfo(
                     spec.Model, false, false,
                     new HashSet<string>(StringComparer.Ordinal),
-                    ex.Message);
+                    failure.Message);
                 logger.LogWarning(
-                    "Discovery failed for model {Model} org={OrgId}: {Error}",
-                    spec.Model, organizationId, ex.Message);
+                    "Discovery failed for model {Model} org={OrgId} kind={Kind}",
+                    spec.Model, organizationId, failure.Kind);
             }
         }
 
@@ -355,8 +361,8 @@ public sealed class OdooDiscoveryExecutor(
         catch (Exception ex)
         {
             logger.LogWarning(
-                "Failed to persist discovery snapshot org={OrgId}: {Error}",
-                organizationId, ex.Message);
+                "Failed to persist discovery snapshot org={OrgId} kind={Kind}",
+                organizationId, OdooFailure.FromException(ex).Kind);
             // Return the snapshot anyway; persistence failure doesn't fail discovery
         }
 
@@ -400,8 +406,10 @@ public sealed class OdooDiscoveryExecutor(
                 var requiredOk  = accessible && missingRequired.Count == 0;
 
                 var warnings = new List<string>();
+                // O2c: the warning IS the fixed sentence, not a prefix around one. Warnings reach the API
+                // and the dashboard renders them, so this array is a public sink exactly like `error` is.
                 if (available && !accessible && info?.AccessError is not null)
-                    warnings.Add($"Access denied: {info.AccessError}");
+                    warnings.Add(info.AccessError);
                 if (accessible && missingRequired.Count > 0)
                     warnings.Add($"Missing recommended fields: {string.Join(", ", missingRequired)}");
 

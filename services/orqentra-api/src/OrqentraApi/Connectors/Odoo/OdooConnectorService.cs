@@ -307,13 +307,15 @@ public sealed class OdooConnectorService(
                     failedDispatch++;
                 }
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                 await historyRepository.MarkDispatchFailedAsync(organizationId, connectorId, key, claimToken, ct);
                 failedDispatch++;
+                // O2c: no exception text, and no idempotency key — the key is derived from the record's
+                // own content, so it is record-shaped data in an ordinary log line.
                 logger.LogError(
-                    "Mock dispatch failed connector_id={ConnectorId} key={Key}: {Error}",
-                    connectorId, key, ex.Message);
+                    "Mock dispatch failed connector_id={ConnectorId} kind={Kind}",
+                    connectorId, OdooFailureKind.IngestNotAcknowledged);
             }
         }
 

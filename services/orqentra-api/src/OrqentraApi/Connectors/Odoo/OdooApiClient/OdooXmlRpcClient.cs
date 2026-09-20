@@ -47,21 +47,20 @@ public sealed class OdooXmlRpcClient(
 
             if (uid <= 0)
                 return new OdooAuthResult(false, 0, version,
-                    "Authentication failed: wrong database, username, or API key");
+                    OdooFailureMessages.AuthenticationRejected);
 
             return new OdooAuthResult(true, uid, version, null);
         }
-        catch (HttpRequestException ex)
+        // A FAULT RAISED WHILE AUTHENTICATING IS AN AUTHENTICATION VERDICT. Odoo raises one for an unknown
+        // database as readily as it returns uid 0 for a wrong key, so both arrive at the same sentence rather
+        // than at a generic refusal the operator cannot act on.
+        catch (OdooXmlRpcFaultException)
         {
-            return new OdooAuthResult(false, 0, null, $"Cannot reach Odoo: {ex.Message}");
-        }
-        catch (OdooXmlRpcFaultException ex)
-        {
-            return new OdooAuthResult(false, 0, null, ex.Message);
+            return new OdooAuthResult(false, 0, null, OdooFailureMessages.AuthenticationRejected);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooAuthResult(false, 0, null, $"XML-RPC error: {ex.Message}");
+            return new OdooAuthResult(false, 0, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -109,17 +108,9 @@ public sealed class OdooXmlRpcClient(
             var orders   = ParseSaleOrders(response);
             return new OdooFetchResult(true, orders, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchResult(false, null, $"Cannot reach Odoo: {ex.Message}");
-        }
-        catch (OdooXmlRpcFaultException ex)
-        {
-            return new OdooFetchResult(false, null, ex.Message);
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchResult(false, null, $"XML-RPC error: {ex.Message}");
+            return new OdooFetchResult(false, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -143,22 +134,24 @@ public sealed class OdooXmlRpcClient(
             fields = ParseFieldNames(resp);
 
             if (fields.Count == 0)
-                return new ModelDiscoveryInfo(model, false, false, emptyFields, "Model not found or returned no fields");
+                return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                    OdooFailureMessages.ModelNotAvailable);
         }
+        // THE SAME TWO OUTCOMES AS BEFORE, DECIDED FROM THE CLASS RATHER THAN THE TEXT. A missing model is
+        // reported unavailable; anything else at a model probe stays an access refusal, which is what this
+        // branch has always concluded. Only the sentence changed.
         catch (OdooXmlRpcFaultException ex)
         {
-            var msg = ex.Message;
-            if (msg.Contains("KeyError", StringComparison.OrdinalIgnoreCase) ||
-                msg.Contains("model not found", StringComparison.OrdinalIgnoreCase) ||
-                msg.Contains("Object", StringComparison.OrdinalIgnoreCase))
-                return new ModelDiscoveryInfo(model, false, false, emptyFields, msg);
-            // Access denied on fields_get itself
-            return new ModelDiscoveryInfo(model, true, false, emptyFields,
-                $"Access denied: {msg}");
+            return ex.FaultClass == OdooXmlRpcFaultClass.ModelNotFound
+                ? new ModelDiscoveryInfo(model, false, false, emptyFields,
+                    OdooFailureMessages.ModelNotAvailable)
+                : new ModelDiscoveryInfo(model, true, false, emptyFields,
+                    OdooFailureMessages.ModelAccessDenied);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ModelDiscoveryInfo(model, false, false, emptyFields, "Discovery failed");
+            return new ModelDiscoveryInfo(model, false, false, emptyFields,
+                OdooFailure.FromException(ex).Message);
         }
 
         // Step 2: verify read access via search_read with limit=0
@@ -174,15 +167,16 @@ public sealed class OdooXmlRpcClient(
             await PostXmlAsync($"{baseUrl}/xmlrpc/2/object", xml, deadlines.Metadata, limits.Metadata, ct);
             return new ModelDiscoveryInfo(model, true, true, fields, null);
         }
-        catch (OdooXmlRpcFaultException ex)
+        catch (OdooXmlRpcFaultException)
         {
             return new ModelDiscoveryInfo(model, true, false, fields,
-                $"Read access denied: {ex.Message}");
+                OdooFailureMessages.ModelAccessDenied);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // search_read failed but fields_get succeeded — treat as partial access
-            return new ModelDiscoveryInfo(model, true, false, fields, "Read access check failed");
+            return new ModelDiscoveryInfo(model, true, false, fields,
+                OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -332,15 +326,45 @@ public sealed class OdooXmlRpcClient(
         if (fault is null) return;
 
         var structEl = fault.Element("value")?.Element("struct");
-        if (structEl is null) throw new OdooXmlRpcFaultException("XML-RPC fault");
+        if (structEl is null) throw new OdooXmlRpcFaultException(OdooXmlRpcFaultClass.Unclassified);
 
-        var msg = "";
+        // THE ONLY PLACE THE VENDOR faultString IS READ, AND IT DOES NOT LEAVE THIS METHOD. It is classified
+        // and dropped: the local goes out of scope at the throw, and the exception carries the CLASS only.
+        // O2c chose non-collection over redaction here deliberately — redacting an arbitrary Python traceback
+        // is a filter that must be right every time against content the source controls.
+        string? faultString = null;
         foreach (var member in structEl.Elements("member"))
         {
             if (member.Element("name")?.Value == "faultString")
-                msg = GetStringValue(member.Element("value")) ?? "";
+                faultString = GetStringValue(member.Element("value"));
         }
-        throw new OdooXmlRpcFaultException(msg.Length > 0 ? msg : "XML-RPC fault");
+        throw new OdooXmlRpcFaultException(ClassifyFault(faultString));
+    }
+
+    /// <summary>
+    /// Reads the fault text ONCE to decide what it meant, and returns only that decision.
+    ///
+    /// The order reproduces the pre-O2c discovery behaviour exactly: the missing-model markers are tested
+    /// first, and everything else at a model probe was already treated as an access refusal. Nothing here is a
+    /// new judgement about Odoo — it is the judgement that was already being made, moved to where the text
+    /// arrives so the text does not have to travel to reach it.
+    /// </summary>
+    private static OdooXmlRpcFaultClass ClassifyFault(string? faultString)
+    {
+        if (string.IsNullOrEmpty(faultString)) return OdooXmlRpcFaultClass.Unclassified;
+
+        if (faultString.Contains("KeyError", StringComparison.OrdinalIgnoreCase) ||
+            faultString.Contains("model not found", StringComparison.OrdinalIgnoreCase) ||
+            faultString.Contains("Object", StringComparison.OrdinalIgnoreCase))
+            return OdooXmlRpcFaultClass.ModelNotFound;
+
+        if (faultString.Contains("AccessError", StringComparison.OrdinalIgnoreCase) ||
+            faultString.Contains("AccessDenied", StringComparison.OrdinalIgnoreCase) ||
+            faultString.Contains("access denied", StringComparison.OrdinalIgnoreCase) ||
+            faultString.Contains("not allowed", StringComparison.OrdinalIgnoreCase))
+            return OdooXmlRpcFaultClass.AccessDenied;
+
+        return OdooXmlRpcFaultClass.Unclassified;
     }
 
     private static int ExtractUid(XDocument doc)
@@ -592,17 +616,9 @@ public sealed class OdooXmlRpcClient(
             var records  = ParseRawStructListAsDict(response);
             return new OdooFetchRecordsResult(true, records, null);
         }
-        catch (OdooXmlRpcFaultException ex)
-        {
-            return new OdooFetchRecordsResult(false, [], ex.Message);
-        }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchRecordsResult(false, [], $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchRecordsResult(false, [], $"XML-RPC error: {ex.Message}");
+            return new OdooFetchRecordsResult(false, [], OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -694,5 +710,47 @@ public sealed class OdooXmlRpcClient(
     }
 }
 
-/// <summary>Thrown when the Odoo XML-RPC server returns a fault response.</summary>
-public sealed class OdooXmlRpcFaultException(string message) : Exception(message);
+/// <summary>
+/// ITEM 11, O2c — WHAT AN ODOO XML-RPC FAULT MEANT, WITHOUT WHAT IT SAID.
+///
+/// Odoo's <c>faultString</c> is the single richest leak in this connector: for a server-side error it is the
+/// full Python traceback, which carries file paths, module versions, the database name, and — for a validation
+/// error — the record values that failed. It arrives as attacker-influenceable content and is bounded only by
+/// O2b's 4 MiB metadata ceiling.
+///
+/// So it is classified into this closed set at the parser, in the same expression that reads it, and is never
+/// assigned to a field, a local that outlives the call, an exception message, a log property or a result.
+///
+/// INTERNAL: it is O2c classification, and no assembly outside `OrqentraApi` consumes it.
+/// </summary>
+internal enum OdooXmlRpcFaultClass
+{
+    /// <summary>The fault named a missing model or attribute.</summary>
+    ModelNotFound,
+
+    /// <summary>The fault named an access or permission refusal.</summary>
+    AccessDenied,
+
+    /// <summary>A fault this connector does not classify further. It never guesses a more specific meaning.</summary>
+    Unclassified,
+}
+
+/// <summary>
+/// Thrown when the Odoo XML-RPC server returns a fault response.
+///
+/// IT CANNOT CARRY THE VENDOR TEXT. It takes a <see cref="OdooXmlRpcFaultClass"/>, not a string, and derives
+/// its own message from the fixed catalog — so there is no constructor a future call site could hand a
+/// <c>faultString</c> to, and <c>ex.Message</c> is safe to surface wherever it lands.
+/// </summary>
+/// The TYPE stays public because it was public before O2c and callers may catch it; narrowing it would be a
+/// compatibility change beyond this slice's remit. Its CONSTRUCTOR and its classification property are
+/// internal, so O2c adds no public surface and the closed fault class is not exposed through a public member.
+/// Nothing outside `OrqentraApi` constructs or inspects one.
+public sealed class OdooXmlRpcFaultException : Exception
+{
+    internal OdooXmlRpcFaultException(OdooXmlRpcFaultClass faultClass)
+        : base(OdooFailureMessages.For(OdooFailure.KindOf(faultClass)))
+        => FaultClass = faultClass;
+
+    internal OdooXmlRpcFaultClass FaultClass { get; }
+}

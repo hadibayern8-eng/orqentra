@@ -471,10 +471,13 @@ public sealed class OperationalExecutionStructureTests
             // concerns — the system clock and the approved limits in production — never admission or planning.
             typeof(TimeProvider),
             typeof(OdooScanLimits),
-            // Item 11, O2b: the transport bounds every source read and every republish runs under. Optional
-            // VALUES, like the limits above — source-execution concerns, never admission or planning.
+            // Item 11, O2b: the transport deadlines every source read and every republish runs under. An
+            // optional VALUE, like the limits above — a source-execution concern, never admission or planning.
             typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooHttpDeadlines),
-            typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooResponseLimits),
+            // Item 11, O2c: OdooResponseLimits is GONE from this set. Its only use here was the byte cap
+            // bounding the response body backfill read from an unacknowledged dispatch, for a diagnostic
+            // string. That body is Orqentra's own internal answer, so it is no longer read at all — and an
+            // executor that does not hold the cap cannot quietly start reading it again.
         }, "the executor owns source execution and nothing about admission or planning");
     }
 

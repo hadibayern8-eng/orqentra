@@ -273,3 +273,37 @@ Load testing is required before Enterprise Release 1.0.
 - Tests are deterministic — no random data without seeded randomness
 - Test databases are isolated per test run — no shared state between test suites
 - All test data created in tests is cleaned up after the test (or uses transactions that are rolled back)
+
+## Connector error-surface privacy tests
+
+Added by Item 11, O2c, which proved the Odoo connector leaks nothing through its failure paths.
+
+- **Deterministic sentinels, never real values.** Each class of sensitive datum gets one absurd, unique string
+  — API key, URL, host, database, username, PII, vendor fault (shaped like a real Python traceback), internal
+  ingest destination, credential-reference prefix — injected through a realistic failure path. One substring
+  match anywhere in a sink is conclusive. No real credential, URL, tenant or record is ever used.
+- **A log assertion that reads only the rendered message is insufficient.** The capture must inspect the
+  message template, the rendered text, every structured property VALUE, every scope value AND the exception
+  object, including `ToString()` and each inner exception. `LogError(exception, "safe template")` emits all of
+  that regardless of how clean the template is, so a test that checks the formatter's output alone would pass
+  while the worst leak in the file reached the log store.
+- **Prove non-collection structurally where it can be proven.** A response body that must never be read is
+  best asserted with a body that THROWS when read, so any decode fails the test loudly instead of leaking
+  quietly. A type that must not carry free-form text is best asserted by reflection over its constructors,
+  properties and factories, so the guarantee survives a future edit rather than a future reviewer.
+- **Assert the meaning survived, not only that the words went.** A model probe must still distinguish "no such
+  model" from "no permission"; a test connection must still distinguish eight actionable outcomes. Collapsing
+  every failure into one sentence passes a privacy test and fails the operator.
+- **Scan the catalog and the templates as text.** Every fixed sentence, gathered by reflection so a new
+  constant is covered the moment it exists, is checked for URLs, vendor markers and internal service names;
+  every log template in the connector is checked for a forbidden property name. Blunt, and that is the point.
+- **Never widen production to make an assertion convenient.** If the thing under test is internal, reach it by
+  reflection or drive the public operation that uses it — do not make it public, do not add an
+  `InternalsVisibleTo`, do not add a test hook, a wrapper or a conditional-compilation exposure. Reflection over
+  the real constant is also the more honest assertion: a copy pasted into the test would keep passing while
+  production drifted. Pair it with a permanent test that fails if the accessibility is widened later.
+- **Non-vacuity probes.** Each guarantee has a mutation that reintroduces the defect the way a real regression
+  would, must be DETECTED by a NAMED test, and is restored byte-identically with a SHA-256 comparison. A
+  harness must report "no test matches the given testcase filter" as a BROKEN PROBE — a filter that matches
+  nothing exits 0 and would otherwise read as a detection. That protection is scratch tooling and is not
+  committed.

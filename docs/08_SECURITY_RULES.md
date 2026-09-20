@@ -271,11 +271,28 @@ TENANT INPUT is governed by the table below** (Item 11, O2a), which Odoo is the 
 | Pooled response memory is returned cleared | A body read into a pooled buffer holds tenant records, metadata or authentication answers. Every release path — success, over-cap refusal and an abandoned read — returns the array with clearing on, so the next renter cannot read it. |
 | A vendor XML response is parsed with DTDs prohibited | No doctype is processed and no resolver is configured, so entity expansion and external entities are refused before they can be resolved. The refusal reports as a fixed string: the parser's own message names the construct, line and column of attacker-supplied content. |
 
-**Odoo's legacy SSRF debt is closed by O2a for the destination boundary, and its transport bounds by O2b**
+**Odoo's legacy SSRF debt is closed by O2a for the destination boundary, its transport bounds by O2b**
 (one linked deadline per exchange, per-category byte ceilings, pooled bodies cleared on return, DTDs prohibited,
-and the sync, backfill and discovery budgets extended over work in flight). What remains is the broader
-error-surface cleanup — the URL-bearing diagnostics and raw `ex.Message` paths that predate these slices —
-tracked as O2c.
+and the sync, backfill and discovery budgets extended over work in flight), **and its error surface by O2c.**
+
+### A connector's error surface
+
+These rules bind every connector, and O2c brought Odoo to them. They are not new policy: the two rules above —
+a refusal names a class rather than a value, and a vendor's human-readable error text is never logged — always
+said this. Odoo predates them, Business Central was built to them, and O2c is the compliance slice.
+
+| Rule | Detail |
+|------|--------|
+| Raw vendor detail is CLASSIFIED, then DROPPED | A vendor fault, RPC error object or response body may be read only long enough to decide what it MEANT, in the expression that reads it. It is never logged, never persisted, never returned, never stored on an exception and never placed in a structured log property. Odoo's XML-RPC `faultString` is the case that forces the rule: for a server-side error it is a full Python traceback carrying file paths, module versions, the database name and, for a validation error, the record values that failed. |
+| NON-COLLECTION, NOT REDACTION | Where the detail is not needed, it is not captured, not decoded and not interpolated — rather than captured and filtered. A redactor for arbitrary vendor prose is a filter that must be right every time against content the source controls. Redaction is reserved for metadata that is legitimately retained. |
+| Failure text is a CLOSED CATALOG | Every operator-facing sentence is a compile-time constant chosen from a switch over a closed kind. The carrier type holds no free-form string — no `Details`, no metadata dictionary, no inner exception, no constructor that accepts text — so "no raw detail" is a property of the type rather than a convention. One catalog per connector: a second set of sentences for the same facts is how two catalogs start. |
+| The classification is an IMPLEMENTATION DETAIL, and its accessibility says so | The kind, the catalog and the carrier are assembly-private. They are not a DTO, not a persisted column, not an API contract and not a framework contract, so no other assembly may take a dependency on them. A namespace is not an accessibility boundary: use across namespaces inside one assembly never justifies `public`. Neither does a test project without `InternalsVisibleTo` — a public member is a promise to every future consumer, and a test is not a consumer worth making one to. Tests reach an internal catalog by reflection, or assert through the public operation that uses it. |
+| A framework exception is not safe because the framework produced it | An `XmlException` names the construct, line and column of attacker-supplied content; a `JsonException` can quote the document; a database exception carries the server's own message. Parser and platform exception text is classified like vendor text, not passed through. |
+| An exception OBJECT reaches a logger only with a STRUCTURAL proof | `LogError(exception, "safe template")` emits the exception's message, its stack and every inner exception, whatever the template says. It is permitted only where the catch is narrowly typed AND the exception TYPE cannot carry unsafe content — which requires more than "every throw site is safe today": a type exposing a `(string)` or `(string, Exception)` constructor can be thrown with arbitrary text or an arbitrary inner exception by code written later, and `ToString()` prints inners. A current-throw-site survey is a convention; a closed constructor set is a property. An unbounded `catch (Exception)` can never satisfy this, and "it is an internal path" is an assertion, not a proof. The Odoo connector logs ZERO exception objects. |
+| A source HTTP status is a log property, never a sentence | A status integer classifies an answer and is useful to an operator reading logs. It is not persisted for its own sake, not added to a public field, and not rendered into fixed error text: a number in a tenant's face is not an action. |
+| Internal topology is never in a tenant-facing failure | No public or persisted message names an internal service, its host, its port, its framework or its broker, and no internal response body leaves the transport boundary. A connector error must not become an oracle for the platform's own architecture. A dispatch that was not acknowledged says exactly that, and never that the event was not delivered. |
+| A record identifier is not ordinary log material | It may appear in an event payload and in an idempotency preimage. It may appear in a RESULT an operator acts on, such as a backfill's failed-record list. It does not appear in an ordinary log line. |
+| Sanitizing text must not move truth | Statuses, health transitions, claim state, watermarks and the attempted-versus-unattempted distinction are unchanged by an error-surface slice. O2c changed what failures SAY and nothing about what they MEAN. |
 
 ---
 

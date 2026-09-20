@@ -253,8 +253,13 @@ public sealed class OdooBackfillCutoverTests
 
         var act = () => rig.RunAsync(ConnectorBackfillMode.RebuildMissing);
 
-        await act.Should().ThrowAsync<InvalidOperationException>()
-            .WithMessage("Could not authenticate with Odoo*");
+        // THE TYPE AND THE ROUTE SEMANTICS ARE THE POINT, AND THEY DID NOT MOVE (Item 11, O2c). It is still
+        // an InvalidOperationException, so GlobalExceptionFilter still answers 409 CONFLICT. What changed is
+        // the message: it no longer prefixes and interpolates the resolve error, which carried the tenant's
+        // Odoo URL and two vendor strings into an HTTP response body.
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Message.Should().NotContain("Could not authenticate with Odoo");
+        thrown.Which.Message.Should().NotContain("http").And.NotContain("Cannot connect to Odoo at");
         rig.Ingest.Requests.Should().Be(0);
     }
 

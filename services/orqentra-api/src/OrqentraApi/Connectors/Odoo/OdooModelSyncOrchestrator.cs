@@ -169,8 +169,8 @@ public sealed class OdooModelSyncOrchestrator(
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
-                "Failed to persist model run details connector_id={ConnectorId}: {Error}",
-                connectorId, ex.Message);
+                "Failed to persist model run details connector_id={ConnectorId} kind={Kind}",
+                connectorId, OdooFailure.FromException(ex).Kind);
         }
 
         return new MultiModelSyncOutcome(
@@ -247,8 +247,8 @@ public sealed class OdooModelSyncOrchestrator(
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
-                "Could not read model sync state model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, ex.GetType().Name);
+                "Could not read model sync state model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
             // A full-snapshot model needs no cursor to read its source, so it continues — owning no generation, it
             // writes no completion state. An incremental model cannot choose its window without the watermark.
             if (incremental)
@@ -314,9 +314,11 @@ public sealed class OdooModelSyncOrchestrator(
 
         if (!probe.Success)
         {
+            // The probe's own closed stop reason is the log property; its Error is already one of the
+            // fixed catalog sentences, and that sentence is what the model run persists.
             logger.LogWarning(
-                "Odoo cutoff probe failed model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, probe.Error);
+                "Odoo cutoff probe failed model={Model} connector_id={ConnectorId} stop={Stop}",
+                modelName, connectorId, probe.Failure);
             return Finish("failed", 0, 0, 0, 0, 0, probe.Error);
         }
 
@@ -387,12 +389,12 @@ public sealed class OdooModelSyncOrchestrator(
                     : await historyRepository.TryInsertModelSyncStateAsync(
                         organizationId, connectorId, modelName, write, ct);
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                 logger.LogWarning(
-                    "Could not write the Odoo source watermark model={Model} connector_id={ConnectorId}: {Error}",
-                    modelName, connectorId, ex.GetType().Name);
-                stateWriteError = "The model's source position could not be recorded; the model was stopped.";
+                    "Could not write the Odoo source watermark model={Model} connector_id={ConnectorId} kind={Kind}",
+                    modelName, connectorId, OdooFailureKind.StateWriteFailed);
+                stateWriteError = OdooFailureMessages.StateWriteFailed;
                 ownership = OdooModelStateOwnership.Lost;   // the write's outcome is unknown
                 break;
             }
@@ -531,11 +533,14 @@ public sealed class OdooModelSyncOrchestrator(
                 record, connectorId.ToString(), organizationId,
                 connectorTimezone, dateFormat);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
+            // THE ONE PLACE A SOURCE RECORD COULD HAVE REACHED A SINK. The adapter contract forbids throwing,
+            // so this is defensive — but a mapper that DID throw would throw a framework exception whose text
+            // quotes the value that failed to parse, which is tenant business data. The kind is enough.
             logger.LogWarning(
-                "MapRecord threw model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, ex.Message);
+                "MapRecord threw model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailureKind.MappingFailed);
             return RowOutcome.Failed;
         }
 
@@ -561,8 +566,8 @@ public sealed class OdooModelSyncOrchestrator(
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(
-                "Claim failed model={Model} record={RecordId}: {Error}",
-                modelName, mapped.RecordId, ex.Message);
+                "Claim failed model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
             return RowOutcome.Failed;
         }
 
@@ -626,9 +631,17 @@ public sealed class OdooModelSyncOrchestrator(
             // suppression downstream is a one-hour Redis window, not an exactly-once guarantee. So the claim
             // stays OWNED for lease recovery, exactly as for a cancellation mid-dispatch (O1a: a fenced claim
             // is never marked on a guess). The record is still COUNTED as failed, because it is not confirmed.
+            // The DELIVERY classification is the operational fact here and it is unchanged. What is gone is
+            // the exception's own text and the record id: a record identifier belongs in an event payload and
+            // an idempotency preimage, not in an ordinary log line.
+            // The kind is ALWAYS IngestNotAcknowledged on this path, never a source classification: a socket
+            // error on the dispatch exchange is a platform-side fact, and calling it "Odoo unreachable" would
+            // send an operator to the wrong system. The DELIVERY property carries the O2b proof separately.
             logger.LogError(
-                "Dispatch threw model={Model} record={RecordId} delivery={Delivery}: {Error}",
-                modelName, mapped.RecordId, ProvablyNeverSent(ex) ? "impossible" : "ambiguous", ex.Message);
+                "Dispatch threw model={Model} connector_id={ConnectorId} delivery={Delivery} kind={Kind}",
+                modelName, connectorId,
+                ProvablyNeverSent(ex) ? "impossible" : "ambiguous",
+                OdooFailureKind.IngestNotAcknowledged);
 
             if (ProvablyNeverSent(ex))
                 await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
@@ -658,10 +671,13 @@ public sealed class OdooModelSyncOrchestrator(
         // (ProvablyNeverSent) releases a claim.
         if (dispatch.Status != HttpStatusCode.Accepted)
         {
+            // O2c: the STATUS stays, as a structured integer in a protected log, because it is the input the
+            // exact-202 rule is decided from. The internal service that answered is not named, here or
+            // anywhere a tenant can read.
             logger.LogWarning(
-                "Ingest did not acknowledge model={Model} record={RecordId}: HTTP {Status} — delivery is " +
-                "ambiguous, so the claim is left for lease recovery",
-                modelName, mapped.RecordId, (int)dispatch.Status);
+                "Dispatch was not acknowledged model={Model} connector_id={ConnectorId} status={Status} " +
+                "kind={Kind} — delivery is ambiguous, so the claim is left for lease recovery",
+                modelName, connectorId, (int)dispatch.Status, OdooFailureKind.IngestNotAcknowledged);
             return RowOutcome.Failed;
         }
 
@@ -676,8 +692,8 @@ public sealed class OdooModelSyncOrchestrator(
             // The mark itself failed (a database error). Counted as a failed record, exactly as before
             // O1a - but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
             logger.LogError(
-                "Marking dispatched failed model={Model} record={RecordId}: {Error}",
-                modelName, mapped.RecordId, ex.Message);
+                "Marking dispatched failed model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
             return RowOutcome.Failed;
         }
 
@@ -773,8 +789,8 @@ public sealed class OdooModelSyncOrchestrator(
         {
             // Left owned; the lease recovers it. The record is already counted as failed.
             logger.LogWarning(
-                "Marking failed did not complete model={Model} record={RecordId}: {Error}",
-                modelName, recordId, ex.Message);
+                "Marking failed did not complete model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
             return;
         }
 
@@ -802,14 +818,15 @@ public sealed class OdooModelSyncOrchestrator(
         {
             logger.LogWarning(
                 "Odoo claim ownership lost and its current state could not be read model={Model} " +
-                "connector_id={ConnectorId}: {Error}", modelName, connectorId, ex.Message);
+                "connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
             return OdooClaimState.Absent;
         }
 
         logger.LogWarning(
             "Odoo claim ownership lost before the mark — nothing was overwritten current_state={State} " +
-            "model={Model} record={RecordId} connector_id={ConnectorId}",
-            state, modelName, recordId, connectorId);
+            "model={Model} connector_id={ConnectorId}",
+            state, modelName, connectorId);
         return state;
     }
 
@@ -832,8 +849,8 @@ public sealed class OdooModelSyncOrchestrator(
         {
             logger.LogWarning(
                 "Could not release an unstarted Odoo claim after cancellation; the lease will recover it " +
-                "model={Model} connector_id={ConnectorId}: {Error}",
-                modelName, connectorId, ex.GetType().Name);
+                "model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailure.FromException(ex).Kind);
         }
     }
 

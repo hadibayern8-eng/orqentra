@@ -34,6 +34,14 @@ public sealed class OdooOperationBudgetTests
     private static readonly Guid ConnectorId = Guid.Parse("0f2b0000-0000-4000-8000-0000000000c1");
     private static readonly TimeSpan SafetyWindow = TimeSpan.FromSeconds(20);
 
+    /// <summary>
+    /// The production sentence for a catalog constant. O2c's failure catalog is INTERNAL to `OrqentraApi`, so
+    /// this reads the real constant by reflection rather than asking production to be public or pasting a copy
+    /// here that could drift.
+    /// </summary>
+    private static string Msg(string constantName) => OdooInternals.Message(constantName);
+
+
     // ── DISCOVERY: the operation budget ───────────────────────────────────────
 
     [Fact]
@@ -527,8 +535,11 @@ public sealed class OdooOperationBudgetTests
 
         var model = result.Models.Should().ContainSingle().Subject;
         model.FailedRecords.Should().Be(1);
-        model.Error.Should().Contain(OdooTransportMessages.IngestTimedOut);
+        // O2c: a dispatch that times out is reported by the ONE neutral sentence for "no acknowledgement",
+        // which names no internal service and does not claim the event was not delivered.
+        model.Error.Should().Be(Msg("IngestNotAcknowledged"));
         model.Error.Should().NotContain("odoo.example.com").And.NotContain("ingest.invalid");
+        model.Error.Should().NotContain("ingest").And.NotContain("Kafka");
     }
 
     // ── BACKFILL: the same acknowledgement, a different persisted model ───────
@@ -713,7 +724,9 @@ public sealed class OdooOperationBudgetTests
                 new InMemoryEventRepository(), ingest, new ConfigurationBuilder().Build(),
                 NullLogger<OdooBackfillExecutor>.Instance, TimeProvider.System,
                 OdooScanLimits.Default with { ModelTimeBudget = ModelBudget },
-                Deadlines, OdooResponseLimits.Default);
+                // O2c removed the response-limit dependency: backfill no longer reads an unacknowledged
+                // dispatch's response body, so it no longer holds the cap that bounded it.
+                Deadlines);
 
             return await executor.ExecuteAsync(
                 ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),

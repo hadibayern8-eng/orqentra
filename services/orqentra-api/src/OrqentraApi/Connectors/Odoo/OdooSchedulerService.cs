@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Odoo.Outbound;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -83,9 +84,13 @@ public sealed class OdooSchedulerService(
         {
             connectors = await repo.ListAllEnabledBySourceSystemAsync("odoo", ct);
         }
+        // O2c: NO EXCEPTION OBJECT. A repository failure here is a database exception whose text and
+        // inner detail belong to Npgsql, not to this connector.
         catch (Exception ex)
         {
-            logger.LogError(ex, "Odoo scheduler: failed to list connectors — skipping tick");
+            logger.LogError(
+                "Odoo scheduler: failed to list connectors — skipping tick kind={Kind}",
+                OdooFailure.FromException(ex).Kind);
             return;
         }
 
@@ -161,10 +166,15 @@ public sealed class OdooSchedulerService(
                 + "enumeration and execution — nothing was run for it",
                 connectorId, connector.OrganizationId);
         }
+        // O2c: NO EXCEPTION OBJECT, AND THIS IS THE WIDEST OF THE SEVEN. It wraps the ENTIRE per-connector
+        // execution — eligibility, Vault, the Odoo clients, ingest dispatch and every repository write — so it
+        // can receive literally any exception the sync path produces. Proving that set safe would mean proving
+        // every current and future exception in it safe, which is the opposite of a structural argument.
         catch (Exception ex)
         {
-            logger.LogError(ex,
-                "Odoo scheduler: unhandled error for connector_id={ConnectorId}", connectorId);
+            logger.LogError(
+                "Odoo scheduler: unhandled error for connector_id={ConnectorId} kind={Kind}",
+                connectorId, OdooFailure.FromException(ex).Kind);
         }
         finally
         {

@@ -35,16 +35,11 @@ public sealed class OdooLegacyJsonRpcClient(
             if (resp.IsSuccessStatusCode)
                 return new OdooAuthResult(true, 0, null, null);
 
-            return new OdooAuthResult(false, 0, null,
-                $"Legacy JSON-RPC auth check failed: HTTP {(int)resp.StatusCode}");
-        }
-        catch (HttpRequestException ex)
-        {
-            return new OdooAuthResult(false, 0, null, $"Cannot reach Odoo: {ex.Message}");
+            return new OdooAuthResult(false, 0, null, OdooFailureMessages.AuthenticationRejected);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooAuthResult(false, 0, null, $"Legacy JSON-RPC error: {ex.Message}");
+            return new OdooAuthResult(false, 0, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -110,7 +105,7 @@ public sealed class OdooLegacyJsonRpcClient(
             fields = await GetAvailableFieldsAsync(db, uid, apiKey, model, ct);
             if (fields.Count == 0)
                 return new ModelDiscoveryInfo(model, false, false, emptyFields,
-                    "Model not found or no accessible fields");
+                    OdooFailureMessages.ModelNotAvailable);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -145,25 +140,26 @@ public sealed class OdooLegacyJsonRpcClient(
             using var resp = await ExchangeAsync(client, req, deadlines.Metadata, limits.Metadata, ct);
             if (!resp.IsSuccessStatusCode)
                 return new ModelDiscoveryInfo(model, true, false, fields,
-                    $"Read access denied: HTTP {(int)resp.StatusCode}");
+                    OdooFailureMessages.ModelAccessDenied);
             if (resp.BodyTooLarge)
                 return new ModelDiscoveryInfo(model, true, false, fields,
                     OdooTransportMessages.SourceResponseTooLarge);
 
+            // THE PRESENCE OF THE error MEMBER IS THE WHOLE CLASSIFICATION. Its `message` is vendor prose
+            // and reading it would add nothing a caller can act on, so O2c does not read it at all — not even
+            // transiently. `data`, `debug` and `arguments`, where Odoo puts the traceback, were never read
+            // and still are not.
             using var doc = JsonDocument.Parse(resp.Bytes);
-            if (doc.RootElement.TryGetProperty("error", out var errEl))
-            {
-                var msg = errEl.TryGetProperty("message", out var mEl)
-                    ? mEl.GetString() : "Access denied";
+            if (doc.RootElement.TryGetProperty("error", out _))
                 return new ModelDiscoveryInfo(model, true, false, fields,
-                    $"Read access denied: {msg}");
-            }
+                    OdooFailureMessages.ModelAccessDenied);
 
             return new ModelDiscoveryInfo(model, true, true, fields, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ModelDiscoveryInfo(model, true, false, fields, "Read access check failed");
+            return new ModelDiscoveryInfo(model, true, false, fields,
+                OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -305,23 +301,19 @@ public sealed class OdooLegacyJsonRpcClient(
 
             using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
-                return new OdooFetchResult(false, null, $"Odoo returned HTTP {(int)resp.StatusCode}");
+                return new OdooFetchResult(false, null, OdooFailureMessages.SourceRequestRefused);
             if (resp.BodyTooLarge)
                 return new OdooFetchResult(false, null, OdooTransportMessages.SourceResponseTooLarge);
 
             using var doc = JsonDocument.Parse(resp.Bytes);
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("error", out var errEl))
-            {
-                var msg = errEl.TryGetProperty("message", out var mEl)
-                    ? mEl.GetString() : "Odoo JSON-RPC error";
-                return new OdooFetchResult(false, null, msg ?? "Odoo JSON-RPC error");
-            }
+            if (root.TryGetProperty("error", out _))
+                return new OdooFetchResult(false, null, OdooFailureMessages.SourceRequestRefused);
 
             if (!root.TryGetProperty("result", out var resultEl) ||
                 resultEl.ValueKind != JsonValueKind.Array)
-                return new OdooFetchResult(false, null, "Unexpected Odoo API response format");
+                return new OdooFetchResult(false, null, OdooTransportMessages.SourceResponseUnreadable);
 
             var orders = new List<OdooSaleOrder>();
             foreach (var orderEl in resultEl.EnumerateArray())
@@ -331,13 +323,9 @@ public sealed class OdooLegacyJsonRpcClient(
             }
             return new OdooFetchResult(true, orders, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchResult(false, null, $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchResult(false, null, $"Legacy JSON-RPC error: {ex.Message}");
+            return new OdooFetchResult(false, null, OdooFailure.FromException(ex).Message);
         }
     }
 
@@ -437,38 +425,29 @@ public sealed class OdooLegacyJsonRpcClient(
 
             using var resp = await ExchangeAsync(client, req, deadlines.DataPage, limits.DataPage, ct);
             if (!resp.IsSuccessStatusCode)
-                return new OdooFetchRecordsResult(false, [],
-                    $"Odoo returned HTTP {(int)resp.StatusCode}");
+                return new OdooFetchRecordsResult(false, [], OdooFailureMessages.SourceRequestRefused);
             if (resp.BodyTooLarge)
                 return new OdooFetchRecordsResult(false, [], OdooTransportMessages.SourceResponseTooLarge);
 
             using var doc = JsonDocument.Parse(resp.Bytes);
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("error", out var errEl))
-            {
-                var msg = errEl.TryGetProperty("message", out var mEl)
-                    ? mEl.GetString() : "Odoo JSON-RPC error";
-                return new OdooFetchRecordsResult(false, [], msg ?? "error");
-            }
+            if (root.TryGetProperty("error", out _))
+                return new OdooFetchRecordsResult(false, [], OdooFailureMessages.SourceRequestRefused);
 
             if (!root.TryGetProperty("result", out var resultEl) ||
                 resultEl.ValueKind != JsonValueKind.Array)
                 return new OdooFetchRecordsResult(false, [],
-                    "Unexpected Odoo API response format");
+                    OdooTransportMessages.SourceResponseUnreadable);
 
             var records = resultEl.EnumerateArray()
                 .Select(OdooJson2Client.JsonElementToDict)
                 .ToList<IReadOnlyDictionary<string, object?>>();
             return new OdooFetchRecordsResult(true, records, null);
         }
-        catch (HttpRequestException ex)
-        {
-            return new OdooFetchRecordsResult(false, [], $"Cannot reach Odoo: {ex.Message}");
-        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new OdooFetchRecordsResult(false, [], $"Legacy JSON-RPC error: {ex.Message}");
+            return new OdooFetchRecordsResult(false, [], OdooFailure.FromException(ex).Message);
         }
     }
 

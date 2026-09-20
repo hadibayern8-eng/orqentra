@@ -14,6 +14,14 @@ public sealed class OdooXmlRpcClientTests
 {
     private const string BaseUrl = "https://odoo.example.com";
 
+    /// <summary>
+    /// The production sentence for a catalog constant. O2c's failure catalog is INTERNAL to `OrqentraApi`, so
+    /// this reads the real constant by reflection rather than asking production to be public or pasting a copy
+    /// here that could drift.
+    /// </summary>
+    private static string Msg(string constantName) => OdooInternals.Message(constantName);
+
+
     // Standard fields used in tests that call FetchSaleOrdersAsync
     private static readonly IReadOnlyList<string> AllSaleOrderFields =
     [
@@ -240,8 +248,11 @@ public sealed class OdooXmlRpcClientTests
 
         var result = await client.AuthenticateAsync("mydb", "admin", "key");
 
+        // ITEM 11, O2c. A fault raised while authenticating is an authentication verdict, and the vendor's own
+        // faultString — "Access Denied" in this fixture, a Python traceback in production — never appears.
         result.Success.Should().BeFalse();
-        result.Error.Should().Contain("Access Denied");
+        result.Error.Should().Be(Msg("AuthenticationRejected"));
+        result.Error.Should().NotContain("Access Denied");
     }
 
     [Fact]
@@ -401,8 +412,11 @@ public sealed class OdooXmlRpcClientTests
         var client = BuildFetchClient(FaultResponse);
         var result = await client.FetchSaleOrdersAsync("db", 1, "key", AllSaleOrderFields);
 
+        // ITEM 11, O2c. The fault CLASS survives — this one classifies as an access refusal — and the fault
+        // STRING does not.
         result.Success.Should().BeFalse();
-        result.Error.Should().Contain("Access Denied");
+        result.Error.Should().Be(Msg("AccessDenied"));
+        result.Error.Should().NotContain("Access Denied");
     }
 
     [Fact]
