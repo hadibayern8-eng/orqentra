@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -212,30 +214,177 @@ public sealed class OdooOperationBudgetTests
 
         var claim = await rig.History.GetSyncedRecordClaimStateAsync(OrgId, ConnectorId, rig.KeyFor(1));
         claim.Should().Be(OdooClaimState.Claimed,
-            "the lease recovers an ambiguous dispatch; marking it failed would invite an immediate replay");
+            "nothing is written for an ambiguous dispatch: status stays 'claimed' and the token stays ours, so " +
+            "only the 15-minute lease can release it — marking it failed would invite an immediate replay");
     }
 
-    [Fact]
-    public async Task ADispatchThatCouldNotConnect_IsMarkedFailed_BecauseDeliveryWasImpossible()
+    /// <summary>
+    /// THE CLASSIFICATION MATRIX, IN PERSISTED TERMS.
+    ///
+    /// There are exactly two outcomes for the claim row, and both are writes the fence performs — or does not:
+    ///
+    ///   * MARKED FAILED — the fenced update sets <c>status = 'failed'</c>, <c>dispatch_failed_at = NOW()</c>
+    ///     and <c>claim_token = NULL</c>. A failed row is reclaimable IMMEDIATELY (O1a's reclaim rule admits
+    ///     <c>status = 'failed'</c> without waiting for any lease), so the very next run may send it again.
+    ///     That is a statement that the record was never delivered.
+    ///
+    ///   * LEFT CLAIMED — nothing is written at all. <c>status</c> stays <c>'claimed'</c>, the claim token
+    ///     stays this worker's, <c>claimed_at</c> is untouched, and the row becomes reclaimable only once the
+    ///     15-minute lease has passed on the database clock.
+    ///
+    /// So "marked failed" is the aggressive outcome, not the safe one, and it needs AFFIRMATIVE evidence that
+    /// no request byte was written. These cases pin exactly where that line is — and where it is not.
+    /// </summary>
+    [Theory]
+    // PROOF: a code that cannot occur once a connection exists, carried as the DIRECT inner exception.
+    [InlineData("ConnectionError+ConnectionRefused",    true)]
+    [InlineData("ConnectionError+AddressNotAvailable",  true)]
+    [InlineData("NameResolutionError",                  true)]
+    // NOT PROOF: every one of these can follow a request that was already written. HostUnreachable and
+    // NetworkUnreachable are ICMP-derived and the socket API permits them on a send over a connected socket,
+    // so they were removed from the whitelist during review.
+    [InlineData("ConnectionError+HostUnreachable",      false)]
+    [InlineData("ConnectionError+NetworkUnreachable",   false)]
+    [InlineData("ConnectionError+ConnectionReset",      false)]
+    [InlineData("ConnectionError+TimedOut",             false)]
+    [InlineData("ConnectionError+nested",               false)]
+    [InlineData("ConnectionError+noInner",              false)]
+    [InlineData("ConnectionError+ioOnly",               false)]
+    [InlineData("SecureConnectionError",                false)]
+    [InlineData("ProxyTunnelError",                     false)]
+    [InlineData("Unknown+reset",                        false)]
+    [InlineData("HttpProtocolError",                    false)]
+    public async Task OnlyAnImpossibleDelivery_MarksTheRecordFailed(string shape, bool markedFailed)
     {
-        // The other side of the same boundary: a connect-phase failure happens before one request byte can be
-        // written. Nothing was delivered and we KNOW it, so the record is released for the very next run
-        // instead of waiting out a fifteen-minute lease — which is exactly the "ingest is down" shape.
         var source = new StatefulOdooSource();
         source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
 
-        var rig = new BudgetRig { Source = source, IngestRefusesToConnect = true };
+        var rig = new BudgetRig { Source = source, IngestThrows = () => Failure(shape) };
+
+        var outcome = await WithinWindow(() => rig.RunAsync());
+
+        outcome.Models.Should().ContainSingle().Which.FailedRecords.Should().Be(1,
+            "the record is COUNTED as failed either way — what differs is what the claim row says");
+
+        var claim = await rig.History.GetSyncedRecordClaimStateAsync(OrgId, ConnectorId, rig.KeyFor(1));
+        claim.Should().Be(markedFailed ? OdooClaimState.Failed : OdooClaimState.Claimed,
+            markedFailed
+                ? "delivery was impossible, so status='failed' and the token is cleared for an immediate retry"
+                : "delivery may have happened, so nothing is written and the lease decides when it retries");
+    }
+
+    /// <summary>The exception shapes .NET raises, built exactly as it builds them.</summary>
+    private static Exception Failure(string shape) => shape switch
+    {
+        "ConnectionError+ConnectionRefused"   => Connect(SocketError.ConnectionRefused),
+        "ConnectionError+HostUnreachable"     => Connect(SocketError.HostUnreachable),
+        "ConnectionError+NetworkUnreachable"  => Connect(SocketError.NetworkUnreachable),
+        "ConnectionError+AddressNotAvailable" => Connect(SocketError.AddressNotAvailable),
+        "ConnectionError+ConnectionReset"     => Connect(SocketError.ConnectionReset),
+        "ConnectionError+TimedOut"            => Connect(SocketError.TimedOut),
+
+        // The POST-SEND shape: the socket error is real but buried under the stream's IOException.
+        "ConnectionError+nested" => new HttpRequestException(
+            HttpRequestError.ConnectionError, "lost",
+            new IOException("stream", new SocketException((int)SocketError.ConnectionRefused))),
+
+        "ConnectionError+noInner" => new HttpRequestException(HttpRequestError.ConnectionError, "no inner"),
+        "ConnectionError+ioOnly"  => new HttpRequestException(
+            HttpRequestError.ConnectionError, "io", new IOException("stream")),
+
+        "NameResolutionError"   => new HttpRequestException(
+            HttpRequestError.NameResolutionError, "dns",
+            new SocketException((int)SocketError.HostNotFound)),
+
+        "SecureConnectionError" => new HttpRequestException(
+            HttpRequestError.SecureConnectionError, "tls", new IOException("handshake")),
+        "ProxyTunnelError"      => new HttpRequestException(HttpRequestError.ProxyTunnelError, "tunnel"),
+        "HttpProtocolError"     => new HttpRequestException(HttpRequestError.HttpProtocolError, "h2"),
+
+        "Unknown+reset" => new HttpRequestException(
+            HttpRequestError.Unknown, "reset",
+            new IOException("stream", new SocketException((int)SocketError.ConnectionReset))),
+
+        _ => throw new ArgumentOutOfRangeException(nameof(shape), shape, "unknown shape"),
+    };
+
+    private static HttpRequestException Connect(SocketError code) =>
+        new(HttpRequestError.ConnectionError, "connect", new SocketException((int)code));
+
+    // ── the same boundary, against the real runtime rather than a constructed exception ──
+
+    [Fact]
+    public async Task AgainstTheRealRuntime_NothingListening_MarksTheRecordFailed()
+    {
+        // No fake handler anywhere: a real SocketsHttpHandler dials a loopback port nothing is listening on,
+        // and whatever .NET raises for that is what the classification has to survive.
+        //
+        // NO FREE-PORT RACE. An ephemeral port that was bound and released could in principle be taken by
+        // another process between the two steps, so an unexpected SUCCESS is retried on a fresh port rather
+        // than failing the run; only a claim state that contradicts the classification fails the test.
+        var source = new StatefulOdooSource();
+        source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
+
+        OdooClaimState claim = OdooClaimState.Absent;
+        var attempts = 0;
+        for (; attempts < 5; attempts++)
+        {
+            var rig = new BudgetRig
+            {
+                Source = source,
+                RealIngestBaseUrl = $"http://127.0.0.1:{ClosedLoopbackPort()}",
+            };
+
+            var outcome = await WithinWindow(() => rig.RunAsync());
+            claim = await rig.History.GetSyncedRecordClaimStateAsync(OrgId, ConnectorId, rig.KeyFor(1));
+
+            // Somebody else had taken the port and answered: not this test's subject, so try another.
+            if (outcome.TotalDispatched > 0) continue;
+
+            outcome.Models.Should().ContainSingle().Which.FailedRecords.Should().Be(1);
+            break;
+        }
+
+        attempts.Should().BeLessThan(5, "a loopback port that nothing listens on must be obtainable");
+        claim.Should().Be(OdooClaimState.Failed,
+            "the connect attempt itself was refused, so the row is marked failed and reclaimable at once");
+    }
+
+    [Theory]
+    [InlineData(true)]   // RST
+    [InlineData(false)]  // FIN
+    public async Task AgainstTheRealRuntime_APeerThatReadsTheRequestThenDropsIt_LeavesTheRowClaimed(bool reset)
+    {
+        // The peer RECEIVES the whole request and only then drops the connection: ingest could have enqueued
+        // it. Whatever .NET reports for that, the claim must stay owned.
+        using var peer = new RequestSwallowingPeer(reset);
+        var source = new StatefulOdooSource();
+        source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
+
+        var rig = new BudgetRig { Source = source, RealIngestBaseUrl = $"http://127.0.0.1:{peer.Port}" };
 
         var outcome = await WithinWindow(() => rig.RunAsync());
 
         outcome.Models.Should().ContainSingle().Which.FailedRecords.Should().Be(1);
+        peer.BytesReceived.Should().BeGreaterThan(0, "the request reached the peer before it was dropped");
 
         var claim = await rig.History.GetSyncedRecordClaimStateAsync(OrgId, ConnectorId, rig.KeyFor(1));
-        claim.Should().Be(OdooClaimState.Failed);
+        claim.Should().Be(OdooClaimState.Claimed,
+            "delivery is ambiguous once the bytes have left, so nothing is written and the lease decides");
+    }
+
+    /// <summary>A loopback port with nothing listening on it.</summary>
+    private static int ClosedLoopbackPort()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
     }
 
     [Fact]
-    public async Task ABudgetThatExpiresBeforeADispatchStarts_ReleasesThatRecordsClaim()
+    public async Task ABudgetThatExpiresBeforeADispatchStarts_MarksThatRecordFailed_SoItRetriesAtOnce()
     {
         // Row 1 is dispatched while the budget quietly runs out; row 2 is therefore reached with the budget
         // already gone and is never sent at all. A record nobody tried to send must not hold its claim.
@@ -261,7 +410,7 @@ public sealed class OdooOperationBudgetTests
 
         dispatched.Should().Be(OdooClaimState.Dispatched);
         unstarted.Should().Be(OdooClaimState.Failed,
-            "nothing was sent for it, so the next run must be able to claim it at once");
+            "nothing was sent for it: the same fenced write clears the token, so the next run claims it at once");
     }
 
     // ── BACKFILL: the same budget, over a republish ───────────────────────────
@@ -349,16 +498,27 @@ public sealed class OdooOperationBudgetTests
         public TimeSpan ModelBudget { get; init; } = TimeSpan.FromMinutes(10);
         public OdooHttpDeadlines Deadlines { get; init; } = OdooHttpDeadlines.Default;
         public bool IngestStalls { get; init; }
-        public bool IngestRefusesToConnect { get; init; }
+
+        /// <summary>The exact exception the ingest transport raises, for the classification matrix.</summary>
+        public Func<Exception>? IngestThrows { get; init; }
+
+        /// <summary>When set, a REAL HttpClient dials this address — no fake handler in the path at all.</summary>
+        public string? RealIngestBaseUrl { get; init; }
+
         public TimeSpan? SlowFirstDispatch { get; init; }
 
         public InMemoryOdooSyncHistoryRepository History { get; } = new();
 
         public Task<MultiModelSyncOutcome> RunAsync(CancellationToken ct = default)
         {
-            if (IngestRefusesToConnect)
+            if (IngestThrows is { } thrower)
             {
-                return Run(new RefusingIngest());
+                return Run(new ThrowingIngest(thrower));
+            }
+
+            if (RealIngestBaseUrl is not null)
+            {
+                return Run(new RealIngestClients(), RealIngestBaseUrl);
             }
 
             var ingest = new RecordingIngest();
@@ -374,13 +534,14 @@ public sealed class OdooOperationBudgetTests
 
             return Run(ingest);
 
-            Task<MultiModelSyncOutcome> Run(IHttpClientFactory clients) => new OdooModelSyncOrchestrator(
+            Task<MultiModelSyncOutcome> Run(IHttpClientFactory clients, string ingestUrl = "http://ingest.invalid")
+                => new OdooModelSyncOrchestrator(
                     History, new FixedDiscovery(null), clients, new ConfigurationBuilder().Build(),
                     NullLogger<OdooModelSyncOrchestrator>.Instance, TimeProvider.System,
                     OdooScanLimits.Default with { ModelTimeBudget = ModelBudget },
                     Deadlines, OdooResponseLimits.Default)
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, "http://ingest.invalid", ct);
+                    null, null, ingestUrl, ct);
         }
 
         public string KeyFor(int id) => OdooBudgetKeys.For(OrgId, ConnectorId, Source, id);
@@ -440,16 +601,82 @@ public sealed class OdooOperationBudgetTests
     }
 }
 
-/// <summary>An ingest that never completes a connection — the typed error .NET raises before any byte is sent.</summary>
-file sealed class RefusingIngest : IHttpClientFactory
+/// <summary>Raises one exact transport exception, so the classification is tested against a known shape.</summary>
+file sealed class ThrowingIngest(Func<Exception> fault) : IHttpClientFactory
 {
-    public HttpClient CreateClient(string name) => new(new Handler());
+    public HttpClient CreateClient(string name) => new(new Handler(fault));
 
-    private sealed class Handler : HttpMessageHandler
+    private sealed class Handler(Func<Exception> fault) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
-            => throw new HttpRequestException(HttpRequestError.ConnectionError, "connection refused");
+            => throw fault();
     }
+}
+
+/// <summary>
+/// The production client shape with NO fake handler: whatever .NET itself raises for a real socket is what
+/// the classification has to live with.
+/// </summary>
+file sealed class RealIngestClients : IHttpClientFactory
+{
+    public HttpClient CreateClient(string name) =>
+        new(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = false,
+            AutomaticDecompression = DecompressionMethods.None,
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+}
+
+/// <summary>
+/// A peer that READS THE WHOLE REQUEST and only then drops the connection — the shape where ingest may
+/// already have enqueued the event.
+/// </summary>
+file sealed class RequestSwallowingPeer : IDisposable
+{
+    private readonly TcpListener _listener;
+    private int _bytes;
+
+    public RequestSwallowingPeer(bool reset)
+    {
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var socket = await _listener.AcceptSocketAsync();
+                var buffer = new byte[16 * 1024];
+                var total = 0;
+                // Read until the request stops arriving: headers and the whole JSON body.
+                while (true)
+                {
+                    using var idle = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+                    int read;
+                    try { read = await socket.ReceiveAsync(buffer.AsMemory(), SocketFlags.None, idle.Token); }
+                    catch (OperationCanceledException) { break; }
+                    if (read == 0) break;
+                    total += read;
+                }
+                Interlocked.Exchange(ref _bytes, total);
+                if (reset) socket.LingerState = new LingerOption(true, 0);
+                socket.Close();
+            }
+            catch (Exception) { /* the listener was disposed */ }
+        });
+    }
+
+    public int Port { get; }
+
+    public int BytesReceived => Volatile.Read(ref _bytes);
+
+    public void Dispose() => _listener.Stop();
 }
 
 /// <summary>The idempotency key the orchestrator computes, recomputed the same way for assertions.</summary>

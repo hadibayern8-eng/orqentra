@@ -197,13 +197,26 @@ a constant back. Three rules this slice adds:
   and an enclosing budget end the same call in the same place; the tests separate them by outcome — propagated,
   fixed-message failure, or partial-with-what-was-read.
 
-Probes: 31, one per guarantee — the linked deadline, the body under that deadline, the declared-length refusal,
+Probes: 37, one per guarantee — the linked deadline, the body under that deadline, the declared-length refusal,
 the cap + 1 detector, buffer clearing on three release paths, caller-versus-deadline classification, the unread
 success body, the bounded rejection body, the prohibited doctype and its fixed text, the sync budget as a token,
 the budget-clamped dispatch, the budgeted status, the probe under budget, the discovery
 budget and its per-call clamp, omitted models, the caller-cancel path, both ingest-client registrations, the
-literal-name ban, the backfill equivalents, and the three dispatch-claim transitions (ambiguous stays owned,
-impossible is released, never-sent is never held). Each was detected by its named test and restored byte-identically,
+literal-name ban, the backfill equivalents, the three dispatch-claim transitions (ambiguous stays owned,
+impossible is marked failed, never-sent is never held) and the six that guard the narrowness of the proof
+itself (broad `ConnectionError`, a nested socket error accepted as direct, and `ConnectionReset`,
+`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs).
+
+A fifth rule: **name a test after what it persists.** "Releases the claim" and "marks it failed" are the same
+fenced write here — `status = 'failed'`, `claim_token = NULL`, reclaimable without waiting for a lease — and the
+alternative is not a different write but NO write at all. Tests that blur those two teach the wrong model of the
+table, so they are named for the row state they assert.
+
+A fourth rule this slice adds: **when a classification rests on what a platform reports, test it against the
+platform.** The claim matrix drives the orchestrator with the exact exception shapes .NET constructs, and three
+further tests remove the fake handler entirely — a real `SocketsHttpHandler` against a loopback port nothing
+listens on, and against a peer that reads the whole request before resetting or closing it. A runtime that
+starts reporting those differently fails a test instead of quietly widening what Orqentra calls proof. Each was detected by its named test and restored byte-identically,
 verified by SHA-256.
 
 Worked example — Item 11, O1b: `StatefulOdooSource` and `OdooFakeSearch` (tests/Connectors/OdooFakeSource.cs),

@@ -5383,11 +5383,43 @@ classified by the caller that owns it.
 **And for a dispatch, WHAT CAN HAVE REACHED INGEST decides the claim** — a distinction the first O2b
 implementation got wrong and this review corrected. Three outcomes, three transitions:
 
-| Outcome | What is known | Claim |
-|---------|---------------|-------|
-| The caller or the model budget ends it BEFORE the send starts | nothing was transmitted | RELEASED at once, so the next run reclaims it immediately |
-| A connect-phase failure — DNS, TCP, TLS, proxy tunnel (`HttpRequestError`) | delivery was impossible: no request byte could be written | marked failed, retried on the next run |
-| Anything after the send may have started — our own 15-second deadline above all | AMBIGUOUS: ingest answers 202 once it has *enqueued*, so a slow answer and a lost one are indistinguishable | left OWNED for lease recovery, counted as a failed record |
+There are exactly two persisted outcomes, and naming them precisely matters because one of them is the
+aggressive one:
+
+- **MARKED FAILED** — the fenced update writes `status = 'failed'`, `dispatch_failed_at = NOW()` and
+  `claim_token = NULL`. O1a's reclaim rule admits a failed row **without waiting for any lease**, so the next
+  run may send the record again. It is a statement that the record was never delivered. (The pre-send release
+  path performs this same write; it differs only in using a fresh bounded token, because the caller's is
+  already cancelled.)
+- **LEFT CLAIMED** — nothing is written. `status` stays `'claimed'`, the token stays this worker's,
+  `claimed_at` is untouched, and only the 15-minute lease can free the row. The record is still COUNTED as
+  failed in the run's totals; what is withheld is the claim.
+
+| Outcome | What is known | Claim row |
+|---------|---------------|-----------|
+| The caller or the model budget ends it BEFORE the send starts | nothing was transmitted | MARKED FAILED → reclaimable at once |
+| `NameResolutionError` — the name never resolved | no destination socket existed | MARKED FAILED → reclaimable at once |
+| `ConnectionError` **with a DIRECT `SocketException`** whose code is `ConnectionRefused` or `AddressNotAvailable` | a code that cannot occur once a connection exists: a RST to our SYN, or a local endpoint that could not be assigned | MARKED FAILED → reclaimable at once |
+| Everything else — our own 15-second deadline above all, and any other transport fault | AMBIGUOUS: ingest answers 202 once it has *enqueued*, so a slow answer and a lost one are indistinguishable | LEFT CLAIMED → only the lease frees it |
+
+**The bar is affirmative evidence that delivery was IMPOSSIBLE, and `HttpRequestError.ConnectionError` alone is
+not it.** The enum is documented as a transport-level failure — broad enough to cover states this code cannot
+distinguish — and a mapping that holds on one runtime is not a contract. Two things must agree before a record
+is marked failed: the error kind AND a socket code that cannot occur once a connection exists, carried DIRECTLY.
+That second half is what separates the two shapes .NET actually produces: a refused connect surfaces
+`ConnectionError → SocketException(ConnectionRefused)`, while a connection lost after the request was written
+arrives wrapped (`… → IOException → SocketException`), and the wrapped shape stays ambiguous whatever socket code
+is buried inside it.
+
+The whitelist is argued from the protocol, not from what a runtime returned in a probe. `ConnectionRefused` is a
+RST answering our SYN: the connection never reached ESTABLISHED, and a reset of an established connection is a
+different code. `AddressNotAvailable` is a LOCAL endpoint that could not be assigned, which fails before any
+destination is contacted. **`HostUnreachable` and `NetworkUnreachable` were REMOVED during review**: they are
+ICMP-derived and the socket API permits them on a send over an already-connected socket, so keeping them would
+mean trusting the wrapper shape to rule out the post-send case — the very runtime-dependent reasoning this rule
+exists to avoid. `SecureConnectionError` and `ProxyTunnelError` are likewise NOT proofs: a TLS fault is usually a
+handshake but nothing guarantees it, and with `UseProxy = false` a proxy rule would be untested theory. Each
+removal costs a delay, never a duplicate: those records wait one lease instead of retrying at once.
 
 A timeout is not evidence of non-delivery. Marking such a record failed would write a fact Orqentra does not
 have and make it immediately re-dispatchable — and duplicate suppression downstream is `orqentra-validate`'s
@@ -5404,10 +5436,10 @@ operator-configurable bound — a ceiling somebody can raise from configuration 
 limits are injected only so tests can drive millisecond and byte-sized values through the real production path.
 O2c owns the remaining error surface. No migration, no grant, no schema, no persisted flag: V040 stays absent.
 
-**Evidence.** 46 new tests — 25 in `OdooTransportBoundsTests`, 14 in `OdooOperationBudgetTests`, 7 added to
+**Evidence.** 62 new tests — 25 in `OdooTransportBoundsTests`, 30 in `OdooOperationBudgetTests`, 7 added to
 `OdooOutboundCompositionTests` — plus two lease-bound tests rewritten to the explicit deadline and two
 executor-shape tests updated for the injected bounds, measured against a clean `a9b9580` worktree by test
-discovery (3408 → 3454 cases, +46, nothing removed): the deadline matrix per category measured where the deadline is applied rather than
+discovery (3408 → 3470 cases, +62, nothing removed): the deadline matrix per category measured where the deadline is applied rather than
 inferred from a method's duration; a body that stalls after its headers (the measured gap) ended at its deadline;
 caller cancellation never classified as a source timeout; declared-length refusal proven by a body that was never
 read; chunked over-cap refusal; the cap exact at 63/64/65 bytes; pooled buffers proven returned AND zeroed on
@@ -5415,13 +5447,16 @@ success, refusal and abandonment; ingest success bodies never read, rejections b
 enclosing budgets separated; XML doctypes refused with nothing resolved and no parser text leaked; oversize pages
 refused in all three dialects; the discovery budget partial, omitting, persisted and never triggered by a
 cancelled caller, which persists nothing;
-the three dispatch-claim transitions — released when nothing was sent, failed when delivery was impossible,
-owned when it is ambiguous; the per-call clamp proven by one model slower than the whole budget; sync and backfill budgets
+the dispatch-claim classification, fourteen shapes over the exact exceptions .NET raises plus three
+against the real runtime — a loopback port nothing listens on marks the record failed, while a peer that READS
+the whole request and then resets or closes leaves the row claimed; the per-call clamp proven by one model slower than the whole budget; sync and backfill budgets
 proven over both a stalled read and a stalled dispatch, including the claim left owned when delivery is
 ambiguous; composition tests pinning both clients and the untouched `"connector-ingest"` bound; and a structural
 test refusing any Odoo source file that names an HTTP client by literal. Every test ends inside a safety window
-that FAILS rather than letting the suite hang. 31 probes — one per guarantee, each restored byte-identically and
-verified by SHA-256 — were all detected by their named test.
+that FAILS rather than letting the suite hang. 37 probes — one per guarantee, each restored byte-identically
+and verified by SHA-256 — were all detected by their named test, six of them aimed squarely at the claim
+classification: a broad `ConnectionError`, a nested socket error accepted as direct, and `ConnectionReset`,
+`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs.
 
 **Status:** Item 11 **IN PROGRESS**. **O1 — DONE AND PUSHED** (`a98c980` + `d09c962`). **O2a — Odoo destination,
 redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transport bounds: IMPLEMENTED AND TESTED,

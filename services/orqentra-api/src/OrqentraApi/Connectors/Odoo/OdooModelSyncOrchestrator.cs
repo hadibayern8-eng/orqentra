@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -611,10 +612,11 @@ public sealed class OdooModelSyncOrchestrator(
         {
             // TWO VERY DIFFERENT FAILURES ARRIVE HERE, AND THEY MUST NOT SHARE AN OUTCOME.
             //
-            // A CONNECT-PHASE failure — DNS, the TCP connection, the TLS handshake, a proxy tunnel — happens
-            // before one request byte can be written. Delivery is IMPOSSIBLE, we know it, and the claim is
-            // marked failed so the very next run retries it. That is also the common shape of "ingest is down",
-            // where making every record wait out a 15-minute lease would stall the connector.
+            // A FAILED NAME RESOLUTION, or a connect attempt the operating system itself refused, proves no
+            // request byte was written. Delivery is IMPOSSIBLE, we know it, and the claim is marked failed so
+            // the very next run retries it. That is also the common shape of "ingest is down", where making
+            // every record wait out a 15-minute lease would stall the connector. See ProvablyNeverSent: the
+            // proof is narrow on purpose, and anything it does not recognise stays ambiguous.
             //
             // OUR OWN 15-SECOND DEADLINE IS NOT THAT. It fires because no RESPONSE arrived in time, which says
             // nothing about whether the request was transmitted and accepted: ingest answers 202 after it has
@@ -671,23 +673,67 @@ public sealed class OdooModelSyncOrchestrator(
     /// <summary>
     /// DID THIS DISPATCH PROVABLY NEVER REACH THE NETWORK?
     ///
-    /// Only a CONNECT-PHASE failure proves it: name resolution, the connection itself, the TLS handshake and a
-    /// proxy tunnel all fail before any request byte can be written, and .NET reports each of them as a typed
-    /// <see cref="HttpRequestError"/>. Everything else — our own deadline, a protocol fault, an unexpected
-    /// exception — leaves delivery ambiguous, and an ambiguous record keeps its claim.
+    /// The bar is AFFIRMATIVE EVIDENCE that HTTP delivery was impossible, not an absence of evidence that it
+    /// happened. Only that lets a record be marked failed and retried at once; everything else keeps its claim
+    /// and waits for the lease, because a false "never sent" can duplicate an event that ingest already
+    /// enqueued, while a false "ambiguous" only costs a delay.
     ///
-    /// Deliberately a CLOSED list of proofs rather than a list of suspicions: an error this method does not
-    /// recognise is treated as ambiguous, which is the safe direction.
+    /// TWO PROOFS, AND NOTHING ELSE.
+    ///
+    /// 1. <see cref="HttpRequestError.NameResolutionError"/> — the name never resolved, so no destination
+    ///    socket existed and no byte can have been written.
+    ///
+    /// 2. <see cref="HttpRequestError.ConnectionError"/> **together with a DIRECT
+    ///    <see cref="SocketException"/>** whose code cannot occur once a connection exists. The enum alone is
+    ///    NOT the proof: .NET documents it as a transport-level failure, which is broad enough to cover states
+    ///    this code cannot distinguish, and a mapping that is true of one runtime is not a contract. The DIRECT
+    ///    inner matters as much as the code — a connect failure surfaces the socket error itself, whereas a
+    ///    connection lost AFTER the request was written arrives wrapped
+    ///    (<c>ConnectionError → IOException → SocketException</c>), and that shape stays ambiguous no matter
+    ///    which socket code is buried inside it.
+    ///
+    /// DELIBERATELY NOT PROOFS. <see cref="HttpRequestError.SecureConnectionError"/>: a TLS fault is usually a
+    /// handshake, but nothing in the API guarantees it cannot arise once the stream is in use, and "usually"
+    /// is not evidence. <see cref="HttpRequestError.ProxyTunnelError"/>: unreachable anyway, both Odoo clients
+    /// set <c>UseProxy = false</c>, so a rule for it would be untested theory. Our own deadline, a protocol
+    /// fault, an unknown error, and any future <see cref="HttpRequestError"/> value: ambiguous by default.
     /// </summary>
     private static bool ProvablyNeverSent(Exception ex) =>
         ex is not OdooTransportException
-        && ex is HttpRequestException
+        && ex is HttpRequestException http
+        && http.HttpRequestError switch
         {
-            HttpRequestError: HttpRequestError.NameResolutionError
-                           or HttpRequestError.ConnectionError
-                           or HttpRequestError.SecureConnectionError
-                           or HttpRequestError.ProxyTunnelError,
+            HttpRequestError.NameResolutionError => true,
+            HttpRequestError.ConnectionError     => IsConnectAttemptFailure(http.InnerException),
+            _                                    => false,
         };
+
+    /// <summary>
+    /// A socket error that CANNOT OCCUR ONCE A CONNECTION EXISTS, carried directly rather than wrapped. Two
+    /// codes qualify, and each is argued from the protocol rather than from what a runtime happened to return:
+    ///
+    ///   * <see cref="SocketError.ConnectionRefused"/> — the peer's stack answered our SYN with a RST. The
+    ///     connection never reached ESTABLISHED, so no application byte was ever handed to it. A reset of an
+    ///     ESTABLISHED connection is a different code (<c>ConnectionReset</c>), which is not on this list.
+    ///
+    ///   * <see cref="SocketError.AddressNotAvailable"/> — the LOCAL endpoint could not be assigned (an
+    ///     address that is not ours, or ephemeral ports exhausted). That fails at bind/connect, before any
+    ///     destination is contacted at all.
+    ///
+    /// DELIBERATELY REMOVED after review: <c>HostUnreachable</c> and <c>NetworkUnreachable</c>. They are ICMP
+    /// derived, and the socket API permits them on a SEND over an already-connected socket — a route that
+    /// disappears mid-connection reports exactly these. They are therefore not proof on their own, and keeping
+    /// them would mean trusting the wrapper shape to rule out the post-send case, which is the very
+    /// runtime-dependent reasoning this predicate exists to avoid. The cost of removing them is a delay: those
+    /// records wait one lease instead of retrying at once, which is the right direction to be wrong in.
+    ///
+    /// Anything else — <c>ConnectionReset</c>, <c>ConnectionAborted</c>, <c>Shutdown</c>,
+    /// <c>OperationAborted</c>, <c>TimedOut</c>, or a code this list does not name — is ambiguous.
+    /// </summary>
+    private static bool IsConnectAttemptFailure(Exception? directInner) =>
+        directInner is SocketException socket
+        && socket.SocketErrorCode is SocketError.ConnectionRefused
+                                  or SocketError.AddressNotAvailable;
 
     // ── Claim ownership helpers (O1a) ─────────────────────────────────────────
 
