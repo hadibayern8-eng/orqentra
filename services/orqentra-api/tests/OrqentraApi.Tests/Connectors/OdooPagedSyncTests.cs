@@ -391,7 +391,7 @@ public sealed class OdooPagedSyncTests
     }
 
     [Fact]
-    public async Task ADispatchFailureMidPage_LetsLaterRowsDispatch_HoldsTheWatermark_AndRecoversNextRun()
+    public async Task ADispatchNotAcknowledgedMidPage_HoldsTheWatermark_AndRecoversAfterTheLease()
     {
         var rig = new SyncRig();
         for (var i = 1; i <= 5; i++) rig.Source.Put(Model, i, At(i));
@@ -403,13 +403,27 @@ public sealed class OdooPagedSyncTests
         first.Models.Single().FailedRecords.Should().Be(1);
         rig.Ingest.Posts.Where(p => p.Status == HttpStatusCode.Accepted).Select(p => p.RecordId)
             .Should().BeEquivalentTo(["1", "2", "4", "5"]);
-        rig.State()!.LastSeenWriteDate.Should().Be(Src(At(2)));
+        rig.State()!.LastSeenWriteDate.Should().Be(Src(At(2)),
+            "the terminal prefix stops at the record whose delivery is unproven");
 
+        // ITEM 11, O2b: a 500 is not proof that record 3 was never enqueued, so its claim stands. Inside the
+        // lease the next run may not touch it — the watermark therefore stays exactly where it was.
         rig.Ingest.StatusFor = null;
         var second = await rig.RunAsync();
 
-        second.Models.Single().Status.Should().Be("success");
-        second.Models.Single().EventsDispatched.Should().Be(1, "only the failed record is sent again");
+        second.TotalDispatched.Should().Be(0, "record 3 is still owned by the first run");
+        second.Models.Should().BeEmpty();
+        second.SkippedModels.Should().ContainSingle()
+            .Which.Reason.Should().Be(SkipReason.Contention,
+                "everything else is already dispatched and the one unproven record is still in flight");
+        rig.State()!.LastSeenWriteDate.Should().Be(Src(At(2)), "an unproven record still holds the prefix");
+
+        // Once the lease has passed, lease recovery reclaims it and the window completes.
+        rig.History.Clock = () => DateTimeOffset.UtcNow + OdooClaimLease.Duration + TimeSpan.FromMinutes(1);
+        var third = await rig.RunAsync();
+
+        third.Models.Single().Status.Should().Be("success");
+        third.Models.Single().EventsDispatched.Should().Be(1, "only the unacknowledged record is sent again");
         rig.State()!.LastSeenWriteDate.Should().Be(Src(At(5)));
     }
 

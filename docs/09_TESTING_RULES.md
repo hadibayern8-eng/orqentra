@@ -197,7 +197,7 @@ a constant back. Three rules this slice adds:
   and an enclosing budget end the same call in the same place; the tests separate them by outcome — propagated,
   fixed-message failure, or partial-with-what-was-read.
 
-Probes: 37, one per guarantee — the linked deadline, the body under that deadline, the declared-length refusal,
+Probes: 44, one per guarantee — the linked deadline, the body under that deadline, the declared-length refusal,
 the cap + 1 detector, buffer clearing on three release paths, caller-versus-deadline classification, the unread
 success body, the bounded rejection body, the prohibited doctype and its fixed text, the sync budget as a token,
 the budget-clamped dispatch, the budgeted status, the probe under budget, the discovery
@@ -205,7 +205,23 @@ budget and its per-call clamp, omitted models, the caller-cancel path, both inge
 literal-name ban, the backfill equivalents, the three dispatch-claim transitions (ambiguous stays owned,
 impossible is marked failed, never-sent is never held) and the six that guard the narrowness of the proof
 itself (broad `ConnectionError`, a nested socket error accepted as direct, and `ConnectionReset`,
-`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs).
+`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs) and the four that guard the
+acknowledgement rule in sync (`IsSuccessStatusCode` restored, a non-202 marking the claim failed again, and a
+generic 4xx or 5xx special case reintroduced) and three more for backfill (`IsSuccess` restored on the
+republish, an unacknowledged answer recording one anyway, and the success fixture set back to 200).
+
+A sixth rule: **prove the deadline, do not time the machine.** A timing test asserts WHAT ended the exchange —
+the fixed-message exception that only the transport's own catch produces, the bytes the body had already
+served, the token that was cancelled — never that it finished within N seconds on this host. Elapsed-time
+thresholds measure the scheduler; when the suite is loaded they fail while the code is correct, and they pass
+while the code is wrong on a fast machine. The watchdog stays, because a missing deadline means the read never
+ends at all, but it is the escape hatch, never the reason a test passes. Serializing tests to make a timing
+threshold hold is the same mistake one level up: the assertion, not the scheduler, is what needs fixing.
+
+A seventh rule: **a double must answer what the real service answers.** Several ingest doubles returned 200 while
+`orqentra-ingest` returns 202, and the mismatch was invisible until the connector stopped treating any 2xx as an
+acknowledgement. A fake whose contract is looser than production hides exactly the defect it is there to catch,
+so the doubles were corrected to 202 rather than the rule being widened to them.
 
 A fifth rule: **name a test after what it persists.** "Releases the claim" and "marks it failed" are the same
 fenced write here — `status = 'failed'`, `claim_token = NULL`, reclaimable without waiting for a lease — and the

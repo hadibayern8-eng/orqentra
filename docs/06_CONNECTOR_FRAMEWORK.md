@@ -5397,10 +5397,12 @@ aggressive one:
 
 | Outcome | What is known | Claim row |
 |---------|---------------|-----------|
+| **HTTP 202 Accepted** | ingest emits it only after its Kafka send resolved: the event IS enqueued | MARKED DISPATCHED (terminal, token cleared) |
 | The caller or the model budget ends it BEFORE the send starts | nothing was transmitted | MARKED FAILED → reclaimable at once |
 | `NameResolutionError` — the name never resolved | no destination socket existed | MARKED FAILED → reclaimable at once |
 | `ConnectionError` **with a DIRECT `SocketException`** whose code is `ConnectionRefused` or `AddressNotAvailable` | a code that cannot occur once a connection exists: a RST to our SYN, or a local endpoint that could not be assigned | MARKED FAILED → reclaimable at once |
-| Everything else — our own 15-second deadline above all, and any other transport fault | AMBIGUOUS: ingest answers 202 once it has *enqueued*, so a slow answer and a lost one are indistinguishable | LEFT CLAIMED → only the lease frees it |
+| **Any other HTTP status** — other 2xx, 3xx, every 4xx, every 5xx, anything unrecognised | an HTTP endpoint answered; WHICH endpoint, and whether the event was enqueued first, is unknown | LEFT CLAIMED → only the lease frees it |
+| Everything else — our own 15-second deadline above all, and any other transport fault | AMBIGUOUS: a slow answer and a lost one are indistinguishable | LEFT CLAIMED → only the lease frees it |
 
 **The bar is affirmative evidence that delivery was IMPOSSIBLE, and `HttpRequestError.ConnectionError` alone is
 not it.** The enum is documented as a transport-level failure — broad enough to cover states this code cannot
@@ -5421,8 +5423,29 @@ exists to avoid. `SecureConnectionError` and `ProxyTunnelError` are likewise NOT
 handshake but nothing guarantees it, and with `UseProxy = false` a proxy rule would be untested theory. Each
 removal costs a delay, never a duplicate: those records wait one lease instead of retrying at once.
 
-A timeout is not evidence of non-delivery. Marking such a record failed would write a fact Orqentra does not
-have and make it immediately re-dispatchable — and duplicate suppression downstream is `orqentra-validate`'s
+**EXACTLY 202 IS THE ACKNOWLEDGEMENT — and no HTTP status is a refusal.** `orqentra-ingest` declares
+`@HttpCode(HttpStatus.ACCEPTED)` and returns only after `producer.send()` has resolved, so 202 is a positive
+statement that the raw event was enqueued. That is the ONLY status the connector converts into a dispatched
+claim: `IsSuccessStatusCode` is not used, because a 200, 201 or 204 would be somebody else's contract.
+
+**THE RULE IS THE CONNECTOR'S, NOT ONE PATH'S.** Every Odoo → ingest dispatch obeys it: the sync orchestrator,
+BACKFILL's republish, and the dead mock-sync path. Backfill matters most of the three. It dispatches WITHOUT a
+prior claim and records one only afterwards, so its success write — `RecordRepublishedAsync`: acquire a fresh
+claim, then mark it dispatched — produces a TERMINAL row, the one state O1 never reclaims. A 200 from an
+intermediary would therefore close a record whose delivery was never proven. On any non-202 answer backfill now
+writes nothing at all: the record is counted as failed, carries a bounded diagnostic, and stays republishable.
+Generic 2xx checks remain only where they belong — on Odoo's OWN responses, since Odoo is a third-party server
+with no 202 contract.
+
+A generic `4xx = rejected before enqueue` / `5xx = enqueue failed` split is deliberately NOT implemented. The
+ingest address is operator configuration and may traverse a gateway that synthesises or rewrites a status, so a
+received code proves only that SOME endpoint answered — not what ingest did. And ingest wraps its producer in no
+try/catch: a rejected `send()` surfaces as a 500 without proving the broker refused the batch, because a request
+timeout can follow a successful write. Neither direction is evidence, so every non-202 leaves the claim row
+untouched and the lease decides when the record is tried again.
+
+A timeout is not evidence of non-delivery either. Marking such a record failed would write a fact Orqentra does
+not have and make it immediately re-dispatchable — and duplicate suppression downstream is `orqentra-validate`'s
 one-hour Redis `SETNX` window, which is a mitigation, not an exactly-once guarantee. O1a's rule governs: a fenced
 claim is never marked on a guess.
 
@@ -5436,10 +5459,11 @@ operator-configurable bound — a ceiling somebody can raise from configuration 
 limits are injected only so tests can drive millisecond and byte-sized values through the real production path.
 O2c owns the remaining error surface. No migration, no grant, no schema, no persisted flag: V040 stays absent.
 
-**Evidence.** 62 new tests — 25 in `OdooTransportBoundsTests`, 30 in `OdooOperationBudgetTests`, 7 added to
-`OdooOutboundCompositionTests` — plus two lease-bound tests rewritten to the explicit deadline and two
-executor-shape tests updated for the injected bounds, measured against a clean `a9b9580` worktree by test
-discovery (3408 → 3470 cases, +62, nothing removed): the deadline matrix per category measured where the deadline is applied rather than
+**Evidence.** 94 new tests — 25 in `OdooTransportBoundsTests`, 62 in `OdooOperationBudgetTests`, 7 added to
+`OdooOutboundCompositionTests` — plus two lease-bound tests rewritten to the explicit deadline, two
+executor-shape tests updated for the injected bounds, and five O1 tests rewritten because this slice changes
+what a non-202 answer means, measured against a clean `a9b9580` worktree by test discovery
+(3408 → 3502 cases, +94, nothing removed): the deadline matrix per category measured where the deadline is applied rather than
 inferred from a method's duration; a body that stalls after its headers (the measured gap) ended at its deadline;
 caller cancellation never classified as a source timeout; declared-length refusal proven by a body that was never
 read; chunked over-cap refusal; the cap exact at 63/64/65 bytes; pooled buffers proven returned AND zeroed on
@@ -5449,14 +5473,18 @@ refused in all three dialects; the discovery budget partial, omitting, persisted
 cancelled caller, which persists nothing;
 the dispatch-claim classification, fourteen shapes over the exact exceptions .NET raises plus three
 against the real runtime — a loopback port nothing listens on marks the record failed, while a peer that READS
-the whole request and then resets or closes leaves the row claimed; the per-call clamp proven by one model slower than the whole budget; sync and backfill budgets
+the whole request and then resets or closes leaves the row claimed; seventeen HTTP statuses proving that only
+202 writes a dispatched claim and every other answer writes nothing at all, and ten more proving the same for
+backfill's terminal republish write; the per-call clamp proven by one model slower than the whole budget; sync and backfill budgets
 proven over both a stalled read and a stalled dispatch, including the claim left owned when delivery is
 ambiguous; composition tests pinning both clients and the untouched `"connector-ingest"` bound; and a structural
 test refusing any Odoo source file that names an HTTP client by literal. Every test ends inside a safety window
-that FAILS rather than letting the suite hang. 37 probes — one per guarantee, each restored byte-identically
-and verified by SHA-256 — were all detected by their named test, six of them aimed squarely at the claim
-classification: a broad `ConnectionError`, a nested socket error accepted as direct, and `ConnectionReset`,
-`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs.
+that FAILS rather than letting the suite hang. 44 probes — one per guarantee, each restored byte-identically
+and verified by SHA-256 — were all detected by their named test, thirteen of them aimed squarely at the claim
+classification: a broad `ConnectionError`, a nested socket error accepted as direct, `ConnectionReset`,
+`HostUnreachable`, `SecureConnectionError` or `ProxyTunnelError` restored as proofs, `IsSuccessStatusCode`
+restored as the acknowledgement in sync AND in backfill, a non-202 recording a dispatch in either path, a
+generic 4xx or 5xx special case reintroduced, and the backfill success fixture set back to 200.
 
 **Status:** Item 11 **IN PROGRESS**. **O1 — DONE AND PUSHED** (`a98c980` + `d09c962`). **O2a — Odoo destination,
 redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transport bounds: IMPLEMENTED AND TESTED,

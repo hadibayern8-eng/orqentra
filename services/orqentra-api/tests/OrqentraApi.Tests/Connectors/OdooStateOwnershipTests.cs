@@ -68,30 +68,62 @@ public sealed class OdooStateOwnershipTests
     }
 
     [Fact]
-    public async Task ARejectedDispatch_MarksFailedWithTheOwnedToken()
+    public async Task ADispatchIngestNeverAcknowledged_WritesNothing_AndKeepsTheClaim()
     {
+        // ITEM 11, O2b. This used to assert a fenced mark to 'failed'. It no longer happens: only HTTP 202
+        // acknowledges an enqueue, and every other status — 500 included — leaves delivery unproven, so the
+        // claim row is not written at all and the lease decides when the record is tried again.
         var rig = OrchestratorRig.Create(HttpStatusCode.InternalServerError);
 
         var outcome = await rig.RunAsync();
 
         var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
-        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
-            (attempt.Key, attempt.CandidateToken, "failed", true));
-        rig.History.GetClaimToken(attempt.Key).Should().BeNull();
-        outcome.TotalFailed.Should().Be(1);
+        rig.History.Marks.Should().BeEmpty("an unacknowledged dispatch is not evidence of anything");
+        rig.History.GetKeyStatus(attempt.Key).Should().Be("claimed");
+        rig.History.GetClaimToken(attempt.Key).Should().Be(attempt.CandidateToken,
+            "the row still belongs to this worker until its lease expires");
+        outcome.TotalFailed.Should().Be(1, "it is still COUNTED as failed: it is not confirmed delivered");
+    }
+
+    [Fact]
+    public async Task AStaleOwnerWhoseDispatchWasNotAcknowledged_AttemptsNoMarkAtAll()
+    {
+        // The fence has nothing to refuse here, because nothing is attempted: an unacknowledged dispatch
+        // writes no mark, so a reclaimer's ownership is never even contested.
+        var rig = OrchestratorRig.Create(HttpStatusCode.InternalServerError);
+        Guid reclaimerToken = Guid.Empty;
+
+        rig.Ingest.DuringSend = async _ =>
+        {
+            rig.History.Clock = () => DateTimeOffset.UtcNow + OdooClaimLease.Duration + TimeSpan.FromMinutes(1);
+            var b = await rig.History.AcquireSyncedRecordClaimAsync(
+                OrgId, ConnectorId, "sale.order", "1", rig.Key, Guid.NewGuid(), OdooClaimLease.Duration);
+            b.IsAcquired.Should().BeTrue();
+            reclaimerToken = b.ClaimToken!.Value;
+        };
+
+        await rig.RunAsync();
+
+        rig.History.Marks.Should().BeEmpty();
+        rig.History.GetKeyStatus(rig.Key).Should().Be("claimed");
+        rig.History.GetClaimToken(rig.Key).Should().Be(reclaimerToken, "the reclaimer owns it undisturbed");
     }
 
     [Fact]
     public async Task EveryAcquisition_MintsAFreshToken()
     {
+        // The first run is not acknowledged, so the record keeps its claim; only once the LEASE has passed may
+        // a second run reclaim it — and that reclaim must carry a new ownership generation.
         var rig = OrchestratorRig.Create(HttpStatusCode.InternalServerError);
         await rig.RunAsync();
+
         rig.Ingest.Status = HttpStatusCode.Accepted;
+        rig.History.Clock = () => DateTimeOffset.UtcNow + OdooClaimLease.Duration + TimeSpan.FromMinutes(1);
         await rig.RunAsync();
 
         var tokens = rig.History.ClaimAttempts.Select(a => a.CandidateToken).ToList();
         tokens.Should().HaveCount(2).And.OnlyHaveUniqueItems(
-            "a failed record's reacquisition must carry a new ownership generation");
+            "a lease-recovered record's reacquisition must carry a new ownership generation");
         rig.History.ClaimAttempts.Should().OnlyContain(a => a.Outcome == OdooClaimAcquisitionStatus.Acquired);
     }
 
@@ -145,9 +177,13 @@ public sealed class OdooStateOwnershipTests
 
     // ── Orchestrator: stale owners ────────────────────────────────────────────
 
+    /// <summary>
+    /// Only an ACKNOWLEDGED dispatch attempts a mark at all now (Item 11, O2b), so the fence is exercised
+    /// through 202; see <see cref="AStaleOwnerWhoseDispatchWasNotAcknowledged_AttemptsNoMarkAtAll"/> for the
+    /// other half.
+    /// </summary>
     [Theory]
     [InlineData(HttpStatusCode.Accepted, "dispatched")]
-    [InlineData(HttpStatusCode.InternalServerError, "failed")]
     public async Task AStaleOwner_CannotCommitAfterAReclaim(HttpStatusCode ingestAnswer, string attemptedTransition)
     {
         var rig = OrchestratorRig.Create(ingestAnswer);

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -635,14 +636,32 @@ public sealed class OdooModelSyncOrchestrator(
             return RowOutcome.Failed;
         }
 
-        // ACCEPTANCE IS THE STATUS. A successful ingest body is never read: the connector has no use for the
-        // bytes, and a body not read is one fewer unbounded stream.
-        if (!dispatch.IsSuccess)
+        // ── ACCEPTANCE IS EXACTLY 202, AND NOTHING ELSE IS A VERDICT ─────────
+        //
+        // The ingest endpoint answers 202 Accepted only AFTER its Kafka producer send has resolved, so that one
+        // status is a positive acknowledgement that the raw event was enqueued. It is the only status this
+        // connector may turn into a dispatched claim. A successful ingest body is never read: acceptance is the
+        // status, and a body not read is one fewer unbounded stream.
+        //
+        // EVERY OTHER STATUS IS AMBIGUOUS — including the other 2xx codes, and including 4xx.
+        //
+        // It is tempting to read a 4xx as "rejected before anything was enqueued" and a 5xx as "the send
+        // failed", and both readings are unsound here. The address is operator configuration and may traverse a
+        // gateway that synthesises or rewrites a status, so a received code proves only that SOME HTTP endpoint
+        // answered — not what the ingest service did. And ingest has no try/catch around its producer: a
+        // rejected send surfaces as a 500 without proving the broker did not persist the batch, because a
+        // request timeout can follow a successful write. Neither direction is evidence.
+        //
+        // So a non-202 writes NOTHING to the claim row. The record is counted as failed, the row keeps
+        // status = 'claimed' with this worker's token, and the 15-minute lease decides when it is retried. That
+        // is the same rule as for a timeout or a post-send reset: only affirmative proof of non-delivery
+        // (ProvablyNeverSent) releases a claim.
+        if (dispatch.Status != HttpStatusCode.Accepted)
         {
             logger.LogWarning(
-                "Ingest rejected model={Model} record={RecordId}: HTTP {Status}",
+                "Ingest did not acknowledge model={Model} record={RecordId}: HTTP {Status} — delivery is " +
+                "ambiguous, so the claim is left for lease recovery",
                 modelName, mapped.RecordId, (int)dispatch.Status);
-            await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
             return RowOutcome.Failed;
         }
 

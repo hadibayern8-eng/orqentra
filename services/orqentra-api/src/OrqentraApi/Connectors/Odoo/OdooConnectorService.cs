@@ -293,7 +293,10 @@ public sealed class OdooConnectorService(
                     httpClient, request, OdooHttpDeadlines.Default.Ingest,
                     OdooTransportMessages.IngestTimedOut, ct);
 
-                if (response.IsSuccess)
+                // The same acknowledgement invariant as every other Odoo dispatch: only 202 may mark a
+                // record dispatched. This path is unreachable, but it must not be the one place a generic
+                // 2xx still closes a claim.
+                if (response.Status == System.Net.HttpStatusCode.Accepted)
                 {
                     await historyRepository.MarkDispatchedAsync(organizationId, connectorId, key, claimToken, ct);
                     dispatched++;

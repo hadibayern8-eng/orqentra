@@ -370,7 +370,7 @@ public sealed class OdooMultiModelSyncTests
         var history       = new InMemoryOdooSyncHistoryRepository();
         var discoveryRepo = new MultiModelNullDiscoveryRepo();
         var handler       = new FakeIngestHandler(
-            ingestSuccess ? HttpStatusCode.OK : HttpStatusCode.InternalServerError);
+            ingestSuccess ? HttpStatusCode.Accepted : HttpStatusCode.InternalServerError);
         var httpFactory   = new MultiModelFakeHttpFactory(handler);
         var cfg           = new ConfigurationBuilder().Build();
         return new OdooModelSyncOrchestrator(

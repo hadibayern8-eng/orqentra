@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -477,19 +478,29 @@ public sealed class OdooBackfillExecutor(
 
                         using (r.Body)
                         {
-                            if (r.IsSuccess)
+                            // EXACTLY 202, FOR THE SAME REASON AS SYNC (Item 11, O2b). Ingest answers 202 only
+                            // after its Kafka send resolved, so that status — and only that status — says the
+                            // event is enqueued. It matters more here than in sync: RecordRepublishedAsync
+                            // writes a TERMINAL 'dispatched' row, the one state O1 never reclaims, so a 200
+                            // from an intermediary would close a record whose delivery was never proven.
+                            if (r.Status == HttpStatusCode.Accepted)
                             {
                                 await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
                                 republished++;
                             }
                             else
                             {
+                                // NOT ACKNOWLEDGED — which is not the same as refused. A 4xx may come from an
+                                // intermediary rather than from ingest, and a 5xx may follow a send the broker
+                                // actually persisted, so nothing is written either way: the record is counted
+                                // as failed and stays republishable.
                                 var bodySnippet = r.BodyTooLarge
                                     ? OdooTransportMessages.IngestResponseTooLarge
                                     : Snippet(r.Body);
-                                var errMsg = $"Ingest rejected record {mapped.RecordId}: HTTP {(int)r.Status} - {bodySnippet}";
+                                var errMsg = $"Ingest did not acknowledge record {mapped.RecordId}: HTTP {(int)r.Status} - {bodySnippet}";
                                 logger.LogWarning(
-                                    "Backfill ingest rejected model={Model} record={RecordId}: HTTP {Status} body={Body}",
+                                    "Backfill ingest did not acknowledge model={Model} record={RecordId}: " +
+                                    "HTTP {Status} body={Body}",
                                     modelName, mapped.RecordId, (int)r.Status, bodySnippet);
                                 firstError ??= errMsg;
                                 if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);

@@ -107,7 +107,7 @@ public sealed class OdooConnectorServiceTests
             IReadOnlyList<OdooSaleOrder>? orders       = null,
             string? fetchError                         = null,
             bool authSuccess                           = true,
-            HttpStatusCode ingestStatus                = HttpStatusCode.OK,
+            HttpStatusCode ingestStatus                = HttpStatusCode.Accepted,
             IReadOnlySet<string>? availableFields      = null)
     {
         var repo    = new InMemoryConnectorRepository();
@@ -1078,9 +1078,10 @@ public sealed class OdooConnectorServiceTests
     }
 
     [Fact]
-    public async Task SyncNow_FailedDispatch_RecordMarkedFailed_AllowsRetryOnNextSync()
+    public async Task SyncNow_UnacknowledgedDispatch_KeepsTheClaim_AndRetriesOnlyAfterTheLease()
     {
-        // First sync: ingest returns 500 → records are marked 'failed'.
+        // First sync: ingest returns 500. Item 11, O2b — that is NOT proof the event was never enqueued, so
+        // the records keep their claims and only the lease may release them.
         var (svc1, repo, store, history) = BuildServiceWithOdooOrders(
             ingestStatus: HttpStatusCode.InternalServerError);
         await SeedOdooConnectorAsync(repo, OrgId);
@@ -1089,26 +1090,31 @@ public sealed class OdooConnectorServiceTests
 
         var first = await svc1.SyncNowAsync(OrgId);
         first.EventsDispatched.Should().Be(0);
-        first.FailedRecords.Should().Be(2, "both records were claimed but dispatch failed");
+        first.FailedRecords.Should().Be(2, "both records were claimed but never acknowledged");
 
-        // Second sync: ingest is healthy now → failed records should be re-claimed and dispatched.
+        // Second sync: ingest is healthy, but the lease has NOT passed, so the records are still in flight.
         var fakeClient2 = new FakeOdooApiClient(orders: TwoOrders);
         var factory2    = new FakeOdooApiClientFactory(fakeClient2);
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
                 [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
-                    new FakeHttpMessageHandler(IngestSuccessResponse, HttpStatusCode.OK)),
+                    new FakeHttpMessageHandler(IngestSuccessResponse, HttpStatusCode.Accepted)),
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
         var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
-        second.EventsDispatched.Should().Be(2,
-            "previously-failed records must be re-claimed and dispatched on retry");
+        second.EventsDispatched.Should().Be(0,
+            "an unacknowledged record is still owned, so nothing may re-send it inside its lease");
         second.DuplicatesSkipped.Should().Be(0,
-            "failed records are not considered duplicates — they need a retry");
+            "in-flight is not a duplicate: the record is not finished, it is simply not available yet");
+
+        // Third sync, once the lease has passed: the records are reclaimed and dispatched.
+        history.Clock = () => DateTimeOffset.UtcNow + OdooClaimLease.Duration + TimeSpan.FromMinutes(1);
+        var third = await svc2.SyncNowAsync(OrgId);
+        third.EventsDispatched.Should().Be(2, "lease recovery is what retries an ambiguous dispatch");
     }
 
     [Fact]
@@ -1462,7 +1468,7 @@ file sealed class SlowFakeHttpMessageHandler(Task gate) : System.Net.Http.HttpMe
         System.Net.Http.HttpRequestMessage _, CancellationToken ct)
     {
         await gate; // wait until the test releases the gate
-        return new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK)
+        return new System.Net.Http.HttpResponseMessage(HttpStatusCode.Accepted)
         {
             Content = new System.Net.Http.StringContent(
                 """{"event_id":"evt-slow","source_idempotency_key":"sik-slow"}""",
@@ -1474,7 +1480,9 @@ file sealed class SlowFakeHttpMessageHandler(Task gate) : System.Net.Http.HttpMe
 // Configurable fake HTTP handler
 file sealed class FakeHttpMessageHandler(
     string body   = "{}",
-    HttpStatusCode status = HttpStatusCode.OK) : System.Net.Http.HttpMessageHandler
+    // 202 Accepted: what orqentra-ingest actually answers, and the only status the connector treats as an
+    // enqueue acknowledgement (Item 11, O2b).
+    HttpStatusCode status = HttpStatusCode.Accepted) : System.Net.Http.HttpMessageHandler
 {
     protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
         System.Net.Http.HttpRequestMessage _, CancellationToken __)

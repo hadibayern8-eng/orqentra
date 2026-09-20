@@ -311,6 +311,86 @@ public sealed class OdooOperationBudgetTests
     private static HttpRequestException Connect(SocketError code) =>
         new(HttpRequestError.ConnectionError, "connect", new SocketException((int)code));
 
+    /// <summary>
+    /// THE HTTP ANSWER IS A VERDICT ONLY WHEN IT IS 202.
+    ///
+    /// Ingest answers 202 Accepted only after its Kafka send has resolved, so that one status acknowledges an
+    /// enqueue. Nothing else does. A 4xx is not proof of rejection-before-enqueue and a 5xx is not proof of a
+    /// failed enqueue: the configured address may traverse a gateway that synthesises the status, and ingest
+    /// has no try/catch around its producer, so a rejected send becomes a 500 without proving the broker
+    /// refused the batch. Every non-202 therefore writes NOTHING to the claim row.
+    /// </summary>
+    [Theory]
+    // other 2xx — a different contract, or an intermediary's answer
+    [InlineData(200)]
+    [InlineData(201)]
+    [InlineData(204)]
+    // redirects are never followed (O2a), so a 3xx simply arrives as a status
+    [InlineData(301)]
+    [InlineData(302)]
+    [InlineData(307)]
+    [InlineData(308)]
+    // 4xx: an endpoint refused SOMETHING; which endpoint, and before or after the enqueue, is unknown
+    [InlineData(400)]
+    [InlineData(401)]
+    [InlineData(403)]
+    [InlineData(404)]
+    [InlineData(405)]
+    [InlineData(409)]
+    [InlineData(422)]
+    [InlineData(429)]
+    // 5xx: ingest's own producer failure looks exactly like a gateway's
+    [InlineData(500)]
+    [InlineData(502)]
+    [InlineData(503)]
+    [InlineData(504)]
+    // anything a future contract or an intermediary invents
+    [InlineData(599)]
+    public async Task AnyStatusOtherThan202_WritesNothingToTheClaimRow(int status)
+    {
+        var source = new StatefulOdooSource();
+        source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
+
+        var rig = new BudgetRig { Source = source, IngestStatus = (HttpStatusCode)status };
+
+        var outcome = await WithinWindow(() => rig.RunAsync());
+
+        outcome.TotalDispatched.Should().Be(0, "only 202 acknowledges an enqueue");
+        outcome.Models.Should().ContainSingle().Which.FailedRecords.Should().Be(1);
+
+        var key = rig.KeyFor(1);
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+
+        rig.History.Marks.Should().BeEmpty(
+            "no fenced write happens at all, so claimed_at and dispatch_failed_at are untouched");
+        rig.History.GetKeyStatus(key).Should().Be("claimed");
+        rig.History.GetClaimToken(key).Should().Be(attempt.CandidateToken,
+            "the row still belongs to this worker until its lease expires");
+    }
+
+    [Fact]
+    public async Task Exactly202_MarksTheRecordDispatched()
+    {
+        // The positive half of the same rule, asserted through the fenced write rather than through a boolean
+        // on the transport: a 200 must NOT be able to satisfy this test.
+        var source = new StatefulOdooSource();
+        source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
+
+        var rig = new BudgetRig { Source = source, IngestStatus = HttpStatusCode.Accepted };
+
+        var outcome = await WithinWindow(() => rig.RunAsync());
+
+        outcome.TotalDispatched.Should().Be(1);
+        var key = rig.KeyFor(1);
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (key, attempt.CandidateToken, "dispatched", true),
+            "the dispatched transition is the fenced write with the owned token");
+        rig.History.GetKeyStatus(key).Should().Be("dispatched");
+        rig.History.GetClaimToken(key).Should().BeNull("a terminal row belongs to nobody");
+    }
+
     // ── the same boundary, against the real runtime rather than a constructed exception ──
 
     [Fact]
@@ -451,6 +531,57 @@ public sealed class OdooOperationBudgetTests
         model.Error.Should().NotContain("odoo.example.com").And.NotContain("ingest.invalid");
     }
 
+    // ── BACKFILL: the same acknowledgement, a different persisted model ───────
+
+    /// <summary>
+    /// Backfill dispatches WITHOUT a prior claim and only records one afterwards, so its success write is
+    /// <c>RecordRepublishedAsync</c>: acquire a fresh claim, then mark it dispatched — a TERMINAL row that O1
+    /// never reclaims. Writing that on an unproven delivery would be worse than sync's case, because terminal
+    /// is final. Only 202 may do it; every other answer writes nothing and leaves the record republishable.
+    /// </summary>
+    [Theory]
+    [InlineData(200)]
+    [InlineData(201)]
+    [InlineData(204)]
+    [InlineData(400)]
+    [InlineData(409)]
+    [InlineData(429)]
+    [InlineData(500)]
+    [InlineData(502)]
+    [InlineData(503)]
+    [InlineData(504)]
+    public async Task ABackfillAnswerOtherThan202_RecordsNoRepublish(int status)
+    {
+        var rig = new BackfillBudgetRig { IngestStatus = (HttpStatusCode)status };
+
+        var result = await WithinWindow(() => rig.RunAsync());
+
+        result.TotalEventsRepublished.Should().Be(0, "only 202 says the event was enqueued");
+        var model = result.Models.Should().ContainSingle().Subject;
+        model.FailedRecords.Should().Be(1);
+        model.Error.Should().Contain("did not acknowledge");
+
+        rig.History.ClaimAttempts.Should().BeEmpty(
+            "a republish that was never acknowledged claims nothing, so nothing can be marked terminal");
+        rig.History.Marks.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ABackfillAnswerOf202_RecordsTheRepublishAsDispatched()
+    {
+        var rig = new BackfillBudgetRig { IngestStatus = HttpStatusCode.Accepted };
+
+        var result = await WithinWindow(() => rig.RunAsync());
+
+        result.TotalEventsRepublished.Should().Be(1);
+        result.Models.Should().ContainSingle().Which.FailedRecords.Should().Be(0);
+
+        var attempt = rig.History.ClaimAttempts.Should().ContainSingle().Subject;
+        rig.History.Marks.Should().ContainSingle().Which.Should().Be(
+            (attempt.Key, attempt.CandidateToken, "dispatched", true),
+            "the republish is recorded through the fenced terminal write, with the token it just acquired");
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private static async Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
@@ -505,6 +636,9 @@ public sealed class OdooOperationBudgetTests
         /// <summary>When set, a REAL HttpClient dials this address — no fake handler in the path at all.</summary>
         public string? RealIngestBaseUrl { get; init; }
 
+        /// <summary>The exact status the ingest boundary answers with, for the acknowledgement matrix.</summary>
+        public HttpStatusCode? IngestStatus { get; init; }
+
         public TimeSpan? SlowFirstDispatch { get; init; }
 
         public InMemoryOdooSyncHistoryRepository History { get; } = new();
@@ -522,6 +656,7 @@ public sealed class OdooOperationBudgetTests
             }
 
             var ingest = new RecordingIngest();
+            if (IngestStatus is { } status) ingest.StatusFor = _ => status;
             if (IngestStalls) ingest.DuringSend = (_, token) => Task.Delay(Timeout.Infinite, token);
             if (SlowFirstDispatch is { } slow)
             {
@@ -554,6 +689,12 @@ public sealed class OdooOperationBudgetTests
         public OdooHttpDeadlines Deadlines { get; init; } = OdooHttpDeadlines.Default;
         public bool IngestStalls { get; init; }
 
+        /// <summary>The exact status the ingest boundary answers with, for the acknowledgement matrix.</summary>
+        public HttpStatusCode? IngestStatus { get; init; }
+
+        /// <summary>The claim store, so a test can assert what the republish did — or did not — write.</summary>
+        public InMemoryOdooSyncHistoryRepository History { get; } = new();
+
         public async Task<OdooBackfillResult> RunAsync()
         {
             var source = new StatefulOdooSource();
@@ -564,10 +705,11 @@ public sealed class OdooOperationBudgetTests
             await secrets.StoreSecretAsync(reference, "api_key", "fixture-not-a-real-credential");
 
             var ingest = new RecordingIngest();
+            if (IngestStatus is { } status) ingest.StatusFor = _ => status;
             if (IngestStalls) ingest.DuringSend = (_, token) => Task.Delay(Timeout.Infinite, token);
 
             var executor = new OdooBackfillExecutor(
-                secrets, new FixedClientFactory(source), new InMemoryOdooSyncHistoryRepository(),
+                secrets, new FixedClientFactory(source), History,
                 new InMemoryEventRepository(), ingest, new ConfigurationBuilder().Build(),
                 NullLogger<OdooBackfillExecutor>.Instance, TimeProvider.System,
                 OdooScanLimits.Default with { ModelTimeBudget = ModelBudget },

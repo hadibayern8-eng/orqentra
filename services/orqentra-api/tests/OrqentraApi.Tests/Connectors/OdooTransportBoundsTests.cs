@@ -48,18 +48,29 @@ public sealed class OdooTransportBoundsTests
     [Fact]
     public async Task ABodyThatStallsAfterTheHeaders_StillEndsAtTheDeadline()
     {
-        // THE MEASURED GAP. The headers arrive at once and the body then stops for ever: this is the exchange
-        // HttpClient.Timeout does not bound under ResponseHeadersRead, and the one linked deadline does.
-        using var client = InfiniteTimeoutClient(Handlers.BodyStallsAfterHeaders());
+        // THE MEASURED GAP. The headers arrive at once, one body byte is served, and the body then stops for
+        // ever: this is the exchange HttpClient.Timeout does not bound under ResponseHeadersRead.
+        var stall = new StallingStream();
+        using var client = InfiniteTimeoutClient(Handlers.BodyStallsAfterHeaders(stall));
 
-        var started = Stopwatch.StartNew();
         var error = await CaptureAsync(() => SendAsync(client, TimeSpan.FromMilliseconds(200), 1024));
-        started.Stop();
 
+        // WHAT ENDED IT, NOT MERELY THAT IT ENDED. A fixed-message OdooTransportException can only come from
+        // the transport's own catch, whose filter EXCLUDES a cancelled caller — so this one assertion rules out
+        // both "the caller cancelled" and "some other fault", and names the deadline as the cause.
         error.Should().BeOfType<OdooTransportException>()
             .Which.Message.Should().Be(OdooTransportMessages.SourceTimedOut);
-        started.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5),
-            "the body deadline must end the read, not the absent client timeout");
+
+        // AND THE BODY READ HAD REALLY BEGUN: headers were delivered, a byte was consumed, and the read was
+        // waiting on the stream when the deadline cancelled it. Without this the test could pass on a
+        // connection that never reached the body at all.
+        stall.BytesServed.Should().BeGreaterThan(0, "the body read started before it stalled");
+        stall.WasCancelled.Should().BeTrue("the stalled read ended because its token was cancelled");
+
+        // The safety window inside CaptureAsync remains the CI escape hatch: with no deadline on the body the
+        // read never ends, and the window fails the test loudly instead of hanging the suite. It is NOT what
+        // makes this test pass — the three assertions above are — and there is deliberately no elapsed-time
+        // bound here, because a stopwatch threshold measures the machine rather than the transport contract.
     }
 
     [Fact]
@@ -457,11 +468,11 @@ file static class Handlers
         return new HttpResponseMessage(HttpStatusCode.OK);
     });
 
-    public static ScriptedHandler BodyStallsAfterHeaders() => new((_, _) =>
+    public static ScriptedHandler BodyStallsAfterHeaders(StallingStream? stall = null) => new((_, _) =>
         Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
             // Headers at once, then nothing: the shape HttpClient.Timeout stops bounding.
-            Content = new StreamContent(new StallingStream()),
+            Content = new StreamContent(stall ?? new StallingStream()),
         }));
 
     /// <summary>A body whose declared length and actual length may disagree, with a read flag.</summary>
@@ -546,18 +557,34 @@ file sealed class WatchedStream(byte[] payload) : Stream
 /// <summary>A body that begins and then never continues, ending only when the exchange's token says so.</summary>
 file sealed class StallingStream : Stream
 {
-    private bool _served;
+    private int _served;
+    private int _cancelled;
+
+    /// <summary>How many body bytes this stream handed over before it stopped answering.</summary>
+    public int BytesServed => Volatile.Read(ref _served);
+
+    /// <summary>Whether the stalled read ended by CANCELLATION rather than by anything else.</summary>
+    public bool WasCancelled => Volatile.Read(ref _cancelled) == 1;
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
     {
-        if (!_served && buffer.Length > 0)
+        if (Volatile.Read(ref _served) == 0 && buffer.Length > 0)
         {
-            _served = true;
+            Interlocked.Exchange(ref _served, 1);
             buffer.Span[0] = (byte)'{';
             return 1;
         }
 
-        await Task.Delay(Timeout.Infinite, ct);
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Exchange(ref _cancelled, 1);
+            throw;
+        }
+
         return 0;
     }
 

@@ -49,7 +49,7 @@ public sealed class OdooVaultRuntimeStoreTests
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
             RequestCount++;
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Accepted)
             {
                 Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
             });
