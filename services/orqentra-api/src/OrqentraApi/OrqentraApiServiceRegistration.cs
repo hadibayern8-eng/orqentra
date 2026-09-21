@@ -591,23 +591,15 @@ public static class OrqentraApiServiceRegistration
         //
         // AN INTERNAL DESTINATION, A DIFFERENT TRUST BOUNDARY. No outbound vendor policy applies and no
         // connector configuration can influence it: the address comes from application configuration
-        // only. The EXPLICIT timeout is the point of naming the client — an unregistered named client
-        // silently inherits HttpClient's 100-second default, which is far too long to hold a dispatch
-        // claim open for.
-        services.AddHttpClient(
-            ConnectorRawEventDispatcher.ClientName,
-            client => client.Timeout = TimeSpan.FromSeconds(15));
-
-        // REQUIRED CONFIGURATION, VALIDATED AT STARTUP. There is deliberately no repository default:
-        // a missing or malformed ingest address stops the service rather than letting connector events
-        // flow to an unintended destination, or nowhere, unnoticed.
-        services.AddOptions<ConnectorIngestOptions>()
-            .Bind(configuration.GetSection(ConnectorIngestOptions.SectionName))
-            .ValidateOnStart();
-
-        services.AddSingleton<IValidateOptions<ConnectorIngestOptions>, ConnectorIngestOptionsValidator>();
-
-        services.AddScoped<IConnectorRawEventDispatcher, ConnectorRawEventDispatcher>();
+        // only.
+        //
+        // ITEM 11, O3a MOVED THIS COMPOSITION OUT OF THE ROOT, for the same reason O2a moved Odoo's.
+        // Business Central's structure tests make whole-FILE claims about THIS file — exactly two
+        // redirect-disabled primary handlers, exactly two infinite client timeouts, and no proxy override
+        // at all. Those claims are true, they are about Business Central's transport, and hardening the
+        // generic ingest client here would blunt somebody else's invariant rather than adding one. The
+        // dispatch boundary therefore composes itself, next to the dispatcher that enforces it.
+        services.AddConnectorRawEventDispatch(configuration);
 
         services.AddHttpClient("health-vault",      c => c.Timeout = TimeSpan.FromSeconds(5));
         services.AddHttpClient("health-clickhouse", c => c.Timeout = TimeSpan.FromSeconds(5));

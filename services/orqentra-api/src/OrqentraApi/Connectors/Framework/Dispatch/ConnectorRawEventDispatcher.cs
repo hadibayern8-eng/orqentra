@@ -30,11 +30,35 @@ namespace OrqentraApi.Connectors.Framework.Dispatch;
 public sealed class ConnectorRawEventDispatcher(
     IHttpClientFactory httpClientFactory,
     IOptions<ConnectorIngestOptions> options,
-    ILogger<ConnectorRawEventDispatcher> logger)
+    ILogger<ConnectorRawEventDispatcher> logger,
+    TimeSpan? dispatchDeadline = null)
     : IConnectorRawEventDispatcher
 {
-    /// <summary>The named client, registered with an explicit timeout in the composition root.</summary>
+    /// <summary>
+    /// The deadline this instance enforces. Injected ONLY so a test can drive a millisecond bound and prove
+    /// the timer behaviourally instead of waiting fifteen seconds; production composition passes nothing and
+    /// therefore gets <see cref="DispatchDeadline"/>.
+    /// </summary>
+    private readonly TimeSpan _deadline = dispatchDeadline ?? DispatchDeadline;
+
+    /// <summary>
+    /// The named client. Registered in the composition root with an INFINITE <see cref="HttpClient.Timeout"/>
+    /// and the ambient behaviours off — see <see cref="DispatchDeadline"/> for why the timeout moved here.
+    /// </summary>
     public const string ClientName = "connector-ingest";
+
+    /// <summary>
+    /// ITEM 11, O3a — THE ONE AUTHORITATIVE DEADLINE FOR A DISPATCH, owned here rather than by the client.
+    ///
+    /// WHY IT MOVED. Two timers cannot both be authoritative. When <see cref="HttpClient.Timeout"/> held the
+    /// bound, a stall was classified by whichever timer happened to win, and the client's timer surfaces as a
+    /// bare cancellation that carries no evidence about whether the request was transmitted. One linked
+    /// deadline, created here and cancelled here, makes the classification deterministic.
+    ///
+    /// IT COVERS DNS, CONNECT, TLS, THE REQUEST BODY AND THE RESPONSE HEADERS — and nothing after, because
+    /// nothing after is read.
+    /// </summary>
+    public static readonly TimeSpan DispatchDeadline = TimeSpan.FromSeconds(15);
 
     /// <summary>The ingest endpoint a connector posts one raw event to.</summary>
     public const string EventsPath = ConnectorIngestOptionsValidator.EventsPath;
@@ -56,25 +80,65 @@ public sealed class ConnectorRawEventDispatcher(
 
         var client = httpClientFactory.CreateClient(ClientName);
 
+        // ONE deadline for the whole exchange, linked to the caller's token so whichever ends first ends
+        // this dispatch. The client carries no timeout of its own (Item 11, O3a), so this is the only timer.
+        using var exchange = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        // WHETHER THE SEND WAS ENTERED IS THE ONLY EVIDENCE OF NON-DELIVERY THERE WILL EVER BE. Once
+        // SendAsync has been called nothing observable afterwards distinguishes "cancelled before the first
+        // byte" from "cancelled after ingest accepted the request", so the flag is read, never re-derived.
+        var sendStarted = false;
+
         try
         {
+            exchange.CancelAfter(_deadline);
+
+            // Cancelled before the send was entered: nothing was transmitted and we can prove it.
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ct);
+
+            sendStarted = true;
+
             // ResponseHeadersRead: the verdict is the status line, so no body is ever buffered.
             using var response = await client.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, ct);
+                request, HttpCompletionOption.ResponseHeadersRead, exchange.Token);
 
             return Classify((int)response.StatusCode);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // The client's own deadline, not the caller's. The event may or may not have been accepted:
-            // the caller owns that ambiguity, and transient is the only honest answer here.
-            logger.LogWarning("Raw event dispatch exceeded the ingest deadline");
-            return ConnectorDispatchResult.TransientFailed();
+            // THE CALLER STOPPED US. It stays a cancellation — converting it into an ordinary failure would
+            // let a caller read "you stopped me" as "the platform refused" — but it now carries the one fact
+            // the caller cannot reconstruct: whether anything went out.
+            throw new ConnectorDispatchCanceledException(
+                sendStarted
+                    ? ConnectorDeliveryCertainty.PossiblyDelivered
+                    : ConnectorDeliveryCertainty.DefinitelyNotSent,
+                ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // OUR OWN DEADLINE, not the caller's — and it says nothing about delivery. It fires because no
+            // RESPONSE arrived in time, and ingest answers 202 only after its publish resolves, so a slow
+            // answer is indistinguishable from a lost one. Ambiguous is the only honest reading.
+            logger.LogWarning(
+                "Raw event dispatch exceeded the dispatch deadline certainty={Certainty}",
+                ConnectorDeliveryCertainty.PossiblyDelivered);
+
+            return ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.PossiblyDelivered);
         }
         catch (HttpRequestException ex)
         {
-            logger.LogWarning(ex, "Raw event dispatch failed at the transport layer");
-            return ConnectorDispatchResult.TransientFailed();
+            // NO EXCEPTION OBJECT REACHES THE LOGGER (Item 11, O3a). HttpRequestException.ToString() prints
+            // inner exceptions, and the inner here is typically a SocketException naming the INTERNAL ingest
+            // address and port. The exception is CLASSIFIED and then DROPPED: what survives is a closed
+            // enum, not a service-controlled string, so there is nothing to redact.
+            var certainty = ConnectorDispatchTransport.CertaintyOf(ex);
+
+            logger.LogWarning(
+                "Raw event dispatch failed at the transport layer certainty={Certainty}", certainty);
+
+            return ConnectorDispatchResult.TransientFailed(certainty);
         }
     }
 
@@ -123,8 +187,7 @@ public sealed class ConnectorRawEventDispatcher(
         {
             ["organization_id"] = rawEvent.OrganizationId,
             ["connector_id"] = rawEvent.ConnectorId.ToString("D"),
-            ["event_time"] = rawEvent.EventTime.ToUniversalTime().ToString(
-                "yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+            ["event_time"] = EventTimeText(rawEvent),
             ["source_category"] = rawEvent.SourceCategory,
             ["source_system"] = rawEvent.SourceSystem,
             ["source_raw"] = rawEvent.SourceRaw,
@@ -133,6 +196,26 @@ public sealed class ConnectorRawEventDispatcher(
 
         return root.ToJsonString(SerializerOptions);
     }
+
+    /// <summary>
+    /// ITEM 11, O3a — THE EVENT'S IDENTITY-BEARING TIMESTAMP TEXT.
+    ///
+    /// <c>event_time</c> is not a display field: orqentra-ingest hashes it VERBATIM into the key that decides
+    /// whether two submissions are the same event. So this method has exactly two behaviours and no third.
+    ///
+    /// NO WIRE TEXT SUPPLIED — the platform format, unchanged since Item 10, which is what Business Central
+    /// emits and must keep emitting.
+    ///
+    /// WIRE TEXT SUPPLIED — that exact text, after it has been proven bounded, exactly ISO-8601, UTC, and the
+    /// SAME INSTANT as <see cref="ConnectorRawEvent.EventTime"/>. It is returned byte-for-byte; normalizing a
+    /// value whose whole purpose is preservation would defeat it. A value that disagrees with the typed
+    /// instant throws rather than winning, so the typed field always remains the meaning.
+    /// </summary>
+    internal static string EventTimeText(ConnectorRawEvent rawEvent)
+        => rawEvent.EventTimeWire is null
+            ? rawEvent.EventTime.ToUniversalTime().ToString(
+                "yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)
+            : ConnectorEventTimeWire.Validate(rawEvent.EventTimeWire, rawEvent.EventTime);
 
     /// <summary>
     /// The internal ingest address, from VALIDATED application configuration only — never a raw

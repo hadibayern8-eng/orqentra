@@ -307,3 +307,45 @@ Added by Item 11, O2c, which proved the Odoo connector leaks nothing through its
   harness must report "no test matches the given testcase filter" as a BROKEN PROBE — a filter that matches
   nothing exits 0 and would otherwise read as a detection. That protection is scratch tooling and is not
   committed.
+
+### Proving a shared dispatch boundary
+
+Added by Item 11, O3a, which hardened the generic connector → ingest dispatcher so a claim-owning connector
+could converge onto it later.
+
+- **Prove a shared rule with a GENERIC test, not the first connector's.** A rule asserted only through the
+  connector that happened to need it is a rule the second connector can violate. O3a's certainty, cancellation,
+  timer, privacy and serialization rules are all asserted against the generic dispatcher, so they hold for the
+  fifth connector as well as the first.
+- **A behavioural test proves the code; a COMPOSITION test proves the application.** A hardened handler that
+  production never registers protects nothing, and the failure is silent — an unregistered or mis-registered
+  named client simply yields `HttpClient`'s permissive defaults with no error anywhere. Every transport posture
+  (no client timeout, redirects/cookies/proxy/decompression off, no delegating handler) is therefore asserted
+  against the real container built from the real registration, not against a hand-built pipeline.
+- **Make cancellation ordering deterministic, never timed.** "Cancelled after the send began" is proven by
+  having the fake handler cancel the caller's token from INSIDE its send, not by racing a short delay against a
+  dispatch. A wall-clock assertion about ordering is a flake waiting for a loaded CI machine; an injectable
+  deadline plus a semantic trigger is neither slow nor brittle.
+- **Pin identity-bearing bytes as BYTES.** Where a serialized value participates in a downstream identity —
+  `event_time` feeds orqentra-ingest's idempotency preimage verbatim — the test compares the exact string in
+  the request JSON, not a parsed timestamp. Parsed equality would pass while the identity changed underneath
+  every event. The same test states the risk directly: one instant, three spellings, three identities.
+- **A scope fence deserves a test, not only prose.** A slice that deliberately does NOT converge a consumer
+  should assert that the consumer is still on its old path. Otherwise "we did not touch Odoo" is a claim in a
+  commit message rather than a property of the build.
+- **An inert mutation is a BROKEN PROBE, exactly like a zero-match filter.** A probe harness must verify by
+  SHA-256 that the mutation actually changed the file before it runs anything: a pattern that silently fails to
+  match leaves production intact, the named test passes, and the probe would otherwise be recorded as
+  UNDETECTED — or, worse, a passing suite would be read as a detection. A probe whose mutation does not COMPILE
+  is also not a detection: it proves the text is load-bearing, not that a named test enforces the rule, and it
+  must be rewritten into a compiling mutation before the guarantee counts as proven. This harness, like O2c's,
+  is scratch tooling and is not committed.
+
+- **A test whose verdict depends on the host is not a guard.** The O3a pre-commit review found an
+  `event_time` validator that enforced UTC only through the PARSED OFFSET, which a timezone-less string
+  inherits from the machine. The first regression test asserted merely "it throws" — and passed on a UTC+03
+  developer machine with the fix deleted, because a different rule caught it by accident. It would have
+  passed on a UTC runner too, with the hole wide open. Where two rules can produce the same outcome for
+  different reasons, assert WHICH rule fired; otherwise the probe that is supposed to prove the guard proves
+  only that some guard exists. Environment-sensitive invariants (time zone, locale, culture, path
+  separators) deserve this treatment by default.

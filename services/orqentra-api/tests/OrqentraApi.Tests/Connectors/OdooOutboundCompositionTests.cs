@@ -77,14 +77,20 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
     }
 
     [Fact]
-    public void TheSharedConnectorIngestClient_IsUntouched()
+    public void TheSharedConnectorIngestClient_NowCarriesTheSameBoundAsOdoos()
     {
         var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
 
-        // Business Central's dispatcher depends on exactly this bound. Odoo got its own client precisely so
-        // that this one did not have to change.
+        // ITEM 11, O3a. This assertion used to read 15 seconds, and the reason was sound at the time: Odoo
+        // took its own client precisely so that Business Central's bound did not have to move. O3a moved the
+        // bound rather than the client — the generic dispatcher now owns ONE linked 15-second deadline of its
+        // own, so the client must carry none, exactly as Odoo's does. Business Central's EFFECTIVE bound is
+        // unchanged; what changed is which component enforces it.
         clients.CreateClient(ConnectorRawEventDispatcher.ClientName).Timeout
-            .Should().Be(TimeSpan.FromSeconds(15));
+            .Should().Be(Timeout.InfiniteTimeSpan);
+
+        ConnectorRawEventDispatcher.DispatchDeadline.Should().Be(TimeSpan.FromSeconds(15),
+            "the bound moved to the dispatcher; it did not disappear");
     }
 
     [Fact]
@@ -110,7 +116,8 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
                 CancellationToken.None);
 
         names.Names.Should().Equal([OdooIngestClient.Name],
-            "the generic client's 15-second timeout would silently re-bound every Odoo dispatch");
+            "Odoo still dispatches through its own client and its own transport; O3a hardened the generic "
+            + "boundary but did NOT converge Odoo onto it — that is O3b/O3c");
     }
 
     /// <summary>

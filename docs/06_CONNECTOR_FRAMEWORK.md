@@ -4566,10 +4566,16 @@ alters the emitted event for unchanged selected values must bump the `v1` namesp
 ### The ingest boundary
 
 A new generic `IConnectorRawEventDispatcher` (plus its implementation and the named `connector-ingest`
-client with an explicit **15-second** timeout) owns the internal URL, deterministic serialization, the
-send, classification and disposal — and owns no claims, checkpoints, mapping, vendor URL or health.
-**Odoo is untouched.** No authentication is sent: the ingest service enforces none, and a token nothing
-validates would be theatre. That gap remains recorded platform debt.
+client) owns the internal URL, deterministic serialization, the send, classification and disposal — and
+owns no claims, checkpoints, mapping, vendor URL or health. No authentication is sent: the ingest service
+enforces none, and a token nothing validates would be theatre. That gap remains recorded platform debt.
+
+> **Item 11, O3a hardened this boundary.** The 15-second bound MOVED from `HttpClient.Timeout` to one
+> linked deadline the dispatcher owns; the client now carries `Timeout.InfiniteTimeSpan`, redirects,
+> cookies, proxy and decompression off; the dispatcher classifies delivery certainty and logs no exception
+> object; and a connector may preserve its existing `event_time` wire bytes. See **The hardened dispatch
+> boundary (O3a)** below. Business Central's behaviour is unchanged. **Odoo has NOT converged** — it still
+> owns `odoo-ingest` and `OdooTransport`; that is O3b/O3c.
 
 | Ingest answer | Claim | Run effect |
 |---|---|---|
@@ -4582,6 +4588,97 @@ validates would be theatre. That gap remains recorded platform debt.
 There is no same-run ingest retry. An ambiguous timeout is marked transient and resent by a later run
 with the SAME key; downstream dedup absorbs it inside its finite TTL, and the residual duplicate risk
 beyond that window is documented rather than engineered away.
+
+### The hardened dispatch boundary (Item 11, O3a)
+
+O3a made the shared boundary safe enough for a claim-owning connector to converge onto in O3b/O3c. It
+changed the GENERIC dispatcher only: **no Business Central production file and no Odoo production file
+was touched**, and Odoo still dispatches through its own client and its own transport.
+
+**Delivery certainty is now separate from outcome.** `ConnectorDispatchOutcome` answers "what should
+happen to this record"; the additive `ConnectorDeliveryCertainty` answers "may it already have been
+published?" — the question a caller must answer before it may release a dispatch claim. It is not
+retryability, not source health and not a vendor taxonomy, and nothing in it claims exactly-once.
+
+| Certainty | Meaning | When |
+|---|---|---|
+| `Acknowledged` | accepted and durably queued | exact HTTP 202 |
+| `DefinitelyNotSent` | this attempt transmitted nothing | `NameResolutionError`; or `ConnectionError` with a **direct** `SocketException` of `ConnectionRefused` or `AddressNotAvailable`; or caller cancellation observed **before** the send |
+| `PossiblyDelivered` | delivery cannot be ruled out — the conservative default, and the enum's zero value | **everything else**, including every non-202 status, the dispatcher's own deadline, and caller cancellation **after** the send began |
+
+> **That conservative zero applies to CERTAINTY ONLY, and it does not make a default-constructed result
+> safe.** `ConnectorDispatchOutcome.Accepted` is that enum's pre-existing zero value, so
+> `default(ConnectorDispatchResult)` reads as an ACCEPTED verdict carrying a null message, even though its
+> `Certainty` reads `PossiblyDelivered`. A zero-initialized struct is therefore **not a trustworthy dispatch
+> verdict** and must never be treated as one — a claim-owning caller acting on it would mark a record
+> terminally dispatched on the strength of a value nothing decided.
+>
+> Production does not construct one. Every result a caller sees is returned by `DispatchAsync`, and every
+> result the dispatcher returns comes from one of the four factories on `ConnectorDispatchResult`, whose
+> outcome/certainty pairings are pinned by permanent tests. Production code must keep obtaining dispatch
+> results that way rather than relying on default struct construction.
+>
+> O3a deliberately did **not** redesign this legacy public result shape: reordering an existing public enum
+> is a breaking change well outside a hardening slice, and the safe value to make zero is not available
+> without one. The mismatched zero values therefore remain a **latent shared-contract trap** and a future
+> hardening candidate, recorded here so the danger is discoverable before anyone introduces a `default` path.
+
+**The non-delivery proof is narrow and structural.** It reads `HttpRequestError` and one DIRECT inner
+exception — never a message, never a chain walk, because depth means another layer handled the failure
+first and may itself have been mid-exchange. `HostUnreachable` and `NetworkUnreachable` are deliberately
+excluded: the socket API permits them on a send over an already-connected socket. Unknown and future
+enum values are ambiguous by default.
+
+**A non-202 never proves non-delivery.** Ingest has no try/catch around its producer and the address may
+traverse a gateway that synthesises a status, so a received code proves only that *some* endpoint answered.
+
+**Cancellation keeps its type and gains a fact.** `ConnectorDispatchCanceledException` derives from
+`OperationCanceledException`, so every existing `catch` is unaffected, and carries the certainty — which
+is the one thing that cannot be reconstructed afterwards, since nothing observable distinguishes
+"cancelled before the first byte" from "cancelled after ingest accepted the request".
+
+**One timer, one attempt, no body.** The dispatcher owns ONE linked 15-second deadline covering DNS,
+connect, TLS, the request body and the response headers; the client carries `Timeout.InfiniteTimeSpan` so
+no second timer races it. Redirects are off because a 307/308 REPLAYS a POST body at another location —
+a second delivery the connector would never learn about; cookies, proxy and decompression are off too.
+One `DispatchAsync` is exactly one HTTP attempt: no Polly, no resilience handler, no manual loop. The
+response body is never read, decoded, returned or logged, for any status.
+
+**Privacy: classify then drop.** No exception object reaches `ILogger` on this boundary.
+`HttpRequestException.ToString()` prints inner exceptions, and the inner one typically names the internal
+ingest address and port. What survives is a closed enum and the HTTP status integer — never a URL, host,
+port, body, exception text, payload or record id — so there is nothing to redact.
+
+**`event_time` is part of event identity, not formatting.** orqentra-ingest derives
+`sha256(source_system:connector_id:event_time:payload)` using the `event_time` STRING verbatim, so
+changing its spelling silently re-identifies every event a connector has sent. A connector may therefore
+supply the exact text to emit (`ConnectorRawEvent.EventTimeWire`, internal). It is validated before use —
+bounded length, an EXPLICIT UTC designator in the text itself, an exact ISO-8601 shape, a zero UTC offset,
+and the SAME INSTANT as the typed `EventTime`
+to the tick — and a disagreement FAILS CLOSED, so the typed field remains the meaning and the wire text
+is only its agreed spelling. Supplying nothing yields the platform's millisecond format, which is what
+Business Central emits and continues to emit unchanged.
+
+> **Why a preserved string rather than a format enum.** Odoo emits TWO spellings of the same instant
+> today: its `iso8601_with_timezone` parse branch renders a `DateTime` and ends in `Z`, every other branch
+> and both fallbacks render a `DateTimeOffset` and end in `+00:00`. Which appears depends on which parser
+> branch ran over the source string, not on the instant — and parsing either back into a `DateTimeOffset`
+> collapses the distinction, since both carry a zero offset. No enum over the typed timestamp can
+> reproduce those bytes; only the original text can.
+
+> **Why the designator is checked against the TEXT, not inferred from the parsed offset.** The `K` format
+> specifier MATCHES AN EMPTY OFFSET, so a timestamp carrying no timezone at all parses and is handed the
+> HOST's local offset. A zero-offset rule alone therefore rejects it on a developer machine at UTC+03 and
+> ACCEPTS it in a container whose local zone is UTC — which is where this service runs. Downstream, an
+> ISO-8601 string with no designator is read as LOCAL time, so the instant and the derived idempotency key
+> would both be wrong. The check is textual precisely so its answer cannot depend on where the process runs.
+> A test that only asserted "it throws" would have been blind to this on both host types, so the test asserts
+> the DESIGNATOR refusal specifically.
+
+**Still open, and deliberately not closed here.** Ingest authentication remains HIGH-PRIORITY Item 12
+security/tenant-isolation debt — O3a neither adds it nor pretends to. Odoo's adapter declares no
+`RequiredEventTypes` where Business Central does; the raw ingest contract has no `event_type` field, so
+convergence does not close that gap and it remains separate Item 11 hardening work.
 
 ### Counters and run status
 
