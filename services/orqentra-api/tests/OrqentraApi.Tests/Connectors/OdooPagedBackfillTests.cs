@@ -273,7 +273,8 @@ public sealed class OdooPagedBackfillTests
             bool dryRun = false, string[]? models = null)
         {
             var executor = new OdooBackfillExecutor(
-                _secrets, new FixedClientFactory(Source), History, Events, Ingest, new ConfigurationBuilder().Build(),
+                _secrets, new FixedClientFactory(Source), History, Events,
+                OdooBackfillDispatchHarness.Real(Ingest),
                 NullLogger<OdooBackfillExecutor>.Instance, Clock, Limits);
 
             return executor.ExecuteAsync(

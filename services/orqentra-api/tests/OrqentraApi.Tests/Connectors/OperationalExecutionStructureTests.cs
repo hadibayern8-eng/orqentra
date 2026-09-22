@@ -3,6 +3,7 @@ using FluentAssertions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using Xunit;
@@ -442,7 +443,7 @@ public sealed class OperationalExecutionStructureTests
     }
 
     /// <summary>
-    /// The backfill executor's dependency set, exactly. SEVEN, NOT EIGHT: the discovery repository
+    /// The backfill executor's dependency set, exactly. The discovery repository
     /// stayed in <c>OdooBackfillService</c>, which freezes the target-model plan ONCE before the audit.
     /// An executor able to read discovery could re-resolve a DIFFERENT plan after the audit had already
     /// recorded one — the audit/execution disagreement the frozen plan exists to prevent.
@@ -464,20 +465,23 @@ public sealed class OperationalExecutionStructureTests
             typeof(IOdooApiClientFactory),                              // reach the source
             typeof(IOdooSyncHistoryRepository),                         // dedup claim/mark + the reset clear
             typeof(OrqentraApi.Events.IEventRepository),                // the ClickHouse existence check
-            typeof(System.Net.Http.IHttpClientFactory),                 // the ingest boundary
-            typeof(Microsoft.Extensions.Configuration.IConfiguration),  // the ingest base URL
+            // Item 11, O3b: the ingest boundary is now ONE framework dependency, not a transport kit.
+            // IHttpClientFactory and IConfiguration are GONE from this set, and that absence is the
+            // guarantee: an executor that holds no HTTP client and no configuration cannot resolve its own
+            // ingest address or open its own connection, so the destination, the deadline, the exact-202
+            // rule and the zero-body-read discipline can only come from the shared dispatcher.
+            typeof(IConnectorRawEventDispatcher),                       // the ingest boundary
             typeof(Microsoft.Extensions.Logging.ILogger<>),
             // Item 11, O1b: the paged read's time budget and ceilings. Both optional, both source-execution
             // concerns — the system clock and the approved limits in production — never admission or planning.
             typeof(TimeProvider),
             typeof(OdooScanLimits),
-            // Item 11, O2b: the transport deadlines every source read and every republish runs under. An
-            // optional VALUE, like the limits above — a source-execution concern, never admission or planning.
-            typeof(OrqentraApi.Connectors.Odoo.Outbound.OdooHttpDeadlines),
-            // Item 11, O2c: OdooResponseLimits is GONE from this set. Its only use here was the byte cap
-            // bounding the response body backfill read from an unacknowledged dispatch, for a diagnostic
-            // string. That body is Orqentra's own internal answer, so it is no longer read at all — and an
-            // executor that does not hold the cap cannot quietly start reading it again.
+            // Item 11, O2b/O3b: OdooHttpDeadlines is GONE too. Its only use here was the per-dispatch ingest
+            // bound, which the dispatcher now owns; every SOURCE read is bounded by the api client this
+            // executor resolves through IOdooApiClientFactory, not by a deadline it holds itself.
+            //
+            // Item 11, O2c: OdooResponseLimits was removed for the same shape of reason — its only use was
+            // the byte cap bounding a response body backfill no longer reads at all.
         }, "the executor owns source execution and nothing about admission or planning");
     }
 

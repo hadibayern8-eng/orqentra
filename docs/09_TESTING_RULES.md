@@ -349,3 +349,32 @@ could converge onto it later.
   different reasons, assert WHICH rule fired; otherwise the probe that is supposed to prove the guard proves
   only that some guard exists. Environment-sensitive invariants (time zone, locale, culture, path
   separators) deserve this treatment by default.
+
+### Converging an existing consumer onto a shared boundary
+
+Added by Item 11, O3b, which moved Odoo Backfill onto the generic raw-event dispatcher.
+
+- **Characterize against the PRE-CUTOVER ALGORITHM, not against a hand-written literal.** Where a
+  connector already emits events, the question is never "is this document correct" but "is it the SAME
+  document". O3b's parity tests re-run the real production adapter and serialize its envelope exactly as
+  the executor did before cutover, then compare ordinally to what actually reached ingest. That expresses
+  the old algorithm once, in a test, instead of keeping a second production serializer alive to diff
+  against — and it fails on a reordered property, a dropped null or a reformatted number, all of which a
+  semantic "are these objects equal" assertion waves through.
+- **Where bytes are identity, assert BYTES.** `JSON.stringify(payload)` of the parsed object feeds
+  ingest's idempotency key, so property order and explicit nulls are load-bearing. Compare `GetRawText()`,
+  and assert the null-valued property NAMES separately so a failure says which one vanished.
+- **Harden the consumer against the public TYPE, not just against the factories.** Production factories
+  never produce `Accepted + DefinitelyNotSent`, but the public record struct permits it and
+  `default(...)` produces `Accepted` outright. A converged consumer that writes terminal state therefore
+  needs a scripted dispatcher that CAN return those pairs, because the factories alone cannot prove the
+  consumer would refuse them.
+- **Let the absence of a dependency be the test.** Some invariants cannot be mutated into existence
+  without first re-adding a dependency: a Backfill executor holding no HTTP client cannot read a response
+  body, and one holding no health writer cannot move source health. Pin the exact constructor dependency
+  set and the reachable source text instead, and record that those probes are unconstructible BY
+  CONSTRUCTION rather than reporting them as untested.
+- **Drive an existing suite's own semantics rather than inventing a test hook.** Proving "acknowledged,
+  then ownership lost" needed a claim to change hands mid-operation. Adding a `RefuseMarks` flag to the
+  in-memory repository would have tested the flag; expiring the lease and letting a competing writer
+  reclaim the row tests the fence the production code actually relies on.

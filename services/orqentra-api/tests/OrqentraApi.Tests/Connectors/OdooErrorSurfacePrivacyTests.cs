@@ -1197,11 +1197,10 @@ public sealed class OdooErrorSurfacePrivacyTests
                 new FixedClientFactory(Client),
                 new InMemoryOdooSyncHistoryRepository(),
                 new InMemoryEventRepository(),
-                Ingest,
-                new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Odoo:IngestUrl"] = InternalIngestSentinel,
-                }).Build(),
+                // ITEM 11, O3b. The internal destination sentinel moved from Backfill's own configuration
+                // key to the generic dispatcher's validated one. The privacy property under test is
+                // unchanged: this address must never reach a tenant-visible surface or a log.
+                OdooBackfillDispatchHarness.Real(Ingest, ingestBaseUrl: InternalIngestSentinel),
                 Logs);
 
             return await executor.ExecuteAsync(

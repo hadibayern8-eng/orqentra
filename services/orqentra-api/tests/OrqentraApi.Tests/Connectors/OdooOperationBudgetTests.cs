@@ -721,12 +721,13 @@ public sealed class OdooOperationBudgetTests
 
             var executor = new OdooBackfillExecutor(
                 secrets, new FixedClientFactory(source), History,
-                new InMemoryEventRepository(), ingest, new ConfigurationBuilder().Build(),
+                new InMemoryEventRepository(),
+                // ITEM 11, O3b. The ingest deadline moved OUT of this executor: the generic dispatcher owns
+                // it now, so the budget rig drives it there instead of through an Odoo deadline record. The
+                // model budget still clamps the call, so the effective bound is unchanged.
+                OdooBackfillDispatchHarness.Real(ingest, deadline: Deadlines.Ingest),
                 NullLogger<OdooBackfillExecutor>.Instance, TimeProvider.System,
-                OdooScanLimits.Default with { ModelTimeBudget = ModelBudget },
-                // O2c removed the response-limit dependency: backfill no longer reads an unacknowledged
-                // dispatch's response body, so it no longer holds the cap that bounded it.
-                Deadlines);
+                OdooScanLimits.Default with { ModelTimeBudget = ModelBudget });
 
             return await executor.ExecuteAsync(
                 ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),

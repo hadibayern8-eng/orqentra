@@ -4680,6 +4680,52 @@ security/tenant-isolation debt — O3a neither adds it nor pretends to. Odoo's a
 `RequiredEventTypes` where Business Central does; the raw ingest contract has no `event_type` field, so
 convergence does not close that gap and it remains separate Item 11 hardening work.
 
+### Odoo Backfill on the generic dispatcher (Item 11, O3b)
+
+O3b converged the reachable **Odoo Backfill** dispatch path onto `IConnectorRawEventDispatcher`. **Odoo
+Sync is untouched and still dispatches through its own `odoo-ingest` client and `OdooTransport` — that is
+O3c.** No Business Central file, no generic dispatcher file and no migration was involved.
+
+**It was a DECOMPOSITION, not a re-mapping.** `OdooModelAdapters.BuildBaseEvent` already produced the
+complete seven-field ingest envelope, and Backfill used to POST that document verbatim. Convergence lifts
+the fields out of that same envelope into `ConnectorRawEvent`; nothing re-authors an event.
+
+**Identity is preserved byte for byte, because ingest hashes bytes.** `event_time` travels as
+`ConnectorRawEvent.EventTimeWire` — the adapter's existing normalized string, verbatim — so both Odoo
+spellings (`…0000000Z` from the `iso8601_with_timezone` branch, `…0000000+00:00` from every other branch
+and both fallbacks) survive unchanged; the typed `EventTime` is parsed from that same text so O3a's
+same-instant check holds. `payload` is lifted with `JsonObject.Create`, which keeps the document's own
+property order, its explicit nulls and each value's raw spelling — all of which are inside
+`JSON.stringify(payload)` and therefore inside the event's identity. `connector_id` was already
+`Guid.ToString()`, which is the `"D"` form the dispatcher writes. A permanent test compares the dispatched
+bytes against the pre-cutover algorithm, ordinally.
+
+**Backfill keeps its own ownership model, which is NOT Sync's.**
+
+| Rule | Detail |
+|---|---|
+| Dispatch-first, no pre-dispatch claim | `force_republish` and `rebuild_missing_events` exist to re-emit versions a claim already records as dispatched, so consulting dedup state before delivery would defeat the mode. A second forced republish still delivers, and simply claims nothing new. |
+| Success is the CLOSED PAIR | `Outcome == Accepted` **and** `Certainty == Acknowledged`. Never `IsAccepted` alone: `Accepted` is the pre-existing ZERO value of its enum, so a default result reads as an acceptance — and an acceptance here writes a TERMINAL dispatched row. |
+| Failure outcomes are not state commands | `PermanentRejected`, `ProtocolFailed` and `TransientFailed` describe the BOUNDARY, not the record; and delivery certainty is not consulted at all, because Backfill holds no prior claim to release on `DefinitelyNotSent` or retain on `PossiblyDelivered`. Everything that is not an acknowledgement writes nothing. |
+| `RecordRepublishedAsync` is unchanged | It still owns the fresh claim AND the fenced `MarkDispatchedAsync`; O3b did not split it into an executor state machine. A refused claim returns silently; lost ownership warns and writes nothing. |
+| Acknowledged stays acknowledged | A claim that cannot be taken, or ownership lost before the mark, is bookkeeping — never evidence of non-delivery, and never a reason for a second POST. |
+| One dispatch per record per execution | No retry on any outcome, certainty, deadline or local-state failure. A re-send is a later `force_republish`, which is an intentional operator action. |
+| The error surface is unchanged | Every non-acknowledgement still reports the fixed `IngestNotAcknowledged` sentence. The dispatcher's `Message`, its outcome names and its certainty names never reach a tenant-visible surface. The HTTP status is no longer logged here because it is no longer known here — the dispatcher logs it at its own boundary. |
+| Platform delivery failure is not source health | Backfill writes no connector health and no sync-run row, and O3b did not give it the means to start. |
+
+**The endpoint moved to the platform's own required setting.** Backfill's private resolver — which fell
+back through `Odoo:IngestUrl`, `INGEST_BASE_URL`, `IngestBaseUrl` to `http://localhost:3001` — is deleted.
+The destination is now the generic `Connectors:IngestBaseUrl`, which O3a already made required and
+`ValidateOnStart`-enforced, so this creates no new runtime prerequisite. The executor no longer holds
+`IHttpClientFactory`, `IConfiguration` or `OdooHttpDeadlines` at all: an executor that holds no HTTP client
+and no configuration cannot resolve its own address or open its own connection.
+
+**Still open after O3b.** Odoo Sync convergence is O3c, and `odoo-ingest` plus
+`OdooTransport.SendIngestAsync` remain registered because Sync still needs them. Ingest authentication
+remains HIGH-PRIORITY Item 12 debt. Odoo's missing `RequiredEventTypes` remains a separate Item 11 gap.
+`default(ConnectorDispatchResult)` remains the latent shared-contract trap recorded above — O3b defends
+against it at the consumer rather than redesigning the legacy shape.
+
 ### Counters and run status
 
 | Case | fetched | dispatched | duplicates | failed |

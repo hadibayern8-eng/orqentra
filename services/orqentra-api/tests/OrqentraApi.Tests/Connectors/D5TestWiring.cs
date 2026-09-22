@@ -163,7 +163,8 @@ public static class D5TestWiring
             configuration, Providers, appConfiguration, new OdooRuntimeConfigurationBuilder());
 
         var executor = new OdooBackfillExecutor(
-            secretStore, apiClientFactory, history, events, httpClientFactory, appConfiguration,
+            secretStore, apiClientFactory, history, events,
+            OdooBackfillDispatchHarness.Real(httpClientFactory),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooBackfillExecutor>.Instance);
 
         return new ConnectorOperationOrchestrator<

@@ -1,8 +1,10 @@
-using System.Net;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Connectors.Odoo.Outbound;
@@ -49,21 +51,16 @@ public sealed class OdooBackfillExecutor(
     IOdooApiClientFactory apiClientFactory,
     IOdooSyncHistoryRepository syncHistoryRepository,
     IEventRepository eventRepository,
-    IHttpClientFactory httpClientFactory,
-    IConfiguration appConfiguration,
+    IConnectorRawEventDispatcher dispatcher,
     ILogger<OdooBackfillExecutor> logger,
     TimeProvider? timeProvider = null,
-    OdooScanLimits? scanLimits = null,
-    OdooHttpDeadlines? httpDeadlines = null)
+    OdooScanLimits? scanLimits = null)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
     private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
     private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
-
-    /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond deadlines.</summary>
-    private readonly OdooHttpDeadlines _deadlines = httpDeadlines ?? OdooHttpDeadlines.Default;
 
     // O2c REMOVED THE RESPONSE-LIMIT DEPENDENCY ENTIRELY. This executor used to hold OdooResponseLimits for
     // exactly one purpose: the 64 KiB cap under which it read an unacknowledged dispatch's response body for
@@ -233,9 +230,9 @@ public sealed class OdooBackfillExecutor(
         var requestedFrom = request.From;
         var toDate        = request.To;
 
-        // ODOO OWNS ITS INGEST CLIENT (Item 11, O2b): infinite client timeout, explicit per-dispatch deadline.
-        var httpClient   = httpClientFactory.CreateClient(OdooIngestClient.Name);
-        var ingestUrl    = IngestBaseUrl();
+        // ITEM 11, O3b — BACKFILL NO LONGER OWNS A TRANSPORT. The generic dispatcher owns the destination,
+        // the deadline, the exact-202 rule and the delivery classification; this executor owns only what
+        // happens to a RECORD afterwards. There is no ingest client and no ingest URL to resolve here.
         var modelResults = new List<OdooBackfillModelResult>();
 
         var totalScanned     = 0;
@@ -279,8 +276,7 @@ public sealed class OdooBackfillExecutor(
                 connTz, connFmt,
                 fromDate, toDate,
                 mode, request.DryRun,
-                detectedFrom,
-                ingestUrl, httpClient, ct);
+                detectedFrom, ct);
 
             modelResults.Add(modelResult);
             warnings.AddRange(modelWarnings);
@@ -344,7 +340,6 @@ public sealed class OdooBackfillExecutor(
         DateTimeOffset? fromDate, DateTimeOffset? toDate,
         string mode, bool dryRun,
         DateTimeOffset? detectedFrom,
-        string ingestUrl, HttpClient httpClient,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -417,7 +412,7 @@ public sealed class OdooBackfillExecutor(
             await foreach (var batch in scanner.ReadAsync(sourceCt))
             {
                 // Map the page first: rebuild_missing_events needs the page's event-time span for its lookup.
-                var mappedRows = new List<(AdapterEvent Event, string Json, DateTimeOffset? EventTime)>(batch.Rows.Count);
+                var mappedRows = new List<(AdapterEvent Event, ConnectorRawEvent RawEvent, DateTimeOffset? EventTime)>(batch.Rows.Count);
                 foreach (var row in batch.Rows)
                 {
                     scanned++;
@@ -448,7 +443,24 @@ public sealed class OdooBackfillExecutor(
                         && DateTimeOffset.TryParse(et.GetString(), System.Globalization.CultureInfo.InvariantCulture,
                             System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed)
                             ? parsed : null;
-                    mappedRows.Add((mapped, element.GetRawText(), eventTime));
+
+                    // ITEM 11, O3b. The adapter already produced the COMPLETE ingest envelope, which this
+                    // executor used to POST verbatim. Convergence decomposes that same envelope into the
+                    // generic contract WITHOUT re-authoring any of it - see TryDecompose.
+                    if (!TryDecompose(element, organizationId, connectorId, out var rawEvent))
+                    {
+                        // The mapper produced something that is not the envelope shape this connector
+                        // guarantees. That is a MAPPING fault, classified exactly as a null map is, and it
+                        // is reached before anything is dispatched.
+                        logger.LogWarning(
+                            "Backfill could not decompose a mapped event model={Model} connector={ConnectorId} kind={Kind}",
+                            modelName, connectorId, OdooFailureKind.MappingFailed);
+                        firstError ??= OdooFailureMessages.MappingFailed;
+                        failed++;
+                        continue;
+                    }
+
+                    mappedRows.Add((mapped, rawEvent, eventTime));
                 }
 
                 // For rebuild_missing_events: the already-present (recordId, eventType) set for THIS PAGE only, through
@@ -463,7 +475,7 @@ public sealed class OdooBackfillExecutor(
                         window.From, window.To, ct);
                 }
 
-                foreach (var (mapped, json, _) in mappedRows)
+                foreach (var (mapped, rawEvent, _) in mappedRows)
                 {
                     // Idempotency key (same algorithm as normal sync).
                     var iKey = ComputeIdempotencyKey(
@@ -483,54 +495,42 @@ public sealed class OdooBackfillExecutor(
                     // rebuild_missing_events exist to re-emit versions a claim already records as dispatched.
                     try
                     {
-                        using var c = new StringContent(json, Encoding.UTF8, "application/json");
-                        using var q = new HttpRequestMessage(HttpMethod.Post, $"{ingestUrl}/v1/events")
-                        {
-                            Content = c,
-                        };
+                        // ONE DISPATCH, AND THE FRAMEWORK OWNS EVERYTHING BELOW IT (Item 11, O3b). The
+                        // destination, the single 15-second deadline, the exact-202 rule, the delivery
+                        // classification and the zero-body-read discipline all live in the shared dispatcher
+                        // now. The model budget still bounds this call, so the effective bound is unchanged:
+                        // whichever of the two ends first ends the dispatch.
+                        var dispatch = await dispatcher.DispatchAsync(rawEvent, sourceCt);
 
-                        // ONE DEADLINE for the whole dispatch, clamped by the model budget (Item 11, O2b).
-                        //
-                        // AND NO RESPONSE BODY AT ALL (Item 11, O2c). failureBodyMaxBytes is left at its default
-                        // of 0, which makes SendIngestAsync return the status and nothing else: the body is never
-                        // read, never decoded, never allocated. That is non-collection rather than redaction —
-                        // there is no string to sanitize because no string is ever produced.
-                        var r = await OdooTransport.SendIngestAsync(
-                            httpClient, q, _deadlines.Ingest, OdooTransportMessages.IngestTimedOut,
-                            sourceCt);
-
-                        // r.Body is always null now; the using stays so the disposal discipline survives any
-                        // future change that asks for a body again.
-                        using (r.Body)
+                        // THE SUCCESS AUTHORITY IS THE CLOSED PAIR, NEVER THE OUTCOME ALONE. Accepted is the
+                        // PRE-EXISTING ZERO value of its enum, so default(ConnectorDispatchResult) reads as an
+                        // acceptance carrying a null message — and acceptance here writes a TERMINAL
+                        // 'dispatched' row, the one state O1 never reclaims. Requiring Acknowledged alongside
+                        // it means a value nothing decided cannot close a record. See IsAcknowledged.
+                        if (IsAcknowledged(dispatch))
                         {
-                            // EXACTLY 202, FOR THE SAME REASON AS SYNC (Item 11, O2b). Ingest answers 202 only
-                            // after its Kafka send resolved, so that status — and only that status — says the
-                            // event is enqueued. It matters more here than in sync: RecordRepublishedAsync
-                            // writes a TERMINAL 'dispatched' row, the one state O1 never reclaims, so a 200
-                            // from an intermediary would close a record whose delivery was never proven.
-                            if (r.Status == HttpStatusCode.Accepted)
-                            {
-                                await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
-                                republished++;
-                            }
-                            else
-                            {
-                                // NOT ACKNOWLEDGED — which is not the same as refused. A 4xx may come from an
-                                // intermediary rather than from the platform, and a 5xx may follow a send the
-                                // broker actually persisted, so nothing is written either way: the record is
-                                // counted as failed and stays republishable. The SENTENCE must not imply
-                                // otherwise, which is why it says "did not acknowledge" and not "failed to
-                                // send". The STATUS stays, as a structured integer in a protected log, because
-                                // it is the input the exact-202 rule is decided from; it is not in the sentence
-                                // and it names no internal service.
-                                logger.LogWarning(
-                                    "Backfill dispatch was not acknowledged model={Model} connector={ConnectorId} " +
-                                    "status={Status} kind={Kind}",
-                                    modelName, connectorId, (int)r.Status, OdooFailureKind.IngestNotAcknowledged);
-                                firstError ??= OdooFailureMessages.IngestNotAcknowledged;
-                                if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
-                                failed++;
-                            }
+                            await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
+                            republished++;
+                        }
+                        else
+                        {
+                            // NOT ACKNOWLEDGED — which is not the same as refused, and the dispatcher's closed
+                            // vocabulary is deliberately NOT consulted here. PermanentRejected, ProtocolFailed
+                            // and TransientFailed are statements about the BOUNDARY; they are not instructions
+                            // about this record, and neither is delivery certainty: Backfill holds no prior
+                            // claim, so there is nothing to release on DefinitelyNotSent and nothing to retain
+                            // on PossiblyDelivered. Everything that is not an acknowledgement is simply not one,
+                            // nothing is written, and the record stays republishable.
+                            //
+                            // The STATUS is no longer logged here because it is no longer known here: the
+                            // dispatcher logs it at its own boundary, and duplicating that with a second
+                            // warning would be the only way this line could leak transport detail.
+                            logger.LogWarning(
+                                "Backfill dispatch was not acknowledged model={Model} connector={ConnectorId} kind={Kind}",
+                                modelName, connectorId, OdooFailureKind.IngestNotAcknowledged);
+                            firstError ??= OdooFailureMessages.IngestNotAcknowledged;
+                            if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
+                            failed++;
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested || sourceCt.IsCancellationRequested)
@@ -744,9 +744,95 @@ public sealed class OdooBackfillExecutor(
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    private string IngestBaseUrl() =>
-        appConfiguration["Odoo:IngestUrl"]
-        ?? appConfiguration["INGEST_BASE_URL"]
-        ?? appConfiguration["IngestBaseUrl"]
-        ?? "http://localhost:3001";
+    /// <summary>
+    /// ITEM 11, O3b — THE ONLY THING THAT COUNTS AS A DELIVERY.
+    ///
+    /// BOTH HALVES ARE REQUIRED, AND THE SECOND IS THE LOAD-BEARING ONE.
+    /// <see cref="ConnectorDispatchOutcome.Accepted"/> is that enum's PRE-EXISTING ZERO value, so a
+    /// zero-initialized <see cref="ConnectorDispatchResult"/> reads as an acceptance with a null message.
+    /// Backfill turns an acceptance into <c>RecordRepublishedAsync</c>, which writes a TERMINAL dispatched
+    /// row — the one state O1 never reclaims — so reading <c>IsAccepted</c> alone would let a value nobody
+    /// decided close a record forever. <see cref="ConnectorDeliveryCertainty.Acknowledged"/> is reachable
+    /// only through the dispatcher's <c>Accepted()</c> factory, which is reachable only from an exact 202.
+    ///
+    /// ONE DECISION, IN ONE PLACE. The dispatcher's failure vocabulary is deliberately never switched on:
+    /// what a boundary DECIDED is not an instruction about what happens to a record.
+    /// </summary>
+    private static bool IsAcknowledged(ConnectorDispatchResult dispatch)
+        => dispatch.Outcome    == ConnectorDispatchOutcome.Accepted
+        && dispatch.Certainty  == ConnectorDeliveryCertainty.Acknowledged;
+
+    /// <summary>
+    /// ITEM 11, O3b — THE ADAPTER'S ENVELOPE, SPLIT INTO THE GENERIC CONTRACT WITHOUT REWRITING IT.
+    ///
+    /// WHY THIS IS A DECOMPOSITION AND NOT A MAPPING. <c>OdooModelAdapters.BuildBaseEvent</c> already
+    /// produces the COMPLETE seven-field ingest envelope, and this executor used to POST it verbatim. So
+    /// nothing here authors an event: every value is lifted out of the envelope the adapter already built,
+    /// and the two that carry ingest identity are lifted as TEXT rather than re-derived.
+    ///
+    /// <c>event_time</c> IS IDENTITY, NOT FORMATTING. orqentra-ingest hashes the string VERBATIM, and Odoo
+    /// emits two spellings of the same instant — the <c>iso8601_with_timezone</c> branch renders a
+    /// <see cref="DateTime"/> and ends in <c>Z</c>, every other branch and both fallbacks render a
+    /// <see cref="DateTimeOffset"/> and end in <c>+00:00</c>. Which appears depends on which parser branch
+    /// ran, not on the instant, so re-formatting the typed value would silently re-identify events. The
+    /// original text therefore travels as <c>EventTimeWire</c>, where O3a proves it bounded, exactly
+    /// ISO-8601, explicitly UTC and the SAME INSTANT as <c>EventTime</c> before it is emitted.
+    ///
+    /// <c>payload</c> IS IDENTITY TOO, AND ORDER IS PART OF IT. Ingest hashes
+    /// <c>JSON.stringify(payload)</c> of the PARSED object, so property order and explicit nulls are
+    /// load-bearing bytes. <see cref="JsonObject.Create(JsonElement, JsonNodeOptions?)"/> keeps the
+    /// document's own order and each value's raw representation, so no number is reformatted and no null
+    /// is dropped. Rebuilding those sixteen properties by hand would put that guarantee in a place someone
+    /// could later reorder without noticing.
+    ///
+    /// Returns false when the envelope is not the shape this connector guarantees, which is a MAPPING
+    /// fault and is classified as one by the caller — never a delivery outcome, because nothing was sent.
+    /// </summary>
+    private static bool TryDecompose(
+        JsonElement envelope, string organizationId, Guid connectorId, out ConnectorRawEvent rawEvent)
+    {
+        rawEvent = null!;
+
+        if (envelope.ValueKind != JsonValueKind.Object) return false;
+
+        if (!envelope.TryGetProperty("event_time", out var eventTimeEl)
+            || eventTimeEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_category", out var categoryEl)
+            || categoryEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_system", out var systemEl)
+            || systemEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_raw", out var sourceRawEl)
+            || sourceRawEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("payload", out var payloadEl)
+            || payloadEl.ValueKind != JsonValueKind.Object) return false;
+
+        var wire = eventTimeEl.GetString()!;
+
+        // ROUNDTRIP, NOT ASSUME-UNIVERSAL. The typed instant must agree with the preserved text to the
+        // TICK or O3a refuses the pair, so it is parsed from that exact text rather than re-derived from
+        // anything else. A value the adapter's own normalizer could not have produced fails closed here.
+        if (!DateTimeOffset.TryParse(
+                wire, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var instant))
+        {
+            return false;
+        }
+
+        rawEvent = new ConnectorRawEvent
+        {
+            // TRUSTED EXECUTION STATE, NOT THE ENVELOPE, for the two identity fields the platform owns.
+            // The orchestrator already proved this connector's ownership row before this executor ran, so
+            // the exact instance id is authoritative here; re-reading them from the mapped document would
+            // make a mapper bug a tenant-isolation bug.
+            OrganizationId = organizationId,
+            ConnectorId    = connectorId,
+            EventTime      = instant,
+            EventTimeWire  = wire,
+            SourceCategory = categoryEl.GetString()!,
+            SourceSystem   = systemEl.GetString()!,
+            SourceRaw      = sourceRawEl.GetString()!,
+            Payload        = JsonObject.Create(payloadEl)!,
+        };
+
+        return true;
+    }
 }
