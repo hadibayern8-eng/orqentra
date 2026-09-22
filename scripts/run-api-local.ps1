@@ -62,6 +62,12 @@
     Durable local Vault address. Defaults to VAULT_PERSISTENT_PORT from .env when present,
     otherwise http://127.0.0.1:8210 (the docker-compose default for orqentra-vault-persistent).
 
+.PARAMETER IngestBaseUrl
+    orqentra-ingest SERVICE BASE url (no /v1/events - the dispatcher appends that itself). This
+    parameter wins, then an inherited Connectors__IngestBaseUrl from the calling shell, then
+    http://127.0.0.1:3001 (the port scripts/start-local-stack.ps1 publishes ingest on). The API
+    refuses to start without a valid value and has no appsettings default.
+
 .PARAMETER Configuration
     Build configuration. Default Release, started by invoking the compiled DLL with `dotnet`
     rather than the apphost .exe, which a running instance would hold locked on Windows.
@@ -111,9 +117,13 @@ param(
     # The orqentra-ingest service connector raw events are dispatched to. Connectors:IngestBaseUrl is
     # REQUIRED configuration with no tracked appsettings default — a repository default would silently
     # choose an ingest destination for every deployment that forgot to set one — so the LOCAL address is
-    # supplied here. The local stack publishes ingest on 3001 (scripts/start-local-stack.ps1); point this
-    # elsewhere, or set Connectors__IngestBaseUrl in the shell, when ingest runs somewhere else.
-    [string]$IngestBaseUrl = 'http://127.0.0.1:3001',
+    # supplied here.
+    #
+    # RESOLUTION ORDER, DELIBERATELY THE SAME SHAPE AS -VaultAddress: this parameter wins, then an
+    # inherited Connectors__IngestBaseUrl from the calling shell, then the local stack's published ingest
+    # port 3001 (scripts/start-local-stack.ps1). A bare default here would OVERWRITE a shell value the
+    # operator had deliberately exported, which is why this parameter carries none - see section 3.
+    [string]$IngestBaseUrl,
 
     [switch]$DisableOdooPolling,
 
@@ -256,6 +266,13 @@ if (-not $VaultAddress) {
     $vaultPort = if ($envValues['VAULT_PERSISTENT_PORT']) { $envValues['VAULT_PERSISTENT_PORT'] } else { '8210' }
     $VaultAddress = "http://127.0.0.1:$vaultPort"
 }
+
+# orqentra-ingest: explicit parameter wins, then an inherited Connectors__IngestBaseUrl, then the local
+# stack's published port. Resolved HERE, before validate-only mode reports it and before section 9 exports
+# it, so the value validate-only PRINTS is exactly the value a real run would USE. It is deliberately NOT
+# read from .env: the ingest address is application configuration, not a Docker credential.
+if (-not $IngestBaseUrl) { $IngestBaseUrl = $env:Connectors__IngestBaseUrl }
+if (-not $IngestBaseUrl) { $IngestBaseUrl = 'http://127.0.0.1:3001' }
 
 $clickHouseUrl = "http://${chHost}:${chPort}"
 
@@ -426,7 +443,9 @@ if ($ValidateOnly) {
     Write-Host "Jwt__PublicKey_present: true"
     Write-Host "Jwt__PublicKey_is_public_only: true"
     Write-Host "Jwt__Issuer: $env:Jwt__Issuer"
-    Write-Host "Connectors__IngestBaseUrl: $env:Connectors__IngestBaseUrl"
+    # The RESOLVED local, not $env: - the export happens in section 9, which validate-only never reaches.
+    # Reading $env: here printed an empty value (or a stale ambient one) rather than what a real run uses.
+    Write-Host "Connectors__IngestBaseUrl: $IngestBaseUrl"
     Write-Host "auth_bypass_supported: false"
     exit 0
 }
@@ -466,7 +485,8 @@ $env:ConnectionStrings__Postgres = $pgConnectionString
 
 # REQUIRED, ENVIRONMENT-BACKED: the API refuses to start without a valid ingest base URL, and there is
 # no appsettings default to fall back to. The dispatcher appends /v1/events itself, so this is the
-# SERVICE BASE only.
+# SERVICE BASE only. Already resolved in section 3 (parameter, then inherited value, then local default),
+# so this re-export is idempotent when the value came from the environment in the first place.
 $env:Connectors__IngestBaseUrl = $IngestBaseUrl
 
 # Overrides the appsettings value, which targets the disposable test Vault.

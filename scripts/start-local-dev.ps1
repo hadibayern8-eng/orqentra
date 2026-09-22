@@ -63,6 +63,12 @@
     invokes run-iam-local.ps1 / run-api-local.ps1 directly for a deliberate disposable
     environment.
 
+.PARAMETER IngestBaseUrl
+    orqentra-ingest SERVICE BASE url, forwarded to run-api-local.ps1 only when supplied. Omit it for
+    the local stack's published ingest port; supply it when ingest runs somewhere else. The API refuses
+    to start without a valid ingest address and has no appsettings default, so this is operator-owned
+    application configuration, never a tenant or connector input.
+
 .PARAMETER SkipBuild
     Passed through to run-iam-local.ps1 / run-api-local.ps1.
 
@@ -94,6 +100,12 @@ param(
     [ValidateRange(1, 65535)] [int]$IamPort      = 3101,
     [ValidateRange(1, 65535)] [int]$ApiPort      = 5000,
     [ValidateRange(1, 65535)] [int]$FrontendPort = 5174,
+
+    # Where connector raw events are dispatched. Forwarded to run-api-local.ps1 ONLY when supplied, so
+    # that launcher keeps owning the resolution order (parameter, then an inherited
+    # Connectors__IngestBaseUrl, then the local stack's published ingest port 3001). Passing a value here
+    # would otherwise be the ONLY way to reach a non-default ingest address through this orchestrator.
+    [string]$IngestBaseUrl,
 
     [switch]$SkipBuild,
     [switch]$SkipFrontend,
@@ -354,6 +366,9 @@ try {
     }
 
     $apiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ApiLauncherPath, '-Port', $ApiPort, '-VaultAddress', $script:VaultAddr)
+    # Only when supplied. Forwarding an empty string would bind run-api-local.ps1's parameter to '' and
+    # suppress its own fallback chain, turning "not specified" into "specified as nothing".
+    if ($IngestBaseUrl) { $apiArgs += @('-IngestBaseUrl', $IngestBaseUrl) }
     if ($SkipBuild) { $apiArgs += '-SkipBuild' }
 
     $apiResult = Start-ManagedProcess -Name 'api' -Port $ApiPort -FilePath 'powershell.exe' -ArgumentList $apiArgs -LogDir $LogDir -ListenTimeoutSeconds 150

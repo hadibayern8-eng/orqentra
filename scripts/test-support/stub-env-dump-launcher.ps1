@@ -5,11 +5,15 @@
 
 .DESCRIPTION
     Accepts the same shape of arguments Start-ManagedProcess passes to the real launchers
-    (-Port, -SkipBuild, -VaultAddress) and ignores all of them. Its only job is to prove, from
-    OUTSIDE the orchestrator's own process, exactly which environment variables this REAL CHILD
-    PROCESS actually received at launch - the property scripts/lib/process-manager.ps1's
-    Start-Process call is supposed to guarantee and that a purely in-process assertion inside
-    start-local-dev.ps1 could not prove.
+    (-Port, -SkipBuild, -VaultAddress, -IngestBaseUrl). Its job is to prove, from OUTSIDE the
+    orchestrator's own process, exactly what this REAL CHILD PROCESS actually received at launch -
+    the property scripts/lib/process-manager.ps1's Start-Process call is supposed to guarantee and
+    that a purely in-process assertion inside start-local-dev.ps1 could not prove.
+
+    It records two things: the tracked ENVIRONMENT variables (the secret-isolation property), and a
+    small allowlist of non-secret BOUND PARAMETERS together with whether each was bound at all
+    (the argument-forwarding property). It still ignores every argument behaviourally - it starts
+    no service and dials nothing.
 
     Writes one JSON file per invocation to $env:ORQ_STUB_DUMP_PATH, recording, for each tracked
     variable name, its value if present or $null if absent - not merely a boolean - so a test can
@@ -27,7 +31,11 @@
 param(
     [int]$Port,
     [switch]$SkipBuild,
-    [string]$VaultAddress
+    [string]$VaultAddress,
+    # Declared so the orchestrator's forwarding of it can be OBSERVED. The real run-api-local.ps1
+    # declares the same parameter; a stub that did not would leave it in $args, where no test could
+    # tell "forwarded correctly" from "silently dropped".
+    [string]$IngestBaseUrl
 )
 
 $tracked = @(
@@ -47,11 +55,30 @@ $outPath = if ($env:ORQ_STUB_DUMP_PATH) { $env:ORQ_STUB_DUMP_PATH } else { Join-
 $outDir = Split-Path -Parent $outPath
 if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 
+# BOUND PARAMETERS, EXPLICITLY ALLOWLISTED AND NON-SECRET. This is deliberately NOT a blanket
+# $PSBoundParameters dump: this stub already receives real credentials through its ENVIRONMENT, and a
+# generic "record everything you were given" utility is one careless parameter away from writing one of
+# them to a file. Only these four are recorded, none of them is a secret, and a future secret-bearing
+# parameter has to be added here on purpose before any test can see it.
+#
+# `Bound` IS THE POINT, NOT JUST `Value`. An omitted [string] parameter and one explicitly passed as ''
+# both arrive as an empty string, so only $PSBoundParameters can distinguish "the orchestrator did not
+# forward this" from "the orchestrator forwarded nothing" - and that distinction is exactly what keeps
+# run-api-local.ps1's own precedence chain (parameter -> inherited env -> local default) reachable.
+$boundParams = [ordered]@{}
+foreach ($name in @('Port', 'SkipBuild', 'VaultAddress', 'IngestBaseUrl')) {
+    $boundParams[$name] = [ordered]@{
+        Bound = $PSBoundParameters.ContainsKey($name)
+        Value = if ($PSBoundParameters.ContainsKey($name)) { [string]$PSBoundParameters[$name] } else { $null }
+    }
+}
+
 [pscustomobject]@{
-    Name = $env:ORQ_STUB_DUMP_NAME
-    Port = $Port
-    Vars = $vars
-} | ConvertTo-Json -Depth 4 | Set-Content -Path $outPath -Encoding utf8
+    Name        = $env:ORQ_STUB_DUMP_NAME
+    Port        = $Port
+    Vars        = $vars
+    BoundParams = $boundParams
+} | ConvertTo-Json -Depth 5 | Set-Content -Path $outPath -Encoding utf8
 
 if ($Port -gt 0) {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)

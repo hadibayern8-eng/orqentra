@@ -148,7 +148,11 @@ function Invoke-StartLocalDevScenario {
     param(
         [string]$MfaConfirm = '1',
         [switch]$SkipFrontendLaunch,
-        [string]$EnvFileOverride
+        [string]$EnvFileOverride,
+        # Forwarded to start-local-dev.ps1 ONLY when non-empty, so a scenario can exercise both the
+        # supplied and the omitted case. Binding it unconditionally would make "omitted" untestable,
+        # which is the very distinction the forwarding tests below exist to pin.
+        [string]$IngestBaseUrl
     )
     $runDir = Join-Path $FixtureRoot ([Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
@@ -205,6 +209,7 @@ function Invoke-StartLocalDevScenario {
         DumpFinalEnvPath    = Join-Path $runDir 'final.json'
     }
     if ($EnvFileOverride) { $params['EnvFile'] = $EnvFileOverride }
+    if ($IngestBaseUrl)   { $params['IngestBaseUrl'] = $IngestBaseUrl }
     if (-not $SkipFrontendLaunch) {
         $params['FrontendCommand'] = 'powershell.exe'
         $params['FrontendArgs']    = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $feWrapper)
@@ -292,6 +297,26 @@ if ($feDump) {
     Check 'frontend has zero backend secret variables' ($leaked.Count -eq 0) ("leaked: $($leaked -join ', ')")
 }
 
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# A6: orchestrator argument forwarding - scenario A ran WITHOUT -IngestBaseUrl
+#
+# WHY "NOT BOUND" AND NOT "EMPTY" IS THE ASSERTION. run-api-local.ps1 owns a three-step precedence
+# chain: explicit parameter, then an inherited Connectors__IngestBaseUrl, then its local default.
+# Forwarding -IngestBaseUrl '' would bind that parameter to an empty string and SUPPRESS the rest of
+# the chain, turning "the operator said nothing" into "the operator said nothing is the answer" - and
+# an omitted [string] parameter is indistinguishable from an empty one by value alone. Only
+# $PSBoundParameters can tell them apart, which is why the stub records boundness.
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+Section 'A6: -IngestBaseUrl is NOT forwarded when the orchestrator was not given one'
+Check 'API launcher recorded its bound parameters' ($null -ne $apiDump.BoundParams)
+Check 'API did NOT receive -IngestBaseUrl at all' ($apiDump.BoundParams.IngestBaseUrl.Bound -eq $false) `
+    ("bound=$($apiDump.BoundParams.IngestBaseUrl.Bound) value=$($apiDump.BoundParams.IngestBaseUrl.Value)")
+Check 'API did NOT receive an empty -IngestBaseUrl' ([string]::IsNullOrEmpty($apiDump.BoundParams.IngestBaseUrl.Value))
+# The surrounding arguments still arrive, so "not bound" above means "deliberately omitted" and not
+# "this whole forwarding mechanism is broken".
+Check 'the API launcher still received -VaultAddress' ($apiDump.BoundParams.VaultAddress.Bound -eq $true)
+Check 'the API launcher still received -Port'         ($apiDump.BoundParams.Port.Bound -eq $true)
+
 Section 'A4: Vault bootstrap action sequence'
 $vaultLines = if (Test-Path $a.VaultLog) { Get-Content $a.VaultLog } else { @() }
 Check 'unseal was called' (@($vaultLines | Where-Object { $_ -match '^unseal ' }).Count -ge 1)
@@ -321,6 +346,46 @@ if ($finalState) {
 }
 else {
     Check 'final env dump was produced' $false
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# Scenario A7: orchestrator argument forwarding - -IngestBaseUrl SUPPLIED
+#
+# This is TOP-LEVEL ORCHESTRATOR FORWARDING, asserted against the value the REAL CHILD PROCESS was
+# bound to - not against an environment variable that happened to exist somewhere downstream. Two
+# values are used: the local stack's own address, and a synthetic one carrying a non-default host, a
+# non-default port AND a path segment, because a naive forwarding implementation that quoted or split
+# wrongly would survive the simple case and lose the path on the second.
+#
+# The value must reach the API launcher and NOTHING ELSE: ingest is an API concern, and IAM and the
+# frontend have no business being told where it lives.
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+Section 'A7: -IngestBaseUrl is forwarded verbatim, to the API launcher only'
+foreach ($candidate in @('http://127.0.0.1:3001', 'http://ingest.fixture.local:34567/base/path')) {
+    $f = Invoke-StartLocalDevScenario -IngestBaseUrl $candidate
+    Check "exit code 0 with -IngestBaseUrl '$candidate'" ($f.ExitCode -eq 0)
+
+    $fApi = Read-Dump -Path (Join-Path $f.DumpDir 'api.json')
+    $fIam = Read-Dump -Path (Join-Path $f.DumpDir 'iam.json')
+    $fFe  = Read-Dump -Path (Join-Path $f.DumpDir 'frontend.json')
+
+    if ($null -eq $fApi) {
+        Check "API dump was produced for '$candidate'" $false
+    }
+    else {
+        Check "API received -IngestBaseUrl as a BOUND parameter ('$candidate')" ($fApi.BoundParams.IngestBaseUrl.Bound -eq $true)
+        # Exact argument preservation - scheme, host, port and path, byte for byte.
+        Check "API received the EXACT value ('$candidate')" ($fApi.BoundParams.IngestBaseUrl.Value -ceq $candidate) `
+            ("got: '$($fApi.BoundParams.IngestBaseUrl.Value)'")
+    }
+
+    # IAM and the frontend must not be told about ingest at all.
+    if ($null -ne $fIam) {
+        Check "IAM did NOT receive -IngestBaseUrl ('$candidate')" ($fIam.BoundParams.IngestBaseUrl.Bound -eq $false)
+    }
+    if ($null -ne $fFe) {
+        Check "frontend did NOT receive -IngestBaseUrl ('$candidate')" ($fFe.BoundParams.IngestBaseUrl.Bound -eq $false)
+    }
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════

@@ -126,7 +126,12 @@ function Invoke-Wrapper {
         # operator's real DPAPI key store — the launcher honours an already-populated environment
         # and only falls back to the key store when it is empty.
         [string]$JwtPublicKey = $SentinelPublicKey,
-        [string]$JwtIssuer    = 'orqentra-iam-test-fixture'
+        [string]$JwtIssuer    = 'orqentra-iam-test-fixture',
+        # The ingest base url as an INHERITED environment value, which is one of the launcher's three
+        # resolution sources. Empty means "not set in the shell at all" - and it is actively REMOVED
+        # rather than left alone, so an operator who happens to export Connectors__IngestBaseUrl cannot
+        # silently turn the default-path assertion below green.
+        [string]$IngestBaseUrlEnv = ''
     )
     # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
     # token is passed through the child's environment, exactly as the operator workflow does.
@@ -134,10 +139,13 @@ function Invoke-Wrapper {
     $prevPg    = $env:ORQENTRA_PG_APP_PASSWORD
     $prevKey   = $env:Jwt__PublicKey
     $prevIss   = $env:Jwt__Issuer
+    $prevIngest = $env:Connectors__IngestBaseUrl
     $env:ORQENTRA_VAULT_APP_TOKEN = $AppToken
     $env:ORQENTRA_PG_APP_PASSWORD = $PgPassword
     $env:Jwt__PublicKey           = $JwtPublicKey
     $env:Jwt__Issuer              = $JwtIssuer
+    if ($IngestBaseUrlEnv) { $env:Connectors__IngestBaseUrl = $IngestBaseUrlEnv }
+    elseif (Test-Path Env:Connectors__IngestBaseUrl) { Remove-Item Env:Connectors__IngestBaseUrl -Force }
     try {
         # This suite's fixture .env deliberately uses a non-'orqentra' POSTGRES_DB (fixture_pgdb)
         # to stay hermetic rather than depending on the real repo .env, so every scenario here
@@ -158,6 +166,10 @@ function Invoke-Wrapper {
         $env:ORQENTRA_PG_APP_PASSWORD = $prevPg
         $env:Jwt__PublicKey           = $prevKey
         $env:Jwt__Issuer             = $prevIss
+        # Restored exactly as found: re-set when the caller's shell had one, removed when it did not,
+        # so this suite leaves the operator's environment byte-for-byte unchanged either way.
+        if ($prevIngest) { $env:Connectors__IngestBaseUrl = $prevIngest }
+        elseif (Test-Path Env:Connectors__IngestBaseUrl) { Remove-Item Env:Connectors__IngestBaseUrl -Force }
     }
 }
 
@@ -240,6 +252,34 @@ INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\in
     Check "17c. public key body never echoed" ($r.Output -notmatch 'SENTINEL-PUBLIC-KEY-4e9d17c2')
     Check "17d. no private key material anywhere in output" ($r.Output -notmatch 'BEGIN PRIVATE KEY|SENTINEL-PRIVATE-KEY')
     Check "17e. states no bypass is supported" ($r.Output -match 'auth_bypass_supported:\s*false')
+
+    # ── orqentra-ingest destination resolution ───────────────────────────────
+    # Connectors:IngestBaseUrl is REQUIRED configuration with no appsettings default, so the launcher
+    # is the only thing standing between a local run and an API that refuses to boot. All three
+    # resolution sources are asserted, and they are asserted against VALIDATE-ONLY OUTPUT on purpose:
+    # the export happens in section 9, which validate-only never reaches, so reporting it from $env:
+    # printed an empty value while a real run used something else entirely.
+    Check "19a. defaults to the local stack's published ingest port" ($r.Output -match 'Connectors__IngestBaseUrl:\s*http://127\.0\.0\.1:3001')
+    # Deliberately a SHAPE assertion, not "is not empty". Output is whitespace-normalized before these
+    # checks, so an empty value simply runs into the next line's text and a naive emptiness test passes
+    # while reporting nothing at all - the exact defect this section exists to catch.
+    Check "19b. validate-only reports a well-formed absolute destination" ($r.Output -match 'Connectors__IngestBaseUrl:\s*https?://\S+')
+    Check "19c. base url carries no /v1/events (the dispatcher appends it)" ($r.Output -notmatch 'Connectors__IngestBaseUrl:\s*\S*/v1/events')
+
+    $rIngestParam = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly',
+                                     '-IngestBaseUrl', 'http://ingest.fixture:4321')
+    Check "19d. explicit -IngestBaseUrl wins over the local default" ($rIngestParam.Output -match 'Connectors__IngestBaseUrl:\s*http://ingest\.fixture:4321')
+
+    # The regression this section exists for: an unconditional assignment used to overwrite an
+    # inherited value with the launcher's own default, so the documented shell override did nothing.
+    $rIngestEnv = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') `
+                    -IngestBaseUrlEnv 'http://ingest.inherited:7777'
+    Check "19e. an inherited Connectors__IngestBaseUrl is honoured, not overwritten" ($rIngestEnv.Output -match 'Connectors__IngestBaseUrl:\s*http://ingest\.inherited:7777')
+    Check "19f. the inherited value is not silently replaced by the default" ($rIngestEnv.Output -notmatch 'Connectors__IngestBaseUrl:\s*http://127\.0\.0\.1:3001')
+
+    $rIngestBoth = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly',
+                                    '-IngestBaseUrl', 'http://ingest.param:1111') -IngestBaseUrlEnv 'http://ingest.inherited:7777'
+    Check "19g. the explicit parameter outranks an inherited value" (($rIngestBoth.Output -match 'Connectors__IngestBaseUrl:\s*http://ingest\.param:1111') -and ($rIngestBoth.Output -notmatch 'ingest\.inherited'))
 
     Write-Host "=== 18: PRIVATE signing material is refused — the API verifies, it never mints ==="
     $r18 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') `
