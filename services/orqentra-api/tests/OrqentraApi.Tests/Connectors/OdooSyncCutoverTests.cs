@@ -450,7 +450,7 @@ public sealed class OdooSyncCutoverTests
 
             var modelSync = new OdooModelSyncOrchestrator(
                 history, new InMemoryOdooDiscoveryRepository(),
-                ingest, cfg,
+                OdooSyncDispatchHarness.Real(ingest),
                 NullLogger<OdooModelSyncOrchestrator>.Instance);
 
             var service = new OdooConnectorService(

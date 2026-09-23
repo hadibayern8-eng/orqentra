@@ -1,9 +1,9 @@
-using System.Net;
-using System.Net.Http;
-using System.Net.Sockets;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Connectors.Odoo.Outbound;
 
@@ -20,17 +20,21 @@ namespace OrqentraApi.Connectors.Odoo;
 /// through <see cref="OdooWindowScanner"/>. The cutoff is probed from the source; the watermark is the source's
 /// raw <c>write_date</c> of the newest CLOSED second whose every row reached a terminal claim, written with the
 /// O1a version compare-and-set. The wall clock never defines either boundary.
+///
+/// DELIVERY BELONGS TO THE SHARED BOUNDARY (Item 11, O3c). This orchestrator no longer owns an HTTP client, a
+/// destination, a dispatch deadline or an acknowledgement rule: it hands one
+/// <see cref="ConnectorRawEvent"/> to <see cref="IConnectorRawEventDispatcher"/> and decides only what that
+/// verdict means for a CLAIM it already holds. An orchestrator that holds no HTTP client and no configuration
+/// cannot resolve its own ingest address or open its own connection, so that separation is structural rather
+/// than a convention.
 /// </summary>
 public sealed class OdooModelSyncOrchestrator(
     IOdooSyncHistoryRepository historyRepository,
     IOdooDiscoveryRepository   discoveryRepository,
-    IHttpClientFactory         httpClientFactory,
-    IConfiguration             configuration,
+    IConnectorRawEventDispatcher dispatcher,
     ILogger<OdooModelSyncOrchestrator> logger,
     TimeProvider?              timeProvider   = null,
-    OdooScanLimits?            scanLimits     = null,
-    OdooHttpDeadlines?         httpDeadlines  = null,
-    OdooResponseLimits?        responseLimits = null)
+    OdooScanLimits?            scanLimits     = null)
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
@@ -47,10 +51,6 @@ public sealed class OdooModelSyncOrchestrator(
 
     private readonly TimeProvider   _clock  = timeProvider ?? TimeProvider.System;
     private readonly OdooScanLimits _limits = scanLimits   ?? OdooScanLimits.Default;
-
-    /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond deadlines.</summary>
-    private readonly OdooHttpDeadlines  _deadlines  = httpDeadlines  ?? OdooHttpDeadlines.Default;
-    private readonly OdooResponseLimits _bodyLimits = responseLimits ?? OdooResponseLimits.Default;
 
     // ── Entry point ───────────────────────────────────────────────────────────
 
@@ -69,7 +69,6 @@ public sealed class OdooModelSyncOrchestrator(
         string db,
         string? connectorTimezone,
         string? dateFormat,
-        string ingestBaseUrl,
         CancellationToken ct)
     {
         var snapshot = await discoveryRepository.GetLatestSnapshotAsync(
@@ -97,10 +96,6 @@ public sealed class OdooModelSyncOrchestrator(
         var modelResults   = new List<OdooModelSyncResult>();
         var skippedModels  = new List<OdooSkippedModelResult>();
         var syncRunModels  = new List<OdooSyncRunModel>();
-        // ODOO OWNS ITS INGEST CLIENT (Item 11, O2b): an infinite client timeout, because every dispatch
-        // carries its own explicit deadline. The shared "connector-ingest" client keeps the 15-second timeout
-        // Business Central depends on and is deliberately left alone.
-        var httpClient     = httpClientFactory.CreateClient(OdooIngestClient.Name);
 
         var totalFetched    = 0;
         var totalDispatched = 0;
@@ -129,8 +124,7 @@ public sealed class OdooModelSyncOrchestrator(
                 syncRunId, connectorId, organizationId,
                 apiClient, uid, apiKey, db,
                 adapter, availableFields,
-                connectorTimezone, dateFormat,
-                ingestBaseUrl, httpClient, ct);
+                connectorTimezone, dateFormat, ct);
 
             var modelRun = scan.Run;
             syncRunModels.Add(modelRun with { StartedAt = modelStarted, FinishedAt = DateTimeOffset.UtcNow });
@@ -196,7 +190,6 @@ public sealed class OdooModelSyncOrchestrator(
         IOdooApiClient apiClient, int uid, string apiKey, string db,
         IOdooModelSyncAdapter adapter, IReadOnlySet<string> availableFields,
         string? connectorTimezone, string? dateFormat,
-        string ingestBaseUrl, HttpClient httpClient,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -352,7 +345,7 @@ public sealed class OdooModelSyncOrchestrator(
 
                 var outcome = await ProcessRowAsync(
                     connectorId, organizationId, adapter, row.Record,
-                    connectorTimezone, dateFormat, ingestBaseUrl, httpClient, ct, sourceCt);
+                    connectorTimezone, dateFormat, ct, sourceCt);
 
                 switch (outcome)
                 {
@@ -521,7 +514,6 @@ public sealed class OdooModelSyncOrchestrator(
         Guid connectorId, string organizationId,
         IOdooModelSyncAdapter adapter, IReadOnlyDictionary<string, object?> record,
         string? connectorTimezone, string? dateFormat,
-        string ingestBaseUrl, HttpClient httpClient,
         CancellationToken ct, CancellationToken dispatchCt)
     {
         var modelName = adapter.ModelName;
@@ -579,196 +571,280 @@ public sealed class OdooModelSyncOrchestrator(
 
         var claimToken = claim.ClaimToken!.Value;
 
-        // ENDED BEFORE THE DISPATCH STARTED: the caller went away, or the model budget ran out, BEFORE a
-        // single byte could be sent. Nothing was delivered and we know it, so the owned claim is released with
-        // a fresh bounded cleanup token — leaving it owned would make the next run wait out a 15-minute lease
-        // for a record nobody ever tried to send.
-        if (ct.IsCancellationRequested || dispatchCt.IsCancellationRequested)
+        // ── THE RAW EVENT, DECOMPOSED FROM THE ENVELOPE THE ADAPTER ALREADY BUILT (Item 11, O3c) ──
+        //
+        // NOTHING HERE RE-AUTHORS AN EVENT. OdooModelAdapters.BuildBaseEvent already produces the COMPLETE
+        // seven-field ingest envelope, and this orchestrator used to POST that document verbatim, so
+        // convergence lifts its fields out rather than mapping them again. See TryDecompose for why
+        // event_time and payload travel as TEXT and as a JsonObject.
+        //
+        // A SHAPE FAILURE HERE IS A MAPPING FAULT, AND IT IS PROVABLY NEVER SENT. It is reached before the
+        // dispatcher is called at all, so the claim is released with the same fenced write an affirmative
+        // non-delivery proof uses — the record retries on the very next run instead of waiting out a lease
+        // for a dispatch that never happened.
+        var envelope = JsonSerializer.SerializeToElement(mapped.Payload, JsonOpts);
+        if (!TryDecompose(envelope, organizationId, connectorId, out var rawEvent))
         {
-            await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
-            ct.ThrowIfCancellationRequested();
-            dispatchCt.ThrowIfCancellationRequested();
+            logger.LogWarning(
+                "Could not decompose a mapped event model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailureKind.MappingFailed);
+            await MarkFailedOrReportLossAsync(
+                organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+            return RowOutcome.Failed;
         }
 
-        // -- THE DISPATCH, BOUNDED (Item 11, O2b) -----------------------------
-        // ONE deadline covers DNS, connect, TLS, the request body and the response headers, and it starts
-        // BEFORE the send. The token is the model budget's, so the effective bound is whichever of the two ends
-        // first: a stalled ingest can no longer hold one record - and with it one claim - open indefinitely.
-        OdooExchangeOutcome dispatch;
+        // ── THE DISPATCH, THROUGH THE SHARED BOUNDARY ────────────────────────
+        //
+        // ONE CALL IS EXACTLY ONE HTTP ATTEMPT, and everything beneath it belongs to the dispatcher now: the
+        // destination, the single 15-second deadline, the exact-202 rule, the delivery classification and the
+        // zero-body-read discipline. dispatchCt is still the model budget's token, so the effective bound is
+        // unchanged — min(dispatcher deadline, remaining model budget) — and a stalled ingest still cannot
+        // hold one record, and with it one claim, open indefinitely.
+        ConnectorDispatchResult dispatch;
         try
         {
-            var json = JsonSerializer.Serialize(mapped.Payload, JsonOpts);
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"{ingestBaseUrl}/v1/events")
-            {
-                Content = content,
-            };
+            dispatch = await dispatcher.DispatchAsync(rawEvent, dispatchCt);
+        }
+        catch (ConnectorDispatchCanceledException cancel)
+        {
+            // CANCELLED, AND THE BOUNDARY SAYS WHETHER ANYTHING WENT OUT (Item 11, O3a/O3c).
+            //
+            // THIS REPLACED A COARSE PRE-SEND CHECK. Before convergence this orchestrator tested both tokens
+            // ITSELF immediately before calling the transport, because the Odoo transport could not tell it
+            // where a cancellation landed relative to the send. That check could only ever approximate the
+            // boundary — it ran before the call, so anything cancelled between the check and SendAsync being
+            // entered was classified as ambiguous although nothing had been transmitted. The dispatcher makes
+            // that same determination at the ONE point where it is knowable, and reports it here.
+            //
+            // The certainty is the whole authority and there is no Outcome to consult: a cancellation is not a
+            // verdict about the event, so the exception carries none. DefinitelyNotSent means the send was
+            // never entered, which is affirmative proof, and the claim is released with a fresh bounded
+            // cleanup token — leaving it owned would make the next run wait out a 15-minute lease for a record
+            // nobody ever tried to send. PossiblyDelivered means the send HAD been entered, so the claim stays
+            // owned for lease recovery rather than being falsely released.
+            //
+            // EITHER WAY THE CANCELLATION PROPAGATES. It is never converted into a RowOutcome: a caller that
+            // stopped us, or a model budget that expired, is classified by RunModelAsync exactly as before.
+            if (cancel.Certainty == ConnectorDeliveryCertainty.DefinitelyNotSent)
+                await ReleaseUnstartedClaimAsync(organizationId, connectorId, key, claimToken, modelName);
 
-            dispatch = await OdooTransport.SendIngestAsync(
-                httpClient, request, _deadlines.Ingest, OdooTransportMessages.IngestTimedOut, dispatchCt);
+            throw;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || dispatchCt.IsCancellationRequested)
         {
-            // CANCELLED DURING THE DISPATCH - by the caller, or by the model's own time budget. Delivery is
-            // ambiguous either way, so the claim is deliberately left claimed for lease recovery rather than
+            // A cancellation that did not come from the dispatcher's own classification carries no proof, so
+            // delivery is ambiguous: the claim is deliberately left claimed for lease recovery rather than
             // falsely marked failed, and the cancellation propagates for the caller to classify.
             throw;
         }
-        catch (Exception ex)
-        {
-            // TWO VERY DIFFERENT FAILURES ARRIVE HERE, AND THEY MUST NOT SHARE AN OUTCOME.
-            //
-            // A FAILED NAME RESOLUTION, or a connect attempt the operating system itself refused, proves no
-            // request byte was written. Delivery is IMPOSSIBLE, we know it, and the claim is marked failed so
-            // the very next run retries it. That is also the common shape of "ingest is down", where making
-            // every record wait out a 15-minute lease would stall the connector. See ProvablyNeverSent: the
-            // proof is narrow on purpose, and anything it does not recognise stays ambiguous.
-            //
-            // OUR OWN 15-SECOND DEADLINE IS NOT THAT. It fires because no RESPONSE arrived in time, which says
-            // nothing about whether the request was transmitted and accepted: ingest answers 202 after it has
-            // enqueued, and a slow answer is indistinguishable from a lost one. Marking such a record failed
-            // would record a fact we do not have AND make it immediately re-dispatchable — and duplicate
-            // suppression downstream is a one-hour Redis window, not an exactly-once guarantee. So the claim
-            // stays OWNED for lease recovery, exactly as for a cancellation mid-dispatch (O1a: a fenced claim
-            // is never marked on a guess). The record is still COUNTED as failed, because it is not confirmed.
-            // The DELIVERY classification is the operational fact here and it is unchanged. What is gone is
-            // the exception's own text and the record id: a record identifier belongs in an event payload and
-            // an idempotency preimage, not in an ordinary log line.
-            // The kind is ALWAYS IngestNotAcknowledged on this path, never a source classification: a socket
-            // error on the dispatch exchange is a platform-side fact, and calling it "Odoo unreachable" would
-            // send an operator to the wrong system. The DELIVERY property carries the O2b proof separately.
-            logger.LogError(
-                "Dispatch threw model={Model} connector_id={ConnectorId} delivery={Delivery} kind={Kind}",
-                modelName, connectorId,
-                ProvablyNeverSent(ex) ? "impossible" : "ambiguous",
-                OdooFailureKind.IngestNotAcknowledged);
-
-            if (ProvablyNeverSent(ex))
-                await MarkFailedOrReportLossAsync(organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
-
-            return RowOutcome.Failed;
-        }
-
-        // ── ACCEPTANCE IS EXACTLY 202, AND NOTHING ELSE IS A VERDICT ─────────
-        //
-        // The ingest endpoint answers 202 Accepted only AFTER its Kafka producer send has resolved, so that one
-        // status is a positive acknowledgement that the raw event was enqueued. It is the only status this
-        // connector may turn into a dispatched claim. A successful ingest body is never read: acceptance is the
-        // status, and a body not read is one fewer unbounded stream.
-        //
-        // EVERY OTHER STATUS IS AMBIGUOUS — including the other 2xx codes, and including 4xx.
-        //
-        // It is tempting to read a 4xx as "rejected before anything was enqueued" and a 5xx as "the send
-        // failed", and both readings are unsound here. The address is operator configuration and may traverse a
-        // gateway that synthesises or rewrites a status, so a received code proves only that SOME HTTP endpoint
-        // answered — not what the ingest service did. And ingest has no try/catch around its producer: a
-        // rejected send surfaces as a 500 without proving the broker did not persist the batch, because a
-        // request timeout can follow a successful write. Neither direction is evidence.
-        //
-        // So a non-202 writes NOTHING to the claim row. The record is counted as failed, the row keeps
-        // status = 'claimed' with this worker's token, and the 15-minute lease decides when it is retried. That
-        // is the same rule as for a timeout or a post-send reset: only affirmative proof of non-delivery
-        // (ProvablyNeverSent) releases a claim.
-        if (dispatch.Status != HttpStatusCode.Accepted)
-        {
-            // O2c: the STATUS stays, as a structured integer in a protected log, because it is the input the
-            // exact-202 rule is decided from. The internal service that answered is not named, here or
-            // anywhere a tenant can read.
-            logger.LogWarning(
-                "Dispatch was not acknowledged model={Model} connector_id={ConnectorId} status={Status} " +
-                "kind={Kind} — delivery is ambiguous, so the claim is left for lease recovery",
-                modelName, connectorId, (int)dispatch.Status, OdooFailureKind.IngestNotAcknowledged);
-            return RowOutcome.Failed;
-        }
-
-        bool marked;
-        try
-        {
-            marked = await historyRepository.MarkDispatchedAsync(
-                organizationId, connectorId, key, claimToken, ct);
-        }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            // The mark itself failed (a database error). Counted as a failed record, exactly as before
-            // O1a - but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
+            // THE DISPATCHER ALREADY CLASSIFIES EVERY TRANSPORT FAILURE INTO A RESULT, so reaching here means
+            // something outside that contract threw — the fail-closed event_time/payload validation, or a
+            // fault this boundary does not model. Nothing was proven about delivery, so the conservative
+            // reading is the only honest one: the claim stays OWNED and the lease decides when it is retried.
+            // The exception object never reaches the log; only the kind does.
             logger.LogError(
-                "Marking dispatched failed model={Model} connector_id={ConnectorId} kind={Kind}",
+                "Dispatch threw model={Model} connector_id={ConnectorId} kind={Kind}",
                 modelName, connectorId, OdooFailure.FromException(ex).Kind);
             return RowOutcome.Failed;
         }
 
-        if (marked)
-            return RowOutcome.Dispatched;
+        // ── ACKNOWLEDGED IS THE CLOSED PAIR, AND NOTHING ELSE IS A VERDICT ───
+        //
+        // Success here writes a TERMINAL 'dispatched' row — the one state O1 never reclaims — so the authority
+        // is Outcome AND Certainty together, never IsAccepted and never the outcome alone. Accepted is the
+        // PRE-EXISTING ZERO value of its enum, so default(ConnectorDispatchResult) reads as an acceptance
+        // carrying a null message; requiring Acknowledged alongside it means a value nothing decided can never
+        // close a record. See IsAcknowledged.
+        if (IsAcknowledged(dispatch))
+        {
+            bool marked;
+            try
+            {
+                marked = await historyRepository.MarkDispatchedAsync(
+                    organizationId, connectorId, key, claimToken, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // The mark itself failed (a database error). Counted as a failed record, exactly as before
+                // O1a - but the claim is NOT marked failed on a guess: it stays owned and the lease recovers it.
+                logger.LogError(
+                    "Marking dispatched failed model={Model} connector_id={ConnectorId} kind={Kind}",
+                    modelName, connectorId, OdooFailure.FromException(ex).Kind);
+                return RowOutcome.Failed;
+            }
 
-        // Ownership was lost before the mark. Terminal only if somebody else finished this version.
-        var current = await ReportLostOwnershipAsync(organizationId, connectorId, key, modelName, mapped.RecordId, ct);
-        return current == OdooClaimState.Dispatched ? RowOutcome.Dispatched : RowOutcome.DispatchedUnconfirmed;
+            if (marked)
+                return RowOutcome.Dispatched;
+
+            // Ownership was lost before the mark. Terminal only if somebody else finished this version.
+            var current = await ReportLostOwnershipAsync(
+                organizationId, connectorId, key, modelName, mapped.RecordId, ct);
+            return current == OdooClaimState.Dispatched
+                ? RowOutcome.Dispatched
+                : RowOutcome.DispatchedUnconfirmed;
+        }
+
+        // ── NOT ACKNOWLEDGED: RELEASE ONLY ON THE OTHER CLOSED PAIR ──────────
+        //
+        // Releasing a claim makes the record immediately re-dispatchable, and duplicate suppression downstream
+        // is a one-hour Redis window rather than an exactly-once guarantee. So a release demands AFFIRMATIVE
+        // PROOF of non-delivery, and the complete production-valid pair is what that proof looks like:
+        // TransientFailed together with DefinitelyNotSent is the only shape the dispatcher can construct for
+        // "this attempt transmitted nothing", because only the transport classifier's certainty reaches a
+        // result, and it reaches it through TransientFailed alone.
+        //
+        // CERTAINTY ALONE WOULD NOT DO. The public result type permits pairs no factory produces — most
+        // dangerously Accepted + DefinitelyNotSent, and default(...) which is Accepted + PossiblyDelivered. A
+        // predicate reading certainty by itself would treat a CONTRADICTORY value as proof of non-delivery and
+        // release a live claim on it. Requiring both fields means every contradictory pair falls through to the
+        // ambiguous branch below and RETAINS, which is the direction it is safe to be wrong in.
+        if (IsProvablyNeverSent(dispatch))
+        {
+            logger.LogWarning(
+                "Dispatch provably never reached ingest model={Model} connector_id={ConnectorId} kind={Kind}",
+                modelName, connectorId, OdooFailureKind.IngestNotAcknowledged);
+            await MarkFailedOrReportLossAsync(
+                organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+            return RowOutcome.Failed;
+        }
+
+        // ── AMBIGUOUS: NOTHING IS WRITTEN, AND THE LEASE DECIDES ─────────────
+        //
+        // Everything else lands here — every non-202 the dispatcher classified, the dispatcher's own deadline,
+        // every PossiblyDelivered, and every contradictory pair the public type permits but no factory
+        // produces. A received answer cannot establish non-delivery: ingest has no try/catch around its
+        // producer, and the address may traverse a gateway that synthesises a status, so a code proves only
+        // that SOME endpoint answered. The record is COUNTED as failed because it is not confirmed, the row
+        // keeps status = 'claimed' with this worker's token, and the 15-minute lease decides when it is retried.
+        //
+        // THE HTTP STATUS IS NO LONGER LOGGED HERE BECAUSE IT IS NO LONGER KNOWN HERE. The dispatcher owns the
+        // transport and logs the status at its own boundary; duplicating it would be the only way this line
+        // could leak transport detail. The dispatcher's Message, its outcome names and its certainty names are
+        // deliberately never surfaced.
+        logger.LogWarning(
+            "Dispatch was not acknowledged model={Model} connector_id={ConnectorId} kind={Kind} — delivery is " +
+            "ambiguous, so the claim is left for lease recovery",
+            modelName, connectorId, OdooFailureKind.IngestNotAcknowledged);
+        return RowOutcome.Failed;
     }
 
     /// <summary>
-    /// DID THIS DISPATCH PROVABLY NEVER REACH THE NETWORK?
+    /// ITEM 11, O3c — THE ONLY ACKNOWLEDGED-SUCCESS AUTHORITY, AS A CLOSED PAIR.
     ///
-    /// The bar is AFFIRMATIVE EVIDENCE that HTTP delivery was impossible, not an absence of evidence that it
-    /// happened. Only that lets a record be marked failed and retried at once; everything else keeps its claim
-    /// and waits for the lease, because a false "never sent" can duplicate an event that ingest already
-    /// enqueued, while a false "ambiguous" only costs a delay.
+    /// <see cref="ConnectorDispatchResult.IsAccepted"/> and a bare <c>Outcome == Accepted</c> are both
+    /// deliberately unused here. <see cref="ConnectorDispatchOutcome.Accepted"/> is the PRE-EXISTING ZERO value
+    /// of its enum, so <c>default(ConnectorDispatchResult)</c> reads as an acceptance carrying a null message —
+    /// and an acceptance in this orchestrator writes a TERMINAL <c>dispatched</c> row that O1's lease never
+    /// reclaims. Requiring <see cref="ConnectorDeliveryCertainty.Acknowledged"/> alongside it means a value
+    /// nothing decided cannot close a record.
     ///
-    /// TWO PROOFS, AND NOTHING ELSE.
-    ///
-    /// 1. <see cref="HttpRequestError.NameResolutionError"/> — the name never resolved, so no destination
-    ///    socket existed and no byte can have been written.
-    ///
-    /// 2. <see cref="HttpRequestError.ConnectionError"/> **together with a DIRECT
-    ///    <see cref="SocketException"/>** whose code cannot occur once a connection exists. The enum alone is
-    ///    NOT the proof: .NET documents it as a transport-level failure, which is broad enough to cover states
-    ///    this code cannot distinguish, and a mapping that is true of one runtime is not a contract. The DIRECT
-    ///    inner matters as much as the code — a connect failure surfaces the socket error itself, whereas a
-    ///    connection lost AFTER the request was written arrives wrapped
-    ///    (<c>ConnectionError → IOException → SocketException</c>), and that shape stays ambiguous no matter
-    ///    which socket code is buried inside it.
-    ///
-    /// DELIBERATELY NOT PROOFS. <see cref="HttpRequestError.SecureConnectionError"/>: a TLS fault is usually a
-    /// handshake, but nothing in the API guarantees it cannot arise once the stream is in use, and "usually"
-    /// is not evidence. <see cref="HttpRequestError.ProxyTunnelError"/>: unreachable anyway, both Odoo clients
-    /// set <c>UseProxy = false</c>, so a rule for it would be untested theory. Our own deadline, a protocol
-    /// fault, an unknown error, and any future <see cref="HttpRequestError"/> value: ambiguous by default.
+    /// Duplicated deliberately rather than shared with Backfill: this slice does not reopen the just-closed
+    /// O3b production path, and permanent tests on both sides — not a shared helper — are what keep them equal.
     /// </summary>
-    private static bool ProvablyNeverSent(Exception ex) =>
-        ex is not OdooTransportException
-        && ex is HttpRequestException http
-        && http.HttpRequestError switch
-        {
-            HttpRequestError.NameResolutionError => true,
-            HttpRequestError.ConnectionError     => IsConnectAttemptFailure(http.InnerException),
-            _                                    => false,
-        };
+    private static bool IsAcknowledged(ConnectorDispatchResult dispatch)
+        => dispatch.Outcome   == ConnectorDispatchOutcome.Accepted
+        && dispatch.Certainty == ConnectorDeliveryCertainty.Acknowledged;
 
     /// <summary>
-    /// A socket error that CANNOT OCCUR ONCE A CONNECTION EXISTS, carried directly rather than wrapped. Two
-    /// codes qualify, and each is argued from the protocol rather than from what a runtime happened to return:
+    /// ITEM 11, O3c — THE ONLY RESULT-BASED SAFE-RELEASE AUTHORITY, ALSO A CLOSED PAIR.
     ///
-    ///   * <see cref="SocketError.ConnectionRefused"/> — the peer's stack answered our SYN with a RST. The
-    ///     connection never reached ESTABLISHED, so no application byte was ever handed to it. A reset of an
-    ///     ESTABLISHED connection is a different code (<c>ConnectionReset</c>), which is not on this list.
+    /// WHAT RELEASING COSTS IF IT IS WRONG. A released claim is immediately re-dispatchable, and downstream
+    /// duplicate suppression is a finite Redis window rather than an exactly-once guarantee. A false "never
+    /// sent" therefore publishes an event the platform already holds, while a false "ambiguous" costs one
+    /// lease of delay — so the bar is AFFIRMATIVE EVIDENCE, and anything short of it retains.
     ///
-    ///   * <see cref="SocketError.AddressNotAvailable"/> — the LOCAL endpoint could not be assigned (an
-    ///     address that is not ours, or ephemeral ports exhausted). That fails at bind/connect, before any
-    ///     destination is contacted at all.
+    /// WHY BOTH FIELDS. <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/> is reachable from exactly
+    /// one place in the dispatcher: the transport classifier's verdict, which is carried out through
+    /// <see cref="ConnectorDispatchResult.TransientFailed"/> and through no other factory. That pair is
+    /// therefore the complete production-valid shape of the proof. The public record struct nonetheless
+    /// PERMITS pairs nothing constructs — <c>Accepted + DefinitelyNotSent</c> most dangerously of all — and a
+    /// predicate reading certainty alone would accept such a contradictory value as proof and release a live
+    /// claim on it. Reading both fields makes every contradictory pair fall through to the ambiguous branch,
+    /// which retains: the safe direction.
     ///
-    /// DELIBERATELY REMOVED after review: <c>HostUnreachable</c> and <c>NetworkUnreachable</c>. They are ICMP
-    /// derived, and the socket API permits them on a SEND over an already-connected socket — a route that
-    /// disappears mid-connection reports exactly these. They are therefore not proof on their own, and keeping
-    /// them would mean trusting the wrapper shape to rule out the post-send case, which is the very
-    /// runtime-dependent reasoning this predicate exists to avoid. The cost of removing them is a delay: those
-    /// records wait one lease instead of retrying at once, which is the right direction to be wrong in.
-    ///
-    /// Anything else — <c>ConnectionReset</c>, <c>ConnectionAborted</c>, <c>Shutdown</c>,
-    /// <c>OperationAborted</c>, <c>TimedOut</c>, or a code this list does not name — is ambiguous.
+    /// THE PROOF ITSELF IS THE DISPATCHER'S, AND IT IS NARROW. A failed name resolution, or a connect attempt
+    /// the operating system refused, cannot have written an application byte. Our own deadline is emphatically
+    /// NOT that — it fires because no RESPONSE arrived, and ingest answers 202 only after its publish resolves,
+    /// so a slow answer is indistinguishable from a lost one and classifies as PossiblyDelivered.
     /// </summary>
-    private static bool IsConnectAttemptFailure(Exception? directInner) =>
-        directInner is SocketException socket
-        && socket.SocketErrorCode is SocketError.ConnectionRefused
-                                  or SocketError.AddressNotAvailable;
+    private static bool IsProvablyNeverSent(ConnectorDispatchResult dispatch)
+        => dispatch.Outcome   == ConnectorDispatchOutcome.TransientFailed
+        && dispatch.Certainty == ConnectorDeliveryCertainty.DefinitelyNotSent;
+
+    /// <summary>
+    /// ITEM 11, O3c — THE ADAPTER'S ENVELOPE, SPLIT INTO THE GENERIC CONTRACT WITHOUT REWRITING IT.
+    ///
+    /// WHY THIS IS A DECOMPOSITION AND NOT A MAPPING. <c>OdooModelAdapters.BuildBaseEvent</c> already produces
+    /// the COMPLETE seven-field ingest envelope, and this orchestrator used to POST it verbatim. So nothing
+    /// here authors an event: every value is lifted out of the envelope the adapter already built, and the two
+    /// that carry ingest identity are lifted as TEXT rather than re-derived.
+    ///
+    /// <c>event_time</c> IS IDENTITY, NOT FORMATTING. orqentra-ingest hashes the string VERBATIM, and Odoo
+    /// emits two spellings of the same instant — the <c>iso8601_with_timezone</c> branch renders a
+    /// <see cref="DateTime"/> and ends in <c>Z</c>, every other branch and both fallbacks render a
+    /// <see cref="DateTimeOffset"/> and end in <c>+00:00</c>. Which appears depends on which parser branch ran,
+    /// not on the instant, so re-formatting the typed value would silently re-identify events. The original
+    /// text therefore travels as <c>EventTimeWire</c>, where O3a proves it bounded, exactly ISO-8601,
+    /// explicitly UTC and the SAME INSTANT as <c>EventTime</c> before it is emitted.
+    ///
+    /// <c>payload</c> IS IDENTITY TOO, AND ORDER IS PART OF IT. Ingest hashes <c>JSON.stringify(payload)</c> of
+    /// the PARSED object, so property order and explicit nulls are load-bearing bytes.
+    /// <see cref="JsonObject.Create(JsonElement, JsonNodeOptions?)"/> keeps the document's own order and each
+    /// value's raw representation, so no number is reformatted and no null is dropped.
+    ///
+    /// Returns false when the envelope is not the shape this connector guarantees, which is a MAPPING fault and
+    /// is classified as one by the caller — never a delivery outcome, because nothing was sent.
+    /// </summary>
+    private static bool TryDecompose(
+        JsonElement envelope, string organizationId, Guid connectorId, out ConnectorRawEvent rawEvent)
+    {
+        rawEvent = null!;
+
+        if (envelope.ValueKind != JsonValueKind.Object) return false;
+
+        if (!envelope.TryGetProperty("event_time", out var eventTimeEl)
+            || eventTimeEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_category", out var categoryEl)
+            || categoryEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_system", out var systemEl)
+            || systemEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("source_raw", out var sourceRawEl)
+            || sourceRawEl.ValueKind != JsonValueKind.String) return false;
+        if (!envelope.TryGetProperty("payload", out var payloadEl)
+            || payloadEl.ValueKind != JsonValueKind.Object) return false;
+
+        var wire = eventTimeEl.GetString()!;
+
+        // ROUNDTRIP, NOT ASSUME-UNIVERSAL. The typed instant must agree with the preserved text to the TICK or
+        // O3a refuses the pair, so it is parsed from that exact text rather than re-derived from anything else.
+        // A value the adapter's own normalizer could not have produced fails closed here.
+        if (!DateTimeOffset.TryParse(
+                wire, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var instant))
+        {
+            return false;
+        }
+
+        rawEvent = new ConnectorRawEvent
+        {
+            // TRUSTED EXECUTION STATE, NOT THE ENVELOPE, for the two identity fields the platform owns. The
+            // caller already proved this connector instance's ownership before this orchestrator ran, so the
+            // exact instance id is authoritative here; re-reading them from the mapped document would make a
+            // mapper bug a tenant-isolation bug, and re-resolving by source_system would lose the instance
+            // entirely for an organization that owns several Odoo connectors.
+            OrganizationId = organizationId,
+            ConnectorId    = connectorId,
+            EventTime      = instant,
+            EventTimeWire  = wire,
+            SourceCategory = categoryEl.GetString()!,
+            SourceSystem   = systemEl.GetString()!,
+            SourceRaw      = sourceRawEl.GetString()!,
+            Payload        = JsonObject.Create(payloadEl)!,
+        };
+
+        return true;
+    }
 
     // ── Claim ownership helpers (O1a) ─────────────────────────────────────────
 

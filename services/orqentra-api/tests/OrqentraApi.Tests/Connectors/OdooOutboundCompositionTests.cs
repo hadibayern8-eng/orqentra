@@ -102,22 +102,43 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
         scope.ServiceProvider.GetRequiredService<OdooResponseLimits>().Should().Be(OdooResponseLimits.Default);
     }
 
+    /// <summary>
+    /// ITEM 11, O3c — THE ASSERTION THIS SLICE INVERTS.
+    ///
+    /// Before O3c this test proved the REACHABLE sync dispatch resolved Odoo's own <c>odoo-ingest</c> client.
+    /// That is now exactly what must NOT happen: modern Sync hands the event to the generic dispatcher, which
+    /// resolves its own <c>connector-ingest</c> client. The Odoo name survives in the container only for the
+    /// O4-owned dead legacy path, which is asserted separately — so this test is kept, and reversed, rather
+    /// than deleted. A deleted test would have left "Sync no longer uses odoo-ingest" as a claim in a commit
+    /// message instead of a property of the build.
+    /// </summary>
     [Fact]
-    public async Task TheSyncDispatch_ResolvesOdoosOwnIngestClient()
+    public async Task TheSyncDispatch_ResolvesTheGenericIngestClient_AndNeverOdoosOwn()
     {
         var names = new NameRecordingClientFactory();
 
+        // ONE RECORD IS REQUIRED NOW, AND THAT IS ITSELF THE POINT. Before O3c the orchestrator resolved an
+        // ingest client EAGERLY at the top of RunAsync, so this assertion held even for an empty source. The
+        // dispatcher resolves its client inside DispatchAsync instead, so a run that dispatches nothing opens
+        // no ingest client at all - a strictly better posture, and one that makes seeding a record the only
+        // honest way to observe which client a DISPATCH resolves.
+        var source = new StatefulOdooSource();
+        source.Put("sale.order", 1, StatefulOdooSource.Utc("2030-01-01 09:00:00"));
+
         await new OdooModelSyncOrchestrator(
-                new InMemoryOdooSyncHistoryRepository(), new FixedDiscovery(null), names,
-                new ConfigurationBuilder().Build(),
+                new InMemoryOdooSyncHistoryRepository(), new FixedDiscovery(null),
+                OdooSyncDispatchHarness.Real(names),
                 NullLogger<OdooModelSyncOrchestrator>.Instance)
             .RunAsync(Guid.NewGuid(), Guid.NewGuid(), "0f2c0000-0000-4000-8000-00000000000c",
-                new StatefulOdooSource(), 7, "fixture-key", "db", null, null, "http://ingest.invalid",
+                source, 7, "fixture-key", "db", null, null,
                 CancellationToken.None);
 
-        names.Names.Should().Equal([OdooIngestClient.Name],
-            "Odoo still dispatches through its own client and its own transport; O3a hardened the generic "
-            + "boundary but did NOT converge Odoo onto it — that is O3b/O3c");
+        names.Names.Should().Equal([ConnectorRawEventDispatcher.ClientName],
+            "modern Sync dispatches through the generic boundary, which owns the destination, the deadline "
+            + "and the exact-202 rule");
+        names.Names.Should().NotContain(OdooIngestClient.Name,
+            "the reachable sync path no longer resolves Odoo's own ingest client; only the O4-owned dead "
+            + "legacy RunMockSyncAsync still names it");
     }
 
     /// <summary>

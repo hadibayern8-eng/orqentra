@@ -70,7 +70,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = new OdooModelSyncOrchestrator(
-            history, new VaultRuntimeNoOpDiscoveryRepo(), httpFactory, cfg,
+            history, new VaultRuntimeNoOpDiscoveryRepo(), OdooSyncDispatchHarness.Real(httpFactory),
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
@@ -435,7 +435,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var httpFactory = new VaultRuntimeHttpClientFactory(
             new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(h.Ingest) });
         var orchestrator = new OdooModelSyncOrchestrator(
-            h.History, new VaultRuntimeNoOpDiscoveryRepo(), httpFactory, h.Config,
+            h.History, new VaultRuntimeNoOpDiscoveryRepo(), OdooSyncDispatchHarness.Real(httpFactory),
             NullLogger<OdooModelSyncOrchestrator>.Instance);
 
         var d5 = D5TestWiring.BuildResolver(h.Repo, h.Config);
@@ -497,7 +497,14 @@ file sealed class VaultRuntimeStubOdooClient : IOdooApiClient
 file sealed class VaultRuntimeHttpClientFactory(Dictionary<string, HttpClient> map) : IHttpClientFactory
 {
     public HttpClient CreateClient(string name)
-        => map.TryGetValue(name, out var c) ? c : new HttpClient();
+        => map.TryGetValue(name, out var c) ? c
+        // ITEM 11, O3c: modern Sync dispatches through the GENERIC dispatcher, which resolves its own
+        // named client. This suite's map is keyed by Odoo's legacy ingest client, so the generic name is
+        // aliased onto the same entry - the handler under test keeps receiving the dispatch.
+        : name == OrqentraApi.Connectors.Framework.Dispatch.ConnectorRawEventDispatcher.ClientName
+          && map.TryGetValue(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name, out var ingest)
+            ? ingest
+            : new HttpClient();
 }
 
 file sealed class VaultRuntimeNoOpDiscoveryRepo : IOdooDiscoveryRepository

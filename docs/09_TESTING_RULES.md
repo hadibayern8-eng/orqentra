@@ -378,3 +378,68 @@ Added by Item 11, O3b, which moved Odoo Backfill onto the generic raw-event disp
   then ownership lost" needed a claim to change hands mid-operation. Adding a `RefuseMarks` flag to the
   in-memory repository would have tested the flag; expiring the lease and letting a competing writer
   reclaim the row tests the fence the production code actually relies on.
+
+### Converging a CLAIM-OWNING consumer
+
+Added by Item 11, O3c, which moved Odoo Sync onto the generic dispatcher. Sync is claim-first, so a
+dispatch verdict decides among three fates for a row the consumer already owns — close it, release it,
+or retain it — and two of those are unsafe in opposite directions.
+
+- **Where two constants coincide, pin the SYMBOL, not the value.** `OdooClaimLease.AssumedIngestTimeout`
+  had to stop referencing Odoo's ingest deadline and start referencing the generic dispatcher's. Both are
+  15 seconds, so `Should().Be(ConnectorRawEventDispatcher.DispatchDeadline)` passes whichever one the
+  property is written against — and the probe that repointed it back was **NOT DETECTED** until a test
+  asserted the reference in SOURCE. A numeric assertion over two coinciding constants proves nothing
+  about which one the code depends on. This is the same shape as O3a's timezone lesson: when two
+  different causes produce the same observation, assert WHICH one fired.
+- **Assert the whole matrix, including pairs production cannot build.** A claim-owning consumer's release
+  predicate must be driven with every combination the public type permits, not only the ones the
+  factories produce. `Accepted + DefinitelyNotSent` is the sharpest: a release predicate reading certainty
+  alone treats it as proof of non-delivery, and a success predicate reading outcome alone treats it as a
+  delivery. Both must be proven to do neither, and `default(...)` must be constructed literally rather
+  than hand-assembled, with an anti-vacuity assertion that its outcome IS the enum's zero value.
+- **Where a guarantee cannot be mutated into existence, probe the DEPENDENCY that makes it impossible.**
+  An orchestrator holding no `IHttpClientFactory` cannot read a response body, and one holding no health
+  writer cannot contaminate source health; neither defect can be written without first re-admitting the
+  dependency. Rather than record those probes as unconstructible, re-admit the dependency as an OPTIONAL
+  TRAILING parameter — which compiles against every existing construction site — and confirm the
+  constructor-inventory test fails. That turns "the absence is the control" into a tested claim.
+- **Scope a structural scan to the files the slice actually converged, and prove the scope is real.**
+  Asserting repository-wide that Odoo contains no `SendIngestAsync` would be false: an O4-owned dead
+  legacy method still holds it. The scan therefore names the two modern files, and a COMPANION test
+  asserts the legacy file still contains the forbidden vocabulary — otherwise the scoped scan would pass
+  merely because the words had vanished everywhere, which is the vacuity it exists to avoid.
+- **Invert a scope-fence test; do not delete it.** `TheSyncDispatch_ResolvesOdoosOwnIngestClient` proved
+  the pre-cutover posture. Deleting it would have left "Sync no longer uses `odoo-ingest`" as a sentence
+  in a commit message; reversing it makes the new posture a property of the build. The same test also
+  had to START SEEDING A RECORD, because the converged orchestrator resolves its ingest client lazily
+  inside the dispatch instead of eagerly at the top of the run — a strictly better posture that the old
+  assertion would have silently mis-measured.
+- **Composition claims belong against the REAL graph.** The web-application fixture deliberately removes
+  `OdooModelSyncOrchestrator` and substitutes in-memory doubles, so resolving it there proves nothing
+  about production. The "every reachable dispatch path takes the generic boundary" assertion is made
+  against `AddOrqentraApiServices` itself, and pairs resolution with a constructor-dependency assertion:
+  an executor holding the dispatcher and no HTTP client cannot dispatch anywhere else.
+- **A false-positive forbidden-substring is a broken assertion, not a leak.** The privacy scan initially
+  forbade the certainty name `Acknowledged`, which is a substring of the APPROVED fixed kind
+  `IngestNotAcknowledged` that the log line must keep carrying. Forbid only unambiguous tokens, assert
+  the approved classification POSITIVELY, and read its name by reflection from the production assembly
+  rather than pasting a literal that would keep passing while production renamed it.
+- **Ban the CAPABILITY, not the vocabulary — and not the consequence.** O3c's first structural scan listed
+  the ingest vocabulary (`SendIngestAsync`, `IHttpClientFactory`, `/v1/events`, …). A probe that
+  constructed its OWN `HttpClient` on a reachable branch, read the response with
+  `Content.ReadAsStringAsync` and then DISCARDED the result survived all 993 tests: it logged nothing, so
+  no privacy rule fired; it changed no state, so no behavioural assertion fired; and it named none of the
+  listed identifiers. Its sibling that LOGGED the body was caught only *because* of the logging — which
+  proved the body-read prohibition was never being enforced, only its most visible symptom. **A guard
+  that fires solely on the observable consequence is not a guard on the behaviour.** The rule became the
+  capability to obtain and to read an HTTP response, whatever is done with the body, and all three
+  variants are now detected.
+- **A forbidden-token scan needs word boundaries and a positive control.** `.Content` as a substring also
+  matches `SkipReason.Contention`, which is legitimate domain vocabulary in the very file being scanned —
+  so the match is token-aware, and a companion test pins BOTH halves (a real `response.Content` is caught,
+  `.Contention` is not), otherwise a future false positive would be "fixed" by weakening the rule. Each
+  scanned file also asserts a symbol it MUST contain: without that, a scan of an empty, renamed or wrong
+  file reports every forbidden name absent and passes while proving nothing. And scope the ban to the
+  files the slice actually converged, with a companion test proving a still-legacy file DOES contain the
+  vocabulary — a repository-wide ban would be both false and unprovable.

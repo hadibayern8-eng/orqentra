@@ -70,7 +70,7 @@ public sealed class OdooConnectorServiceTests
     {
         var discoveryRepo = new FakeDiscoveryRepository();
         return new OdooModelSyncOrchestrator(
-            history, discoveryRepo, httpFactory, cfg,
+            history, discoveryRepo, OdooSyncDispatchHarness.Real(httpFactory),
             NullLogger<OdooModelSyncOrchestrator>.Instance);
     }
 
@@ -1457,7 +1457,14 @@ file sealed class NamedFakeHttpClientFactory(Dictionary<string, System.Net.Http.
     : System.Net.Http.IHttpClientFactory
 {
     public System.Net.Http.HttpClient CreateClient(string name)
-        => map.TryGetValue(name, out var c) ? c : new System.Net.Http.HttpClient();
+        => map.TryGetValue(name, out var c) ? c
+        // ITEM 11, O3c: modern Sync dispatches through the GENERIC dispatcher, which resolves its own
+        // named client. This suite's map is keyed by Odoo's legacy ingest client, so the generic name is
+        // aliased onto the same entry - the handler under test keeps receiving the dispatch.
+        : name == OrqentraApi.Connectors.Framework.Dispatch.ConnectorRawEventDispatcher.ClientName
+          && map.TryGetValue(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name, out var ingest)
+            ? ingest
+            : new System.Net.Http.HttpClient();
 }
 
 // Fake HTTP handler that holds each response until an external Task resolves.

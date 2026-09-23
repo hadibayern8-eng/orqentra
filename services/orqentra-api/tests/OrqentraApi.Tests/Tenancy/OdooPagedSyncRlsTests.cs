@@ -320,9 +320,10 @@ public sealed class OdooPagedSyncRlsTests
     {
         var runId = await history.StartRunAsync(connector, org, "real");
         return await new OdooModelSyncOrchestrator(
-                history, new FixedDiscovery(null), ingest ?? new RecordingIngest(), new ConfigurationBuilder().Build(),
+                history, new FixedDiscovery(null),
+                OdooSyncDispatchHarness.Real(ingest ?? new RecordingIngest()),
                 NullLogger<OdooModelSyncOrchestrator>.Instance, new ManualClock())
-            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null, "http://ingest.invalid",
+            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null,
                 CancellationToken.None);
     }
 

@@ -681,13 +681,16 @@ public sealed class OdooOperationBudgetTests
             return Run(ingest);
 
             Task<MultiModelSyncOutcome> Run(IHttpClientFactory clients, string ingestUrl = "http://ingest.invalid")
+                // ITEM 11, O3c: the per-dispatch bound is the DISPATCHER's now, so the millisecond value
+                // this rig drives is injected there instead of into the orchestrator. Deadlines.Ingest
+                // remains the rig's way of naming it, exactly as the Backfill rig does since O3b.
                 => new OdooModelSyncOrchestrator(
-                    History, new FixedDiscovery(null), clients, new ConfigurationBuilder().Build(),
+                    History, new FixedDiscovery(null),
+                    OdooSyncDispatchHarness.Real(clients, ingestUrl, deadline: Deadlines.Ingest),
                     NullLogger<OdooModelSyncOrchestrator>.Instance, TimeProvider.System,
-                    OdooScanLimits.Default with { ModelTimeBudget = ModelBudget },
-                    Deadlines, OdooResponseLimits.Default)
+                    OdooScanLimits.Default with { ModelTimeBudget = ModelBudget })
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, ingestUrl, ct);
+                    null, null, ct);
         }
 
         public string KeyFor(int id) => OdooBudgetKeys.For(OrgId, ConnectorId, Source, id);

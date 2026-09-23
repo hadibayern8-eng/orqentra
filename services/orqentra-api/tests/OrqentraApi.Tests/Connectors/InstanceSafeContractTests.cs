@@ -161,7 +161,7 @@ public sealed class InstanceSafeContractTests
                 new OdooModelSyncOrchestrator(
                     new InMemoryOdooSyncHistoryRepository(),
                     new InMemoryOdooDiscoveryRepository(),
-                    new UnreachableHttpClientFactory(), cfg,
+                    OdooSyncDispatchHarness.Real(new UnreachableHttpClientFactory()),
                     Microsoft.Extensions.Logging.Abstractions
                         .NullLogger<OdooModelSyncOrchestrator>.Instance),
                 new OrqentraApi.Tests.Events.InMemoryEventRepository(),

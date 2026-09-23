@@ -851,10 +851,10 @@ public sealed class OdooPagedSyncTests
 
         public Task<MultiModelSyncOutcome> RunAsync(CancellationToken ct = default)
             => new OdooModelSyncOrchestrator(
-                    History, new FixedDiscovery(Snapshot), Ingest, new ConfigurationBuilder().Build(),
+                    History, new FixedDiscovery(Snapshot), OdooSyncDispatchHarness.Real(Ingest),
                     NullLogger<OdooModelSyncOrchestrator>.Instance, Clock, Limits)
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, "http://ingest.invalid", ct);
+                    null, null, ct);
 
         public OdooModelSyncState? State(string model = Model)
             => History.GetModelSyncStateAsync(OrgId, ConnectorId, model).GetAwaiter().GetResult();
@@ -910,7 +910,7 @@ public sealed class OdooPagedSyncTests
             var source = new StatefulOdooSource();
             var history = new InMemoryOdooSyncHistoryRepository();
             var modelSync = new OdooModelSyncOrchestrator(
-                history, new FixedDiscovery(null), new RecordingIngest(), cfg,
+                history, new FixedDiscovery(null), OdooSyncDispatchHarness.Real(new RecordingIngest()),
                 NullLogger<OdooModelSyncOrchestrator>.Instance);
 
             return new ExecutorRig

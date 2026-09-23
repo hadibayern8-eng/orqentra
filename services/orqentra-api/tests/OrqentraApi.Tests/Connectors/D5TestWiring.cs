@@ -133,7 +133,7 @@ public static class D5TestWiring
 
         var executor = new OdooSyncExecutor(
             secretStore, apiClientFactory, history, modelSync, events,
-            Hints(configuration), health, appConfiguration,
+            Hints(configuration), health,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooSyncExecutor>.Instance);
 
         return new ConnectorOperationOrchestrator<

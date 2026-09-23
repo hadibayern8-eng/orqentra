@@ -136,19 +136,24 @@ public sealed class ConnectorDispatchCompositionTests(ApiWebApplicationFactory f
     }
 
     /// <summary>
-    /// O3a HARDENED THE BOUNDARY; IT DID NOT CONVERGE ODOO. Odoo still owns its own ingest client and its
-    /// own transport, and proving that here keeps the scope fence honest rather than leaving it to prose.
+    /// ITEM 11, O3c — "odoo-ingest" AND ITS TRANSPORT SURVIVE, AND THAT IS DELIBERATE.
+    ///
+    /// Odoo's own ingest client is no longer reached by ANY modern path: Sync converged in O3c, Backfill in
+    /// O3b. Its one remaining production reference is the unreachable legacy <c>RunMockSyncAsync</c>, whose
+    /// retirement is O4's — so the registration stays, and this test records WHY rather than asserting an
+    /// absence that would be wrong today. The two client names remain distinct, which is what keeps the
+    /// legacy path from silently inheriting the generic posture.
     /// </summary>
     [Fact]
-    public void Odoo_HasNotBeenConverged_AndStillOwnsItsOwnIngestClient()
+    public void OdoosOwnIngestClient_RemainsRegisteredForTheO4OwnedLegacyPathOnly()
     {
         var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
 
         clients.CreateClient(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name).Timeout
-            .Should().Be(Timeout.InfiniteTimeSpan);
+            .Should().Be(Timeout.InfiniteTimeSpan, "O2b moved that bound onto the dispatch itself");
 
         OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name
             .Should().NotBe(ConnectorRawEventDispatcher.ClientName,
-                "O3b and O3c retire Odoo's client; O3a deliberately does not");
+                "the legacy client is a separate registration and must not inherit the generic one");
     }
 }

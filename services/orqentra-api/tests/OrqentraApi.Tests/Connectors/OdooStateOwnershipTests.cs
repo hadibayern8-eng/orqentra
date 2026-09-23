@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
@@ -48,8 +49,30 @@ public sealed class OdooStateOwnershipTests
         // BEFORE Item 11, O2b this WAS HttpClient's default: the dispatch resolved the name "ingest", which
         // matched no registration, so the lease arithmetic above rested on 100 seconds nobody had chosen. The
         // bound is now the deadline every dispatch links, stated in one place and tighter than what it replaced.
-        OdooClaimLease.AssumedIngestTimeout.Should().Be(OdooHttpDeadlines.Default.Ingest);
         OdooClaimLease.AssumedIngestTimeout.Should().BeLessThan(new HttpClient().Timeout);
+    }
+
+    /// <summary>
+    /// ITEM 11, O3c — THE LEASE MUST TRACK THE DEADLINE THAT ACTUALLY GOVERNS A CLAIM-OWNING DISPATCH.
+    ///
+    /// THIS ASSERTS A SYMBOL RELATIONSHIP, NOT A NUMBER, AND THE DIFFERENCE IS THE WHOLE POINT.
+    /// <c>OdooHttpDeadlines.Default.Ingest</c> and <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/>
+    /// are BOTH 15 seconds today, so an assertion written as <c>Be(TimeSpan.FromSeconds(15))</c> — or one
+    /// still pointing at the Odoo deadline — would pass either way and prove nothing. After O3b and O3c the
+    /// only dispatch that can hold an Odoo claim open is the GENERIC one, so the lease arithmetic has to be
+    /// anchored to the generic deadline; if someone later changes one of the two, exactly one of them must
+    /// move the lease, and this test is what makes that true.
+    /// </summary>
+    [Fact]
+    public void TheLeaseArithmetic_TracksTheGenericDispatcherDeadline_NotOdoosOwn()
+    {
+        OdooClaimLease.AssumedIngestTimeout.Should().Be(ConnectorRawEventDispatcher.DispatchDeadline,
+            "modern Odoo Sync and Backfill both dispatch through the generic boundary, so that deadline is "
+            + "the one a claim's lifetime depends on");
+
+        // The arithmetic is numerically unchanged by the repoint, and stays inside the lease with margin.
+        OdooClaimLease.MaxExpectedRecordOwnership.Should().Be(TimeSpan.FromSeconds(120));
+        OdooClaimLease.Duration.Should().Be(TimeSpan.FromSeconds(900));
     }
 
     [Fact]
@@ -484,7 +507,7 @@ public sealed class OdooStateOwnershipTests
                 Ingest = ingest,
                 Client = new OneRecordClient(onFetch),
                 Orchestrator = new OdooModelSyncOrchestrator(
-                    history, new NoDiscovery(), ingest, new ConfigurationBuilder().Build(),
+                    history, new NoDiscovery(), OdooSyncDispatchHarness.Real(ingest),
                     NullLogger<OdooModelSyncOrchestrator>.Instance),
             };
         }
@@ -492,7 +515,7 @@ public sealed class OdooStateOwnershipTests
         public Task<MultiModelSyncOutcome> RunAsync(CancellationToken ct = default)
             => Orchestrator.RunAsync(
                 Guid.NewGuid(), ConnectorId, OrgId, Client, 7, "fixture-key", "db",
-                null, null, "http://ingest.invalid", ct);
+                null, null, ct);
     }
 
     private sealed class ExecutorRig
@@ -515,7 +538,7 @@ public sealed class OdooStateOwnershipTests
 
             var modelSync = new OdooModelSyncOrchestrator(
                 history, discoveryFault is null ? new NoDiscovery() : new ThrowingDiscovery(discoveryFault),
-                ingest, cfg, NullLogger<OdooModelSyncOrchestrator>.Instance);
+                OdooSyncDispatchHarness.Real(ingest), NullLogger<OdooModelSyncOrchestrator>.Instance);
 
             return new ExecutorRig
             {

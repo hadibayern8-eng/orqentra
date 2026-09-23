@@ -58,7 +58,6 @@ public sealed class OdooSyncExecutor(
     IEventRepository eventRepository,
     IOdooRuntimeHintStore runtimeHints,
     IConnectorHealthWriter health,
-    IConfiguration appConfiguration,
     ILogger<OdooSyncExecutor> logger)
     : IConnectorOperationExecutor<OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>
 {
@@ -231,13 +230,14 @@ public sealed class OdooSyncExecutor(
 
             var connTz    = config.GetValueOrDefault("connector_timezone");
             var connDtFmt = config.GetValueOrDefault("date_format");
-            var ingestUrl = IngestBaseUrl();
 
+            // ITEM 11, O3c. No ingest address is resolved here any more: the destination belongs to the
+            // generic dispatcher, which reads the platform's own validated Connectors:IngestBaseUrl. This
+            // executor holds no IConfiguration at all, so it cannot resolve one even by accident.
             var outcome = await modelSync.RunAsync(
                 syncRunId, connectorId, organizationId,
                 client!, uid, apiKey, db,
-                connTz, connDtFmt,
-                ingestUrl, ct);
+                connTz, connDtFmt, ct);
 
             // Stale dispatch detection: if every record was skipped as a duplicate and nothing
             // was dispatched, check whether ClickHouse actually has any events. If not, the
@@ -479,7 +479,4 @@ public sealed class OdooSyncExecutor(
             map[OdooExecutionConfigurationResolver.LegacyKeys.DetectedOdooVersion] = dv;
         return map;
     }
-
-    private string IngestBaseUrl() =>
-        appConfiguration["Odoo:IngestUrl"] ?? "http://localhost:3001";
 }

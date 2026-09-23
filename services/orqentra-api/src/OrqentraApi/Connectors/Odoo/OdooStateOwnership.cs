@@ -1,4 +1,4 @@
-using OrqentraApi.Connectors.Odoo.Outbound;
+using OrqentraApi.Connectors.Framework.Dispatch;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -34,12 +34,22 @@ public static class OdooClaimLease
     public static readonly TimeSpan Duration = TimeSpan.FromMinutes(15);
 
     /// <summary>
-    /// The ingest dispatch bound. SINCE O2b THIS IS THE PRODUCTION DEADLINE ITSELF, not a guess about a client
-    /// timeout: Odoo's ingest client carries an INFINITE <see cref="HttpClient.Timeout"/> and every dispatch is
-    /// bounded by <see cref="OdooHttpDeadlines.Ingest"/>. Referencing that value directly is what keeps this
-    /// arithmetic true — a changed deadline cannot drift away from the lease that depends on it.
+    /// The ingest dispatch bound. THIS IS THE PRODUCTION DEADLINE ITSELF, not a guess about a client timeout —
+    /// and SINCE O3c THE DEADLINE THAT GOVERNS A CLAIM-OWNING ODOO DISPATCH IS THE GENERIC ONE.
+    ///
+    /// WHY THE REFERENCE MOVED. O2b made this point at <c>OdooHttpDeadlines.Default.Ingest</c>, which was then
+    /// the bound on every Odoo ingest POST. O3b moved Backfill onto <see cref="IConnectorRawEventDispatcher"/>
+    /// and O3c moved Sync, so the only dispatch that can still hold a claim open is bounded by
+    /// <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/>. Continuing to reference the Odoo deadline
+    /// would have made this arithmetic track a value that no longer governs ANY claim: the two are both 15
+    /// seconds today, so nothing would have failed — which is precisely why the reference, and not merely the
+    /// number, has to be correct.
+    ///
+    /// Referencing the live owner directly is what keeps this arithmetic true — a changed deadline cannot drift
+    /// away from the lease that depends on it. <c>OdooHttpDeadlines.Ingest</c> still exists and still bounds the
+    /// O4-owned dead legacy path, but it bounds nothing this lease has to survive.
     /// </summary>
-    public static TimeSpan AssumedIngestTimeout => OdooHttpDeadlines.Default.Ingest;
+    public static TimeSpan AssumedIngestTimeout => ConnectorRawEventDispatcher.DispatchDeadline;
 
     /// <summary>Npgsql's default connection-open bound, which a mark may wait on under pool pressure.</summary>
     public static readonly TimeSpan AssumedDatabaseConnectTimeout = TimeSpan.FromSeconds(15);

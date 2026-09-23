@@ -7,6 +7,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
@@ -289,6 +290,92 @@ public sealed class ProductionCompositionTests
                 | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Discovery
                 | OrqentraApi.Connectors.Framework.ConnectorCapabilities.Sync
                 | OrqentraApi.Connectors.Framework.ConnectorCapabilities.IncrementalSync);
+    }
+
+    // ── ITEM 11, O3c — EVERY REACHABLE CONNECTOR DISPATCH TAKES THE GENERIC BOUNDARY ──
+
+    /// <summary>
+    /// ITEM 11, O3c — THE COMPOSITION-LEVEL STATEMENT THE THREE CUTOVERS ADD UP TO.
+    ///
+    /// Asserted against the REAL graph, not a test factory's substituted one: the web-application fixture
+    /// deliberately removes <c>OdooModelSyncOrchestrator</c> and swaps in in-memory doubles, so resolving it
+    /// there would prove nothing about production. Here the executors are resolved from
+    /// <c>AddOrqentraApiServices</c> itself.
+    ///
+    /// THE DEPENDENCY SET IS WHAT MAKES THE CLAIM TRUE. An executor that holds
+    /// <see cref="IConnectorRawEventDispatcher"/> and NO <see cref="IHttpClientFactory"/> cannot dispatch
+    /// anywhere else — it has nothing to open a connection with.
+    /// </summary>
+    [Fact]
+    public void EveryReachableConnectorDispatchPath_ResolvesTheGenericDispatcher()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        services.GetRequiredService<OdooModelSyncOrchestrator>().Should().NotBeNull(
+            "modern Odoo Sync is composed by production DI");
+
+        // Backfill is registered behind its operation-executor interface, so it is resolved that way.
+        services.GetRequiredService<IConnectorOperationExecutor<
+                OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>>()
+            .Should().BeOfType<OdooBackfillExecutor>("Odoo Backfill is composed by production DI");
+
+        foreach (var executor in new[]
+                 {
+                     typeof(OdooModelSyncOrchestrator),                                    // O3c
+                     typeof(OdooBackfillExecutor),                                         // O3b
+                     typeof(OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralSyncExecutor),
+                 })
+        {
+            var parameters = executor.GetConstructors().Single().GetParameters();
+
+            parameters.Should().ContainSingle(
+                p => p.ParameterType == typeof(IConnectorRawEventDispatcher),
+                $"{executor.Name} dispatches through the shared boundary");
+
+            parameters.Should().NotContain(
+                p => p.ParameterType == typeof(IHttpClientFactory),
+                $"{executor.Name} holds no HTTP client, so it cannot open its own ingest connection");
+        }
+    }
+
+    /// <summary>
+    /// EXACTLY ONE GENERIC DISPATCHER REGISTRATION. A second would let two connectors disagree about the
+    /// destination, the deadline or the acknowledgement rule while every behavioural test still passed.
+    /// </summary>
+    [Fact]
+    public void TheGenericDispatcher_IsRegisteredExactlyOnce()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        scope.ServiceProvider.GetServices<IConnectorRawEventDispatcher>()
+            .Should().ContainSingle("one boundary, one set of delivery rules")
+            .Which.Should().BeOfType<ConnectorRawEventDispatcher>();
+    }
+
+    /// <summary>
+    /// ITEM 11, O3c — THE O4-OWNED LEGACY PATH IS STILL WIRED, AND DELIBERATELY SO.
+    ///
+    /// Odoo's own <c>odoo-ingest</c> client and <c>OdooTransport.SendIngestAsync</c> have exactly one
+    /// remaining production reference: the unreachable legacy <c>RunMockSyncAsync</c> on
+    /// <c>OdooConnectorService</c>, whose retirement belongs to O4. Asserting the registration is still
+    /// present records WHY it survives, instead of leaving a future reader to assume it was overlooked.
+    /// </summary>
+    [Fact]
+    public void OdoosLegacyIngestClient_SurvivesForTheO4OwnedPathOnly()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var clients = scope.ServiceProvider.GetRequiredService<IHttpClientFactory>();
+        clients.CreateClient(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name).Timeout
+            .Should().Be(Timeout.InfiniteTimeSpan, "O2b moved that bound onto the dispatch itself");
+
+        OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name
+            .Should().NotBe(ConnectorRawEventDispatcher.ClientName,
+                "the legacy client is a separate registration and must not inherit the generic posture");
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────

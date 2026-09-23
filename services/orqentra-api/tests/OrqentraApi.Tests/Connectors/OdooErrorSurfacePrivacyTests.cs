@@ -711,9 +711,11 @@ public sealed class OdooErrorSurfacePrivacyTests
         var executor = new OdooSyncExecutor(
             new SentinelSecretStore(), faulting, history,
             new OdooModelSyncOrchestrator(
-                history, new FixedDiscovery(null), new PoisonBodyIngest(HttpStatusCode.Accepted),
-                configuration, NullLogger<OdooModelSyncOrchestrator>.Instance),
-            new InMemoryEventRepository(), new NoopHintStore(), health, configuration, logs);
+                history, new FixedDiscovery(null),
+                OdooSyncDispatchHarness.Real(
+                    new PoisonBodyIngest(HttpStatusCode.Accepted), InternalIngestSentinel),
+                NullLogger<OdooModelSyncOrchestrator>.Instance),
+            new InMemoryEventRepository(), new NoopHintStore(), health, logs);
 
         var result = await executor.ExecuteAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
@@ -751,8 +753,9 @@ public sealed class OdooErrorSurfacePrivacyTests
         var orchestrator = new OdooModelSyncOrchestrator(
             history,
             new FixedDiscovery(null),                       // no snapshot: the sale.order fallback path
-            new PoisonBodyIngest(HttpStatusCode.Accepted),  // nothing should ever be dispatched
-            new ConfigurationBuilder().Build(),
+            // nothing should ever be dispatched; the sentinel base proves no destination reaches a sink
+            OdooSyncDispatchHarness.Real(
+                new PoisonBodyIngest(HttpStatusCode.Accepted), InternalIngestSentinel),
             logs);
 
         var faulting = new FaultingClientFactory(FaultXml(VendorFaultSentinel));
@@ -761,8 +764,7 @@ public sealed class OdooErrorSurfacePrivacyTests
             syncRunId: Guid.NewGuid(), connectorId: ConnectorId, organizationId: OrgId,
             apiClient: faulting.Create(UrlSentinel, OdooApiMode.XmlRpc),
             uid: 1, apiKey: ApiKeySentinel, db: DbSentinel,
-            connectorTimezone: null, dateFormat: null,
-            ingestBaseUrl: InternalIngestSentinel, ct: default);
+            connectorTimezone: null, dateFormat: null, ct: default);
 
         outcome.Models.Should().ContainSingle()
             .Which.Status.Should().Be("failed", "the source refused, so the model made no progress");

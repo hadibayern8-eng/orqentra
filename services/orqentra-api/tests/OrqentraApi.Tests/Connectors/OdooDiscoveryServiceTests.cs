@@ -231,7 +231,7 @@ public sealed class OdooDiscoveryServiceTests
         var historyRepo  = new InMemoryOdooSyncHistoryRepository();
         var discoverRepo = new NullDiscoveryRepository();
         var orchestrator = new OdooModelSyncOrchestrator(
-            historyRepo, discoverRepo, httpFactory, cfg,
+            historyRepo, discoverRepo, OdooSyncDispatchHarness.Real(httpFactory),
             NullLogger<OdooModelSyncOrchestrator>.Instance);
         var d5 = D5TestWiring.BuildResolver(connRepo, cfg);
         var connSvc = new OdooConnectorService(
@@ -382,7 +382,14 @@ file sealed class DiscoveryFakeHttpClientFactory(Dictionary<string, System.Net.H
     : System.Net.Http.IHttpClientFactory
 {
     public System.Net.Http.HttpClient CreateClient(string name)
-        => map.TryGetValue(name, out var c) ? c : new System.Net.Http.HttpClient();
+        => map.TryGetValue(name, out var c) ? c
+        // ITEM 11, O3c: modern Sync dispatches through the GENERIC dispatcher, which resolves its own
+        // named client. This suite's map is keyed by Odoo's legacy ingest client, so the generic name is
+        // aliased onto the same entry - the handler under test keeps receiving the dispatch.
+        : name == OrqentraApi.Connectors.Framework.Dispatch.ConnectorRawEventDispatcher.ClientName
+          && map.TryGetValue(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name, out var ingest)
+            ? ingest
+            : new System.Net.Http.HttpClient();
 }
 
 file sealed class NullDiscoveryRepository : OrqentraApi.Connectors.Odoo.IOdooDiscoveryRepository

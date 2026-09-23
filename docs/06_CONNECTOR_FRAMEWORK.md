@@ -4726,6 +4726,115 @@ remains HIGH-PRIORITY Item 12 debt. Odoo's missing `RequiredEventTypes` remains 
 `default(ConnectorDispatchResult)` remains the latent shared-contract trap recorded above — O3b defends
 against it at the consumer rather than redesigning the legacy shape.
 
+### Odoo Sync on the generic dispatcher (Item 11, O3c)
+
+O3c converged the reachable **Odoo Sync** dispatch path onto `IConnectorRawEventDispatcher`. With O3b
+before it, **no reachable Odoo dispatch path owns transport any more.** No Business Central file, no
+generic dispatcher file, no `OdooConnectorService`, no `OdooTransport`, no `OdooOutboundRegistration`
+and no migration was touched.
+
+**SYNC IS CLAIM-FIRST, AND THAT IS WHY IT WAS THE HARDER CUTOVER.** Backfill dispatches without a prior
+claim, so its only question was "is this an acknowledgement". By the time Sync calls the dispatcher it
+already OWNS a fenced row in `odoo_synced_records`, and the verdict decides among three fates: close it
+terminally, RELEASE it for immediate retry, or RETAIN it for lease recovery. **Mapping still happens
+BEFORE the claim; the claim is still acquired before the dispatch.** That order did not move.
+
+**TWO CLOSED PAIRS, AND NEITHER MAY BE A SINGLE FIELD.**
+
+| Verdict | Predicate | Effect on the claim |
+|---|---|---|
+| Acknowledged | `Outcome == Accepted` **and** `Certainty == Acknowledged` | fenced `MarkDispatchedAsync` — terminal |
+| Provably never sent | `Outcome == TransientFailed` **and** `Certainty == DefinitelyNotSent` | fenced `MarkDispatchFailedAsync` — released, reacquirable at once |
+| Everything else | — | **nothing is written**; the row keeps `status = 'claimed'` and this worker's token, and the 15-minute lease decides |
+
+`TransientFailed + DefinitelyNotSent` is the COMPLETE production-valid shape of the non-delivery proof:
+the transport classifier's certainty reaches a result through `ConnectorDispatchResult.TransientFailed`
+and through no other factory, so that pair is the only one the dispatcher can construct carrying
+`DefinitelyNotSent`. The public record struct nonetheless PERMITS pairs nothing produces — `Accepted +
+DefinitelyNotSent` most dangerously, and `default(...)` which reads as `Accepted + PossiblyDelivered`
+with a null message. **A predicate reading certainty alone would accept a contradictory value as proof
+of non-delivery and release a live claim on it**, so both predicates read both fields and every
+contradictory pair falls through to RETAIN. Releasing wrongly publishes a duplicate, because downstream
+duplicate suppression is a finite Redis window and not an exactly-once guarantee; retaining wrongly costs
+one lease of delay. The asymmetry is the whole argument.
+
+**CANCELLATION IS A SEPARATE CONTRACT, NOT A RESULT.** `ConnectorDispatchCanceledException` carries no
+outcome — a cancellation is not a verdict about the event — and its certainty is the whole authority:
+`DefinitelyNotSent` releases the claim and rethrows, `PossiblyDelivered` retains it and rethrows. It is
+never converted into a row outcome and never swallowed. **This REPLACED a coarse pre-send check** the
+orchestrator used to perform itself, which could only approximate the boundary because it ran before the
+call; the dispatcher makes the same determination at the one point where it is knowable.
+
+**IDENTITY IS PRESERVED BYTE FOR BYTE**, by the same decomposition O3b proved: `event_time` travels as
+`EventTimeWire` so both Odoo spellings survive, and `payload` is lifted with `JsonObject.Create` so
+property order, explicit nulls and number spellings — all inside `JSON.stringify(payload)` — are
+untouched. `organization_id` and `connector_id` come from TRUSTED EXECUTION STATE and are never read back
+out of the envelope, so a mapper bug cannot become a tenant-isolation bug and an organization owning
+several Odoo connectors cannot lose which instance produced an event.
+
+**THE LEASE ARITHMETIC MOVED WITH IT, IN THE SAME COMMIT.**
+`OdooClaimLease.AssumedIngestTimeout` referenced `OdooHttpDeadlines.Default.Ingest`, which after O3b and
+O3c bounds no claim-owning dispatch at all. It now references
+`ConnectorRawEventDispatcher.DispatchDeadline`. **Both are 15 seconds, so nothing changed numerically** —
+`MaxExpectedRecordOwnership` is still 120 s inside a 900 s lease — and that is exactly why the reference
+had to move rather than the number: a value assertion cannot tell the two apart. An O3c probe that
+repointed the property back at the Odoo deadline was **NOT DETECTED** by the value assertion alone, which
+is why the permanent test pins the SYMBOL in source. No commit exists in which Sync uses the generic
+deadline while the lease still points at Odoo's.
+
+**WHAT SYNC STOPPED HOLDING.** `IHttpClientFactory`, `IConfiguration`, `OdooHttpDeadlines` and
+`OdooResponseLimits` are all gone from `OdooModelSyncOrchestrator`; the last two were already dead.
+`OdooSyncExecutor` lost its private `IngestBaseUrl()` resolver and, with it, its whole `IConfiguration`
+dependency. An orchestrator that holds no HTTP client and no configuration cannot resolve its own ingest
+address, open its own connection or read a response body — those are properties of the class now, not of
+its current flow, and the probes for them are constructible only by re-admitting the dependency.
+
+**`odoo-ingest` AND `SendIngestAsync` SURVIVE, DELIBERATELY.** Their one remaining production reference is
+the unreachable legacy `RunMockSyncAsync` on `OdooConnectorService`, which O3c leaves untouched: its
+retirement, and theirs, is **O4's**. `OdooHttpDeadlines` stays for source-side auth/metadata/data-page
+bounds, and `OdooResponseLimits` stays for the four API clients. The structural tests are therefore SCOPED
+to the two modern files, with a companion test asserting the legacy file still contains the vocabulary —
+otherwise the scoped scan would pass merely because the words had disappeared everywhere.
+
+**Evidence.** 53 new tests: the `OdooSyncDispatcherConvergenceTests` result matrix (every producible pair
+plus seven contradictory ones and `default(...)` itself), the cancellation matrix driven through the REAL
+dispatcher, the claim/lease matrix, byte-level identity parity against the pre-cutover algorithm, the
+zero-body-read and exact-202 rules, the privacy scan, the structural cutover scans, and three production
+DI composition tests. `TheSyncDispatch_ResolvesOdoosOwnIngestClient` was **inverted rather than deleted**,
+so "modern Sync no longer uses `odoo-ingest`" is a property of the build. Under the RLS harness: full API
+**3762 / 3724 / 0 failed / 38 Vault-gated skipped**, Odoo **994 / 994 / 0 / 0**, Business Central
+**694 / 694 / 0 / 0** with zero production change, Tenancy/RLS **349 / 349 / 0 / 0** against real
+PostgreSQL. **20 semantic probes, every one DETECTED by a named test and restored SHA-256 byte-identically.**
+
+**MODERN SYNC HOLDS NO HTTP TRANSPORT CAPABILITY, AND THAT IS THE RULE THE TEST ENFORCES.**
+`TheModernSyncFiles_HoldNoHttpTransportCapability` scans the two modern Sync production files for the
+capability to OBTAIN an HTTP response (`IHttpClientFactory`, `HttpClient`, `HttpRequestMessage`,
+`HttpResponseMessage`, `StringContent`, `SendIngestAsync`, `OdooIngestClient`, `ingestBaseUrl`,
+`/v1/events`) and to READ one (`.Content`, `ReadAsStringAsync`, `ReadAsByteArrayAsync`,
+`ReadAsStreamAsync`, `ReadFromJsonAsync`) — **whatever is subsequently done with the body. Reading a body
+and throwing it away is still reading it.** Matching is token-aware on word boundaries, because a naive
+`.Content` search also matches `SkipReason.Contention`, which is legitimate vocabulary in that very file;
+a companion test pins both halves of that distinction. Each file carries its own POSITIVE CONTROL, so a
+scan of an empty or wrong file cannot report every forbidden name absent and pass. The scan is **scoped to
+the two modern files**: Odoo's source-side API clients legitimately speak HTTP, and the O4-owned legacy
+path still holds `odoo-ingest` and `SendIngestAsync` — which a companion test asserts, so the narrow scope
+is proven rather than assumed.
+
+**Two probe findings are worth keeping, and both were test gaps rather than production defects.** The
+lease anti-drift probe was NOT DETECTED on its first run — the permanent test compared the two deadlines
+by VALUE and both are 15 seconds — which is why the assertion now pins the SYMBOL in source. And a
+reachable body read whose result was **silently discarded** survived all 993 tests: it logged nothing, so
+no privacy rule fired, and it named none of the then-listed ingest identifiers. The sibling variant that
+logged the body was caught only *because* of the logging, which meant the body-read prohibition itself was
+not being enforced. Widening the rule from ingest vocabulary to transport CAPABILITY closed it; all three
+variants — logged read, factory-injected read, and silently discarded read — are now DETECTED.
+
+**Still open after O3c.** Ingest authentication remains HIGH-PRIORITY **Item 12** debt. Odoo's missing
+`RequiredEventTypes` remains a separate **Item 11** gap. `default(ConnectorDispatchResult)` remains the
+latent shared-contract trap — O3c defends against it at the consumer, as O3b did. Retiring
+`RunMockSyncAsync`, `odoo-ingest`, `OdooTransport.SendIngestAsync`, `OdooHttpDeadlines.Ingest` and the
+`OdooOutboundRegistration` comment that still describes the old posture is **O4**, which is NOT complete.
+
 ### Counters and run status
 
 | Case | fetched | dispatched | duplicates | failed |
