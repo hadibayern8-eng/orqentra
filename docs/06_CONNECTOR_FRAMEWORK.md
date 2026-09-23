@@ -4574,8 +4574,12 @@ enforces none, and a token nothing validates would be theatre. That gap remains 
 > linked deadline the dispatcher owns; the client now carries `Timeout.InfiniteTimeSpan`, redirects,
 > cookies, proxy and decompression off; the dispatcher classifies delivery certainty and logs no exception
 > object; and a connector may preserve its existing `event_time` wire bytes. See **The hardened dispatch
-> boundary (O3a)** below. Business Central's behaviour is unchanged. **Odoo has NOT converged** — it still
-> owns `odoo-ingest` and `OdooTransport`; that is O3b/O3c.
+> boundary (O3a)** below. Business Central's behaviour is unchanged. **At the O3a checkpoint Odoo had NOT
+> converged** — it still owned `odoo-ingest` and `OdooTransport`, which was O3b/O3c's work.
+>
+> **Superseded:** O3b converged Backfill, O3c converged Sync, and **O4 retired `odoo-ingest` and
+> `OdooTransport.SendIngestAsync` outright**. Today EVERY reachable Odoo dispatch goes through this
+> boundary, and `OdooTransport.SendAsync` survives for SOURCE-SIDE Odoo exchanges only.
 
 | Ingest answer | Claim | Run effect |
 |---|---|---|
@@ -4682,9 +4686,13 @@ convergence does not close that gap and it remains separate Item 11 hardening wo
 
 ### Odoo Backfill on the generic dispatcher (Item 11, O3b)
 
-O3b converged the reachable **Odoo Backfill** dispatch path onto `IConnectorRawEventDispatcher`. **Odoo
-Sync is untouched and still dispatches through its own `odoo-ingest` client and `OdooTransport` — that is
-O3c.** No Business Central file, no generic dispatcher file and no migration was involved.
+O3b converged the reachable **Odoo Backfill** dispatch path onto `IConnectorRawEventDispatcher`. **AT THE
+O3b CHECKPOINT, Odoo Sync was untouched and still dispatched through its own `odoo-ingest` client and
+`OdooTransport` — that was O3c's work**, and O3b deliberately left it alone so the two cutovers could be
+reviewed separately. No Business Central file, no generic dispatcher file and no migration was involved.
+
+> **SUPERSEDED.** O3c converged Sync onto the generic dispatcher, and **O4 retired the dead Odoo-specific
+> ingest transport and its registration**. The sentence above describes the O3b moment, not today.
 
 **It was a DECOMPOSITION, not a re-mapping.** `OdooModelAdapters.BuildBaseEvent` already produced the
 complete seven-field ingest envelope, and Backfill used to POST that document verbatim. Convergence lifts
@@ -4720,11 +4728,17 @@ The destination is now the generic `Connectors:IngestBaseUrl`, which O3a already
 `IHttpClientFactory`, `IConfiguration` or `OdooHttpDeadlines` at all: an executor that holds no HTTP client
 and no configuration cannot resolve its own address or open its own connection.
 
-**Still open after O3b.** Odoo Sync convergence is O3c, and `odoo-ingest` plus
-`OdooTransport.SendIngestAsync` remain registered because Sync still needs them. Ingest authentication
-remains HIGH-PRIORITY Item 12 debt. Odoo's missing `RequiredEventTypes` remains a separate Item 11 gap.
-`default(ConnectorDispatchResult)` remains the latent shared-contract trap recorded above — O3b defends
-against it at the consumer rather than redesigning the legacy shape.
+**Still open AT THE O3b CHECKPOINT — a snapshot of that moment, not a live status list.** Odoo Sync
+convergence was O3c's, and `odoo-ingest` plus `OdooTransport.SendIngestAsync` remained registered because
+Sync still needed them. Ingest authentication was HIGH-PRIORITY Item 12 debt. Odoo's missing
+`RequiredEventTypes` was a separate Item 11 gap. `default(ConnectorDispatchResult)` was the latent
+shared-contract trap recorded above — O3b defended against it at the consumer rather than redesigning the
+legacy shape.
+
+> **WHAT HAS SINCE CLOSED.** **O3c** converged Odoo Sync onto the generic dispatcher. **O4** then retired
+> `odoo-ingest`, `OdooIngestClient`, `OdooTransport.SendIngestAsync` and `OdooHttpDeadlines.Ingest`
+> outright — none of them exists today. The items that remain open after O4 are ingest authentication
+> (Item 12), Odoo's `RequiredEventTypes` (Item 11) and `default(ConnectorDispatchResult)`.
 
 ### Odoo Sync on the generic dispatcher (Item 11, O3c)
 
@@ -4775,12 +4789,16 @@ several Odoo connectors cannot lose which instance produced an event.
 **THE LEASE ARITHMETIC MOVED WITH IT, IN THE SAME COMMIT.**
 `OdooClaimLease.AssumedIngestTimeout` referenced `OdooHttpDeadlines.Default.Ingest`, which after O3b and
 O3c bounds no claim-owning dispatch at all. It now references
-`ConnectorRawEventDispatcher.DispatchDeadline`. **Both are 15 seconds, so nothing changed numerically** —
-`MaxExpectedRecordOwnership` is still 120 s inside a 900 s lease — and that is exactly why the reference
-had to move rather than the number: a value assertion cannot tell the two apart. An O3c probe that
-repointed the property back at the Odoo deadline was **NOT DETECTED** by the value assertion alone, which
-is why the permanent test pins the SYMBOL in source. No commit exists in which Sync uses the generic
-deadline while the lease still points at Odoo's.
+`ConnectorRawEventDispatcher.DispatchDeadline`. **At the O3c checkpoint both were 15 seconds, so nothing
+changed numerically** — `MaxExpectedRecordOwnership` is still 120 s inside a 900 s lease — and that is
+exactly why the reference had to move rather than the number: a value assertion could not tell the two
+apart. An O3c probe that repointed the property back at the Odoo deadline was **NOT DETECTED** by the value
+assertion alone, which is why the permanent test pins the SYMBOL in source. No commit exists in which Sync
+uses the generic deadline while the lease still points at Odoo's.
+
+> **SUPERSEDED BY O4.** `OdooHttpDeadlines.Ingest` no longer exists, so there is no second live deadline to
+> confuse this one with: `ConnectorRawEventDispatcher.DispatchDeadline` is the lease's only authority
+> today. The source pin is kept regardless — it is what would catch the NEXT numeric coincidence.
 
 **WHAT SYNC STOPPED HOLDING.** `IHttpClientFactory`, `IConfiguration`, `OdooHttpDeadlines` and
 `OdooResponseLimits` are all gone from `OdooModelSyncOrchestrator`; the last two were already dead.
@@ -4789,12 +4807,20 @@ dependency. An orchestrator that holds no HTTP client and no configuration canno
 address, open its own connection or read a response body — those are properties of the class now, not of
 its current flow, and the probes for them are constructible only by re-admitting the dependency.
 
-**`odoo-ingest` AND `SendIngestAsync` SURVIVE, DELIBERATELY.** Their one remaining production reference is
-the unreachable legacy `RunMockSyncAsync` on `OdooConnectorService`, which O3c leaves untouched: its
-retirement, and theirs, is **O4's**. `OdooHttpDeadlines` stays for source-side auth/metadata/data-page
-bounds, and `OdooResponseLimits` stays for the four API clients. The structural tests are therefore SCOPED
-to the two modern files, with a companion test asserting the legacy file still contains the vocabulary —
-otherwise the scoped scan would pass merely because the words had disappeared everywhere.
+**AT O3c COMPLETION, BEFORE O4, `odoo-ingest` AND `SendIngestAsync` SURVIVED DELIBERATELY.** Their one
+remaining production reference was the unreachable legacy `RunMockSyncAsync` on `OdooConnectorService`, which
+O3c left untouched: its retirement, and theirs, was **O4's**. `OdooHttpDeadlines` stayed for source-side
+auth/metadata/data-page bounds, and `OdooResponseLimits` stays for the four API clients. The structural tests
+were therefore SCOPED to the two modern files, with a companion test asserting the legacy file still
+contained the vocabulary — otherwise the scoped scan would have passed merely because the words had
+disappeared everywhere.
+
+> **SUPERSEDED BY O4.** O4 subsequently retired that dead legacy path: `odoo-ingest`, `OdooIngestClient`,
+> `OdooTransport.SendIngestAsync` and `OdooHttpDeadlines.Ingest` no longer exist. Modern Sync and Backfill
+> remain on the generic dispatcher, and the O3c anti-vacuity anchor now uses legitimate surviving SOURCE-SIDE
+> Odoo HTTP transport (`OdooTransport.SendAsync`, still reached by all three Odoo API clients). The paragraph
+> above records the O3c state and must not be read as current. See **Legacy Odoo ingest retirement
+> (Item 11, O4)** below.
 
 **Evidence.** 53 new tests: the `OdooSyncDispatcherConvergenceTests` result matrix (every producible pair
 plus seven contradictory ones and `default(...)` itself), the cancellation matrix driven through the REAL
@@ -4816,9 +4842,10 @@ and throwing it away is still reading it.** Matching is token-aware on word boun
 `.Content` search also matches `SkipReason.Contention`, which is legitimate vocabulary in that very file;
 a companion test pins both halves of that distinction. Each file carries its own POSITIVE CONTROL, so a
 scan of an empty or wrong file cannot report every forbidden name absent and pass. The scan is **scoped to
-the two modern files**: Odoo's source-side API clients legitimately speak HTTP, and the O4-owned legacy
-path still holds `odoo-ingest` and `SendIngestAsync` — which a companion test asserts, so the narrow scope
-is proven rather than assumed.
+the two modern files**, because Odoo's source-side API clients legitimately speak HTTP. The narrow scope is
+proven rather than assumed by a companion test: at O3c that test asserted the then-surviving legacy path
+still held `odoo-ingest` and `SendIngestAsync`; **O4 retired that path**, so the companion test now anchors
+on the source-side transport that survives instead. The rule is unchanged — only the anchor moved.
 
 **Two probe findings are worth keeping, and both were test gaps rather than production defects.** The
 lease anti-drift probe was NOT DETECTED on its first run — the permanent test compared the two deadlines
@@ -4833,7 +4860,72 @@ variants — logged read, factory-injected read, and silently discarded read —
 `RequiredEventTypes` remains a separate **Item 11** gap. `default(ConnectorDispatchResult)` remains the
 latent shared-contract trap — O3c defends against it at the consumer, as O3b did. Retiring
 `RunMockSyncAsync`, `odoo-ingest`, `OdooTransport.SendIngestAsync`, `OdooHttpDeadlines.Ingest` and the
-`OdooOutboundRegistration` comment that still describes the old posture is **O4**, which is NOT complete.
+`OdooOutboundRegistration` comment that still describes the old posture is **O4** — now done, below.
+
+### Legacy Odoo ingest retirement (Item 11, O4)
+
+O4 deleted the dead Odoo-specific ingest machinery. It is **private implementation retirement only**: no
+controller, route, DTO, OpenAPI contract, frontend file or migration was touched, and the source-wide Odoo
+routes and their C+1 tombstones are exactly as they were.
+
+**WHY IT COULD ONLY HAPPEN NOW.** `OdooConnectorService.RunMockSyncAsync` was a `private` method whose
+**only occurrence in the entire repository was its own declaration** — zero callers in `src`, in tests, in
+controllers, by reflection or by delegate. It nonetheless kept a whole island alive, and until O3b and O3c
+moved Backfill and Sync onto the generic dispatcher it was not the *last* consumer of the machinery beneath
+it. Deleting it cascaded cleanly:
+
+| Removed | What it had been holding up |
+|---|---|
+| `RunMockSyncAsync` | the island itself |
+| `IngestBaseUrl()`, `ComputeIdempotencyKey`, `BuildMockRecords`, `MapOrderToRecord`, `MockOrderData`, `MockEventBase`, `MockWriteDate`, `MappedRecord`, `JsonOpts` | helpers with no other caller (`MapOrderToRecord` was already dead *within* the dead island) |
+| `IHttpClientFactory`, `IConfiguration` on `OdooConnectorService` | its last two uses — the service is down to the seven dependencies it actually needs |
+| `OdooIngestClient` and the `odoo-ingest` registration | a registered client nothing resolves is O3a's silent-default hazard, so it did not outlive its caller |
+| `OdooTransport.SendIngestAsync` | the method only; **`SendAsync` stays** and is how all three Odoo API clients reach the tenant's instance |
+| `OdooHttpDeadlines.Ingest` | the member only; `Auth`, `Metadata`, `DataPage` and `DiscoveryOperation` are live source-side bounds and keep their values |
+
+**`Odoo:IngestUrl` IS DELIBERATELY KEPT, AND THAT IS THE SHARPEST POINT IN THIS SLICE.** The key had two
+jobs. O4 deleted the dispatch resolver — and **kept** the reader in `OdooProtectedDestinations`, which seeds
+the set of Orqentra's own dependencies that a tenant-configured Odoo URL may never point at, a set that
+deliberately **outranks the operator private-destination allowlist**. The two ingest keys do NOT resolve to
+the same host token: the shipped `Odoo:IngestUrl` is `http://localhost:3001` (a NAME) while
+`Connectors:IngestBaseUrl` is environment-supplied and typically an address or a service hostname. Dropping
+the legacy key would therefore be a **strict reduction of the protected set**, not a cleanup. Both shipped
+`appsettings` files keep the value, `OdooProtectedDestinations.cs` is byte-identical, and a permanent test
+pins **exactly one production code reader** of the literal plus the presence of the value in **each** file
+on disk — because the test host runs Development, and a probe proved that a deletion from `appsettings.json`
+alone would otherwise be masked by `appsettings.Development.json`.
+
+**THE TENANT-ISOLATION GUARD MOVED RATHER THAN DIED.** `TenantIsolationTests` reflected into the deleted
+`OdooConnectorService.ComputeIdempotencyKey` to prove the `odoo_synced_records` key is organization-scoped.
+The invariant is alive in the two reachable producers — `OdooModelSyncOrchestrator` and
+`OdooBackfillExecutor` — so the guard now checks **each independently**, because comparing them to each
+other would only prove they agree, including agreeing on being wrong. Both are probed separately.
+
+**WHAT SURVIVES UNTOUCHED.** All O2a/O2b/O2c source-side hardening: the operator allowlist, private- and
+protected-destination policy, DNS answer validation, request-local IP pinning, original host for SNI,
+redirect refusal, cookies/proxy/decompression off, the source deadlines, XML DTD refusal, the fixed error
+catalog and the no-exception-object logging rule. Modern Sync, Backfill and Business Central all still
+dispatch through the generic boundary, which is registered exactly once.
+
+**Evidence — every figure below is under the AUTHORITATIVE RLS HARNESS**, with
+`ORQENTRA_RLS_TEST_ADMIN_CONNSTRING` and `ORQENTRA_RLS_TEST_API_CONNSTRING` set against real PostgreSQL as
+the restricted `orqentra_api` role. Without those connection strings the Odoo filter still discovers 994 but
+skips its 48 RLS-gated cases, so a zero-skipped claim is only meaningful with the harness named.
+
+Full API **3762 / 3724 / 0 failed / 38 Vault-gated skipped**, Odoo **994 / 994 / 0 failed / 0 skipped**,
+Business Central **694 / 694 / 0 / 0**, Tenancy/RLS **349 / 349 / 0 / 0** — a **net-zero** test delta: six
+dead cases removed (five `SendIngestAsync` transport tests, one `odoo-ingest` registration test) and six
+added (four retirement absence proofs, the one-reader scan, the two-key security-config proof).
+
+**19 semantic probes, every one DETECTED, across 20 valid mutation executions.** The counts differ because
+`P-O4-16` is ONE semantic probe with two required variants — 16A (Sync) and 16B (Backfill) — and both were
+detected. Four attempts were INVALID before being rewritten (two did not compile, two were inert) and are
+excluded from both totals; `P-O4-06c` was a VALID mutation that the permanent suite failed to detect, which
+is what exposed the composed-configuration masking gap recorded above. No migration; V040 absent.
+
+**Still open after O4.** Ingest authentication remains HIGH-PRIORITY **Item 12** debt — deleting a dead
+client neither closes nor alters it. Odoo's missing `RequiredEventTypes` remains a separate **Item 11** gap.
+`default(ConnectorDispatchResult)` remains the latent shared-contract hardening candidate.
 
 ### Counters and run status
 
@@ -5609,12 +5701,17 @@ MUCH it may return, and both were unbounded in practice:
   parser borrows it and the caller disposes it once it has projected what it needs; the array goes back to the
   pool with `clearArray: true` on every path — success, refusal and abandonment — because a response body holds
   tenant records, metadata and authentication answers, and the next renter must not find them.
-- **Odoo's own ingest client** (`"odoo-ingest"`): infinite timeout, redirects, cookies, proxy and decompression
-  off. It exists separately because the shared `"connector-ingest"` client carries a 15-second
-  `HttpClient.Timeout` that Business Central's dispatcher depends on, and that client is untouched. An accepted
-  dispatch never reads the response body; at the time of O2b a rejection was read under a 64 KiB diagnostic cap,
-  and **O2c removed that read entirely** — every Odoo caller now leaves `failureBodyMaxBytes` at 0, so a
-  rejection's body is never read either.
+- **Odoo's own ingest client** (`"odoo-ingest"`) — **AS BUILT BY O2b; RETIRED BY O4.** At the O2b checkpoint
+  it carried an infinite timeout with redirects, cookies, proxy and decompression off. It existed separately
+  because the shared `"connector-ingest"` client carried a 15-second `HttpClient.Timeout` that Business
+  Central's dispatcher depended on, and that client was untouched. An accepted dispatch never read the
+  response body; at the time of O2b a rejection was read under a 64 KiB diagnostic cap, and **O2c removed
+  that read entirely** — every Odoo caller then left `failureBodyMaxBytes` at 0, so a rejection's body was
+  never read either.
+  *(Superseded: O3a moved the generic client to an infinite timeout with one dispatcher-owned 15-second
+  deadline; O3b and O3c moved Backfill and Sync onto it; **O4 deleted this client and its registration**.
+  The CURRENT inventory is `OdooOutboundClient` for hardened SOURCE-SIDE Odoo transport, plus the generic
+  `"connector-ingest"` client that the framework dispatcher owns for event delivery.)*
 - **XML is parsed with DTDs prohibited and no resolver.** Any doctype — an internal expansion as much as an
   external entity pointing at a file or a metadata address — fails closed, and reports as one fixed string
   rather than the parser's own text, which names the construct, the line and the column.
@@ -5792,15 +5889,21 @@ all — the PRESENCE of the error member is the whole classification — and sti
 more specific of two fixed sentences rather than concatenating, with no `url` parameter, so the leak is
 unexpressible rather than merely absent.
 
-**Backfill's ingest body is not read** — and neither is any other Odoo dispatch's. All three Odoo callers of
-`SendIngestAsync` (the sync orchestrator, backfill, and the unreachable mock path) leave `failureBodyMaxBytes` at
-its default of 0, so the transport returns the status and nothing else, and backfill no longer takes
-`OdooResponseLimits` at all. **O2b's 64 KiB ingest-failure ceiling is therefore DORMANT for Odoo**: it still
-exists in `OdooResponseLimits.Default` and still bounds nothing, because zero bytes of a dispatch response are
-read anywhere in this connector. `OdooTransportMessages.IngestResponseTooLarge` was removed for the same reason —
-nothing could produce it. The status survives as a structured log integer because it is the input the exact-202
-rule is decided from. The sentence says "did not acknowledge", never "failed to send": O2b proved a received
-answer cannot establish non-delivery.
+**Backfill's ingest body is not read** — and neither is any other Odoo dispatch's. **AT THE O2c CHECKPOINT**
+all three Odoo callers of `SendIngestAsync` (the sync orchestrator, backfill, and the unreachable mock path)
+left `failureBodyMaxBytes` at its default of 0, so the transport returned the status and nothing else, and
+backfill no longer took `OdooResponseLimits` at all. **O2b's 64 KiB ingest-failure ceiling was therefore
+DORMANT for Odoo**: it still existed in `OdooResponseLimits.Default` and bounded nothing, because zero bytes
+of a dispatch response were read anywhere in this connector. `OdooTransportMessages.IngestResponseTooLarge`
+was removed for the same reason — nothing could produce it. The status survives as a structured log integer
+because it is the input the exact-202 rule is decided from. The sentence says "did not acknowledge", never
+"failed to send": O2b proved a received answer cannot establish non-delivery.
+
+> **SUPERSEDED — AND THE PRIVACY GUARANTEE SURVIVED THE MOVE.** Those three call sites are gone: O3b and O3c
+> moved the reachable Backfill and Sync dispatches onto the generic dispatcher, and **O4 deleted
+> `SendIngestAsync` itself** together with the unreachable mock path. The rule did not leave with them — the
+> generic dispatcher reads **zero** bytes of a dispatch response, so no Odoo dispatch body is read today
+> either. `OdooTransport.SendAsync` survives for SOURCE-SIDE exchanges and keeps its own bounded-read rules.
 
 **Seven exception-object log sites, ALL SEVEN converted.** Six were unbounded `catch (Exception)` blocks over
 audit writes, a Vault existence check, a repository enumeration and the scheduler's whole per-connector

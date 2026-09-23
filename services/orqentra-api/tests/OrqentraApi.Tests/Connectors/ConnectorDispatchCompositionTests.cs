@@ -136,24 +136,25 @@ public sealed class ConnectorDispatchCompositionTests(ApiWebApplicationFactory f
     }
 
     /// <summary>
-    /// ITEM 11, O3c — "odoo-ingest" AND ITS TRANSPORT SURVIVE, AND THAT IS DELIBERATE.
+    /// ITEM 11, O4 — "odoo-ingest" IS RETIRED, AND THE GENERIC CLIENT IS WHAT REMAINS.
     ///
-    /// Odoo's own ingest client is no longer reached by ANY modern path: Sync converged in O3c, Backfill in
-    /// O3b. Its one remaining production reference is the unreachable legacy <c>RunMockSyncAsync</c>, whose
-    /// retirement is O4's — so the registration stays, and this test records WHY rather than asserting an
-    /// absence that would be wrong today. The two client names remain distinct, which is what keeps the
-    /// legacy path from silently inheriting the generic posture.
+    /// O3b and O3c removed every modern consumer of Odoo's own ingest client; O4 removed the last
+    /// unreachable one, <c>RunMockSyncAsync</c>, and the registration with it. A registered client nothing
+    /// resolves is the silent-default hazard O3a named, so it did not survive its last caller. The positive
+    /// control beside the absence is what makes this a proof rather than a statement about an empty
+    /// container.
     /// </summary>
     [Fact]
-    public void OdoosOwnIngestClient_RemainsRegisteredForTheO4OwnedLegacyPathOnly()
+    public void OdoosOwnIngestClient_IsRetired_WhileTheGenericOneRemains()
     {
         var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
 
-        clients.CreateClient(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name).Timeout
-            .Should().Be(Timeout.InfiniteTimeSpan, "O2b moved that bound onto the dispatch itself");
+        clients.CreateClient("odoo-ingest").Timeout
+            .Should().NotBe(Timeout.InfiniteTimeSpan,
+                "the name is unregistered now, so it yields HttpClient's default rather than O2b's posture");
 
-        OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name
-            .Should().NotBe(ConnectorRawEventDispatcher.ClientName,
-                "the legacy client is a separate registration and must not inherit the generic one");
+        // POSITIVE CONTROL: the generic dispatch client is still deliberately composed in this graph.
+        clients.CreateClient(ConnectorRawEventDispatcher.ClientName).Timeout
+            .Should().Be(Timeout.InfiniteTimeSpan);
     }
 }

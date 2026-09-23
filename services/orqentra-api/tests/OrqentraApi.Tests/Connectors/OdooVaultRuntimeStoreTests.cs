@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -66,7 +67,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var ingest      = new CountingIngestHandler(IngestSuccessResponse);
         var httpFactory = new VaultRuntimeHttpClientFactory(
-            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(ingest) });
+            new Dictionary<string, HttpClient> { [ConnectorRawEventDispatcher.ClientName] = new(ingest) });
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = new OdooModelSyncOrchestrator(
@@ -77,7 +78,7 @@ public sealed class OdooVaultRuntimeStoreTests
 
         var odooFactory = new VaultRuntimeOdooApiClientFactory();
         var svc = new OdooConnectorService(
-            repo, httpFactory, cfg, history, d5.Resolver,
+            repo, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
             D5TestWiring.BuildSyncOrchestrator(
@@ -433,7 +434,7 @@ public sealed class OdooVaultRuntimeStoreTests
     private static OdooConnectorService RebuildServiceWithVault(Harness h, FakeVaultClient vault)
     {
         var httpFactory = new VaultRuntimeHttpClientFactory(
-            new Dictionary<string, HttpClient> { [OdooIngestClient.Name] = new(h.Ingest) });
+            new Dictionary<string, HttpClient> { [ConnectorRawEventDispatcher.ClientName] = new(h.Ingest) });
         var orchestrator = new OdooModelSyncOrchestrator(
             h.History, new VaultRuntimeNoOpDiscoveryRepo(), OdooSyncDispatchHarness.Real(httpFactory),
             NullLogger<OdooModelSyncOrchestrator>.Instance);
@@ -442,7 +443,7 @@ public sealed class OdooVaultRuntimeStoreTests
         var store = new VaultSecretStore(vault);
         var odooFactory = new VaultRuntimeOdooApiClientFactory();
         return new OdooConnectorService(
-            h.Repo, httpFactory, h.Config, h.History, d5.Resolver,
+            h.Repo, h.History, d5.Resolver,
             D5TestWiring.Tester(h.Repo, store, odooFactory, d5.Configuration),
             h.Repo,
             D5TestWiring.BuildSyncOrchestrator(
@@ -496,15 +497,10 @@ file sealed class VaultRuntimeStubOdooClient : IOdooApiClient
 
 file sealed class VaultRuntimeHttpClientFactory(Dictionary<string, HttpClient> map) : IHttpClientFactory
 {
+    // ITEM 11, O4: the map is keyed on the GENERIC client directly. The O3c alias bridged
+    // connector-ingest onto a legacy-keyed entry; with odoo-ingest retired there is nothing to bridge.
     public HttpClient CreateClient(string name)
-        => map.TryGetValue(name, out var c) ? c
-        // ITEM 11, O3c: modern Sync dispatches through the GENERIC dispatcher, which resolves its own
-        // named client. This suite's map is keyed by Odoo's legacy ingest client, so the generic name is
-        // aliased onto the same entry - the handler under test keeps receiving the dispatch.
-        : name == OrqentraApi.Connectors.Framework.Dispatch.ConnectorRawEventDispatcher.ClientName
-          && map.TryGetValue(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name, out var ingest)
-            ? ingest
-            : new HttpClient();
+        => map.TryGetValue(name, out var c) ? c : new HttpClient();
 }
 
 file sealed class VaultRuntimeNoOpDiscoveryRepo : IOdooDiscoveryRepository

@@ -62,26 +62,6 @@ public static class OdooOutboundRegistration
             })
             .AddHttpMessageHandler<OdooOutboundGuardHandler>();
 
-        // ── Odoo's own ingest client (Item 11, O2b) ──────────────────────────────
-        //
-        // An INTERNAL destination, addressed from application configuration only — no tenant input reaches it,
-        // so it carries no destination guard and no DNS pinning. It exists separately from the generic
-        // "connector-ingest" client because Odoo owns an explicit per-dispatch deadline, which needs an infinite
-        // client timeout, and another connector depends on that client's 15-second timeout exactly as it is.
-        //
-        // The ambient behaviours are still turned off deliberately: an internal service that answered 3xx must
-        // never cause a raw-event POST to be replayed somewhere else, a shared cookie container has no business
-        // on a dispatch path, and an ambient proxy would be an unvalidated hop. Decompression stays off, so the
-        // response-size ceiling is measured against the bytes that actually arrive.
-        services.AddHttpClient(OdooIngestClient.Name, client => client.Timeout = Timeout.InfiniteTimeSpan)
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-            {
-                AllowAutoRedirect      = false,
-                UseCookies             = false,
-                UseProxy               = false,
-                AutomaticDecompression = DecompressionMethods.None,
-            });
-
         return services;
     }
 }

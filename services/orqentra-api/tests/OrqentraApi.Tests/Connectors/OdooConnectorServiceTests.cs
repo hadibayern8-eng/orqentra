@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework;
 using System.Net;
 using System.Text;
@@ -87,12 +88,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg         = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator= BuildOrchestrator(history, httpFactory, cfg);
-        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, cfg, history, orchestrator);
         return (svc, repo, store, history);
     }
 
@@ -126,12 +127,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory   = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(ingestHandler),
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(ingestHandler),
             });
 
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, cfg, history, orchestrator);
         return (svc, repo, store, history);
     }
 
@@ -660,10 +661,10 @@ public sealed class OdooConnectorServiceTests
         var ingestHttp  = new System.Net.Http.HttpClient(
             new FakeHttpMessageHandler(IngestSuccessResponse));
         var httpFactory2 = new NamedFakeHttpClientFactory(
-            new Dictionary<string, System.Net.Http.HttpClient> { [OdooIngestClient.Name] = ingestHttp });
+            new Dictionary<string, System.Net.Http.HttpClient> { [ConnectorRawEventDispatcher.ClientName] = ingestHttp });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.DuplicatesSkipped.Should().Be(1, "order 1043 unchanged");
@@ -921,12 +922,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
@@ -955,12 +956,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
@@ -1050,11 +1051,11 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(slowHandler),
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(slowHandler),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
-        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, httpFactory, cfg, history, orchestrator);
+        var svc = D5TestWiring.BuildOdooService(repo, store, odooFactory, cfg, history, orchestrator);
 
         await SeedOdooConnectorAsync(repo, OrgId);
         await repo.SeedLegacyOdooAsync(OrgId, store, new OdooConfigureRequest
@@ -1098,12 +1099,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse, HttpStatusCode.Accepted)),
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.EventsDispatched.Should().Be(0,
@@ -1175,12 +1176,12 @@ public sealed class OdooConnectorServiceTests
         var httpFactory2 = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg2          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator2 = BuildOrchestrator(history, httpFactory2, cfg2);
-        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, httpFactory2, cfg2, history, orchestrator2);
+        var svc2 = D5TestWiring.BuildOdooService(repo, store, factory2, cfg2, history, orchestrator2);
 
         var second = await svc2.SyncNowAsync(OrgId);
         second.DuplicatesSkipped.Should().Be(1, "order 1043 is unchanged");
@@ -1206,14 +1207,14 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
-            repo, httpFactory, cfg, history, d5.Resolver,
+            repo, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
             D5TestWiring.BuildSyncOrchestrator(
@@ -1271,7 +1272,7 @@ public sealed class OdooConnectorServiceTests
         var httpFactory = new NamedFakeHttpClientFactory(
             new Dictionary<string, System.Net.Http.HttpClient>
             {
-                [OdooIngestClient.Name] = new System.Net.Http.HttpClient(
+                [ConnectorRawEventDispatcher.ClientName] = new System.Net.Http.HttpClient(
                     new FakeHttpMessageHandler(IngestSuccessResponse)),
             });
         var cfg          = OrqentraApi.Tests.Secrets.TestVaultConfig.Build();
@@ -1280,7 +1281,7 @@ public sealed class OdooConnectorServiceTests
         var orchestrator = BuildOrchestrator(history, httpFactory, cfg);
         var d5 = D5TestWiring.BuildResolver(repo, cfg);
         var svc = new OdooConnectorService(
-            repo, httpFactory, cfg, history, d5.Resolver,
+            repo, history, d5.Resolver,
             D5TestWiring.Tester(repo, store, odooFactory, d5.Configuration),
             repo,
             D5TestWiring.BuildSyncOrchestrator(
@@ -1456,15 +1457,10 @@ file sealed class FakeOdooApiClientFactory(FakeOdooApiClient client) : IOdooApiC
 file sealed class NamedFakeHttpClientFactory(Dictionary<string, System.Net.Http.HttpClient> map)
     : System.Net.Http.IHttpClientFactory
 {
+    // ITEM 11, O4: the map is keyed on the GENERIC client directly. The O3c alias bridged
+    // connector-ingest onto a legacy-keyed entry; with odoo-ingest retired there is nothing to bridge.
     public System.Net.Http.HttpClient CreateClient(string name)
-        => map.TryGetValue(name, out var c) ? c
-        // ITEM 11, O3c: modern Sync dispatches through the GENERIC dispatcher, which resolves its own
-        // named client. This suite's map is keyed by Odoo's legacy ingest client, so the generic name is
-        // aliased onto the same entry - the handler under test keeps receiving the dispatch.
-        : name == OrqentraApi.Connectors.Framework.Dispatch.ConnectorRawEventDispatcher.ClientName
-          && map.TryGetValue(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name, out var ingest)
-            ? ingest
-            : new System.Net.Http.HttpClient();
+        => map.TryGetValue(name, out var c) ? c : new System.Net.Http.HttpClient();
 }
 
 // Fake HTTP handler that holds each response until an external Task resolves.

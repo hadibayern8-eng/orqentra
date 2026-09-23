@@ -451,9 +451,14 @@ public sealed class OdooBackfillDispatcherConvergenceTests
 
     /// <summary>
     /// THE REACHABLE BACKFILL SOURCE NO LONGER OWNS A TRANSPORT. Asserted against the file because a
-    /// behavioural test cannot prove the ABSENCE of a second path someone might add later. Scoped to this
-    /// one executor on purpose: Sync still owns <c>odoo-ingest</c> and <c>OdooTransport.SendIngestAsync</c>
-    /// until O3c, so a repository-wide assertion would be wrong.
+    /// behavioural test cannot prove the ABSENCE of a second path someone might add later.
+    ///
+    /// WHY THE SCOPE IS ONE EXECUTOR, AND WHY IT STAYS THAT WAY. When this was written, Sync still used the
+    /// Odoo-specific ingest path — it owned <c>odoo-ingest</c> and <c>OdooTransport.SendIngestAsync</c> until
+    /// O3c — so a repository-wide assertion would have been false. O3c subsequently converged Sync onto the
+    /// generic dispatcher, and O4 later retired the now-dead legacy transport outright. The scope stays on
+    /// this one executor regardless, because Odoo's source-side API clients legitimately speak HTTP to the
+    /// tenant's instance. The assertions below are unchanged.
     /// </summary>
     [Fact]
     public void TheBackfillExecutor_HoldsNoIngestTransportOfItsOwn()

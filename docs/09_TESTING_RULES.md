@@ -405,10 +405,12 @@ or retain it — and two of those are unsafe in opposite directions.
   TRAILING parameter — which compiles against every existing construction site — and confirm the
   constructor-inventory test fails. That turns "the absence is the control" into a tested claim.
 - **Scope a structural scan to the files the slice actually converged, and prove the scope is real.**
-  Asserting repository-wide that Odoo contains no `SendIngestAsync` would be false: an O4-owned dead
-  legacy method still holds it. The scan therefore names the two modern files, and a COMPANION test
-  asserts the legacy file still contains the forbidden vocabulary — otherwise the scoped scan would pass
-  merely because the words had vanished everywhere, which is the vacuity it exists to avoid.
+  At O3c, asserting repository-wide that Odoo contained no `SendIngestAsync` would have been false: an
+  O4-owned dead legacy method still held it. The scan therefore names the two modern files, and a COMPANION
+  test proves the scope is narrow rather than vacuous — at O3c by asserting the legacy file still contained
+  the forbidden vocabulary, and, since **O4 retired that path**, by anchoring on the source-side Odoo
+  transport that legitimately survives (see "Retiring dead code…" below). Without some such anchor the scoped
+  scan would pass merely because the words had vanished everywhere, which is the vacuity it exists to avoid.
 - **Invert a scope-fence test; do not delete it.** `TheSyncDispatch_ResolvesOdoosOwnIngestClient` proved
   the pre-cutover posture. Deleting it would have left "Sync no longer uses `odoo-ingest`" as a sentence
   in a commit message; reversing it makes the new posture a property of the build. The same test also
@@ -441,5 +443,33 @@ or retain it — and two of those are unsafe in opposite directions.
   `.Contention` is not), otherwise a future false positive would be "fixed" by weakening the rule. Each
   scanned file also asserts a symbol it MUST contain: without that, a scan of an empty, renamed or wrong
   file reports every forbidden name absent and passes while proving nothing. And scope the ban to the
-  files the slice actually converged, with a companion test proving a still-legacy file DOES contain the
-  vocabulary — a repository-wide ban would be both false and unprovable.
+  files the slice actually converged, with a companion test proving the scope is real — at O3c that was a
+  still-legacy file that DID contain the vocabulary; after O4 retired that file's island, the anchor is the
+  source-side transport that survives. A repository-wide ban would be both false and unprovable.
+
+### Retiring dead code without retiring the guarantees it happened to carry
+
+Added by Item 11, O4, which deleted Odoo's dead private ingest machinery.
+
+- **A test that reflects into a private helper is anchored to an IMPLEMENTATION, not to the invariant.**
+  `TenantIsolationTests` proved the `odoo_synced_records` key is organization-scoped by reflecting into
+  `OdooConnectorService.ComputeIdempotencyKey`. That copy belonged to a dead island; deleting it would have
+  silently removed a tenant-isolation guard while every other test stayed green. The invariant lived on in
+  the two reachable producers, so the guard moved to **both**, checked INDEPENDENTLY — comparing the two
+  against each other would only prove they agree, including agreeing on being wrong. **Before deleting a
+  private helper, search for REFLECTIVE references: no symbol search finds a method reached by string.**
+- **Enumerate test-side CONSTRUCTIONS of a type, not just references to the member you are removing.**
+  Removing `OdooHttpDeadlines.Ingest` broke a rig that constructed the whole record — a file the scope audit
+  had never listed, because the audit searched production ownership and known pins. A record's constructor
+  is a reference too.
+- **A vestigial carrier is test-only baggage, and it should not survive the thing it carried.** That rig had
+  been borrowing an Odoo deadline record to hold the GENERIC dispatcher's deadline. The fix was a plain
+  `TimeSpan`, not keeping a production member alive so a fixture could keep borrowing it.
+- **An absence proof needs an instrument that can express absence.** The existing `BuildPipeline` helper
+  asserts the named client IS registered, so it could not be used to prove one is gone; the registration
+  options had to be queried directly. A helper with a built-in guard is the wrong tool for the inverse
+  claim, and reusing it produces a confusing failure rather than a proof.
+- **When a scoped scan's anti-vacuity anchor is what you are deleting, move the anchor.** O3c proved its
+  modern-Sync HTTP prohibition was narrow by asserting the legacy file still CONTAINED the forbidden
+  vocabulary. O4 deleted that file's island, so the anchor moved to the capability that legitimately
+  survives — Odoo's source-side transport — and a probe that breaks that positive control is detected.

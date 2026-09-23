@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework.Dispatch;
+
 namespace OrqentraApi.Connectors.Odoo.Outbound;
 
 /// <summary>
@@ -24,18 +26,20 @@ public sealed record OdooHttpDeadlines(
     TimeSpan Auth,
     TimeSpan Metadata,
     TimeSpan DataPage,
-    TimeSpan Ingest,
     TimeSpan DiscoveryOperation)
 {
     /// <summary>
     /// Production values. Auth is one small round trip; metadata is a <c>fields_get</c>; a data page carries 200
-    /// records and may come from a slow self-hosted instance; ingest is Orqentra's own service on the same
-    /// network; the discovery operation covers a 46-model catalog end to end.
+    /// records and may come from a slow self-hosted instance; the discovery operation covers a 46-model catalog
+    /// end to end.
+    ///
+    /// THESE ARE SOURCE-SIDE BOUNDS ONLY (Item 11, O4). The <c>Ingest</c> member is gone: every reachable Odoo
+    /// dispatch goes through <see cref="ConnectorRawEventDispatcher"/>, which owns its own deadline, and the
+    /// dead legacy client this value used to bound was retired with it.
     /// </summary>
     public static OdooHttpDeadlines Default { get; } = new(
         Auth:               TimeSpan.FromSeconds(15),
         Metadata:           TimeSpan.FromSeconds(30),
         DataPage:           TimeSpan.FromSeconds(60),
-        Ingest:             TimeSpan.FromSeconds(15),
         DiscoveryOperation: TimeSpan.FromMinutes(5));
 }

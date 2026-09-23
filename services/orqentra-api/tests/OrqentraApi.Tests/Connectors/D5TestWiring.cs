@@ -200,7 +200,6 @@ public static class D5TestWiring
         InMemoryConnectorRepository repository,
         OrqentraApi.Secrets.ISecretStore secretStore,
         IOdooApiClientFactory apiClientFactory,
-        IHttpClientFactory httpClientFactory,
         IConfiguration configuration,
         IOdooSyncHistoryRepository history,
         OdooModelSyncOrchestrator orchestrator)
@@ -209,7 +208,7 @@ public static class D5TestWiring
         var events = new InMemoryEventRepository();
 
         return new OdooConnectorService(
-            repository, httpClientFactory, configuration, history, resolver,
+            repository, history, resolver,
             Tester(repository, secretStore, apiClientFactory, configRepo),
             repository,
             BuildSyncOrchestrator(

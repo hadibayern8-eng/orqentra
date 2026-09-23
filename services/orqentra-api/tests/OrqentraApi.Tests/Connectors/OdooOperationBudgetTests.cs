@@ -4,6 +4,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Adapters;
@@ -182,7 +183,7 @@ public sealed class OdooOperationBudgetTests
             Source      = source,
             ModelBudget = TimeSpan.FromMilliseconds(400),
             // A dispatch deadline far longer than the budget: only the budget can end this run.
-            Deadlines   = OdooHttpDeadlines.Default with { Ingest = TimeSpan.FromMinutes(5) },
+            DispatchDeadline = TimeSpan.FromMinutes(5),
             IngestStalls = true,
         };
 
@@ -210,7 +211,7 @@ public sealed class OdooOperationBudgetTests
         {
             Source       = source,
             ModelBudget  = TimeSpan.FromMinutes(10),
-            Deadlines    = OdooHttpDeadlines.Default with { Ingest = TimeSpan.FromMilliseconds(200) },
+            DispatchDeadline = TimeSpan.FromMilliseconds(200),
             IngestStalls = true,
         };
 
@@ -509,7 +510,7 @@ public sealed class OdooOperationBudgetTests
         var rig = new BackfillBudgetRig
         {
             ModelBudget  = TimeSpan.FromMilliseconds(400),
-            Deadlines    = OdooHttpDeadlines.Default with { Ingest = TimeSpan.FromMinutes(5) },
+            DispatchDeadline = TimeSpan.FromMinutes(5),
             IngestStalls = true,
         };
 
@@ -527,7 +528,7 @@ public sealed class OdooOperationBudgetTests
         var rig = new BackfillBudgetRig
         {
             ModelBudget  = TimeSpan.FromMinutes(10),
-            Deadlines    = OdooHttpDeadlines.Default with { Ingest = TimeSpan.FromMilliseconds(200) },
+            DispatchDeadline = TimeSpan.FromMilliseconds(200),
             IngestStalls = true,
         };
 
@@ -638,7 +639,11 @@ public sealed class OdooOperationBudgetTests
     {
         public required IOdooApiClient Source { get; init; }
         public TimeSpan ModelBudget { get; init; } = TimeSpan.FromMinutes(10);
-        public OdooHttpDeadlines Deadlines { get; init; } = OdooHttpDeadlines.Default;
+        // ITEM 11, O4. The per-dispatch bound belongs to the GENERIC dispatcher, so the rig carries a
+        // plain TimeSpan. It used to borrow OdooHttpDeadlines.Ingest purely as a carrier; that member
+        // is retired with the dead legacy client, and keeping it alive for a fixture would have been
+        // test-only baggage masquerading as a production bound.
+        public TimeSpan DispatchDeadline { get; init; } = ConnectorRawEventDispatcher.DispatchDeadline;
         public bool IngestStalls { get; init; }
 
         /// <summary>The exact exception the ingest transport raises, for the classification matrix.</summary>
@@ -682,11 +687,11 @@ public sealed class OdooOperationBudgetTests
 
             Task<MultiModelSyncOutcome> Run(IHttpClientFactory clients, string ingestUrl = "http://ingest.invalid")
                 // ITEM 11, O3c: the per-dispatch bound is the DISPATCHER's now, so the millisecond value
-                // this rig drives is injected there instead of into the orchestrator. Deadlines.Ingest
+                // this rig drives is injected there instead of into the orchestrator. DispatchDeadline
                 // remains the rig's way of naming it, exactly as the Backfill rig does since O3b.
                 => new OdooModelSyncOrchestrator(
                     History, new FixedDiscovery(null),
-                    OdooSyncDispatchHarness.Real(clients, ingestUrl, deadline: Deadlines.Ingest),
+                    OdooSyncDispatchHarness.Real(clients, ingestUrl, deadline: DispatchDeadline),
                     NullLogger<OdooModelSyncOrchestrator>.Instance, TimeProvider.System,
                     OdooScanLimits.Default with { ModelTimeBudget = ModelBudget })
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
@@ -700,7 +705,11 @@ public sealed class OdooOperationBudgetTests
     private sealed class BackfillBudgetRig
     {
         public TimeSpan ModelBudget { get; init; } = TimeSpan.FromMinutes(10);
-        public OdooHttpDeadlines Deadlines { get; init; } = OdooHttpDeadlines.Default;
+        // ITEM 11, O4. The per-dispatch bound belongs to the GENERIC dispatcher, so the rig carries a
+        // plain TimeSpan. It used to borrow OdooHttpDeadlines.Ingest purely as a carrier; that member
+        // is retired with the dead legacy client, and keeping it alive for a fixture would have been
+        // test-only baggage masquerading as a production bound.
+        public TimeSpan DispatchDeadline { get; init; } = ConnectorRawEventDispatcher.DispatchDeadline;
         public bool IngestStalls { get; init; }
 
         /// <summary>The exact status the ingest boundary answers with, for the acknowledgement matrix.</summary>
@@ -728,7 +737,7 @@ public sealed class OdooOperationBudgetTests
                 // ITEM 11, O3b. The ingest deadline moved OUT of this executor: the generic dispatcher owns
                 // it now, so the budget rig drives it there instead of through an Odoo deadline record. The
                 // model budget still clamps the call, so the effective bound is unchanged.
-                OdooBackfillDispatchHarness.Real(ingest, deadline: Deadlines.Ingest),
+                OdooBackfillDispatchHarness.Real(ingest, deadline: DispatchDeadline),
                 NullLogger<OdooBackfillExecutor>.Instance, TimeProvider.System,
                 OdooScanLimits.Default with { ModelTimeBudget = ModelBudget });
 

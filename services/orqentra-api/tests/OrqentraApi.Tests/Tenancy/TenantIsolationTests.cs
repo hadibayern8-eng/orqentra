@@ -247,19 +247,37 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
         // Guards the load-bearing isolation invariant: the Odoo idempotency key
         // (the global primary key of odoo_synced_records) must include
         // organization_id, or two tenants syncing the same record would collide.
-        var method = typeof(OdooConnectorService).GetMethod(
-            "ComputeIdempotencyKey", BindingFlags.NonPublic | BindingFlags.Static);
-        method.Should().NotBeNull(
-            "ComputeIdempotencyKey must exist — tenant isolation of Odoo sync depends on it");
-
-        string Key(string orgId) => (string)method!.Invoke(null, new object[]
+        //
+        // ITEM 11, O4 — THIS GUARD MOVED TO THE LIVE KEY PRODUCERS. It used to reflect into
+        // OdooConnectorService.ComputeIdempotencyKey, which belonged to the dead RunMockSyncAsync island
+        // that O4 deleted. The invariant did not die with it: EVERY reachable path that writes a claim
+        // computes its own key, so each one is checked INDEPENDENTLY here. Comparing the two against each
+        // other would only prove they agree — including agreeing on being wrong.
+        var producers = new[]
         {
-            orgId, "conn-1", "sale.order", "42", "order_created", "2026-01-01 00:00:00",
-        })!;
+            ("Sync",     typeof(OdooModelSyncOrchestrator)),
+            ("Backfill", typeof(OdooBackfillExecutor)),
+        };
 
-        Key(OrgA).Should().NotBe(Key(OrgB),
-            "the same source record in two orgs must produce different idempotency keys");
-        Key(OrgA).Should().Be(Key(OrgA), "the key must be deterministic for a given org");
+        foreach (var (name, owner) in producers)
+        {
+            var method = owner.GetMethod(
+                "ComputeIdempotencyKey", BindingFlags.NonPublic | BindingFlags.Static);
+            method.Should().NotBeNull(
+                $"{name} ({owner.Name}) must still compute an idempotency key — tenant isolation of "
+                + "odoo_synced_records depends on every live producer doing so");
+
+            string Key(string orgId) => (string)method!.Invoke(null, new object[]
+            {
+                orgId, "conn-1", "sale.order", "42", "order_created", "2026-01-01 00:00:00",
+            })!;
+
+            Key(OrgA).Should().NotBe(Key(OrgB),
+                "{0} ({1}): the same source record in two orgs must produce different idempotency keys",
+                name, owner.Name);
+            Key(OrgA).Should().Be(Key(OrgA),
+                "{0} ({1}): the key must be deterministic for a given org", name, owner.Name);
+        }
     }
 
     // ── Invitation isolation ───────────────────────────────────────────────────

@@ -46,8 +46,9 @@ public static class OdooClaimLease
     /// number, has to be correct.
     ///
     /// Referencing the live owner directly is what keeps this arithmetic true — a changed deadline cannot drift
-    /// away from the lease that depends on it. <c>OdooHttpDeadlines.Ingest</c> still exists and still bounds the
-    /// O4-owned dead legacy path, but it bounds nothing this lease has to survive.
+    /// away from the lease that depends on it. O4 then retired the dead legacy Odoo ingest client altogether, so
+    /// <c>OdooHttpDeadlines</c> now carries SOURCE-SIDE bounds only and has no ingest member at all: this
+    /// dispatcher deadline is the one and only bound a claim's lifetime depends on.
     /// </summary>
     public static TimeSpan AssumedIngestTimeout => ConnectorRawEventDispatcher.DispatchDeadline;
 

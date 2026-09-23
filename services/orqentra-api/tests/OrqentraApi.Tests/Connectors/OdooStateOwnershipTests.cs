@@ -56,12 +56,15 @@ public sealed class OdooStateOwnershipTests
     /// ITEM 11, O3c — THE LEASE MUST TRACK THE DEADLINE THAT ACTUALLY GOVERNS A CLAIM-OWNING DISPATCH.
     ///
     /// THIS ASSERTS A SYMBOL RELATIONSHIP, NOT A NUMBER, AND THE DIFFERENCE IS THE WHOLE POINT.
-    /// <c>OdooHttpDeadlines.Default.Ingest</c> and <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/>
-    /// are BOTH 15 seconds today, so an assertion written as <c>Be(TimeSpan.FromSeconds(15))</c> — or one
-    /// still pointing at the Odoo deadline — would pass either way and prove nothing. After O3b and O3c the
-    /// only dispatch that can hold an Odoo claim open is the GENERIC one, so the lease arithmetic has to be
-    /// anchored to the generic deadline; if someone later changes one of the two, exactly one of them must
-    /// move the lease, and this test is what makes that true.
+    /// At O3c, <c>OdooHttpDeadlines.Default.Ingest</c> and
+    /// <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/> were BOTH 15 seconds, so an assertion
+    /// written as <c>Be(TimeSpan.FromSeconds(15))</c> — or one still pointing at the Odoo deadline — would
+    /// have passed either way and proved nothing. After O3b and O3c the only dispatch that can hold an Odoo
+    /// claim open is the GENERIC one, so the lease arithmetic is anchored to the generic deadline.
+    ///
+    /// O4 then removed the Odoo <c>Ingest</c> member outright, so the lease's authority today is
+    /// <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/> and nothing else. The relationship is still
+    /// asserted as a SYMBOL, because that is what keeps a future second deadline from drifting the arithmetic.
     /// </summary>
     [Fact]
     public void TheLeaseArithmetic_TracksTheGenericDispatcherDeadline_NotOdoosOwn()
@@ -753,16 +756,18 @@ public sealed class OdooClaimLeaseCompositionTests(ApiWebApplicationFactory fact
     : IClassFixture<ApiWebApplicationFactory>
 {
     [Fact]
-    public void TheDispatchBound_IsTheExplicitIngestDeadline_NotAClientTimeout()
+    public void TheDispatchBound_IsTheGenericDispatcherDeadline_NotAClientTimeout()
     {
         var clients = factory.Services.GetRequiredService<IHttpClientFactory>();
 
-        // What the lease assumes IS what a dispatch is given: one value, in one place.
-        OdooClaimLease.AssumedIngestTimeout.Should().Be(OdooHttpDeadlines.Default.Ingest);
+        // What the lease assumes IS what a dispatch is given: one value, in one place. Since O3c that owner
+        // is the generic dispatcher, and since O4 there is no Odoo ingest deadline left to confuse it with.
+        OdooClaimLease.AssumedIngestTimeout.Should().Be(ConnectorRawEventDispatcher.DispatchDeadline);
 
         // And the client itself imposes nothing — under ResponseHeadersRead its timeout would not bound the
         // body anyway, and a second timer would only race the deadline to classify the same stall.
-        clients.CreateClient(OdooIngestClient.Name).Timeout.Should().Be(Timeout.InfiniteTimeSpan);
+        clients.CreateClient(ConnectorRawEventDispatcher.ClientName).Timeout
+            .Should().Be(Timeout.InfiniteTimeSpan);
     }
 
     [Fact]

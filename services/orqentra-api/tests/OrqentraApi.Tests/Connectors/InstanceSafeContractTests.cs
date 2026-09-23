@@ -146,8 +146,6 @@ public sealed class InstanceSafeContractTests
         // side effect" part of the assertion rather than a claim about it.
         var sync = new OdooConnectorService(
             repo,
-            new UnreachableHttpClientFactory(),
-            cfg,
             new InMemoryOdooSyncHistoryRepository(),
             D5TestWiring.BuildResolver(repo, cfg).Resolver,
             D5TestWiring.Tester(repo, new InMemorySecretStore(),

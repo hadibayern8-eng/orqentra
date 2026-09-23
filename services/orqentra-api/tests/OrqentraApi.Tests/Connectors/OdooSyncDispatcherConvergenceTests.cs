@@ -692,11 +692,15 @@ public sealed class OdooSyncDispatcherConvergenceTests
     /// subsequently done with it. Reading a body and throwing it away is still reading it.
     ///
     /// SCOPED TO THE TWO MODERN FILES ON PURPOSE. This is NOT a repository-wide ban on
-    /// <see cref="HttpClient"/>: Odoo's source-side API clients legitimately speak HTTP, and the O4-owned
-    /// dead legacy <c>RunMockSyncAsync</c> still holds <c>odoo-ingest</c> and
-    /// <c>OdooTransport.SendIngestAsync</c>. Both remain untouched, and
-    /// <see cref="TheLegacyPath_StillHoldsTheTransport_SoTheScopedScanIsMeaningful"/> proves this scan is
-    /// narrow rather than vacuous.
+    /// <see cref="HttpClient"/>: Odoo's source-side API clients legitimately speak HTTP to the tenant's own
+    /// instance, which is why the prohibition names files rather than the repository.
+    ///
+    /// THE ANTI-VACUITY ANCHOR MOVED IN O4. At O3c completion the anchor was the dead legacy
+    /// <c>RunMockSyncAsync</c>, which still held <c>odoo-ingest</c> and <c>OdooTransport.SendIngestAsync</c>;
+    /// asserting they were still findable there proved the scan was narrow rather than vacuous. O4 retired
+    /// that path and both of those symbols, so that anchor could no longer prove anything. It now points at
+    /// the capability that legitimately SURVIVES — see
+    /// <see cref="SourceSideOdooTransport_StillSpeaksHttp_SoTheScopedScanIsMeaningful"/>.
     ///
     /// MATCHING IS TOKEN-AWARE, NOT SUBSTRING. A naive <c>.Content</c> search matches
     /// <c>SkipReason.Contention</c>, which is legitimate domain vocabulary in this very file; the word
@@ -780,28 +784,41 @@ public sealed class OdooSyncDispatcherConvergenceTests
             .Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
 
     /// <summary>
-    /// ANTI-VACUITY FOR THE TEST ABOVE: the forbidden strings must still be findable in the O4-owned legacy
-    /// file, otherwise the scan above would pass merely because the vocabulary disappeared everywhere.
+    /// ANTI-VACUITY FOR THE TEST ABOVE, RE-ANCHORED BY O4.
+    ///
+    /// Until O4 this pointed at the dead legacy <c>RunMockSyncAsync</c> path, which still held the ingest
+    /// vocabulary the scan forbids. That path is now deleted, so the anchor moves to the capability that
+    /// legitimately SURVIVES: Odoo's source-side transport. Odoo genuinely speaks HTTP to the tenant's
+    /// own instance, and the modern-Sync prohibition is narrow precisely because of that. Without this
+    /// anchor the scan above could pass merely because HTTP vocabulary had vanished from the repository,
+    /// which would mean the connector had stopped working rather than that the rule was being honoured.
     /// </summary>
     [Fact]
-    public void TheLegacyPath_StillHoldsTheTransport_SoTheScopedScanIsMeaningful()
+    public void SourceSideOdooTransport_StillSpeaksHttp_SoTheScopedScanIsMeaningful()
     {
-        var legacy = ProductionSource("OdooConnectorService.cs");
+        var transport = ProductionSource("Outbound/OdooTransport.cs");
+        transport.Should().Contain("SendAsync", "the source-side exchange survives O4");
+        transport.Should().Contain("HttpClient", "it genuinely speaks HTTP to the tenant's Odoo");
+        transport.Should().NotContain("SendIngestAsync", "only the ingest variant was retired");
 
-        legacy.Should().Contain("RunMockSyncAsync", "the dead legacy method whose retirement is O4's");
-        legacy.Should().Contain("SendIngestAsync");
-        legacy.Should().Contain("OdooIngestClient.Name");
+        var client = ProductionSource("OdooApiClient/OdooXmlRpcClient.cs");
+        client.Should().Contain("OdooTransport.SendAsync",
+            "a real source API client still reaches Odoo through that surviving exchange");
     }
 
     /// <summary>
     /// ITEM 11, O3c — THE LEASE/DEADLINE COUPLING, PINNED AT THE SYMBOL AND NOT AT THE NUMBER.
     ///
-    /// A VALUE ASSERTION CANNOT PROVE THIS, AND A PROBE SAID SO. <c>OdooHttpDeadlines.Default.Ingest</c> and
-    /// <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/> are BOTH 15 seconds, so
-    /// <c>AssumedIngestTimeout.Should().Be(ConnectorRawEventDispatcher.DispatchDeadline)</c> passes whichever
-    /// of the two the property is written against. The O3c probe that repointed it back at the Odoo deadline
-    /// was NOT DETECTED by that assertion alone — the suite stayed green while the lease tracked a deadline
-    /// that no longer governs any claim.
+    /// A VALUE ASSERTION CANNOT PROVE THIS, AND A PROBE SAID SO. At O3c,
+    /// <c>OdooHttpDeadlines.Default.Ingest</c> and <see cref="ConnectorRawEventDispatcher.DispatchDeadline"/>
+    /// were BOTH 15 seconds, so <c>AssumedIngestTimeout.Should().Be(...)</c> passed whichever of the two the
+    /// property was written against. The O3c probe that repointed it back at the Odoo deadline was NOT
+    /// DETECTED by that assertion alone — the suite stayed green while the lease tracked a deadline that no
+    /// longer governed any claim.
+    ///
+    /// O4 then removed the Odoo <c>Ingest</c> member outright, so those two constants can no longer coincide.
+    /// The source pin below is kept anyway, because what it defends against is a FUTURE second deadline
+    /// silently decoupling the arithmetic again — which is exactly how this gap arose the first time.
     ///
     /// So the authority is asserted where it is actually expressed: in the source. After O3b and O3c the only
     /// dispatch that can hold an Odoo claim open is the generic one, and this is what makes a future edit to

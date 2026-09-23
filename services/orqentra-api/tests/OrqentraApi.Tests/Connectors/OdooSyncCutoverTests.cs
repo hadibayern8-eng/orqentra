@@ -454,7 +454,7 @@ public sealed class OdooSyncCutoverTests
                 NullLogger<OdooModelSyncOrchestrator>.Instance);
 
             var service = new OdooConnectorService(
-                repository, ingest, cfg, history, resolver,
+                repository, history, resolver,
                 D5TestWiring.Tester(repository, secrets, clients, configuration),
                 repository,
                 D5TestWiring.BuildSyncOrchestrator(

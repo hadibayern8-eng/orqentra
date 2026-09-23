@@ -104,7 +104,6 @@ public sealed class OdooTransportBoundsTests
             Auth:               TimeSpan.FromMilliseconds(150),
             Metadata:           TimeSpan.FromMilliseconds(600),
             DataPage:           TimeSpan.FromMilliseconds(1500),
-            Ingest:             TimeSpan.FromMilliseconds(150),
             DiscoveryOperation: TimeSpan.FromMinutes(5));
 
         var probe = new DeadlineProbeHandler();
@@ -255,80 +254,6 @@ public sealed class OdooTransportBoundsTests
         error.Should().BeOfType<OdooTransportException>();
         pool.Returned.Should().ContainSingle("an abandoned read must not leak the buffer it borrowed");
         pool.EveryReturnCleared.Should().BeTrue();
-    }
-
-    // ── INGEST ────────────────────────────────────────────────────────────────
-
-    [Fact]
-    public async Task AnAcceptedDispatch_NeverReadsTheIngestResponseBody()
-    {
-        var accepted = Handlers.DeclaredLength(declared: 8, actual: 8);
-        using var client = InfiniteTimeoutClient(accepted.Handler);
-
-        var outcome = await WithinWindow(() => OdooTransport.SendIngestAsync(
-            client, Post(), TimeSpan.FromSeconds(5), OdooTransportMessages.IngestTimedOut,
-            CancellationToken.None, failureBodyMaxBytes: 64));
-
-        outcome.IsSuccess.Should().BeTrue();
-        outcome.Body.Should().BeNull();
-        accepted.WasRead.Should().BeFalse("acceptance is the status; the bytes are of no use to the connector");
-    }
-
-    [Fact]
-    public async Task ARejectedDispatch_ReadsItsReasonUnderTheDiagnosticCap()
-    {
-        using var client = InfiniteTimeoutClient(
-            Handlers.Undeclared(Encoding.UTF8.GetBytes("schema_version unsupported"), HttpStatusCode.BadRequest));
-
-        var outcome = await WithinWindow(() => OdooTransport.SendIngestAsync(
-            client, Post(), TimeSpan.FromSeconds(5), OdooTransportMessages.IngestTimedOut,
-            CancellationToken.None, failureBodyMaxBytes: 64));
-
-        outcome.IsSuccess.Should().BeFalse();
-        outcome.Body.Should().NotBeNull();
-        Encoding.UTF8.GetString(outcome.Body!.Memory.Span).Should().Be("schema_version unsupported");
-        outcome.Body.Dispose();
-    }
-
-    [Fact]
-    public async Task ARejectionLongerThanTheDiagnosticCap_IsRefusedRatherThanCarried()
-    {
-        using var client = InfiniteTimeoutClient(
-            Handlers.Undeclared(new byte[65], HttpStatusCode.BadRequest));
-
-        var outcome = await WithinWindow(() => OdooTransport.SendIngestAsync(
-            client, Post(), TimeSpan.FromSeconds(5), OdooTransportMessages.IngestTimedOut,
-            CancellationToken.None, failureBodyMaxBytes: 64));
-
-        outcome.BodyTooLarge.Should().BeTrue();
-        outcome.Body.Should().BeNull();
-    }
-
-    [Fact]
-    public async Task AStalledDispatch_EndsAtTheIngestDeadline_WithTheIngestMessage()
-    {
-        using var client = InfiniteTimeoutClient(Handlers.HeadersNeverArrive());
-
-        var error = await CaptureAsync(() => OdooTransport.SendIngestAsync(
-            client, Post(), TimeSpan.FromMilliseconds(200), OdooTransportMessages.IngestTimedOut,
-            CancellationToken.None));
-
-        error.Should().BeOfType<OdooTransportException>()
-            .Which.Message.Should().Be(OdooTransportMessages.IngestTimedOut);
-    }
-
-    [Fact]
-    public async Task AnEnclosingBudget_EndsADispatchAsCancellation_NotAsAnIngestFailure()
-    {
-        using var client = InfiniteTimeoutClient(Handlers.HeadersNeverArrive());
-        using var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
-
-        var error = await CaptureAsync(() => OdooTransport.SendIngestAsync(
-            client, Post(), TimeSpan.FromSeconds(30), OdooTransportMessages.IngestTimedOut, budget.Token));
-
-        error.Should().BeAssignableTo<OperationCanceledException>(
-            "only the caller knows which of its own budgets that was");
-        error.Should().NotBeOfType<OdooTransportException>();
     }
 
     // ── XML HARDENING ─────────────────────────────────────────────────────────

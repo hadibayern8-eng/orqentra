@@ -1,11 +1,7 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Models;
-using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Connectors.Odoo;
@@ -39,8 +35,6 @@ namespace OrqentraApi.Connectors.Odoo;
 /// </summary>
 public sealed class OdooConnectorService(
     IConnectorRepository          repository,
-    IHttpClientFactory            httpClientFactory,
-    IConfiguration                configuration,
     IOdooSyncHistoryRepository    historyRepository,
     IOdooExecutionConfigurationResolver resolver,
     OdooConnectionTester                connectionTester,
@@ -49,30 +43,10 @@ public sealed class OdooConnectorService(
         OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> sync,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
-    private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
-
-    // Stable base date for mock events — keeps idempotency keys identical across runs.
-    private static readonly DateTimeOffset MockEventBase =
-        new(2026, 1, 15, 8, 0, 0, TimeSpan.Zero);
-    private static readonly string MockWriteDate = "2026-01-15 10:00:00";
-
     // Surfaced when a CONFIGURED connector's required secret is absent from the secret store.
     // Deliberately describes the operator action without naming the backing store implementation
     // (PostgreSQL/Vault) to the caller.
     private const string MissingCredentialMessage = OdooConnectionTester.MissingCredentialMessage;
-
-    private static readonly (string Name, string Partner, double Amount, int Id)[] MockOrderData =
-    {
-        ("SO/2026/01042", "Acme Industries Ltd",      45600.0, 1042),
-        ("SO/2026/01043", "Pacific Rim Technologies", 12800.0, 1043),
-        ("SO/2026/01044", "Northern Supply Chain Co",  7500.0, 1044),
-    };
-
-    private readonly record struct MappedRecord(
-        object Event,
-        string RecordId,
-        string WriteDate,
-        DateTimeNormalizationResult? NormInfo = null);
 
     // THE OVERLAP LOCK MOVED TO OdooSyncExecutor AND MUST NOT BE DUPLICATED HERE. Two static
     // dictionaries keyed on the same connector id would be two independent guards: a sync entering
@@ -248,220 +222,8 @@ public sealed class OdooConnectorService(
 
     // GetConfigAsync is RETIRED — see IOdooConnectorService.
 
-    // ── Core sync logic ───────────────────────────────────────────────────────
-
-
-    private async Task<OdooSyncResult> RunMockSyncAsync(
-        ConnectorRecord connector, Guid connectorId, string organizationId,
-        string syncMode, Guid syncRunId, CancellationToken ct)
-    {
-        var rawRecords = BuildMockRecords(connectorId.ToString(), organizationId);
-        var ingestUrl  = IngestBaseUrl();
-        var httpClient = httpClientFactory.CreateClient(OdooIngestClient.Name);
-
-        var dispatched        = 0;
-        var duplicatesSkipped = 0;
-        var failedDispatch    = 0;
-
-        foreach (var rec in rawRecords)
-        {
-            var key = ComputeIdempotencyKey(
-                organizationId, connectorId.ToString(), "sale.order",
-                rec.RecordId, "order_created", rec.WriteDate);
-
-            // Unreachable dead code (see the note below), kept compiling against the O1a ownership contract
-            // so no unfenced claim mutation survives anywhere. Its retirement is O4's.
-            var claim = await historyRepository.AcquireSyncedRecordClaimAsync(
-                organizationId, connectorId, "sale.order", rec.RecordId, key,
-                Guid.NewGuid(), OdooClaimLease.Duration, ct);
-
-            if (!claim.IsAcquired) { duplicatesSkipped++; continue; }
-            var claimToken = claim.ClaimToken!.Value;
-
-            try
-            {
-                var json = JsonSerializer.Serialize(rec.Event, JsonOpts);
-                using var content = new StringContent(json, Encoding.UTF8, "application/json");
-                using var request = new HttpRequestMessage(HttpMethod.Post, $"{ingestUrl}/v1/events")
-                {
-                    Content = content,
-                };
-
-                // BOUNDED LIKE EVERY OTHER ODOO DISPATCH (Item 11, O2b). This path is unreachable, but the
-                // client it resolves has no timeout of its own, so it does not get to be the one exception.
-                var response = await OdooTransport.SendIngestAsync(
-                    httpClient, request, OdooHttpDeadlines.Default.Ingest,
-                    OdooTransportMessages.IngestTimedOut, ct);
-
-                // The same acknowledgement invariant as every other Odoo dispatch: only 202 may mark a
-                // record dispatched. This path is unreachable, but it must not be the one place a generic
-                // 2xx still closes a claim.
-                if (response.Status == System.Net.HttpStatusCode.Accepted)
-                {
-                    await historyRepository.MarkDispatchedAsync(organizationId, connectorId, key, claimToken, ct);
-                    dispatched++;
-                }
-                else
-                {
-                    await historyRepository.MarkDispatchFailedAsync(organizationId, connectorId, key, claimToken, ct);
-                    failedDispatch++;
-                }
-            }
-            catch (Exception) when (!ct.IsCancellationRequested)
-            {
-                await historyRepository.MarkDispatchFailedAsync(organizationId, connectorId, key, claimToken, ct);
-                failedDispatch++;
-                // O2c: no exception text, and no idempotency key — the key is derived from the record's
-                // own content, so it is record-shaped data in an ordinary log line.
-                logger.LogError(
-                    "Mock dispatch failed connector_id={ConnectorId} kind={Kind}",
-                    connectorId, OdooFailureKind.IngestNotAcknowledged);
-            }
-        }
-
-        if (dispatched > 0)
-        {
-            // A mock dispatch is NOT evidence that a source answered, so this records only the
-            // completed cycle — never reachability, and never a cleared failure streak. (This path is
-            // currently unreachable: syncMode is the literal "real". It is cut over anyway so no
-            // whole-row health write survives anywhere in connector execution.)
-            await health.RecordSuccessfulSyncAsync(organizationId, connectorId, ct);
-            // EventsIngestedToday is NOT incremented here — computed from ClickHouse in List().
-        }
-
-        // The whole-row UpdateAsync that stood here existed ONLY to persist the health fields set
-        // just above. With health written by (organization, connector) it would now rewrite twenty-two
-        // columns to move updated_at, which is exactly the lost-update mechanism this slice removes.
-        var status = failedDispatch == 0 ? "success"
-                   : dispatched > 0     ? "partial_success"
-                   : "failed";
-
-        await historyRepository.FinishRunAsync(
-            syncRunId, organizationId, status,
-            rawRecords.Count, dispatched, duplicatesSkipped, failedDispatch, null, ct);
-
-        return new OdooSyncResult(
-            SyncRunId:         syncRunId, EventsDispatched: dispatched,
-            SyncMode:          syncMode,  Status: status,
-            CompletedAt:       DateTimeOffset.UtcNow,
-            RecordsFetched:    rawRecords.Count,
-            DuplicatesSkipped: duplicatesSkipped,
-            FailedRecords:     failedDispatch);
-    }
-
     // Sync's client resolution and its runtime-hint write moved to OdooSyncExecutor, together with
     // the source authentication they performed. Nothing here reaches Odoo any more.
-
-    // ── Mapping ───────────────────────────────────────────────────────────────
-
-    private static MappedRecord MapOrderToRecord(
-        OdooSaleOrder order, string connectorId, string organizationId,
-        string? connectorTimezone = null, string? dateFormat = null)
-    {
-        var writeDateNorm = OdooDateTimeNormalizer.Normalize(
-            order.WriteDate, fallbackIso: DateTimeOffset.UtcNow.ToString("O"),
-            connectorTimezone: connectorTimezone, dateFormat: dateFormat);
-
-        var eventTimeNorm = OdooDateTimeNormalizer.Normalize(
-            order.DateOrder, fallbackIso: DateTimeOffset.UtcNow.ToString("O"),
-            connectorTimezone: connectorTimezone, dateFormat: dateFormat);
-
-        var evt = (object)new
-        {
-            organization_id = organizationId,
-            connector_id    = connectorId,
-            event_time      = eventTimeNorm.NormalizedValue,
-            source_category = "erp",
-            source_system   = "odoo",
-            source_raw      = order.Name,
-            department      = order.TeamName.Length > 0 ? order.TeamName : (string?)null,
-            location        = order.Warehouse.Length > 0 ? order.Warehouse : (string?)null,
-            payload = new
-            {
-                _source_event_type    = "order_created",
-                _source_record_id     = order.Id.ToString(),
-                _source_record_model  = "sale.order",
-                _category             = "financial",
-                _subcategory          = "order_created",
-                _preliminary_severity = "info",
-                _entities             = new[]
-                {
-                    new
-                    {
-                        type         = "customer",
-                        canonical_id = $"odoo:partner:{order.PartnerId}",
-                        name         = order.PartnerName,
-                        role         = "causal",
-                    },
-                },
-                order_name    = order.Name,
-                state         = order.State,
-                amount_total  = order.AmountTotal,
-                currency      = order.Currency,
-                customer_id   = order.PartnerId,
-                customer_name = order.PartnerName,
-                warehouse     = order.Warehouse,
-                line_count    = order.LineCount,
-                salesperson   = order.Salesperson.Length > 0 ? order.Salesperson : (string?)null,
-                write_date    = writeDateNorm.NormalizedValue,
-                // Diagnostics — never includes API key or credentials
-                _raw_event_time              = eventTimeNorm.OriginalValue,
-                _event_time_normalization = new
-                {
-                    original_value   = eventTimeNorm.OriginalValue,
-                    normalized_value = eventTimeNorm.NormalizedValue,
-                    assumed_timezone = eventTimeNorm.AssumedTimezone,
-                    parser_used      = eventTimeNorm.ParserUsed,
-                    fallback_used    = eventTimeNorm.FallbackUsed,
-                },
-            },
-        };
-
-        return new MappedRecord(evt, order.Id.ToString(), writeDateNorm.NormalizedValue, eventTimeNorm);
-    }
-
-    private static List<MappedRecord> BuildMockRecords(
-        string connectorId, string organizationId)
-    {
-        return MockOrderData.Select((o, i) =>
-        {
-            var eventTime = MockEventBase.AddHours(-i).ToString("O");
-            var evt = (object)new
-            {
-                organization_id = organizationId,
-                connector_id    = connectorId,
-                event_time      = eventTime,
-                source_category = "erp",
-                source_system   = "odoo",
-                source_raw      = o.Name,
-                department      = "Enterprise Sales",
-                location        = "Main Warehouse",
-                payload = new
-                {
-                    _source_event_type    = "order_created",
-                    _source_record_id     = o.Id.ToString(),
-                    _source_record_model  = "sale.order",
-                    _category             = "financial",
-                    _subcategory          = "order_created",
-                    _preliminary_severity = "info",
-                    _entities             = new[]
-                    {
-                        new { type = "customer", canonical_id = $"odoo:partner:{o.Id}",
-                              name = o.Partner, role = "causal" },
-                    },
-                    order_name    = o.Name,
-                    state         = "sale",
-                    amount_total  = o.Amount,
-                    currency      = "USD",
-                    customer_name = o.Partner,
-                    warehouse     = "Main Warehouse",
-                    line_count    = 2,
-                    write_date    = MockWriteDate,
-                },
-            };
-            return new MappedRecord(evt, o.Id.ToString(), MockWriteDate);
-        }).ToList();
-    }
 
     // ── Config helpers ────────────────────────────────────────────────────────
 
@@ -476,20 +238,6 @@ public sealed class OdooConnectorService(
     // the frozen legacy snapshot is exactly the thing a future edit reaches for when the resolver
     // seems like a detour — and reading it here would bypass the eligibility gate entirely.
     // Legacy interpretation belongs to IOdooExecutionConfigurationResolver and nowhere else.
-
-    private string IngestBaseUrl() =>
-        configuration["Odoo:IngestUrl"] ?? "http://localhost:3001";
-
-    // ── Idempotency ───────────────────────────────────────────────────────────
-
-    private static string ComputeIdempotencyKey(
-        string organizationId, string connectorId,
-        string modelName, string recordId, string eventType, string writeDate)
-    {
-        var input = $"{organizationId}:{connectorId}:odoo:{modelName}:{recordId}:{eventType}:{writeDate}";
-        var hash  = SHA256.HashData(Encoding.UTF8.GetBytes(input));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
 
     // ── Message helpers ───────────────────────────────────────────────────────
 

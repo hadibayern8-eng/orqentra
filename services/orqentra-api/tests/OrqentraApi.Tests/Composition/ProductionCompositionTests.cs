@@ -356,26 +356,34 @@ public sealed class ProductionCompositionTests
     }
 
     /// <summary>
-    /// ITEM 11, O3c — THE O4-OWNED LEGACY PATH IS STILL WIRED, AND DELIBERATELY SO.
+    /// ITEM 11, O4 — ODOO'S OWN INGEST CLIENT IS ABSENT FROM THE REAL PRODUCTION GRAPH.
     ///
-    /// Odoo's own <c>odoo-ingest</c> client and <c>OdooTransport.SendIngestAsync</c> have exactly one
-    /// remaining production reference: the unreachable legacy <c>RunMockSyncAsync</c> on
-    /// <c>OdooConnectorService</c>, whose retirement belongs to O4. Asserting the registration is still
-    /// present records WHY it survives, instead of leaving a future reader to assume it was overlooked.
+    /// HISTORICAL CONTEXT. At O3c completion, before O4, this test asserted the OPPOSITE. Odoo's own
+    /// <c>odoo-ingest</c> client and <c>OdooTransport.SendIngestAsync</c> still had exactly one production
+    /// reference — the unreachable legacy <c>RunMockSyncAsync</c> on <c>OdooConnectorService</c> — so the
+    /// registration survived deliberately and this test recorded WHY, instead of leaving a future reader to
+    /// assume it had been overlooked.
+    ///
+    /// O4 SUBSEQUENTLY RETIRED THAT DEAD LEGACY PATH, and the registration went with it: a named client that
+    /// nothing resolves is O3a's silent-default hazard. So the assertion is INVERTED rather than deleted, and
+    /// it is still made against <c>AddOrqentraApiServices</c> itself — the real graph — not a fixture. The
+    /// positive control beside the absence is what makes this a proof rather than a statement about an empty
+    /// container.
     /// </summary>
     [Fact]
-    public void OdoosLegacyIngestClient_SurvivesForTheO4OwnedPathOnly()
+    public void OdoosLegacyIngestClient_IsGoneFromTheProductionGraph()
     {
         using var provider = BuildProductionProvider();
         using var scope = provider.CreateScope();
-
         var clients = scope.ServiceProvider.GetRequiredService<IHttpClientFactory>();
-        clients.CreateClient(OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name).Timeout
-            .Should().Be(Timeout.InfiniteTimeSpan, "O2b moved that bound onto the dispatch itself");
 
-        OrqentraApi.Connectors.Odoo.Outbound.OdooIngestClient.Name
-            .Should().NotBe(ConnectorRawEventDispatcher.ClientName,
-                "the legacy client is a separate registration and must not inherit the generic posture");
+        clients.CreateClient("odoo-ingest").Timeout
+            .Should().NotBe(Timeout.InfiniteTimeSpan,
+                "an unregistered name yields HttpClient's default, not the retired O2b posture");
+
+        // POSITIVE CONTROL: the generic ingest client IS registered, in this same real graph.
+        clients.CreateClient(ConnectorRawEventDispatcher.ClientName).Timeout
+            .Should().Be(Timeout.InfiniteTimeSpan, "the dispatcher owns the only dispatch deadline");
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────
