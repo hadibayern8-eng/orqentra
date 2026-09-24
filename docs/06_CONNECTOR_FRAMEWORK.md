@@ -4684,6 +4684,10 @@ security/tenant-isolation debt — O3a neither adds it nor pretends to. Odoo's a
 `RequiredEventTypes` where Business Central does; the raw ingest contract has no `event_type` field, so
 convergence does not close that gap and it remains separate Item 11 hardening work.
 
+> **SUPERSEDED by the Item 11 RequiredEventTypes closure.** The observation was accurate at O3a and the
+> `event_type` fact still holds. What changed is the verdict: Odoo's null is the CORRECT declaration, not an
+> omission, and the closure is recorded below under *RequiredEventTypes (Item 11 closure)*.
+
 ### Odoo Backfill on the generic dispatcher (Item 11, O3b)
 
 O3b converged the reachable **Odoo Backfill** dispatch path onto `IConnectorRawEventDispatcher`. **AT THE
@@ -4857,7 +4861,8 @@ not being enforced. Widening the rule from ingest vocabulary to transport CAPABI
 variants — logged read, factory-injected read, and silently discarded read — are now DETECTED.
 
 **Still open after O3c.** Ingest authentication remains HIGH-PRIORITY **Item 12** debt. Odoo's missing
-`RequiredEventTypes` remains a separate **Item 11** gap. `default(ConnectorDispatchResult)` remains the
+`RequiredEventTypes` remains a separate **Item 11** gap. *(SUPERSEDED: that gap was closed as TEST-ONLY —
+Odoo's null is intentional. See* RequiredEventTypes (Item 11 closure) *below.)* `default(ConnectorDispatchResult)` remains the
 latent shared-contract trap — O3c defends against it at the consumer, as O3b did. Retiring
 `RunMockSyncAsync`, `odoo-ingest`, `OdooTransport.SendIngestAsync`, `OdooHttpDeadlines.Ingest` and the
 `OdooOutboundRegistration` comment that still describes the old posture is **O4** — now done, below.
@@ -4926,6 +4931,11 @@ is what exposed the composed-configuration masking gap recorded above. No migrat
 **Still open after O4.** Ingest authentication remains HIGH-PRIORITY **Item 12** debt — deleting a dead
 client neither closes nor alters it. Odoo's missing `RequiredEventTypes` remains a separate **Item 11** gap.
 `default(ConnectorDispatchResult)` remains the latent shared-contract hardening candidate.
+
+> **SUPERSEDED for `RequiredEventTypes`.** True at the O4 checkpoint. The dedicated closure slice that ran
+> after O5 determined Odoo's null is correct and pinned the emitted vocabulary instead — see
+> *RequiredEventTypes (Item 11 closure)* below. `default(ConnectorDispatchResult)` and ingest authentication
+> are unchanged by that slice.
 
 ### Odoo RLS policy normalisation (Item 11, O5) — V040 APPLIED AND FROZEN
 
@@ -6061,3 +6071,84 @@ redirect and SSRF boundary: DONE AND PUSHED** (`a9b9580`). **O2b — Odoo transp
 REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O3–O6 NOT STARTED. Connector
 Scheduler Identity: NOT STARTED. Item 12: NOT STARTED — and it now owns the `GlobalExceptionFilter` message
 pass-through and the question of a source-neutral safe-failure contract.
+
+
+### RequiredEventTypes (Item 11 closure) — ODOO'S NULL IS THE CORRECT DECLARATION
+
+> **STATUS: CLOSED, TEST-ONLY. No production, API, database, grant, frontend or contract behaviour changed.**
+> Odoo's `RequiredEventTypes` remains **null**, deliberately. The closure pinned Odoo's emitted vocabulary
+> from real mapper behaviour and recorded the decision; it added no declaration and no constants class.
+
+**WHAT `RequiredEventTypes` ACTUALLY IS.** `ConnectorAdapterDescriptor.RequiredEventTypes` is
+**adapter-global, compile-time, minimum-set** metadata: the event families an adapter's own execution emits,
+which a registration must therefore declare. It is compared **ordinally**, it is a MINIMUM and not a
+whitelist (extra declarations are accepted), and **null or empty means UNCHECKED**. It is consumed at exactly
+two places, both registration-time — `ConnectorService` on CREATE, and on UPDATE only when the request
+carries `event_type_definitions`. There is no execution, dispatch or ingest consumption.
+
+**WHY BUSINESS CENTRAL CAN DECLARE ONE.** Its emitted vocabulary is fixed for every tenant: two approved v1
+streams, one event family each, both named once in `BusinessCentralEventTypes` and read by both the
+descriptor and `BusinessCentralEventMapper`. One definition, two consumers, so drift is impossible.
+
+**WHY ODOO INTENTIONALLY DECLARES NONE.** Odoo's emitted set is **not adapter-global — it is
+discovery/module-gated per connector**. Adapters are registered globally but activated only when a tenant's
+discovery sync plan marks the model available and recommended (`SyncEnabledRecommended`), so a tenant without
+the Helpdesk module never emits `helpdesk_ticket_snapshot` and one without MRP never emits
+`manufacturing_order_done`. `RequiredEventTypes` has no per-tenant dimension and cannot express that.
+**Declaring all thirty-two as required would refuse valid Odoo tenants at registration** — and would refuse
+every Odoo registration that exists today, since the local-development seed declares an empty array and the
+shared registration fixture declares a single type Odoo never emits. Null means unchecked, and unchecked is
+the correct answer here, not a missing one.
+
+**WHAT WAS ACTUALLY MISSING, AND IS NOW FIXED.** Not the declaration — the vocabulary. Odoo emits **32
+distinct event-type identifiers**, every one a fixed literal in `OdooModelAdapters`, reaching the wire as
+`payload._source_event_type` (the raw ingest contract has no `event_type` field, so the type travels inside
+the payload). **Thirty of those thirty-two were pinned by no test at all**, while
+`ClickHouseEventRepository` projects that field as `event_type` — so a rename would have silently
+re-identified every event of that family. `OdooEmittedEventTypeVocabularyTests` now pins it from BEHAVIOUR:
+it resolves the real adapters through `OdooAdapterRegistry`, calls the real `MapRecord`, and compares the
+observed set against a **test-owned** approved vocabulary. Nothing parses source text, and no second
+production declaration was created — which is the point, since a second declaration is exactly the thing
+that can drift.
+
+| | |
+|---|---|
+| Production adapters (`OdooAdapterRegistry.All`) | **19**, count asserted |
+| Conditional adapters | **9** |
+| Conditional branch cases | **24** |
+| Single-family adapters | **10** |
+| Total mapping invocations | **34** |
+| Distinct emitted event types | **32** |
+
+The arithmetic closes exactly and is asserted: the 24 branch cases yield 23 distinct types (both `crm.lead`
+truthy paths yield `opportunity_snapshot`), the 10 single-family adapters yield 9 (`product.template` and
+`product.product` share `product_snapshot`), and the groups do not overlap — 23 + 9 = 32.
+
+**TWO FACTS, BECAUSE SET EQUALITY IS NOT ENOUGH.** `OdooAdapters_EmitOnlyTheApprovedEventTypeVocabulary`
+compares ordinal-sorted sequences, so addition, removal, rename and case change all fail; it also asserts the
+registry count and that the case table covers the registry's model names in both directions, so an adapter
+that silently stops being enumerated fails rather than shrinking the observed set unnoticed.
+`EachConditionalOdooAdapter_MapsItsDocumentedBranchToItsOwnEventType` re-checks all 24 branches one at a
+time. **A probe proved the second Fact is not decorative:** transposing the `sale.order` `"cancel"` and
+`"sale"` arms leaves the emitted SET unchanged — the vocabulary Fact **PASSED** — while every cancelled order
+was reported as confirmed, which only the per-branch Fact caught.
+
+**THE DECISION ITSELF IS GUARDED WHERE IT ALREADY WAS.**
+`BusinessCentralRegistrationTests.Odoo_DeclaresNoRequiredEventTypes_SoItsDeclarationsStayUnchecked` asserts
+the null and proves CREATE and UPDATE stay unchecked. It needed no amendment, and a probe that added a
+non-empty `RequiredEventTypes` to Odoo's descriptor failed it specifically on the null.
+
+**DELIBERATELY NOT DONE.** No `OdooEventTypes` production constants class — with no second declaration there
+is nothing to keep in sync, and adding one would create the drift risk this closure exists to avoid. **No
+generic runtime consumption of `event_type_definitions` was added**: it is still persisted, validated only
+for non-emptiness and non-blank types at registration, and read by **no** execution path.
+**Validate-side/global rejection of undeclared event types remains separate debt** — `orqentra-validate` and
+`orqentra-ingest` have no event-type handling and no connector-metadata access, exactly as
+`contracts/connector-contract.schema.json` already states. Ingest authentication remains HIGH-PRIORITY
+**Item 12** debt and is untouched.
+
+**Evidence.** Odoo **997 / 997 / 0 failed / 0 skipped**, Business Central **694 / 694 / 0 / 0**, full API
+**3765 / 3727 / 0 failed / 38 established Vault-gated skipped**; discovered-case delta **+2**. **5 semantic
+probes across 5 valid mutation executions, all DETECTED**, every production mutation restored byte-exact and
+re-verified by SHA-256. **Production diff ZERO.** No migration: V040 stays applied and frozen, and no V041
+exists.

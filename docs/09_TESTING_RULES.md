@@ -516,3 +516,31 @@ Added by Item 11, O5, which normalised three Odoo RLS policies.
   has been rehearsed on a disposable database, and has NOT been applied to real development is three
   different states. Documentation that collapses them into "done" is how a migration gets called frozen
   before it is.
+
+### Pinning a vocabulary that production declares only once
+
+Some identifier sets — event types, status codes, stream names — exist in production in exactly ONE place,
+with no second declaration to check them against. They are still contracts: downstream systems store and
+query them, so renaming one silently re-identifies data already written under the old spelling.
+
+- **A test-owned approved list is the right guard, and a second production declaration is not.** When there
+  is one canonical production source, copying the list into production a second time creates precisely the
+  drift it was meant to prevent — now two places can disagree. Owning the expected list in TEST code guards
+  the identifiers, costs production nothing, and keeps a single runtime truth source.
+- **Exercise real production behaviour. Do not parse source text.** Regexing literals out of a file proves
+  what is written, not what runs, and it breaks on ordinary refactoring while missing a value that is
+  computed. Resolve the real implementations through their real registry, call the real mapping entry point,
+  and collect what actually comes out.
+- **Compare ordered and ordinally.** Sorting both sides with an ordinal comparer and asserting an exact
+  element-by-element sequence fails on addition, removal, rename AND case change. A case-insensitive or
+  set-flavoured comparison quietly accepts an identifier the emitted data never uses.
+- **Prove the test still covers everything it claims to.** A vocabulary test that stops exercising one
+  implementation keeps passing with a SMALLER observed set. Assert the production registry's size and assert
+  that the case table's keys equal the registry's keys IN BOTH DIRECTIONS, so an added implementation fails
+  the count and a dropped one fails the key comparison.
+- **Set equality alone cannot detect a branch swap between two already-approved identifiers.** If a
+  conditional implementation routes branch A to branch B's identifier and vice versa, the emitted SET is
+  unchanged and the vocabulary assertion passes while every record of both kinds is mislabelled. Conditional
+  routing therefore needs its own per-branch behavioural assertions, one case per branch, covering every
+  branch rather than a representative subset. Prove that second test is load-bearing with a transposition
+  probe: the set assertion must PASS and only the branch assertion fail.
