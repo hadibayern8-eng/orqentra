@@ -1849,6 +1849,15 @@ invented here** — this is not C+2, C+1-F or D7.
 verification CAS is **NOT IMPLEMENTED**, is a recorded blocker (see below), and is the **next required
 slice**; a **second connector remains BLOCKED** until it lands.
 
+> **SUPERSEDED — the paragraph above is the foundation-slice checkpoint and was accurate when written.**
+> Both of its blockers have since been delivered and pushed. The generic test-connection **verification
+> CAS is DELIVERED** — orchestration `8db998b`, live cutover `2fc1433` — so the workstream is no longer
+> in progress and this is no longer the next required slice. The **second production connector is
+> DELIVERED**: Microsoft Dynamics 365 Business Central, canonical identity
+> **`dynamics365_business_central`**, whose Sync/framework-proof slice landed in `b5c459e`. Nothing is
+> blocked on either count. The repository now holds **two** production connector adapters — `odoo` and
+> `dynamics365_business_central`.
+
 What this foundation establishes, durably:
 
 - A **central closed-generic eligibility service** exists —
@@ -2032,6 +2041,12 @@ Descriptive workstream name only; no numbered phase is invented.
 **Slice A: COMPLETE.** The overall workstream — **Generic Test-Connection Verification CAS — remains
 IN PROGRESS**: **Slice B, the live Odoo test-connection cutover, is the NEXT REQUIRED slice and is NOT
 STARTED**, and a **second connector remains BLOCKED** until it lands.
+
+> **SUPERSEDED — the paragraph above is the Slice A checkpoint and was accurate when written.** **Slice B,
+> the live Odoo test-connection cutover, was delivered in `2fc1433`**, so the Generic Test-Connection
+> Verification CAS workstream is complete and is no longer the next required slice. The **second
+> production connector is DELIVERED**: Microsoft Dynamics 365 Business Central, canonical identity
+> **`dynamics365_business_central`**, Sync/framework proof `b5c459e`. Nothing is blocked on either count.
 
 What Slice A establishes, durably:
 

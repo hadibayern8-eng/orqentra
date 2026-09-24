@@ -6,6 +6,15 @@ Each step must be completed and reviewed before the next step begins, unless ste
 
 Source: Section 19.3 of `/docs/Orqentra_Master_Documentation.md`.
 
+> **THIS IS THE IMMUTABLE TARGET BLUEPRINT, NOT THE LIVE EXECUTION TRACKER.** The `Status` column below
+> describes the enterprise release plan, not what has been delivered — it is deliberately not updated
+> per commit, and a row reading `Pending` is **not** evidence that the work is outstanding. **Current
+> execution status and sequencing live in `docs/ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md`**, which is the
+> single authority for what is done, in progress and next. Delivered repository reality is therefore
+> expected to run ahead of the row labels here; when the two disagree, the roadmap and the repository
+> win. Connector implementation truth specifically lives in `docs/06_CONNECTOR_FRAMEWORK.md`, and
+> adapter identity in `docs/01_REPO_STRUCTURE.md`.
+
 ---
 
 ## Build Philosophy

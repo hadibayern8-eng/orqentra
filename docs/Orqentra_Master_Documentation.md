@@ -168,6 +168,13 @@ Orqentra is built on a layered architecture where every layer depends on the one
 | Layer | Purpose | What Breaks Without It |
 |-------|---------|----------------------|
 | Ingestion | Accept, authenticate, and queue all incoming signals | No data enters the platform |
+
+> **INGESTION AUTHENTICATION IS TARGET ARCHITECTURE, NOT CURRENT IMPLEMENTATION.** The row above states
+> the layer's intended responsibility. **Today `orqentra-ingest` authenticates nothing**: `POST
+> /v1/events` has no authentication or authorization, and `organization_id` and `connector_id` are taken
+> from the request body without any check that the connector belongs to that organization. Closing this
+> is **high-priority Item 12 security / tenant-isolation debt** and is not yet designed. The platform
+> must not be described as having an authenticated ingest boundary until that work lands.
 | Normalization | Validate, deduplicate, resolve entities, classify, enrich | AI cannot correlate across systems — events are raw noise |
 | Processing | Score anomalies, embed, store, build dependency graph | No baseline intelligence, no semantic search, no persistent record |
 | Intelligence | Root cause analysis, forecasting, knowledge reasoning | Platform detects events but cannot explain or predict them |
@@ -1734,6 +1741,21 @@ ERP connectors are built first because ERP systems are the business truth layer.
 
 #### Microsoft Dynamics 365 Connector
 
+> **MICROSOFT DYNAMICS 365 IS A PRODUCT FAMILY, AND ONE OF ITS MEMBERS IS ALREADY DELIVERED.**
+> **Microsoft Dynamics 365 Business Central is implemented** in the current repository as a production
+> connector with the canonical identity **`dynamics365_business_central`** (`connector_type: erp`),
+> living in-process in `orqentra-api`. It is a **distinct connector identity**, not a sub-mode of a
+> generic "Dynamics" connector: family members have different APIs and semantics, and each receives its
+> own `source_system`.
+>
+> **Nothing else in the family is implied to be implemented by Business Central's existence.** Dynamics
+> 365 **Finance**, **Supply Chain Management** and **Sales / Dataverse** are **NOT IMPLEMENTED**, and no
+> decision has been taken about which comes next. The capability description below remains the **target**
+> for the broader Graph / Dataverse surfaces.
+>
+> Repository-level connector identity detail is authoritative in `docs/01_REPO_STRUCTURE.md` and
+> `docs/06_CONNECTOR_FRAMEWORK.md`. A `connectors/` directory name is not an adapter identity.
+
 **Collect:** Sales data, finance events, inventory movements, customer data, supply chain events, approval delays, sync failures, Business Central operational events.
 
 **Auth:** Azure AD OAuth 2.0, client credentials flow, stored in Vault.
@@ -1741,12 +1763,19 @@ ERP connectors are built first because ERP systems are the business truth layer.
 
 #### SAP Connector
 
+> **NOT IMPLEMENTED.** `connectors/sap/` holds a README placeholder only; there is no production adapter,
+> descriptor, configuration provider or test. The description below is the target requirement, unchanged.
+
 **Collect:** Sales orders, purchase orders, material movements, production orders, plant maintenance events, warehouse events, delivery blocks, supplier delays, financial postings.
 
 **Auth:** SAP Basic Auth or OAuth 2.0 (SAP BTP), credentials in Vault.
 **Mode:** SAP OData API polling; IDocs/BAPIs for event-driven integration where available.
 
 #### Oracle ERP Cloud Connector
+
+> **NOT IMPLEMENTED.** `connectors/oracle-erp/` holds a README placeholder only; there is no production
+> adapter, descriptor, configuration provider or test. The description below is the target requirement,
+> unchanged.
 
 **Collect:** Procurement events, financial events, inventory data, order management events, supplier data, workflow approvals, payment issues, delivery and fulfillment risks.
 
