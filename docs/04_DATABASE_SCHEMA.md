@@ -282,11 +282,20 @@ UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `T
 
 ### Odoo state ownership fencing (V039)
 
-> **Status: Item 11.** O1a (these ownership columns) is committed locally and **not pushed**; O1b (paged
-> extraction, the source-derived cursor and H1 full current-state reconciliation) is **implemented and tested,
-> pending review**, and uses this schema unchanged — no new migration. V039 is **APPLIED and FROZEN** on the
-> development database (Flyway checksum `-1710959514`, file SHA-256
-> `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`). Neither O1 nor Item 11 is complete.
+> **Status: Item 11 — O1 DONE AND PUSHED.** O1a (these ownership columns) shipped as `a98c980` and O1b (paged
+> extraction, the source-derived cursor and H1 full current-state reconciliation) as `d09c962`; O1b uses this
+> schema unchanged — no new migration. V039 remains **APPLIED and FROZEN** on the development database (Flyway
+> checksum `-1710959514`, file SHA-256
+> `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`).
+>
+> **Item 11's functional work is complete.** O5 added **V040** (Odoo RLS policy normalisation), which is
+> **APPLIED and FROZEN** — real development's migration head is now **V040**, and **no V041 exists**. V039 is
+> no longer the head; it is frozen applied history beneath V040. See `docs/06_CONNECTOR_FRAMEWORK.md`,
+> "Item 11 — FINAL CLOSEOUT", for the full slice inventory.
+>
+> *(This block previously read "committed locally and not pushed … Neither O1 nor Item 11 is complete." That
+> was accurate at the O1a checkpoint on 2026-09-14 and became stale when O1 was pushed on 2026-09-15; it is
+> corrected here rather than preserved, because it is a CURRENT-state status line, not a historical record.)*
 
 V039 adds two ownership tokens to the Odoo-shaped durable state (V019/V022/V025) and nothing else: no
 index, no policy, no data change, no grant, no rename. The shapes are the ones V038 already uses for

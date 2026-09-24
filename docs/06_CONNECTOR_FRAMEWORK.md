@@ -4932,10 +4932,12 @@ is what exposed the composed-configuration masking gap recorded above. No migrat
 client neither closes nor alters it. Odoo's missing `RequiredEventTypes` remains a separate **Item 11** gap.
 `default(ConnectorDispatchResult)` remains the latent shared-contract hardening candidate.
 
-> **SUPERSEDED for `RequiredEventTypes`.** True at the O4 checkpoint. The dedicated closure slice that ran
-> after O5 determined Odoo's null is correct and pinned the emitted vocabulary instead — see
-> *RequiredEventTypes (Item 11 closure)* below. `default(ConnectorDispatchResult)` and ingest authentication
-> are unchanged by that slice.
+> **SUPERSEDED — this is the O4 checkpoint.** "No migration; V040 absent" was true of O4 itself and true on
+> 2026-09-23; **O5 has since added V040, which is APPLIED and FROZEN and is now the real-development head**.
+> On `RequiredEventTypes`: the dedicated closure slice that ran after O5 determined Odoo's null is correct and
+> pinned the emitted vocabulary instead — see *RequiredEventTypes (Item 11 closure)* below.
+> `default(ConnectorDispatchResult)` and ingest authentication are unchanged by either slice and remain
+> carried debt; see *Item 11 — FINAL CLOSEOUT* at the end of this document.
 
 ### Odoo RLS policy normalisation (Item 11, O5) — V040 APPLIED AND FROZEN
 
@@ -5277,6 +5279,8 @@ needs its own audit first.
 TO REAL DEVELOPMENT and FROZEN (`c84e025f…d565`); no V039. **Next: ITEM 11 — HARDEN ODOO AS REFERENCE
 CONNECTOR — NOT STARTED.** Connector Scheduler Identity: NOT STARTED.
 *(Superseded by Item 11 O1a: Item 11 is IN PROGRESS and V039 exists — see the next section.)*
+*(Superseded again by the Item 11 FINAL CLOSEOUT at the end of this document: **Item 11 is CLOSED** and the
+real-development head is **V040**, not V039.)*
 
 ---
 
@@ -5290,6 +5294,10 @@ for one bounded batch of 100, and `last_seen_write_date` is carried through unch
 active read cursor. Neither O1 nor Item 11 is complete. **O1a also corrected a pre-existing grant defect that
 had stopped real syncs from saving per-model results and model state since 2026-08-17 — see "Pre-existing
 defect found and corrected in O1a" below.**
+
+> **SUPERSEDED — this section describes the O1a checkpoint.** O1b was delivered (`d09c962`), so "O1b is NOT
+> STARTED" and "Neither O1 nor Item 11 is complete" are both historical: **O1 is DONE AND PUSHED and Item 11
+> is CLOSED.** See *Item 11 — FINAL CLOSEOUT* at the end of this document.
 
 ### What was unsafe
 
@@ -5476,6 +5484,9 @@ paged extraction and H1 reconciliation: **NOT STARTED** (H1 approved, not active
 Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.
 *(Superseded in part by Item 11, O1b: the extraction, cursor and status statements above describe the O1a
 commit; paged extraction, the source watermark and H1 reconciliation are described in the next section.)*
+*(Superseded in full by the Item 11 FINAL CLOSEOUT at the end of this document. The block above is the **O1a
+checkpoint** and was accurate then: **O1 is now DONE AND PUSHED** (`a98c980` + `d09c962`), **O2–O6 are all
+delivered**, and the head is **V040**, not V039.)*
 
 ---
 
@@ -5485,6 +5496,10 @@ The second subphase of Item 11's O1 (Odoo extraction correctness). O1a (local co
 Odoo's durable sync state provably safe; O1b makes what Sync and Backfill read correct. **O1a and O1b together
 complete O1's implementation behaviour, but O1 is not done until both are reviewed, committed and pushed as
 approved.** Item 11 is not complete. No migration: O1b uses the V039 schema unchanged.
+
+> **SUPERSEDED — this paragraph describes the O1b checkpoint.** O1a and O1b were both reviewed, committed and
+> pushed (`a98c980` + `d09c962`), so **O1 is DONE AND PUSHED** and **Item 11 is CLOSED**. The "no migration"
+> statement remains true of O1b itself; the schema head has since moved to **V040** via O5.
 
 **Deployment rule.** O1a must never be pushed or deployed without O1b. O1a's grant correction restored model-state
 persistence, so under the pre-O1b extraction a real sync could have moved a capped, wall-clock cursor past records
@@ -6072,6 +6087,12 @@ REVIEW.** V039 APPLIED + FROZEN; no new migration (V040 absent, not reserved). O
 Scheduler Identity: NOT STARTED. Item 12: NOT STARTED — and it now owns the `GlobalExceptionFilter` message
 pass-through and the question of a source-neutral safe-failure contract.
 
+> **SUPERSEDED — this is the O2c checkpoint status, accurate on 2026-09-20.** O2c was reviewed and pushed
+> (`7434af4`), and O3, O4, O5 and the RequiredEventTypes closure have all since been delivered and pushed.
+> **V040 is no longer "absent, not reserved" — it is APPLIED and FROZEN**, and it is the real-development
+> head. Connector Scheduler Identity and Item 12 remain NOT STARTED, which is still true. The authoritative
+> current status is the **Item 11 — FINAL CLOSEOUT** section at the end of this document.
+
 
 ### RequiredEventTypes (Item 11 closure) — ODOO'S NULL IS THE CORRECT DECLARATION
 
@@ -6152,3 +6173,77 @@ for non-emptiness and non-blank types at registration, and read by **no** execut
 probes across 5 valid mutation executions, all DETECTED**, every production mutation restored byte-exact and
 re-verified by SHA-256. **Production diff ZERO.** No migration: V040 stays applied and frozen, and no V041
 exists.
+
+
+---
+
+## Item 11 — FINAL CLOSEOUT (O6) — HARDEN ODOO AS REFERENCE CONNECTOR
+
+> **ITEM 11 IS DONE / CLOSED.** This section is the authoritative current status for Item 11. Every earlier
+> "Status:" block in this document is a **checkpoint** — true when written, superseded here. Where an older
+> block says Item 11 is in progress, or that some slice is pending review, or that V040 is absent, read this
+> section instead.
+
+### Delivered slices
+
+| Slice | Purpose | Commit(s) | Status |
+|---|---|---|---|
+| **O1** | Extraction correctness: state ownership fencing, paged extraction, source-derived cursor | `a98c980` + `d09c962` | **DONE + PUSHED** |
+| **O2** | Outbound security and privacy: destination/SSRF boundary (O2a), transport bounds (O2b), error-surface privacy (O2c) | `a9b9580`, `6aea5be` + `624fd08` + `7a07912`, `7434af4` | **DONE + PUSHED** |
+| **O3** | Convergence onto the generic connector → ingest dispatcher: contract (O3a), Backfill (O3b), Sync (O3c) | `30a1aad` + `c1b31f5`, `f8f8abc`, `0c45838` | **DONE + PUSHED** |
+| **O4** | Retirement of the legacy Odoo-specific ingest transport and its registration | `5ab8373` | **DONE + PUSHED** |
+| **O5** | Odoo RLS policy normalisation — **V040** | `899a927` | **DONE + PUSHED** |
+| **RequiredEventTypes** | Odoo's null proven correct; emitted vocabulary behaviour-pinned | `1ab8c88` | **DONE + PUSHED** |
+| **O6** | Final verification and documentation closeout | *this section* | **CLOSEOUT** |
+
+### Current truth
+
+**Real development runs Flyway head V040.** `V040__odoo_rls_policy_normalisation.sql` is **APPLIED AND FROZEN
+FOREVER** — SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, Flyway checksum
+`1477635714`, exactly one successful history row. **V041 is ABSENT**, on disk and in history; any future
+correction is V041 or higher and never an edit to V040. V038 and V039 remain frozen applied history beneath it.
+
+**No Item 11 functional work remains.** O6 changed no production code, no test source, no migration, no grant
+script, no API route, no contract and no frontend file.
+
+**Odoo's `RequiredEventTypes` is intentionally NULL, and that is the correct declaration.** It is
+adapter-global, compile-time, minimum-set metadata; Odoo's active event families are **discovery/module-gated
+per connector**, so requiring all thirty-two would reject valid Odoo tenants. Business Central is the only
+production adapter that declares a required set, because its vocabulary is fixed for every tenant.
+
+**Odoo's emitted vocabulary is behaviour-pinned** — thirty-two identifiers, proven by calling the real mappers
+through the real adapter registry, never by parsing source text.
+
+**No generic `event_type_definitions` runtime engine was added.** That field is still persisted, validated at
+registration only, and read by **no** execution path. Global validate-side rejection of undeclared event types
+remains separate debt. **No Item 12 functionality was pulled backward.**
+
+### Closing evidence
+
+Migration **11 / 11**; Odoo **997 / 997 / 0 failed / 0 skipped**; Business Central **694 / 694 / 0 / 0**;
+Tenancy/RLS **350 / 350 / 0 / 0**; RequiredEventTypes focused **2 / 2**; full API **3765 total / 3727 passed /
+0 failed / 38 established Vault-gated skipped**, with **zero** mandatory PostgreSQL/RLS skips — measured under
+the authoritative RLS harness against the disposable database as the restricted `orqentra_api` role. Mutation
+evidence: O5 **6 semantic / 7 valid executions**, RequiredEventTypes **5 semantic / 5 valid executions**, all
+DETECTED and all restored byte-exact.
+
+### Carried debt — named, owned, and deliberately NOT closed here
+
+| Debt | Item 11 blocker? | Owner |
+|---|---|---|
+| **`orqentra-ingest` authentication** | No | **HIGH-PRIORITY Item 12** security / tenant-isolation debt |
+| `GlobalExceptionFilter` generic message pass-through | No | Item 12 / platform |
+| `default(ConnectorDispatchResult)` | No | Latent generic hardening candidate; consumers already require the closed `Accepted` + `Acknowledged` pair |
+| Connector Scheduler Identity / cross-tenant enumeration | No | Separate future frontier; the enumeration fence remains **shut** (`ListAllEnabledBySourceSystemAsync` throws) |
+| Generic `event_type_definitions` consumption / enforcement | No | Future / Item 12 platform debt |
+| Generic `ues_mapping` consumption | No | Future debt |
+| `retry_policy` consumption | No | Future debt (no retry or resilience handler exists on the dispatcher, deliberately) |
+| `rate_limit_policy` consumption | No | Future debt |
+| `OdooTransportMessages.IngestTimedOut` residual | No | Residual cleanup debt recorded at O4 |
+
+None of these was promoted into O6, and none is required for Item 11 closure.
+
+### Next
+
+**Next major roadmap item: ITEM 12.** Its sequencing is not defined here; the one already-documented
+high-priority Item 12 debt is **`orqentra-ingest` authentication**. Item 12 is **NOT STARTED**.
