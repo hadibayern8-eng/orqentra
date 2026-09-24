@@ -4927,6 +4927,105 @@ is what exposed the composed-configuration masking gap recorded above. No migrat
 client neither closes nor alters it. Odoo's missing `RequiredEventTypes` remains a separate **Item 11** gap.
 `default(ConnectorDispatchResult)` remains the latent shared-contract hardening candidate.
 
+### Odoo RLS policy normalisation (Item 11, O5) — V040 APPLIED AND FROZEN
+
+> **STATUS: `V040` IS APPLIED TO REAL DEVELOPMENT AND IS FROZEN FOREVER.** Cut over 2026-09-24. The
+> real-development migration head is **V040**; `flyway_schema_history` holds exactly one V040 row with
+> checksum `1477635714`, `success = true`, execution time 20 ms. SHA-256
+> `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`. **The file must never be edited
+> again — any correction is V041 or higher.**
+
+**"O5" IS SEQUENCING SHORTHAND, NOT A HISTORICALLY NAMED ROADMAP REQUIREMENT.** The label was coined in the
+O4 closeout note; the ladder only ever recorded `O5–O6 NOT STARTED`, unnamed. The substantive work, by
+contrast, WAS approved and deferred before it was written — in permanent test evidence, not in a roadmap.
+`RealRlsHarnessCoverageTests`'s empty-context proof named this exact fix (NULLIF plus FORCE), called it
+hardening debt rather than a cutover blocker, and instructed that the test expect zero rows once it landed.
+
+**WHAT DIVERGED.** `odoo_discovery_snapshots` (V023), `odoo_sync_run_models` (V024) and
+`odoo_model_sync_state` (V025) compared against `current_setting(...)::uuid` WITHOUT `NULLIF`, carried no
+explicit `WITH CHECK`, and never received `FORCE ROW LEVEL SECURITY`. `odoo_sync_runs` and
+`odoo_synced_records` (V019) had all three, as do `connectors`, `audit_log` and the V038 generic tables.
+
+**WHAT IT COST — AND DID NOT COST.** Nothing to the runtime role. `FORCE ROW LEVEL SECURITY` only ever
+binds the TABLE OWNER; `orqentra_api` is not the owner, is NOSUPERUSER and is NOBYPASSRLS, so `ENABLE`
+alone already governed every runtime statement. An UNSET context denied cleanly on all five. Only an
+EMPTY-STRING context differed: the V019 pair returned zero rows, the other three reached `''::uuid` and
+raised `22P02` — fail-closed, but a database error rather than a clean empty result. **The point of
+normalising is that the safety came from facts about the ROLE, not from the policies.**
+
+**THE MIGRATION, NOW APPLIED HISTORY.** `V040__odoo_rls_policy_normalisation.sql`, SHA-256
+`b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, Flyway checksum `1477635714`. Six
+catalog-only statements: for each of the three tables an `ALTER POLICY` (never DROP/CREATE, so the policy
+name and OID survive) rewriting `USING` to
+`organization_id = NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID` with an
+**explicit identical `WITH CHECK`**, then `ALTER TABLE … FORCE ROW LEVEL SECURITY`. No GRANT, no REVOKE, no
+DML, no table/column/key/index/ownership change, no policy rename, no explicit BEGIN/COMMIT.
+
+Adding an explicit `WITH CHECK` is **not a behaviour change** — a `FOR ALL` policy with none already reuses
+`USING` as its write check. Making it explicit leaves behaviour identical and makes
+`pg_policies.with_check` non-null, which is what lets a test assert the shape instead of inferring it.
+
+**REHEARSAL — disposable `orqentra_rehearsal_v040`, created from the real V039 database.** Flyway applied
+one migration in **29 ms**; `validate` then passed against 41 migrations. The catalog confirmed: all five
+Odoo tenant tables `relforcerowsecurity = true`; all five `qual` canonical; all five `with_check` non-null
+and identical to `qual`; **all five policy OIDs unchanged** (proving ALTER, not DROP/CREATE); **all five
+relfilenodes unchanged** (no heap rewrite); row counts identical on every table; `orqentra_api` grants
+byte-identical to real development; `orqentra_api` still LOGIN, NOSUPERUSER, NOBYPASSRLS.
+
+**RUNTIME AND PRODUCTION UNTOUCHED.** Zero production code files, zero grant-script files. Direct-login
+`orqentra_api` remains the authoritative posture, proven by `RlsLoginPostureTests` on **`session_user`** —
+not merely `current_user`, because `SET ROLE` proves RLS semantics while leaving a privileged session one
+`RESET ROLE` away.
+
+**`connector_id` IS NOT AN RLS DIMENSION AND MUST NOT BECOME ONE.** RLS is the ORGANIZATION boundary. The
+connector-instance boundary is application predicates and keys — and must be, because `odoo_synced_records`
+has a GLOBAL primary key on `idempotency_key` alone. Two connector instances of one tenant are inside the
+same organization, so no policy could separate them. Hence `connectorId` in the idempotency preimage and in
+the predicates, never in a policy.
+
+**FOUR PERMANENT TEST PATHS WERE ULTIMATELY REQUIRED, AND TWO OF THEM WERE DISCOVERIES.** The design froze
+two; implementation found two more, each pinning behaviour V040 intentionally changes:
+
+| Path | Change | Δ |
+|---|---|---|
+| `RealRlsHarnessCoverageTests` | empty-context proof inverted to expect zero rows on all five tables; new catalog Fact `AllFiveOdooTenantTables_ForceRls_AndUseTheCanonicalNullifPolicyShape` | **+1** |
+| `TenantIsolationTests` | existing idempotency fact extended with `connector_id` variance for both live producers | 0 |
+| `OdooStateOwnershipRlsTests` *(discovery)* | `RunModelRows_WithAnEmptyOrInvalidContext_FailClosed` split: empty string → zero rows, `"not-a-uuid"` → still `22P02` | 0 |
+| `V039MigrationFreezeTests` *(discovery)* | `V039_IsTheNewestMigration` re-aimed to `V039_IsFollowedOnlyByTheFrozenV040Migration`, pinning the successor sequence EXACTLY and, now that V040 is applied, its SHA-256 | 0 |
+
+**Total discovered-case delta: +1.**
+
+**Measured gate totals**, all under the authoritative RLS harness against a V040 test database: Odoo
+**995 / 995 / 0 failed / 0 skipped**, Business Central **694 / 694 / 0 / 0**, Tenancy/RLS
+**350 / 350 / 0 failed / 0 skipped**, full API **3763 total / 3725 passed / 0 failed / 38 established
+Vault-gated skipped**.
+
+**Probes: 6 semantic, 7 valid mutation executions, every one DETECTED** (`P-O5-05` has two variants, Sync
+and Backfill). `P-O5-02` is the one worth remembering: removing FORCE from a table failed **only** the
+catalog Fact and **no** behavioural test — which is the empirical proof that a guarantee invisible to every
+behavioural test is not covered, however many tests there are.
+
+**THE REAL-DEVELOPMENT CUTOVER.** A fresh custom-format `pg_dump` of `orqentra` was taken first
+(`orqentra-pre-v040-20260924-163419.dump`, 548,800 bytes, SHA-256 `9b56392847b521b4856c77ffc3985e87c761c56f`
+`d4da153daa2d0ed1654ee250`), kept outside the repository, and — this is the part that makes it a backup
+rather than a file — **restored into a disposable database and proven**: head V039, no V040 row, all three
+target policies in their pre-V040 shape, and row counts identical to the live baseline. Only then was V040
+applied, through Flyway alone, under a 5-second `lock_timeout`, with the application stack stopped and
+**zero** client sessions against `orqentra`.
+
+Flyway migrated 039 → 040 in **20 ms** and `validate` passed afterwards against 41 migrations with no
+ignore flags. Catalog verification against real development: policy **names unchanged**, policy **OIDs
+unchanged** (33358, 66147, 66136), **relfilenodes unchanged**, **row counts identical** on all five tables
+(60 / 110 / 33 / 14 / 193), grants and sequence grant unchanged, table owners unchanged, `orqentra_api`
+still LOGIN / NOSUPERUSER / NOBYPASSRLS.
+
+**READ-ONLY SMOKE ON REAL DEVELOPMENT, AS `orqentra_api` BY DIRECT LOGIN** (`session_user` =
+`current_user` = `orqentra_api`, `rolsuper = false`, `rolbypassrls = false`): an empty organization context
+now returns **zero rows on all five Odoo tenant tables with no `22P02`** — the behaviour this migration
+existed to produce — while a malformed non-empty context still raises `22P02`, because `NULLIF` neutralises
+only the empty string. The same-org positive control passed on every table, matching the admin's own count,
+so those zeros are genuine RLS denials and not an empty database.
+
 ### Counters and run status
 
 | Case | fetched | dispatched | duplicates | failed |

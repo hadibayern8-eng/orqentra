@@ -52,12 +52,61 @@ public sealed class V039MigrationFreezeTests
         }
     }
 
+    /// <summary>
+    /// V040 IS APPLIED HISTORY NOW, AND NOTHING IS RESERVED BEYOND IT.
+    ///
+    /// <para>
+    /// This assertion has been re-aimed twice, and the reason is worth keeping. It began as "V039 is the
+    /// newest migration", because O1a added exactly one file and reserved nothing after it. Item 11, O5
+    /// then added an approved successor, <c>V040__odoo_rls_policy_normalisation.sql</c>, which made that
+    /// wording false — so the guard was re-aimed at the successor SEQUENCE while V040 was still a
+    /// candidate. V040 has since been applied to real development and recorded its Flyway checksum, so
+    /// it is FROZEN, and the guard now carries its hash pin too.
+    /// </para>
+    ///
+    /// <para>
+    /// ASSERTING THE WHOLE ORDERED SEQUENCE, not its maximum or its count, is what makes one assertion
+    /// cover every way the invariant can break: a second migration after V039, a V041 or higher, a
+    /// reserved placeholder between the two, or a renamed V040. <b>Do not relax this to "V040 exists"</b>
+    /// — that would permit exactly the number reservation the original guard was written to forbid.
+    /// </para>
+    ///
+    /// <para>
+    /// THE SHA PIN IS WHAT MAKES IT A FREEZE. A database has recorded V040's checksum, so editing the
+    /// file would break every future <c>flyway validate</c> against that database. The hash is pinned
+    /// here for the same reason V033-V038 and V039 are pinned above: the sequence check alone would
+    /// still pass if someone edited V040's text in place. Any correction from here is V041 or higher.
+    /// </para>
+    /// </summary>
     [Fact]
-    public void V039_IsTheNewestMigration()
-        => Directory.GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
+    public void V039_IsFollowedOnlyByTheFrozenV040Migration()
+    {
+        const string v040 = "V040__odoo_rls_policy_normalisation.sql";
+
+        var successors = Directory
+            .GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
             .Select(Path.GetFileName)
-            .Max(StringComparer.Ordinal)
-            .Should().Be(FileName, "O1a adds exactly one migration and reserves nothing after it");
+            .Where(name => StringComparer.Ordinal.Compare(name, FileName) > 0)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToList();
+
+        successors.Should().Equal([v040],
+            "exactly one migration may follow V039 (Item 11, O5) and nothing may be reserved beyond it "
+            + "— no second successor, no V041 or higher, no placeholder between the two");
+
+        // FROZEN pin. V040 was applied to real development on 2026-09-24 and its checksum is recorded
+        // in flyway_schema_history, so the file is immutable from that moment. Any correction is V041+.
+        HashOf(v040).Should().Be(
+            "b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440",
+            "{0} is applied history and is never edited — a database recorded its checksum, and changing "
+            + "the text would break every future flyway validate against it", v040);
+
+        // POSITIVE CONTROL: the directory really was read. Without this an empty or wrong path would
+        // produce an empty successor list and fail above for the wrong reason.
+        Directory.GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
+            .Select(Path.GetFileName)
+            .Should().Contain(FileName, "the migration directory being scanned must contain V039 itself");
+    }
 
     [Fact]
     public void V039_ContainsOnlyApprovedTopLevelStatements()

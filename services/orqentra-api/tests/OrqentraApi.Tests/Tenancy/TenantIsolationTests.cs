@@ -277,6 +277,31 @@ public sealed class TenantIsolationTests(ApiWebApplicationFactory factory)
                 name, owner.Name);
             Key(OrgA).Should().Be(Key(OrgA),
                 "{0} ({1}): the key must be deterministic for a given org", name, owner.Name);
+
+            // ITEM 11, O5 — THE INSTANCE BOUNDARY, WHICH RLS CANNOT DEFEND.
+            //
+            // odoo_synced_records has a GLOBAL primary key on idempotency_key alone — no
+            // organization_id, no connector_id. Organization variance above is what stops two TENANTS
+            // colliding. Nothing above stops two CONNECTOR INSTANCES of the SAME tenant colliding, and
+            // RLS never could: both rows are inside the same organization, so every policy in the
+            // schema admits them equally.
+            //
+            // A collision would not raise. The second instance's claim would come back
+            // AlreadyDispatched and be counted as a duplicate skip — silent data loss, inside one
+            // tenant, with a green suite. The connector predicate on the claim statements is proven
+            // separately by OdooStateOwnershipRlsTests.TheSameOrganizationsOtherConnector_IsIsolated;
+            // that test passes ONE key to both connectors on purpose, so it cannot see this. Only the
+            // preimage can.
+            string KeyFor(string orgId, string connectorId) => (string)method!.Invoke(null, new object[]
+            {
+                orgId, connectorId, "sale.order", "42", "order_created", "2026-01-01 00:00:00",
+            })!;
+
+            KeyFor(OrgA, "conn-1").Should().NotBe(KeyFor(OrgA, "conn-2"),
+                "{0} ({1}): one organization's two connector instances must not collide on the global "
+                + "odoo_synced_records primary key", name, owner.Name);
+            KeyFor(OrgA, "conn-1").Should().Be(KeyFor(OrgA, "conn-1"),
+                "{0} ({1}): the key must stay deterministic for a given connector", name, owner.Name);
         }
     }
 

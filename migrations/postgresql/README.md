@@ -53,6 +53,27 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V037 | Extend `connectors` — Vault CAS baseline for a pending secret mutation: `pending_secret_mutation_vault_base_version`, plus two CHECK constraints. Records the Vault KV v2 version a secret-mutation attempt is compare-and-set-bound to, so recovery can fence a late request. Purely additive, no DML, no GRANT, no index. **Frozen** |
 | V038 | Generic (source-neutral) connector execution persistence: `connector_sync_runs`, `connector_sync_checkpoints`, `connector_dispatch_claims`, `connector_discovery_snapshots` (RLS enabled + forced, fail-closed policy, composite tenant-safe foreign keys), plus a redundant unique index on `connectors (organization_id, id)` used only as the composite FK target. Versioned and fail-loudly: applies once from V037, no `IF NOT EXISTS`, no `DROP`, `SET LOCAL lock_timeout`. No DML, no GRANT, no Odoo table touched. Applied to real development 2026-09-13. **Frozen** |
 | V039 | Odoo state ownership fencing (Item 11, O1a): `odoo_model_sync_state.version BIGINT NOT NULL DEFAULT 0` with `CHECK (version >= 0)`, and `odoo_synced_records.claim_token UUID NULL`, plus two column comments. Nothing else: no index, no policy, no CHECK coupling claim status to a token, no DML, no GRANT, no rename. Versioned and fail-loudly (`SET LOCAL lock_timeout`, no `IF NOT EXISTS`). The companion runtime change — removing `orqentra_api`'s `DELETE` on `odoo_model_sync_state` — lives only in the operator grants script. Applied to real development 2026-09-14 21:19:45 (database clock), Flyway checksum `-1710959514`, file SHA-256 `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`. **Frozen** |
+| V040 | **APPLIED 2026-09-24 — FROZEN.** Odoo RLS policy normalisation (Item 11, O5): `ALTER POLICY` on `odoo_discovery_snapshots`, `odoo_model_sync_state` and `odoo_sync_run_models` to the canonical `organization_id = NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID` form with an explicit identical `WITH CHECK`, plus `FORCE ROW LEVEL SECURITY` on those three tables. Six catalog-only statements; policy names and OIDs preserved; no GRANT, no DML, no schema change. SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`. See the status note below. |
+
+### V040 status — APPLIED AND FROZEN
+
+`V040__odoo_rls_policy_normalisation.sql` was rehearsed on disposable databases and then **applied to real
+development on 2026-09-24**. It is **FROZEN**: a database has recorded its checksum, so editing the file
+would break every future `flyway validate` against it.
+
+| | |
+|---|---|
+| Repository | SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440` |
+| Disposable rehearsal | applied successfully; identical Flyway checksum |
+| Real development (`orqentra`) | **APPLIED** — migration head is **V040**, exactly one V040 history row, checksum `1477635714`, `success = true`, 20 ms |
+| Frozen | **YES — never edit this file. Any correction is V041 or higher.** |
+
+Cutover discipline followed: fresh `pg_dump` retained outside the repository and **restore-proven into a
+disposable database first**, application stack stopped, zero client sessions against `orqentra`, applied
+through Flyway alone under a 5-second `lock_timeout`, `validate` clean afterwards. Verified catalog-only:
+policy names and OIDs unchanged, relfilenodes unchanged, row counts unchanged, grants and owners unchanged.
+
+**V038, V039 and V040 are all FROZEN. The real-development head is V040.**
 
 ## Running migrations
 

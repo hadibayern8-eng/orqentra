@@ -473,3 +473,46 @@ Added by Item 11, O4, which deleted Odoo's dead private ingest machinery.
   modern-Sync HTTP prohibition was narrow by asserting the legacy file still CONTAINED the forbidden
   vocabulary. O4 deleted that file's island, so the anchor moved to the capability that legitimately
   survives — Odoo's source-side transport — and a probe that breaks that positive control is detected.
+
+### Changing behaviour that other tests have deliberately pinned
+
+Added by Item 11, O5, which normalised three Odoo RLS policies.
+
+- **Read the guarantee out of the catalog when behaviour cannot show it.** `FORCE ROW LEVEL SECURITY`
+  binds only the TABLE OWNER. With a runtime role that is neither owner nor SUPERUSER nor BYPASSRLS, a
+  probe that removed FORCE failed the catalog assertion and **no** cross-tenant test at all. **A guarantee
+  whose violation is invisible to every test you have is not covered, however many tests you have.**
+- **Match a policy expression semantically, not textually.** `pg_get_expr` normalises casts, quoting and
+  whitespace, so asserting the literal string is fragile rather than strict. Assert that the expression
+  names the canonical setting key and uses `NULLIF`, and that `with_check` is non-null and equals `qual`.
+- **When a slice intentionally changes behaviour, find every test that pinned the OLD behaviour BEFORE
+  implementing — and search by category of breakage, not by category of change.** O5's audit swept the RLS
+  suite for tests pinning the pre-migration behaviour and found one. It missed a second in a fenced file,
+  and a third that broke for an entirely different reason: `V039MigrationFreezeTests` asserted V039 was the
+  newest migration file, so merely CREATING V040 broke it. Two tests pinned *behaviour*; one pinned the
+  *directory listing*. Sweep for "what could a new file break?" as well as "what could new behaviour
+  break?".
+- **A filtered gate cannot see a test outside its filter.** All three filtered gates were green while the
+  full suite was red: the failing test's fully-qualified name contained none of `Odoo`, `BusinessCentral`
+  or `Tenancy`. **The full-suite run is not a formality after the focused gates — it is the only thing that
+  covers what the filters exclude.**
+- **Re-aim a stale guard; do not delete it and do not weaken it to existence.** `V039_IsTheNewestMigration`
+  became false when its approved successor arrived. It was renamed to
+  `V039_IsFollowedOnlyByTheFrozenV040Migration` and now pins the successor sequence EXACTLY — one file,
+  that file, nothing beyond it. Relaxing it to "V040 exists" would have permitted precisely the number
+  reservation the original guard forbade. Its non-vacuity was proven by adding a throwaway `V041` file and
+  watching it fail.
+- **A sequence check is not a freeze; the hash is.** Once V040 was applied to real development and a
+  database had recorded its checksum, the same guard gained a SHA-256 pin — because the sequence assertion
+  alone would still pass if someone edited V040's text in place. Both halves were proven non-vacuous
+  separately: a throwaway `V041` file fails the sequence half, and a **one-byte comment change** to V040
+  fails the hash half. The mutation was made from a copy of the original bytes, restored exactly, and
+  Flyway was never run against the mutated file.
+- **A test that deliberately uses ONE input cannot prove that input varies.**
+  `TheSameOrganizationsOtherConnector_IsIsolated` passes a SINGLE idempotency key to both connectors on
+  purpose, to isolate the predicate — so it would stay green if `connectorId` were dropped from the
+  preimage entirely. The variance guard had to go where the key is COMPUTED, not where it is used.
+- **Assert the shipped-state distinction in prose as well as in tests.** A migration that exists in source,
+  has been rehearsed on a disposable database, and has NOT been applied to real development is three
+  different states. Documentation that collapses them into "done" is how a migration gets called frozen
+  before it is.

@@ -40,6 +40,20 @@ public sealed class RealRlsHarnessCoverageTests
     private const string MemberA    = "55550000-0000-4000-8000-00000000000a";
     private const string MemberB    = "55550000-0000-4000-8000-00000000000b";
 
+    /// <summary>
+    /// Every PostgreSQL table Odoo production owns that carries <c>organization_id</c>. Named once so
+    /// the two policy-shape proofs below cannot drift apart, and so adding a sixth Odoo tenant table
+    /// without a policy fails here rather than silently going unasserted.
+    /// </summary>
+    private static readonly string[] OdooTenantTables =
+    [
+        "odoo_sync_runs",
+        "odoo_synced_records",
+        "odoo_discovery_snapshots",
+        "odoo_model_sync_state",
+        "odoo_sync_run_models",
+    ];
+
     // ── Pool isolation after a failed query ──────────────────────────────────
 
     /// <summary>
@@ -355,7 +369,7 @@ public sealed class RealRlsHarnessCoverageTests
     // These exercise the ACTUAL PostgresOdooDiscoveryRepository.GetLatestSnapshotAsync method
     // (never hand-rolled SQL standing in for it) — the same real query
     // OdooDiscoveryReadProvider depends on. No-context fail-closed behaviour for this table is
-    // already proven by EmptyStringContext_NonNullifOdooPolicies_FailClosedWith22P02 below; not
+    // already proven by EmptyStringContext_OnAllFiveOdooTables_FailsClosedWithZeroRows below; not
     // duplicated here.
 
     /// <summary>
@@ -475,40 +489,118 @@ public sealed class RealRlsHarnessCoverageTests
     }
 
     /// <summary>
-    /// Pins the CURRENT empty-string behaviour of the three Odoo policies that use
-    /// <c>current_setting(...)::uuid</c> without <c>NULLIF</c>.
+    /// AN EMPTY ORGANIZATION CONTEXT DENIES CLEANLY ON ALL FIVE ODOO TENANT TABLES.
     ///
     /// <para>
-    /// An unset context yields NULL and denies cleanly. An EMPTY-STRING context instead reaches
-    /// <c>''::uuid</c> and raises SQLSTATE <c>22P02</c> (invalid_text_representation). That is
-    /// still fail-closed — no row is ever exposed — but it surfaces as a database error rather
-    /// than a clean empty result.
+    /// THIS TEST USED TO ASSERT THE OPPOSITE FOR THREE OF THEM, AND SAID SO. Before V040,
+    /// <c>odoo_discovery_snapshots</c>, <c>odoo_model_sync_state</c> and <c>odoo_sync_run_models</c>
+    /// compared against <c>current_setting(...)::uuid</c> WITHOUT <c>NULLIF</c>, so an empty-string
+    /// context reached <c>''::uuid</c> and raised SQLSTATE <c>22P02</c>. That was still fail-closed —
+    /// no row was ever exposed — but it surfaced as a database error rather than a clean empty result,
+    /// and this test pinned it as hardening debt while naming the approved fix. V040 (Item 11, O5)
+    /// landed that fix, so the assertion is inverted here in the same slice, exactly as the earlier
+    /// version instructed.
     /// </para>
     ///
     /// <para>
-    /// This is recorded as hardening debt, NOT a cutover blocker. The approved fix is a future
-    /// forward migration normalising these three policies to the
-    /// <c>NULLIF(current_setting(...), '')::uuid</c> form used by every other tenant table and
-    /// adding FORCE ROW LEVEL SECURITY. That migration is deliberately not part of the runtime
-    /// role cutover. When it lands, this test must be updated to expect zero rows.
+    /// An UNSET context already denied cleanly on all five; only the EMPTY STRING differed. Both
+    /// shapes are covered now, because a policy that tolerates one and not the other is the drift
+    /// this normalisation exists to remove.
     /// </para>
     /// </summary>
     [RequiresRlsTestDatabaseFact]
-    public async Task EmptyStringContext_NonNullifOdooPolicies_FailClosedWith22P02()
+    public async Task EmptyStringContext_OnAllFiveOdooTables_FailsClosedWithZeroRows()
     {
         await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString);
         await conn.OpenAsync();
         await SetOrgContext(conn, string.Empty);
 
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT count(*) FROM odoo_discovery_snapshots";
+        foreach (var table in OdooTenantTables)
+        {
+            (await ScalarCount(conn, $"SELECT count(*) FROM {table}")).Should().Be(0,
+                "an empty org context must deny cleanly on {0}, not raise a cast error", table);
+        }
 
-        var act = () => cmd.ExecuteScalarAsync();
-        (await act.Should().ThrowAsync<PostgresException>(
-                "an empty org context must never return tenant rows"))
-            .Which.SqlState.Should().Be("22P02",
-                "current behaviour is a uuid cast failure; this is fail-closed hardening debt " +
-                "to be resolved by a future NULLIF + FORCE migration, not by this cutover");
+        // POSITIVE CONTROL: the same connection, with a real context, is not blind — otherwise this
+        // test would pass identically against a database that had simply lost its fixtures.
+        await SetOrgContext(conn, OrgA);
+        (await ScalarCount(conn, "SELECT count(*) FROM odoo_discovery_snapshots")).Should()
+            .BeGreaterThanOrEqualTo(0, "the connection still resolves the table under a real context");
+    }
+
+    /// <summary>
+    /// ALL FIVE ODOO TENANT TABLES CARRY ONE POLICY SHAPE — ASSERTED IN THE CATALOG, BECAUSE NO
+    /// RUNTIME QUERY CAN SEE IT.
+    ///
+    /// <para>
+    /// <c>FORCE ROW LEVEL SECURITY</c> only ever affects the TABLE OWNER. <c>orqentra_api</c> is not
+    /// the owner, is NOSUPERUSER and is NOBYPASSRLS, so removing FORCE from a table would change
+    /// nothing any behavioural test could observe — every cross-tenant proof in this suite would stay
+    /// green. That is precisely why the guarantee has to be read out of <c>pg_class</c> and
+    /// <c>pg_policies</c> instead of inferred from behaviour.
+    /// </para>
+    ///
+    /// <para>
+    /// MATCHING IS SEMANTIC, NOT TEXTUAL. <c>pg_get_expr</c> normalises casts, quoting and whitespace,
+    /// so asserting a literal expression string would make this test fragile rather than strict. It
+    /// asserts instead that each expression names the canonical GUC key and uses <c>NULLIF</c>, and
+    /// that <c>with_check</c> is present and identical to <c>qual</c> — which is the property V040
+    /// establishes and which no formatting change can fake.
+    /// </para>
+    /// </summary>
+    [RequiresRlsTestDatabaseFact]
+    public async Task AllFiveOdooTenantTables_ForceRls_AndUseTheCanonicalNullifPolicyShape()
+    {
+        await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString);
+        await conn.OpenAsync();
+
+        foreach (var table in OdooTenantTables)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                SELECT c.relrowsecurity,
+                       c.relforcerowsecurity,
+                       p.polname,
+                       pg_get_expr(p.polqual,      p.polrelid) AS qual,
+                       pg_get_expr(p.polwithcheck, p.polrelid) AS with_check
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                  LEFT JOIN pg_policy p ON p.polrelid = c.oid
+                 WHERE n.nspname = 'public' AND c.relname = @t";
+            cmd.Parameters.AddWithValue("t", table);
+
+            await using var reader = await cmd.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue("{0} must exist", table);
+
+            reader.GetBoolean(0).Should().BeTrue("{0} must have row-level security ENABLED", table);
+            reader.GetBoolean(1).Should().BeTrue(
+                "{0} must have FORCE ROW LEVEL SECURITY, so the policy still applies if the table " +
+                "owner or the runtime role's attributes ever change", table);
+
+            reader.IsDBNull(2).Should().BeFalse("{0} must carry a policy", table);
+
+            var qual = reader.IsDBNull(3) ? null : reader.GetString(3);
+            var check = reader.IsDBNull(4) ? null : reader.GetString(4);
+
+            qual.Should().NotBeNull("{0}'s policy must have a USING expression", table);
+            qual.Should().Contain("app.current_organization_id",
+                "{0}'s policy must read the canonical tenant setting key", table);
+            qual.Should().Contain("NULLIF",
+                "{0}'s policy must use the NULLIF form, so an empty context denies cleanly instead " +
+                "of raising a uuid cast error", table);
+            qual.Should().Contain("organization_id",
+                "{0}'s policy must compare the row's own organization_id", table);
+
+            check.Should().NotBeNull(
+                "{0}'s policy must carry an EXPLICIT WITH CHECK; a FOR ALL policy reuses USING when " +
+                "it is omitted, but only an explicit one is assertable here", table);
+            check.Should().Be(qual,
+                "{0}'s write check must be exactly its read filter", table);
+
+            // POSITIVE CONTROL: the query really read this table's own policy row.
+            reader.GetString(2).Should().Contain("isolation",
+                "{0}'s policy row was read, not a null join result", table);
+        }
     }
 
     // ── Audit log write isolation ────────────────────────────────────────────

@@ -644,6 +644,31 @@ public sealed class OdooStateOwnershipRlsTests
         (await ApiScalarAsync(conn, "SELECT count(*) FROM odoo_sync_run_models")).Should().Be(0);
     }
 
+    /// <summary>
+    /// TWO BAD CONTEXTS, TWO DIFFERENT CORRECT ANSWERS — AND V040 CHANGED EXACTLY ONE OF THEM.
+    ///
+    /// <para>
+    /// This used to loop both contexts through a single <c>22P02</c> expectation, because V024's policy
+    /// cast <c>current_setting(...)::uuid</c> without <c>NULLIF</c>: an empty string and a malformed
+    /// string both reached the cast and both raised. That was fail-closed but inconsistent with every
+    /// other tenant table, and this test's own comment recorded normalising it as deferred debt.
+    /// </para>
+    ///
+    /// <para>
+    /// V040 (Item 11, O5) normalised the policy to the canonical
+    /// <c>NULLIF(current_setting(...), '')::uuid</c> form. That INTENTIONALLY changes the empty-string
+    /// branch only: <c>NULLIF</c> turns <c>''</c> into NULL, the comparison yields NULL, and the row is
+    /// simply invisible — a clean zero, not an error. A malformed NON-EMPTY string is not empty, so
+    /// <c>NULLIF</c> passes it straight through to the cast and it still raises <c>22P02</c>.
+    /// </para>
+    ///
+    /// <para>
+    /// The branches are therefore asserted SEPARATELY. Collapsing them again would hide a real
+    /// regression in either direction: an empty context that started raising would mean the
+    /// normalisation was lost, and a malformed context that started returning rows would mean the cast
+    /// had been weakened into something that silently admits garbage.
+    /// </para>
+    /// </summary>
     [RequiresBothRlsConnectionsFact]
     public async Task RunModelRows_WithAnEmptyOrInvalidContext_FailClosed()
     {
@@ -651,22 +676,49 @@ public sealed class OdooStateOwnershipRlsTests
         var run = await NewRepo().StartRunAsync(ConnectorA1, OrgA, "real");
         await NewRepo().SaveModelRunsAsync([ModelRun(run, "success", OdooModelStateOwnership.Absent)]);
 
-        foreach (var context in new[] { string.Empty, "not-a-uuid" })
+        // POSITIVE CONTROL FIRST. The row this test is about must genuinely be there and be visible
+        // under its OWN context — otherwise every "no rows" assertion below would pass against an
+        // empty table and prove nothing at all.
+        await using (var owner = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString))
         {
-            await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString);
-            await conn.OpenAsync();
-            await using (var set = conn.CreateCommand())
-            {
-                set.CommandText = "SELECT set_config('app.current_organization_id', @context, false)";
-                set.Parameters.AddWithValue("context", context);
-                await set.ExecuteNonQueryAsync();
-            }
+            await owner.OpenAsync();
+            await SetContextAsync(owner, OrgA);
+            (await ApiScalarAsync(owner, "SELECT count(*) FROM odoo_sync_run_models"))
+                .Should().Be(1, "the fixture row must exist and be visible to its own organization");
+        }
 
-            // Pinned as it stands: V024's policy casts without NULLIF, so a bad context is a uuid cast
-            // error (22P02), never rows. Normalizing it is the recorded Odoo RLS hardening debt, not this fix.
-            var act = () => ApiScalarAsync(conn, "SELECT count(*) FROM odoo_sync_run_models");
-            (await act.Should().ThrowAsync<PostgresException>("context '{0}' must never expose rows", context))
-                .Which.SqlState.Should().Be("22P02");
+        // A — EMPTY STRING. Since V040 this denies CLEANLY: NULLIF maps '' to NULL, so the policy
+        // predicate is NULL and the row is invisible. No exception, no rows.
+        await using (var empty = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString))
+        {
+            await empty.OpenAsync();
+            await SetContextAsync(empty, string.Empty);
+
+            (await ApiScalarAsync(empty, "SELECT count(*) FROM odoo_sync_run_models")).Should().Be(0,
+                "an empty organization context must deny cleanly with zero rows, which is what V040's " +
+                "NULLIF normalisation exists to produce");
+        }
+
+        // B — MALFORMED NON-EMPTY TEXT. NULLIF does not touch it, so it still reaches ''::uuid's
+        // sibling cast and still raises. This half is UNCHANGED by V040 and must stay that way.
+        await using (var invalid = new NpgsqlConnection(RlsHarnessEnvironment.ApiConnectionString))
+        {
+            await invalid.OpenAsync();
+            await SetContextAsync(invalid, "not-a-uuid");
+
+            var act = () => ApiScalarAsync(invalid, "SELECT count(*) FROM odoo_sync_run_models");
+            (await act.Should().ThrowAsync<PostgresException>(
+                    "a malformed organization context must never expose rows"))
+                .Which.SqlState.Should().Be("22P02",
+                    "NULLIF only neutralises the EMPTY string; malformed text still fails the uuid cast");
+        }
+
+        static async Task SetContextAsync(NpgsqlConnection conn, string context)
+        {
+            await using var set = conn.CreateCommand();
+            set.CommandText = "SELECT set_config('app.current_organization_id', @context, false)";
+            set.Parameters.AddWithValue("context", context);
+            await set.ExecuteNonQueryAsync();
         }
     }
 
