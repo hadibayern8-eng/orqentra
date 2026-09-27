@@ -31,6 +31,7 @@ import { UserMfaFactorEntity } from '../src/mfa/entities/user-mfa-factor.entity.
 import { UserMfaRecoveryCodeEntity } from '../src/mfa/entities/user-mfa-recovery-code.entity.js';
 import { VaultStub } from './support/vault-stub.js';
 import type { JwtPayload } from '../src/auth/jwt/jwt-payload.interface.js';
+import { TokenUse } from '../src/auth/jwt/jwt-payload.interface.js';
 import { assertNotManualSmokeDatabase } from './support/manual-smoke-guard.js';
 import { ensureFixtures } from './support/fixtures.js';
 
@@ -416,7 +417,7 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
       const spy = breakMandatoryAudit();
       await expect(
         mfaAuth.confirmEnrollment(
-          { sub: USER, org: ORG, role: 'admin' },
+          { sub: USER, org: ORG, role: 'admin', token_use: TokenUse.User },
           { enrollmentId: p.enrollmentId, code: totp(seed) },
           META,
         ),
@@ -442,7 +443,7 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
 
       await expect(
         mfaAuth.disable(
-          { sub: USER, org: ORG, role: 'admin' },
+          { sub: USER, org: ORG, role: 'admin', token_use: TokenUse.User },
           { currentPassword: ADMIN_PASSWORD, code: totp(seed, at) },
           META,
         ),
@@ -569,7 +570,12 @@ describeIfInfra('recovery-code login (real PostgreSQL + Redis)', () => {
     });
 
     it('GET /v1/auth/mfa/status reports enabled=false despite the flag', async () => {
-      const status = await mfaAuth.status({ sub: driftedUserId, org: ORG, role: 'manager' });
+      const status = await mfaAuth.status({
+        sub: driftedUserId,
+        org: ORG,
+        role: 'manager',
+        token_use: TokenUse.User,
+      });
 
       // The endpoint reads the ACTIVE FACTOR row, never users.mfa_enabled.
       expect(status).toEqual({ enabled: false });

@@ -6,6 +6,7 @@ import { HealthModule } from './health/health.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
 import { UsersModule } from './users/users.module.js';
 import { AuthModule } from './auth/auth.module.js';
+import { ServicePrincipalModule } from './auth/service-principal/service-principal.module.js';
 import { AuditModule } from './audit/audit.module.js';
 import { MfaModule } from './mfa/mfa.module.js';
 import { RedisModule } from './redis/redis.module.js';
@@ -39,6 +40,12 @@ import { buildIamPinoHttpOptions } from './logging/pino-http-options.js';
     MfaModule,
     AuthModule,
     AuditModule,
+
+    // The service-token surface, registered ONLY when a service principal is configured. When it
+    // is not, register() contributes no controller and the route is never mapped — a 404, not a
+    // disabled endpoint. See service-principal.module.ts for why the decision is safe this early
+    // in the boot sequence.
+    ServicePrincipalModule.register(),
   ],
 })
 export class AppModule {}

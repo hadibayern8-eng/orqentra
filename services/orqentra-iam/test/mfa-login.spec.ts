@@ -233,6 +233,21 @@ describe('login — MFA branch', () => {
     expect('amr' in payload).toBe(false);
   });
 
+  it('B3. the LOGIN path carries the human audience and token_use contract', async () => {
+    // Login, MFA verify and refresh all funnel through AuthService.issueAccessToken, so this and
+    // its refresh-side twin pin the contract on every human issuance path. A future change that
+    // gave one path its own claim construction would fail one of the two.
+    primeValidPassword();
+
+    await service.login(LOGIN, META);
+
+    const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+    const options = jwtService.sign.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.audience).toEqual(['orqentra-api', 'orqentra-iam']);
+    expect(payload.token_use).toBe('user');
+    expect(payload).not.toHaveProperty('scope');
+  });
+
   // ── C/F/G. the MFA password leg ───────────────────────────────────────────────────────────
 
   it('C. returns mfaRequired with a challenge when an active factor exists', async () => {
@@ -487,6 +502,20 @@ describe('refresh — session assurance', () => {
     await service.refresh(RAW, { ipAddress: null, userAgent: null });
 
     expect(amrOfIssuedToken()).toBeUndefined();
+  });
+
+  it('M2. the REFRESH path carries the human audience and token_use contract', async () => {
+    // This is also the cutover recovery property: a pre-S1a access token is rejected by the new
+    // validators, the client refreshes through the cookie path, and the replacement token is
+    // compliant. If refresh did not mint the new claims there would be no way back.
+    rotationReturning(null);
+
+    await service.refresh(RAW, { ipAddress: null, userAgent: null });
+
+    const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+    const options = jwtService.sign.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.audience).toEqual(['orqentra-api', 'orqentra-iam']);
+    expect(payload.token_use).toBe('user');
   });
 
   it('N. a TOTP session keeps ["pwd","otp"] across refresh', async () => {

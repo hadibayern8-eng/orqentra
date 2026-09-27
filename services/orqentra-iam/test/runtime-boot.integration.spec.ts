@@ -196,6 +196,24 @@ describeIfInfra('runtime boot (real module graph)', () => {
     expect(status.status).not.toBe(404);
   });
 
+  it('the service-token route is NOT MOUNTED when no service principal is configured', async () => {
+    // This boot sets no SERVICE_PRINCIPAL_* variables, so ServicePrincipalModule.register()
+    // contributed no controller and Nest never mapped the path. A 404 — the same answer any
+    // nonexistent path gives — is the whole point: an unconfigured deployment has no surface that
+    // confirms the feature exists, which a mapped-but-disabled route returning 503 would.
+    const res = await fetch(`${baseUrl}/v1/auth/service-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: 'anything',
+        clientSecret: 'x'.repeat(48),
+        organizationId: '00000000-0000-0000-0000-000000000001',
+      }),
+    });
+
+    expect(res.status).toBe(404);
+  });
+
   it('the unauthenticated MFA routes reject a malformed body with 400, not 500', async () => {
     // Proves the DTO and the global ValidationPipe are actually applied to these handlers.
     const res = await fetch(`${baseUrl}/v1/auth/mfa/verify`, {

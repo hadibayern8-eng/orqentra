@@ -60,14 +60,43 @@ Every REST response:
 
 ## Authentication
 
-| Token | Format | Expiry | Storage |
-|-------|--------|--------|---------|
-| Access Token | JWT RS256 | 15 minutes | Memory only — never localStorage |
-| Refresh Token | Opaque `selector.secret`, Argon2id verifier (approved target — not yet implemented) | 7 days sliding | HttpOnly Secure cookie |
-| Machine Token | JWT RS256 | 1–730 days | Environment variable / Key Vault |
-| Agent Certificate | X.509 mTLS | 1 year | Agent binary (pinned) |
+| Token | Format | Expiry | Storage | State |
+|-------|--------|--------|---------|-------|
+| Access Token | JWT RS256 | 15 minutes | Memory only — never localStorage | **IMPLEMENTED.** The human token. |
+| Refresh Token | Opaque `selector.secret`, Argon2id verifier (approved target — not yet implemented) | 7 days sliding | HttpOnly Secure cookie | Partially implemented; see the note below. |
+| Machine Token | JWT RS256 | 1–730 days | Environment variable / Key Vault | **APPROVED TARGET — NOT IMPLEMENTED.** A long-lived, externally-held credential. Nothing issues or accepts one today. |
+| Internal Service Access Token | JWT RS256 | 120–900 seconds (default 300) | Memory only, in the calling service | **AVAILABLE WHEN CONFIGURED — CURRENTLY UNCONFIGURED.** Capability implemented; issued by `POST /v1/auth/service-token`, which exists only where a service principal is configured. **ACTIVATION PROHIBITED BEFORE VERIFIED API audience/`token_use` ENFORCEMENT**, and no runtime caller exists until the dispatcher acquires tokens. |
+| Agent Certificate | X.509 mTLS | 1 year | Agent binary (pinned) | Approved target. |
 
-All `/v1/auth/*` endpoints (login, refresh, logout, MFA, SSO initiation) are served by `orqentra-iam` and routed to it by Kong; `orqentra-api` issues no tokens. Tokens are issued by IAM (RS256); verification keys are distributed as a static PEM today, with JWKS as the approved target for production key distribution (not yet implemented). The refresh-token `selector.secret` / Argon2id-verifier design above is the **approved target and is not yet implemented** — the current schema through V030 stores a single per-session Argon2id hash.
+All `/v1/auth/*` endpoints (login, refresh, logout, MFA, SSO initiation, service-token) are served by `orqentra-iam` and routed to it by Kong; `orqentra-api` issues no tokens. Tokens are issued by IAM (RS256); verification keys are distributed as a static PEM today, with JWKS as the approved target for production key distribution (not yet implemented). The refresh-token `selector.secret` / Argon2id-verifier design above is the **approved target and is not yet implemented** — the current schema through V030 stores a single per-session Argon2id hash.
+
+### Audience and principal class
+
+Every token IAM mints names its intended recipients in `aud` and its principal class in `token_use`. They are orthogonal: audience says *which service*, `token_use` says *which kind of caller*.
+
+| | Human access token | Internal service access token |
+|---|---|---|
+| `aud` | `["orqentra-api", "orqentra-iam"]` | `"orqentra-ingest"` |
+| `token_use` | `"user"` | `"service"` |
+| `scope` | *(absent — authority is `role` plus each resource server's policies)* | `"events:publish"` |
+| `role` / `platform_role` / `amr` | present as applicable | **absent, and must stay absent** |
+| Refresh credential | HttpOnly cookie | **none** — the principal re-authenticates |
+
+A human token is addressed to **both** human resource servers because both genuinely serve that session: `orqentra-api` serves the product and `orqentra-iam` serves the user's own account-security surface (logout, MFA status, enroll, confirm, disable). This deliberately does not isolate the API from IAM for human tokens; the isolation it delivers is **human vs service**.
+
+**Audience values always name a service**, never a class of caller — which is why there is no `orqentra-human` audience and why `orqentra-ingest` belongs to the same vocabulary.
+
+### `POST /v1/auth/service-token`
+
+Authenticates the one service principal (`clientId` + `clientSecret`, verified against an Argon2id verifier IAM holds instead of the secret) and mints an organization-scoped ingest token.
+
+- **The caller cannot choose the token's target.** Audience and scope are code constants; the request body has no `audience` or `scope` field, and IAM's `forbidNonWhitelisted` validation **rejects** a body that carries one rather than ignoring it.
+- **Registered only when configured.** With no service principal in the environment the route is never mapped and answers an ordinary 404. A partial configuration stops the service from starting.
+- **OBSERVED STATE — NOT ACTIVE IN THE CURRENT VERIFIED ENVIRONMENT.** No service-principal configuration exists in the repository, in any launcher script, compose file or manifest, and the local verified environment runs with the route unmapped. This is a statement about what has actually been checked, not about every deployment that may exist.
+- **DEPLOYMENT REQUIREMENT — the configuration MUST REMAIN UNCONFIGURED IN EVERY DEPLOYED ENVIRONMENT until `orqentra-api` audience/`token_use` enforcement has been deployed and verified there.** Until then the API would accept a minted service token as an authenticated tenant caller. See `docs/08_SECURITY_RULES.md` → "Service-principal activation gate". This gate is independent of the human-token promotion soak.
+- **Root authority is platform-wide and explicitly accepted**: this principal may mint for any organization, because `orqentra-api` executes connectors for every tenant. The leaf token is still bounded to one organization.
+- **Reachable statuses are 200, 400, 401, 429, 503 — there is no 403.** Platform-wide authority is structural, so no per-organization authorization branch exists to fail.
+- **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens today, and `orqentra-api` does not call this endpoint — see `docs/03_BACKEND_RULES.md`.
 
 ---
 

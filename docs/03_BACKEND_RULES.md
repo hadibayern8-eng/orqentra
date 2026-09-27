@@ -94,6 +94,51 @@ schema deliberately has no URL field of any kind, and `login.microsoftonline.com
 `api.businesscentral.dynamics.com` are constants in one file. See
 `docs/08_SECURITY_RULES.md` → "Connector outbound integrations".
 
+## Inter-service runtime edges
+
+**`orqentra-api` does NOT call `orqentra-iam` at runtime.** It validates tokens offline with IAM's
+public key and holds no IAM URL, no IAM HTTP client and no IAM credential. This is worth stating
+because IAM now publishes a token endpoint that looks like it implies a caller:
+
+| Edge | State |
+|---|---|
+| `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
+| `orqentra-api` → `orqentra-iam` token acquisition | **DOES NOT EXIST.** No client, no URL configuration, no call |
+| `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **unauthenticated** |
+| `orqentra-ingest` bearer validation | **DOES NOT EXIST.** The service validates no tokens |
+
+**SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
+on, and the order matters in one direction only. **`orqentra-api` does not yet validate audience or
+`token_use`** — it still accepts any correctly signed, correctly issued, unexpired IAM token
+whatever it was addressed to — and its fallback authorization policy admits any authenticated
+principal, so a service token would be accepted by it as a tenant caller. **Deploying the code is
+safe; provisioning the service-principal configuration before that API check is live is not.** With
+the configuration absent the route is never mapped, so the safe state is also the default state and
+requires no flag. Full rule and rationale, with observed state kept separate from the deployment
+requirement, in `docs/08_SECURITY_RULES.md` → "Service-principal activation gate".
+
+This is **separate from** the human-token promotion soak, which concerns only the 401 burst when
+API enforcement begins. Waiting out that soak does not authorize enabling the service principal;
+only a verified API validator does.
+
+The endpoint is deliberately built before its caller so the claim model, the audience vocabulary
+and the API-side validator can land as separate deployable units in the required order. **The
+`orqentra-api` → `orqentra-iam` edge becomes live only when the connector dispatcher acquires
+tokens** — that work is not in this change, and no configuration for it exists anywhere in
+`orqentra-api`. Do not add a dead IAM URL in anticipation: unused configuration is indistinguishable
+from a misconfiguration, and the fail-closed startup validation that governs internal service URLs
+cannot tell the difference either.
+
+**Transport rule for that future caller — approved and frozen, not yet enforced.** The client
+secret and the minted token are both bearer material, so when the token client is built its IAM
+endpoint URL must either use `https`, or name a **loopback** host. Nothing else is permitted, in
+any environment, under any flag. This is not a development exemption: it is one property of the
+address, since a loopback address cannot leave the machine and `https` is confidential by
+cryptography. Because it is a property of the address rather than of an environment name, there is
+no variable an operator can set wrongly — and the check belongs with the client that actually dials
+out, not with the endpoint that answers. **No such validator exists today**, because no production
+caller does.
+
 ---
 
 ## Logging Rules

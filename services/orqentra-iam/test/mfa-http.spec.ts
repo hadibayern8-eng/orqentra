@@ -38,6 +38,7 @@ import type { UserEntity } from '../src/users/entities/user.entity.js';
 import type { OrganizationEntity } from '../src/organizations/entities/organization.entity.js';
 import type { OrganizationMembershipEntity } from '../src/memberships/entities/organization-membership.entity.js';
 import type { JwtPayload } from '../src/auth/jwt/jwt-payload.interface.js';
+import { TokenUse } from '../src/auth/jwt/jwt-payload.interface.js';
 
 /**
  * The MFA HTTP surface and the orchestration behind it.
@@ -97,7 +98,13 @@ const MOCK_MEMBERSHIP: OrganizationMembershipEntity = {
   updatedAt: new Date('2026-01-01T00:00:00Z'),
 };
 
-const ACTOR: JwtPayload = { sub: USER_ID, org: ORG_ID, role: 'admin' };
+// A VALID authenticated caller, so it carries token_use exactly as a real minted token does.
+const ACTOR: JwtPayload = {
+  sub: USER_ID,
+  org: ORG_ID,
+  role: 'admin',
+  token_use: TokenUse.User,
+};
 const META = { ipAddress: '203.0.113.9', userAgent: 'Jest/1.0', clientIp: '203.0.113.9' };
 
 /** Minimal Express Response double — enough to observe cookie decisions. */

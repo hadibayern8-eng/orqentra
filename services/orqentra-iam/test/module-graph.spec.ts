@@ -13,6 +13,9 @@ import { MfaSecretService } from '../src/mfa/mfa-secret.service.js';
 import { RecoveryCodeService } from '../src/mfa/recovery-code.service.js';
 import { RateLimitService } from '../src/redis/rate-limit.service.js';
 import { REDIS_CLIENT } from '../src/redis/redis.constants.js';
+import { ServicePrincipalModule } from '../src/auth/service-principal/service-principal.module.js';
+import { ServicePrincipalService } from '../src/auth/service-principal/service-principal.service.js';
+import { ServiceTokenController } from '../src/auth/service-principal/service-token.controller.js';
 
 /**
  * Static checks on the module graph.
@@ -84,5 +87,68 @@ describe('module graph', () => {
     expect(metadata<object>('exports', RedisModule)).toEqual(
       expect.arrayContaining([REDIS_CLIENT, RateLimitService]),
     );
+  });
+
+  // ── Conditional registration of the service-token surface ─────────────────
+  //
+  // register() runs during MODULE EVALUATION — the hoisted require of app.module.js at the top of
+  // main.ts, before bootstrap() calls loadIamEnv(). Three properties make that safe, and the first
+  // two are asserted here because they are the ones a future change could silently break.
+  describe('ServicePrincipalModule.register()', () => {
+    const CLIENT_ID = 'orqentra-api-connector-dispatch';
+    const HASH = '$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g';
+
+    const enabledEnv = {
+      SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID,
+      SERVICE_PRINCIPAL_SECRET_HASH: HASH,
+    } as NodeJS.ProcessEnv;
+
+    it('contributes NO controller when the principal is unconfigured', () => {
+      const dynamic = ServicePrincipalModule.register({} as NodeJS.ProcessEnv);
+
+      // Not "an empty array of controllers that is later filtered" and not "a controller that
+      // refuses at runtime": the class never enters module metadata, so Nest's router never maps
+      // the path and the route answers an ordinary 404 with nothing to probe.
+      expect(dynamic.controllers ?? []).toHaveLength(0);
+      expect(dynamic.providers ?? []).toHaveLength(0);
+      expect(dynamic.imports ?? []).toHaveLength(0);
+    });
+
+    it('contributes the controller and its service when fully configured', () => {
+      const dynamic = ServicePrincipalModule.register(enabledEnv);
+
+      expect(dynamic.controllers).toContain(ServiceTokenController);
+      expect(dynamic.providers).toContain(ServicePrincipalService);
+    });
+
+    it.each([
+      ['client id only', { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID }],
+      ['hash only', { SERVICE_PRINCIPAL_SECRET_HASH: HASH }],
+    ])('contributes nothing for a partial configuration — %s', (_label, env) => {
+      // The process still refuses to boot: loadIamEnv() rejects a partial principal in
+      // bootstrap(). This asserts the module never compensates by half-enabling the route.
+      const dynamic = ServicePrincipalModule.register(env as NodeJS.ProcessEnv);
+      expect(dynamic.controllers ?? []).toHaveLength(0);
+    });
+
+    it('is side-effect free and never throws on an empty environment', () => {
+      // module-graph.spec.ts imports AppModule statically with NO environment set at all. A
+      // throwing register() would break that and, worse, would make the module graph
+      // un-inspectable without production secrets.
+      expect(() => ServicePrincipalModule.register({} as NodeJS.ProcessEnv)).not.toThrow();
+    });
+
+    it('signs through AuthModule rather than registering a second JwtModule', () => {
+      // One key custody. A second JwtModule registration would mean a second place holding
+      // JWT_PRIVATE_KEY and a second issuer configuration to keep in step.
+      const dynamic = ServicePrincipalModule.register(enabledEnv);
+      expect(dynamic.imports).toContain(AuthModule);
+    });
+
+    it('is wired into AppModule', () => {
+      // A DynamicModule appears in metadata as { module, ... }, not as the class itself.
+      const imports = metadata<{ module?: unknown }>('imports', AppModule);
+      expect(imports.some((i) => i?.module === ServicePrincipalModule)).toBe(true);
+    });
   });
 });

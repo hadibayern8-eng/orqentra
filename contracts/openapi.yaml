@@ -16,6 +16,17 @@ info:
 
     **Authentication:** JWT RS256 bearer token (15-minute expiry) issued by `POST /v1/auth/login`.
 
+    Every token carries an `aud` naming the services it may be presented to, and a `token_use`
+    naming the kind of caller. Human access tokens carry `aud: ["orqentra-api", "orqentra-iam"]`
+    and `token_use: "user"`. Internal service tokens, from `POST /v1/auth/service-token`, carry a
+    single service audience and `token_use: "service"`.
+
+    **Enforcement is partial today.** `orqentra-iam` validates both claims on its own protected
+    routes, during AUTHENTICATION, so a token addressed elsewhere is a 401 there before any
+    authorization rule runs. `orqentra-api` does **not** validate either claim yet and therefore
+    still accepts any correctly signed, correctly issued, unexpired token regardless of audience.
+    Extending the same check to `orqentra-api` is a separate, later change.
+
     This file is a structural placeholder. Full OpenAPI spec is generated from the orqentra-api service
     and published to the developer portal at Build Step 25.
   contact:
@@ -40,7 +51,24 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: RS256 JWT access token (15-minute expiry). Obtain via POST /v1/auth/login.
+      description: |
+        RS256 JWT access token (15-minute expiry). Obtain via POST /v1/auth/login.
+
+        A HUMAN token: `token_use: "user"`, addressed to both `orqentra-api` and `orqentra-iam`.
+        This is the intended model for resource access.
+
+        **CURRENT STATE — `orqentra-api` does not yet validate `aud` or `token_use`**, so it does
+        not technically distinguish a human token from an internal service token; a correctly
+        signed, correctly issued, unexpired token authenticates there whatever it was addressed
+        to. `orqentra-iam`'s own protected routes DO validate both today.
+
+        No safe deployment can currently present a service token here, but that is a deployment
+        rule rather than an API control: the service principal must remain unconfigured until the
+        API-side check ships, so the issuing route does not exist. **Once `orqentra-api` validates
+        audience and `token_use`, a service token will no longer be valid for it.**
+
+        POST /v1/auth/service-token does not use this scheme: it authenticates with client
+        credentials in the request body and carries `security: []`.
 
   schemas:
     StandardMeta:
@@ -507,6 +535,143 @@ paths:
       responses:
         "204":
           description: Logged out successfully
+
+  /auth/service-token:
+    post:
+      summary: Mint an internal service access token
+      description: |
+        Authenticates a SERVICE PRINCIPAL with a client id and client secret and returns a
+        short-lived, organization-scoped access token for an internal Orqentra service.
+
+        **This is not the long-lived "Machine Token" described in `docs/05_API_SPEC.md`.** That
+        entry is an approved target and is not implemented. This token is minted by IAM, lives
+        minutes rather than days, is scoped to one organization and one audience, and is held in
+        memory by the calling service.
+
+        **Registered only when a service principal is configured.** A deployment with no service
+        principal never maps this path, so the route answers the ordinary 404 for an unknown path
+        rather than reporting that the feature exists but is disabled. Supplying only part of the
+        principal configuration stops the service from starting.
+
+        **ACTIVATION IS GATED ON THE API-SIDE VALIDATOR.** Until `orqentra-api` validates `aud` and
+        `token_use`, it authenticates any correctly signed, correctly issued, unexpired IAM token
+        regardless of audience — and its fallback authorization policy admits any authenticated
+        principal. A token minted here would therefore be accepted by the API as a tenant caller.
+        Deployed environments **MUST leave the service-principal configuration absent**, so that
+        this route stays unmapped, until that validator is live and verified there.
+
+        **There is no 403.** This deployment has exactly one principal and its organization-minting
+        authority is platform-wide *structurally* — there is no per-organization authorization
+        branch to fail. A 403 is listed only when a real branch can produce one.
+
+        **The token this returns:**
+
+          * `aud` — `orqentra-ingest`. Server-derived from configuration; the caller cannot name
+            an audience, and a request that tries is rejected with 400.
+          * `token_use` — `service`. Human tokens carry `user`. `orqentra-iam` checks this and the
+            audience during AUTHENTICATION today, so a service token presented to one of its user
+            routes is a 401 before any authorization rule is consulted. `orqentra-api` does not
+            check either claim yet — see the activation gate above.
+          * `scope` — `events:publish`. Server-derived, likewise not caller-selectable.
+          * `org` — the organization named in the request.
+          * `sub` — the service principal id.
+
+        It carries no `role`, no `platform_role` and no `amr`, and there is **no refresh
+        credential**: a machine principal re-authenticates rather than rotating.
+
+        **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens
+        today and `orqentra-api` does not call this endpoint — that runtime edge begins with the
+        dispatcher work, not here.
+
+        **Transport.** The client secret and the minted token are both bearer material. When a
+        production caller is built it must reach this endpoint over HTTPS, or over a loopback
+        address that cannot leave the host. No other channel is approved.
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [clientId, clientSecret, organizationId]
+              additionalProperties: false
+              properties:
+                clientId:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  description: |
+                    Non-secret identifier of the calling service principal.
+
+                    An unknown client id and a wrong secret produce the identical 401 with the
+                    identical body: this endpoint is not an oracle for whether a principal exists.
+                clientSecret:
+                  type: string
+                  format: password
+                  writeOnly: true
+                  minLength: 32
+                  maxLength: 512
+                  description: |
+                    High-entropy shared secret. IAM stores only an Argon2id verifier of it and
+                    never the value itself. The bounds are applied identically to every request
+                    before any credential lookup, so they cannot distinguish a known client id
+                    from an unknown one.
+                organizationId:
+                  type: string
+                  pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                  description: |
+                    The organization the minted token is scoped to.
+
+                    `pattern`, NOT `format: uuid`, and the difference is deliberate. `format: uuid`
+                    refers to RFC 4122, whose version and variant bits a strict validator may
+                    enforce — which would reject Orqentra's seeded development organization
+                    identifiers such as `00000000-0000-0000-0000-000000000001`. Those are real,
+                    stored, PostgreSQL-valid `uuid` values. The runtime validator
+                    (`IsPostgresUuid`) accepts any 8-4-4-4-12 hexadecimal form, and this pattern
+                    is that same rule, so the contract can never be stricter than the service.
+
+                    A SELECTOR, not authority: naming an organization proves nothing.
+      responses:
+        "200":
+          description: A minted service access token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accessToken, expiresIn]
+                additionalProperties: false
+                properties:
+                  accessToken:
+                    type: string
+                    description: RS256 JWT. Never logged, never persisted by the caller.
+                  expiresIn:
+                    type: integer
+                    minimum: 120
+                    maximum: 900
+                    description: |
+                      Lifetime in seconds. Configurable within these bounds; 300 by default. The
+                      ceiling matches the human access-token lifetime, so no Orqentra-issued
+                      access token outlives 15 minutes.
+        "400":
+          description: |
+            Malformed request. Covers a missing or malformed field, a client secret outside the
+            length bounds, and — importantly — a body carrying any other property. `audience`,
+            `scope`, `role` and `connectorId` are REJECTED rather than ignored, which is what
+            makes the token's target something the caller cannot influence.
+        "401":
+          description: |
+            Invalid client credentials. Identical for an unknown client id, a wrong secret and a
+            malformed stored verifier.
+        "429":
+          description: |
+            Too many attempts. Failed authentications are counted per principal per source
+            address; successful issuance is counted per principal per organization, so one
+            organization exhausting its allowance cannot throttle another.
+        "503":
+          description: |
+            Rate-limit state is unavailable. Authentication fails CLOSED rather than proceeding
+            unlimited.
 
   /events:
     get:

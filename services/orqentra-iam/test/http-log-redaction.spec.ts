@@ -85,11 +85,11 @@ describe('IAM HTTP log redaction (real pino-http middleware)', () => {
   }
 
   /** Posts a login body, the way a real sign-in attempt arrives. */
-  function postLoginBody(body: object): Promise<void> {
+  function postLoginBody(body: object, path = '/v1/auth/login'): Promise<void> {
     return new Promise((resolve, reject) => {
       const payload = JSON.stringify(body);
       const req = httpRequest(
-        `${baseUrl}/v1/auth/login`,
+        `${baseUrl}${path}`,
         {
           method: 'POST',
           headers: {
@@ -132,6 +132,53 @@ describe('IAM HTTP log redaction (real pino-http middleware)', () => {
     expect(text).not.toContain(SUBMITTED_COMPANY);
     expect(text).not.toContain('sentinel-password-value');
     expect(text).not.toContain('attacker@example.test');
+  });
+
+  it('never writes a submitted service-principal client secret to the log', async () => {
+    // The service-token body carries a MACHINE credential with platform-wide minting authority
+    // behind it. It is protected by the same structural property as the password: the req
+    // serializer emits method and url only, so no request body is ever serialized — the secret
+    // cannot reach a log line through a field name that happens not to be in redact.paths.
+    //
+    // Asserted against the REAL buildIamPinoHttpOptions() object, so a future serializer change
+    // that reintroduced bodies would fail here rather than in production.
+    const SENTINEL_SECRET = 'Sentinel-Client-Secret-Must-Not-Be-Logged-9f2c';
+    const SENTINEL_CLIENT = 'Sentinel-Client-Id-8a3b';
+
+    await postLoginBody(
+      {
+        clientId: SENTINEL_CLIENT,
+        clientSecret: SENTINEL_SECRET,
+        organizationId: '00000000-0000-0000-0000-000000000001',
+      },
+      '/v1/auth/service-token',
+    );
+
+    const text = capture.text();
+
+    // Non-vacuity: a capture that logged nothing would satisfy the negatives while proving
+    // nothing at all.
+    expect(text).toContain('/v1/auth/service-token');
+    expect(text).toContain('POST');
+
+    expect(text).not.toContain(SENTINEL_SECRET);
+    expect(text).not.toContain(SENTINEL_CLIENT);
+  });
+
+  it('never writes a service-principal secret HASH to the log', async () => {
+    // The configured verifier is not a secret in the way the plaintext is, but it is offline
+    // brute-force material and must never be durable in a log file either.
+    const SENTINEL_HASH = '$argon2id$v=19$m=65536,t=3,p=1$c2VudGluZWxzYWx0$c2VudGluZWxoYXNo';
+
+    await postLoginBody(
+      { clientId: 'x', clientSecret: SENTINEL_HASH, organizationId: 'y' },
+      '/v1/auth/service-token',
+    );
+
+    const text = capture.text();
+    expect(text).toContain('/v1/auth/service-token');
+    expect(text).not.toContain(SENTINEL_HASH);
+    expect(text).not.toContain('$argon2id$');
   });
 
   it('never writes the Authorization bearer value anywhere in the log output', async () => {

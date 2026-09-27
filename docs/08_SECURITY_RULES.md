@@ -103,6 +103,63 @@ Tokens are issued exclusively by `orqentra-iam` (RS256) and verified by `orqentr
 
 `AuthBypassRemovedTests` asserts this from the outside: it sets the old flag, presents the exact `alg:none` token shape the bypass used to accept, and requires a 401.
 
+### Audience and principal class — CURRENT STATE
+
+Every token `orqentra-iam` mints carries `aud` (the services it may be presented to) and `token_use` (the kind of caller). **Which resource servers enforce them differs today, and this section states that difference exactly rather than the finished posture.**
+
+| | Mints `aud` + `token_use` | Validates `aud` | Validates `token_use` |
+|---|---|---|---|
+| `orqentra-iam` | **yes** — on login, MFA verify and refresh alike | **yes** — requires `orqentra-iam` | **yes** — requires exactly `user` |
+| `orqentra-api` | n/a — it never mints | **NOT YET** — `ValidateAudience` is still `false` | **NOT YET** |
+| `orqentra-ingest` | n/a | n/a — it validates no bearer token at all | n/a |
+
+**`orqentra-api` therefore still accepts any correctly signed, correctly issued, unexpired IAM token regardless of who it was addressed to.** That is the state after this change, not a finished boundary. It matters because the API's `FallbackPolicy` admits any authenticated principal, so a service token would reach every endpoint carrying no explicit authorization attribute. Closing it is the next deployable unit; until that ships, this table is the truth.
+
+**IAM's own protected routes are closed now.** `JwtStrategy` requires `aud` to contain `orqentra-iam` and `token_use` to equal `user`, both enforced by passport-jwt and `validate()` **during authentication** — before any guard, interceptor or authorization rule. An ingest service token presented to `/v1/auth/logout` or `/v1/auth/mfa/status` is a 401, not a later 403. `test/jwt-strategy.spec.ts` drives every case through the real passport chain over real HTTP.
+
+**There is no compatibility path for pre-existing tokens.** A token minted before this change carries neither claim and is rejected by IAM's validator. Recovery is automatic and already built: `/v1/auth/refresh` is cookie-authenticated with no JWT guard, so an invalid access token cannot block it, and the replacement token carries the new claims. Refresh sessions, MFA sessions, session families and rotation are untouched.
+
+**Deployment order is IAM first, then the API — never the reverse.** An API that required `aud` before IAM minted it would reject every token. The intermediate state (IAM updated, API not) is no less secure than the baseline: the extra claims are simply ignored by a validator that is not configured to read them.
+
+> **PROMOTION SOAK — a deployment-runbook condition, not a test.** Promote the API-side enforcement to an environment only after the IAM change has been live there for at least one human access-token lifetime (`JWT_EXPIRES_IN`, default 900 s; two lifetimes recommended). After one lifetime every live token was minted by the new IAM, so enforcement produces no 401s at all rather than a recoverable burst. Skipping the soak is noisier, not unsafe — the dashboard's single-flight refresh recovers automatically.
+>
+> **THIS SOAK DOES NOT AUTHORIZE ENABLING THE SERVICE PRINCIPAL.** It is about human tokens only, and waiting it out grants nothing with respect to machine credentials. The service principal has its own, stricter gate — see below. The two rules are independent and must not be collapsed into one.
+
+### SERVICE-PRINCIPAL ACTIVATION GATE — configuration must stay absent until the API validator is live
+
+**The capability exists in code. It must not be switched on yet.**
+
+Two different claims are made here, and they are kept apart deliberately: what has actually been **observed**, and what is **required** of every deployment. The first is evidence; the second is a rule that evidence from one environment cannot establish for another.
+
+| | | Kind |
+|---|---|---|
+| IAM service-token **code** | present; safe to deploy | observed |
+| Service-principal **configuration** | **absent** from the repository, from every launcher script, compose file and manifest, and from the current verified environment | **observed** |
+| `POST /v1/auth/service-token` | **unmapped — 404** in the current verified environment | **observed** |
+| Service-principal **configuration** | **MUST REMAIN UNCONFIGURED IN EVERY DEPLOYED ENVIRONMENT** until API audience/`token_use` enforcement has been deployed and verified **there** | **required** |
+| Activation permitted | **only after** that enforcement is deployed and verified **in that same environment** | **required** |
+
+Nothing in this repository can prove the state of an environment it cannot see, so the observed rows are scoped to what was checked and the required rows are stated as obligations rather than as facts.
+
+**Why the gate exists.** A service token is a correctly signed, correctly issued, unexpired IAM token carrying a real `org` claim. Until `orqentra-api` validates audience and `token_use` it will **authenticate** that token, and its `FallbackPolicy` admits any authenticated principal — so the token reaches every endpoint carrying no explicit authorization attribute, with `TenantOrganizationResolver` resolving the tenant from the token's own claim. Provisioning the principal before the API validator is live would therefore **create a new signed machine credential that the current API accepts as a tenant caller**. That is a strictly worse posture than not having the feature at all.
+
+**What makes the gate real rather than advisory.** It is enforced by absence, not by a flag: with no principal configured, `ServicePrincipalModule.register()` contributes no controller, Nest never maps the path, and the endpoint answers an ordinary 404. There is nothing to switch off, nothing to probe, and **no default credential in the repository** — provisioning is a deliberate operator act.
+
+**After the API validator is verified**, the configuration *may* be provisioned when something needs it. Nothing requires it to be enabled merely because the code exists; it can stay absent until a runtime caller appears, which is the dispatcher work, not this change.
+
+### Service principal — the one machine identity
+
+`POST /v1/auth/service-token` authenticates a service principal with a client id and secret and mints a short-lived, organization-scoped token for `orqentra-ingest`.
+
+- **IAM stores an Argon2id verifier, never the secret.** The configuration field is validated to be an Argon2id *encoded hash*, so a plaintext secret pasted there stops the service from starting rather than sitting in configuration unable to verify anything.
+- **Absent configuration means no route.** The controller is registered through a `DynamicModule` whose decision reads the environment; with no principal configured it contributes no controller, Nest never maps the path, and the endpoint answers an ordinary 404. **Partial configuration is a boot failure.** There is no flag, and no mapped-but-disabled route to probe.
+- **Audience and scope are code constants, not configuration.** There is deliberately no `SERVICE_PRINCIPAL_AUDIENCE` or `SERVICE_PRINCIPAL_SCOPE` variable: an operator must not be able to re-aim this principal at another service, and *unexpressible* is a stronger guarantee than *validated*.
+- **An unknown client id and a wrong secret are indistinguishable.** Both run exactly one Argon2id verification against the configured verifier — the unknown-id branch discards the result — so there is no timing difference and no existence oracle. No dummy hash is prepared lazily, which would make the first unknown-id request measurably more expensive than a known-id one.
+- **Root authority is platform-wide and explicitly accepted.** This principal may mint for any organization, because `orqentra-api` executes connectors for every tenant and already holds their connector records and Vault access. The credential adds no authority a compromised API would not already have. The leaf token is still bounded to one organization.
+- **Rate limiting cannot be turned into a cross-tenant denial.** Failed authentications are counted per principal **per source address** and only on failure, so an attacker locks their own address rather than the real caller, and successful minting never accumulates lockout state. Successful issuance is counted per principal **per organization**, so one tenant's runaway minting cannot throttle another. There is deliberately **no global hard ceiling** — with a single principal it would be exactly that cross-tenant denial. Redis unavailable fails **closed**.
+- **Transport.** The secret and the minted token are both bearer material. A future production caller must reach this endpoint over HTTPS or over a loopback address that cannot leave the host. **That rule is approved and frozen; no client-side validator exists yet, because no production caller exists yet.**
+- **No 403.** With one principal whose organization-minting authority is platform-wide *structurally*, there is no per-organization authorization branch that can fail, so the endpoint cannot answer 403. Its reachable statuses are **200, 400, 401, 429, 503**. A 403 will be documented when a real branch produces one — multi-principal or per-organization authority would be such a branch — and not before. Dead authorization code must not be written to make a contract look complete.
+
 ## Membership and role authority
 
 **`organization_memberships` is the authoritative source of organization membership and organization role.** `orqentra-iam` reads it on every login and every refresh, and is its only writer.

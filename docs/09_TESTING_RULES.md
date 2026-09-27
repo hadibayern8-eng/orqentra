@@ -42,6 +42,40 @@ Testing requirements for all Orqentra services, APIs, and connectors.
 - Every REST endpoint tested with the standard response envelope shape
 - Tests for: authentication (valid token, expired token, missing token), authorization (correct role, wrong role, different org), input validation (required fields, format validation, enum validation), pagination behavior, idempotency key behavior
 
+### Cross-Resource Token Tests (Required Wherever a Token Is Validated)
+
+A token that is correctly signed, correctly issued and unexpired is **not** thereby a token this
+service should accept. Every resource server must prove it rejects a valid token that was addressed
+to a different service, and must prove it **at authentication** rather than at authorization.
+
+- **Assert the status from a real guarded route, not from a direct call to a validator method.**
+  Audience, algorithm, issuer and lifetime are enforced by the JWT middleware *before* any
+  application code runs, so a unit call to `validate()` proves nothing about them — and can pass a
+  token the real chain rejects, or fail one it accepts. `test/jwt-strategy.spec.ts` drives every
+  case through the real passport chain over real HTTP.
+- **A 403 is a failing result.** "Authenticates, then fails a role check" is not rejection; it is
+  one careless authorization attribute away from acceptance. Require 401.
+- **Include the endpoints that carry no authorization attribute at all.** Where a fallback policy
+  admits any authenticated principal, those routes are the ones a wrong-audience token reaches
+  first. `AnonymousTenantAccessTests` already enumerates them for `orqentra-api`.
+- **Test absent claims as absent, not empty.** `includeRole`-style flags on the test token builder
+  exist so a genuinely missing claim can be distinguished from a falsy one; only the former proves
+  there is no default.
+- **Test the legacy shape.** A token minted before a claim was introduced must be rejected, and the
+  recovery path (refresh) must be proved to mint a compliant replacement. A compatibility window is
+  not an acceptable substitute.
+- **Machine credentials: prove the failures are indistinguishable.** An unknown principal and a
+  wrong secret must return the same status and the same body, and must perform the same
+  verification work — a lazily prepared dummy hash creates a first-request timing difference that
+  is itself an existence oracle.
+- **Rate limits on a single-principal endpoint need a cross-tenant isolation test.** With one
+  principal, a bucket keyed on the principal alone is a global bucket; prove that one organization
+  exhausting its allowance does not throttle another.
+- **A published contract must never be stricter than the runtime validator.** Where a schema
+  constrains a field the service also validates, assert the two agree across the same vector set.
+  `format: uuid` is the worked example: it refers to RFC 4122 and a strict consumer would reject
+  Orqentra's seeded `00000000-...-0001` organization ids, which the service genuinely accepts.
+
 ### Connector Tests
 
 - Every connector tested with a mock server that simulates the source system

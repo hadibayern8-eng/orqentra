@@ -528,6 +528,83 @@ describe('AuthService', () => {
       expect(typeof claims.jti).toBe('string');
     });
 
+    // ── Audience and principal class ────────────────────────────────────────
+    //
+    // These two claims are what stop an orqentra-ingest service token authenticating at a human
+    // resource server. orqentra-api's fallback authorization policy admits ANY authenticated
+    // principal, so "it would fail a role check later" was never true: without an audience the
+    // token reaches every endpoint that carries no explicit authorization attribute.
+    describe('audience and token_use', () => {
+      const audienceOf = (): unknown => {
+        const options = jwtService.sign.mock.calls[0][1] as Record<string, unknown>;
+        return options.audience;
+      };
+
+      it('addresses the token to BOTH human resource servers, in order', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        // Ordered exact comparison, not arrayContaining: a widened audience must fail here.
+        expect(audienceOf()).toEqual(['orqentra-api', 'orqentra-iam']);
+      });
+
+      it('names each audience exactly once', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        const aud = audienceOf() as string[];
+        expect(new Set(aud).size).toBe(aud.length);
+      });
+
+      it('uses case-sensitive service identities', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        // A validator comparing exact strings rejects any other spelling, so a capitalised
+        // variant here would silently break every resource server.
+        const aud = audienceOf() as string[];
+        for (const value of aud) expect(value).toBe(value.toLowerCase());
+        expect(aud).not.toContain('Orqentra-Api');
+      });
+
+      it('carries the audience in the SIGN OPTIONS, never as a payload claim', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        // jsonwebtoken refuses a payload that sets aud when options.audience is also given, and
+        // putting it in signOptions on the shared JwtModule would leak the human audience onto
+        // the service-principal path. Per-call options are the only correct place.
+        const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+        expect(payload).not.toHaveProperty('aud');
+      });
+
+      it('marks the principal class as the exact lowercase literal "user"', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+        expect(payload.token_use).toBe('user');
+      });
+
+      it('carries no service scope', () => {
+        service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null);
+
+        // Human authority is `role` plus each resource server's policy handlers. A scope claim
+        // here would create a second authorization vocabulary for the same principal.
+        const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+        expect(payload).not.toHaveProperty('scope');
+      });
+
+      // The three human issuance paths all funnel through issueAccessToken, so proving the
+      // contract for a login-sourced and a session-sourced token covers login, MFA verify and
+      // refresh without asserting the same thing three times against three mocks.
+      it.each([['login'], ['session']] as const)(
+        'applies the identical contract on the %s issuance path',
+        (source) => {
+          service.issueAccessToken(MOCK_USER, MOCK_MEMBERSHIP, null, source);
+
+          const payload = jwtService.sign.mock.calls[0][0] as Record<string, unknown>;
+          expect(audienceOf()).toEqual(['orqentra-api', 'orqentra-iam']);
+          expect(payload.token_use).toBe('user');
+        },
+      );
+    });
+
     // orqentra-iam is the ONLY token issuer. Downstream services (orqentra-api)
     // consume platform_role from the signed token and never re-derive it.
     it('omits platform_role entirely for an ordinary user', () => {

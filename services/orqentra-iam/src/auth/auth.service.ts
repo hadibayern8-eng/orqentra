@@ -8,6 +8,8 @@ import { ConfigService } from '@nestjs/config';
 import { randomBytes, randomUUID } from 'crypto';
 import * as argon2 from 'argon2';
 import type { JwtPayload } from './jwt/jwt-payload.interface.js';
+import { HUMAN_TOKEN_AUDIENCES, TokenUse } from './jwt/jwt-payload.interface.js';
+import { ARGON2_OPTIONS } from '../common/crypto/argon2-parameters.js';
 import type { UserEntity } from '../users/entities/user.entity.js';
 import { UsersService } from '../users/users.service.js';
 import { OrganizationsService } from '../organizations/organizations.service.js';
@@ -73,14 +75,9 @@ type LoginDecision =
   | { kind: 'authenticated'; tokens: AuthTokensResponse }
   | { kind: 'mfa_required'; userId: string };
 
-// Argon2id parameters: 64 MiB memory, 3 iterations, 1 thread.
-// Tuned for server-side auth latency (~300 ms on a 2-core VM).
-const ARGON2_OPTIONS: argon2.Options & { raw?: false } = {
-  type: argon2.argon2id,
-  memoryCost: 65536,
-  timeCost: 3,
-  parallelism: 1,
-};
+// Argon2id parameters now live in common/crypto/argon2-parameters.ts so the service-principal
+// verifier shares ONE definition with the password and refresh-token verifiers. The values are
+// unchanged, which is what keeps every stored hash valid.
 
 @Injectable()
 export class AuthService {
@@ -168,6 +165,9 @@ export class AuthService {
       sub: user.id,
       org: membership.organizationId,
       role: membership.role,
+      // The principal CLASS, as a literal. A resource server rejects a mismatch during
+      // authentication, so an ingest service token can never reach a human route.
+      token_use: TokenUse.User,
       jti: randomUUID(),
     };
     if (user.platformRole === 'super_admin') {
@@ -177,8 +177,14 @@ export class AuthService {
     const amr = source === 'session' ? amrForSession(mfaMethod) : amrFor(mfaMethod);
     if (amr) payload.amr = amr;
     // issuer comes from JwtModule signOptions so it is identical on every issuance path.
+    //
+    // AUDIENCE IS PER-CALL, NOT IN signOptions, AND THAT IS THE POINT. A default audience on the
+    // shared signer would be inherited by the service-principal path, which mints for a different
+    // recipient entirely. Each issuance path states its own recipients, so neither can acquire the
+    // other's by omission.
     return this.jwtService.sign(payload, {
       expiresIn: this.config.get<number>('JWT_EXPIRES_IN', 900),
+      audience: [...HUMAN_TOKEN_AUDIENCES],
     });
   }
 

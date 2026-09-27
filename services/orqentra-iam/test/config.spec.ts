@@ -1,4 +1,8 @@
-import { iamEnvSchema, loadIamEnv } from '../src/config/iam.config.js';
+import {
+  iamEnvSchema,
+  isServicePrincipalConfigured,
+  loadIamEnv,
+} from '../src/config/iam.config.js';
 
 const VALID_ENV = {
   NODE_ENV: 'test',
@@ -102,5 +106,187 @@ describe('IAM config schema', () => {
 
   it('loadIamEnv throws a descriptive error when vars are missing', () => {
     expect(() => loadIamEnv({})).toThrow('Configuration error');
+  });
+
+  // ── Service principal: optional as a WHOLE, fail-closed in between ────────
+  //
+  // The dangerous state is the HALF-configured one. A client id with no verifier is an identity
+  // nothing can authenticate; a verifier with no client id is an unreachable credential sitting in
+  // configuration. Either is a deployment mistake, and a mistake in the configuration of a
+  // platform-wide token minter must stop the service rather than degrade it.
+  describe('service principal', () => {
+    const CLIENT_ID = 'orqentra-api-connector-dispatch';
+    const HASH = '$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g';
+
+    const configured = {
+      ...VALID_ENV,
+      SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID,
+      SERVICE_PRINCIPAL_SECRET_HASH: HASH,
+    };
+
+    it('parses an environment with no service principal at all', () => {
+      // Absence is a legitimate deployment: the token route simply never registers.
+      expect(iamEnvSchema.safeParse(VALID_ENV).success).toBe(true);
+    });
+
+    it('parses a fully configured service principal', () => {
+      expect(iamEnvSchema.safeParse(configured).success).toBe(true);
+    });
+
+    it.each([
+      ['SERVICE_PRINCIPAL_CLIENT_ID'],
+      ['SERVICE_PRINCIPAL_SECRET_HASH'],
+    ])('REFUSES a partial configuration missing %s', (missing) => {
+      const env: Record<string, unknown> = { ...configured };
+      delete env[missing];
+
+      const result = iamEnvSchema.safeParse(env);
+      expect(result.success).toBe(false);
+    });
+
+    it.each([[''], ['   ']])(
+      'treats a blank value %p as missing rather than as a credential',
+      (blank) => {
+        const result = iamEnvSchema.safeParse({
+          ...configured,
+          SERVICE_PRINCIPAL_SECRET_HASH: blank,
+        });
+        expect(result.success).toBe(false);
+      },
+    );
+
+    it('names the missing field and never echoes a value', () => {
+      const env: Record<string, unknown> = { ...configured };
+      delete env.SERVICE_PRINCIPAL_SECRET_HASH;
+
+      let message = '';
+      try {
+        loadIamEnv(env as NodeJS.ProcessEnv);
+      } catch (err) {
+        message = (err as Error).message;
+      }
+
+      expect(message).toContain('SERVICE_PRINCIPAL_SECRET_HASH');
+      // Configuration errors are read from consoles and log files that are not necessarily as
+      // protected as configuration is.
+      expect(message).not.toContain(CLIENT_ID);
+      expect(message).not.toContain(HASH);
+    });
+
+    // ── The hash field must hold a VERIFIER, never a secret ─────────────────
+
+    it.each([
+      ['a plaintext secret', 'super-secret-value-that-is-long-enough-to-pass'],
+      ['a bare hex digest', 'a'.repeat(64)],
+      ['an argon2i hash', '$argon2i$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g'],
+      ['a bcrypt hash', '$2b$12$abcdefghijklmnopqrstuv'],
+      ['a truncated argon2id prefix', '$argon2id$v=19$m=65536'],
+    ])('REFUSES %s in the hash field', (_label, value) => {
+      // A plaintext secret here would be stored in configuration AND could never verify anything,
+      // so the service would look configured and authenticate nobody.
+      const result = iamEnvSchema.safeParse({
+        ...configured,
+        SERVICE_PRINCIPAL_SECRET_HASH: value,
+      });
+      expect(result.success).toBe(false);
+    });
+
+    // ── Token lifetime ──────────────────────────────────────────────────────
+
+    it('defaults SERVICE_TOKEN_EXPIRES_IN to 300 seconds', () => {
+      const result = iamEnvSchema.safeParse(configured);
+      expect(result.success).toBe(true);
+      if (result.success) expect(result.data.SERVICE_TOKEN_EXPIRES_IN).toBe(300);
+    });
+
+    it.each([['120'], ['300'], ['900']])('accepts the in-range lifetime %p', (value) => {
+      const result = iamEnvSchema.safeParse({
+        ...configured,
+        SERVICE_TOKEN_EXPIRES_IN: value,
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it.each([
+      ['below the 60-second cache-margin floor', '119'],
+      ['zero', '0'],
+      ['negative', '-300'],
+      ['above the 15-minute platform ceiling', '901'],
+      ['a day', '86400'],
+      ['fractional', '300.5'],
+      ['not a number', 'soon'],
+    ])('REFUSES the lifetime %s', (_label, value) => {
+      const result = iamEnvSchema.safeParse({
+        ...configured,
+        SERVICE_TOKEN_EXPIRES_IN: value,
+      });
+      expect(result.success).toBe(false);
+    });
+
+    // ── Audience and scope are NOT configurable, deliberately ───────────────
+
+    it('has no audience or scope variable to widen', () => {
+      // The service token's audience (orqentra-ingest) and scope (events:publish) are code
+      // constants. A configuration field — even one validated against an exact literal — would
+      // still LOOK repurposable, and the property being protected is that an operator cannot
+      // re-aim this principal at another service at all. Unexpressible beats validated.
+      //
+      // forbidNonWhitelisted is not in play for env parsing, so this asserts the parsed output
+      // carries no such key rather than that the input was rejected.
+      const result = iamEnvSchema.safeParse({
+        ...configured,
+        SERVICE_PRINCIPAL_AUDIENCE: 'orqentra-api',
+        SERVICE_PRINCIPAL_SCOPE: 'admin',
+      });
+
+      expect(result.success).toBe(true);
+      if (result.success) {
+        const data = result.data as Record<string, unknown>;
+        expect(data).not.toHaveProperty('SERVICE_PRINCIPAL_AUDIENCE');
+        expect(data).not.toHaveProperty('SERVICE_PRINCIPAL_SCOPE');
+      }
+    });
+
+    // ── The predicate the module registration uses ───────────────────────────
+
+    describe('isServicePrincipalConfigured', () => {
+      // THE AGREEMENT PROPERTY. ServicePrincipalModule.register() decides whether to map the route
+      // using this predicate, and it runs during module evaluation — before bootstrap() calls
+      // loadIamEnv(). Sharing one definition is what makes "the boot validator and the route
+      // decision cannot disagree" structural rather than argued.
+      it.each([
+        ['both present', { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID, SERVICE_PRINCIPAL_SECRET_HASH: HASH }, true],
+        ['neither present', {}, false],
+        ['client id only', { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID }, false],
+        ['hash only', { SERVICE_PRINCIPAL_SECRET_HASH: HASH }, false],
+        ['blank client id', { SERVICE_PRINCIPAL_CLIENT_ID: '  ', SERVICE_PRINCIPAL_SECRET_HASH: HASH }, false],
+        ['blank hash', { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID, SERVICE_PRINCIPAL_SECRET_HASH: '' }, false],
+      ])('reports %s correctly', (_label, env, expected) => {
+        expect(isServicePrincipalConfigured(env as NodeJS.ProcessEnv)).toBe(expected);
+      });
+
+      it('agrees with the schema on every combination', () => {
+        // Where the predicate says "configured", the schema must parse. Where it says "not
+        // configured", the schema must EITHER parse (nothing set) or refuse (partially set) —
+        // never parse a half-configured principal into a bootable service.
+        const cases: Array<Record<string, string>> = [
+          {},
+          { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID },
+          { SERVICE_PRINCIPAL_SECRET_HASH: HASH },
+          { SERVICE_PRINCIPAL_CLIENT_ID: CLIENT_ID, SERVICE_PRINCIPAL_SECRET_HASH: HASH },
+        ];
+
+        for (const extra of cases) {
+          const env = { ...VALID_ENV, ...extra };
+          const parses = iamEnvSchema.safeParse(env).success;
+          const enabled = isServicePrincipalConfigured(env as NodeJS.ProcessEnv);
+          const partial = Object.keys(extra).length === 1;
+
+          expect(parses).toBe(!partial);
+          expect(enabled).toBe(Object.keys(extra).length === 2);
+          if (enabled) expect(parses).toBe(true);
+        }
+      });
+    });
   });
 });

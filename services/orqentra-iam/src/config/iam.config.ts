@@ -1,5 +1,38 @@
 import { z } from 'zod';
 import { baseEnvSchema, loadEnv } from '@orqentra/shared-config';
+import { isArgon2idEncodedHash } from '../common/crypto/argon2-parameters.js';
+
+/** A configuration value counts as supplied only when it is a non-blank string. */
+const supplied = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+/**
+ * THE SINGLE DEFINITION OF "THE SERVICE PRINCIPAL IS CONFIGURED".
+ *
+ * <p>
+ * Used by BOTH the schema refinement below and ServicePrincipalModule.register(), so the boot
+ * validator and the route-registration decision cannot disagree about what "configured" means.
+ * Two independently written predicates would be free to drift into a state where the process
+ * boots but the route is missing, or worse, present without a verifier.
+ * </p>
+ *
+ * <p>
+ * BOOT ORDER. register() runs during module evaluation, which in this CommonJS build happens when
+ * main.ts requires app.module.js — before bootstrap() calls loadIamEnv(). That is safe here
+ * because both read the same process.env: no .env file exists in this repository, so
+ * ConfigModule never mutates process.env, and every required IAM variable is set by the launcher
+ * as a real environment variable before node starts. A partial configuration is still refused,
+ * by loadIamEnv() in bootstrap(), before the process ever listens.
+ * </p>
+ */
+export function isServicePrincipalConfigured(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    supplied(env['SERVICE_PRINCIPAL_CLIENT_ID']) &&
+    supplied(env['SERVICE_PRINCIPAL_SECRET_HASH'])
+  );
+}
 
 /**
  * IAM-specific environment schema.
@@ -79,7 +112,75 @@ export const iamEnvSchema = baseEnvSchema.extend({
   // Failed second-factor attempts permitted per challenge before it is destroyed and the user
   // must re-authenticate with their password.
   MFA_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
-});
+
+  // ── Service principal (optional as a WHOLE) ─────────────────────────────────
+  //
+  // The one machine identity permitted to mint organization-scoped ingest tokens. Optional
+  // because a deployment that does not need service tokens must not be forced to invent a
+  // credential: with these absent the token route is never registered at all, so there is no
+  // surface to probe. Supplying only part of it is a BOOT FAILURE — see the refinement below.
+  //
+  // THERE IS NO AUDIENCE OR SCOPE VARIABLE, DELIBERATELY. The service token's audience
+  // (orqentra-ingest) and scope (events:publish) are code constants in
+  // auth/jwt/jwt-payload.interface.ts. Making them configurable — even validated against an exact
+  // literal — would leave a field that LOOKS repurposable, and the whole point is that an
+  // operator cannot re-aim this principal at another service. Unexpressible beats validated.
+
+  /** Non-secret identifier of the service principal. */
+  SERVICE_PRINCIPAL_CLIENT_ID: z.string().trim().min(1).optional(),
+
+  /**
+   * Argon2id ENCODED VERIFIER of the client secret. Never the secret itself.
+   *
+   * The shape is enforced so that a plaintext secret pasted here is a boot failure rather than a
+   * value that is stored in configuration and can never verify anything.
+   */
+  SERVICE_PRINCIPAL_SECRET_HASH: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .refine((v) => v === undefined || isArgon2idEncodedHash(v), {
+      message:
+        'must be an Argon2id ENCODED HASH ($argon2id$v=..$m=..,t=..,p=..$salt$hash), not a plaintext secret',
+    }),
+
+  /**
+   * Service-token lifetime in seconds. Its own setting, NOT JWT_EXPIRES_IN: one variable governing
+   * both would mean retuning human sessions silently retunes machine credentials.
+   *
+   * The floor is twice the 60-second refresh safety margin a future token cache will use — below
+   * that a cache would discard tokens nearly as fast as it mints them. The ceiling equals the
+   * human access-token default, which keeps one platform invariant true: no Orqentra-issued access
+   * token outlives 15 minutes.
+   */
+  SERVICE_TOKEN_EXPIRES_IN: z.coerce.number().int().min(120).max(900).default(300),
+})
+  .superRefine((env, ctx) => {
+    // ALL OR NOTHING. A half-configured principal is the dangerous state: a client id with no
+    // verifier would be an identity nothing can authenticate, and a verifier with no client id
+    // would be an unreachable credential sitting in configuration. Either is a deployment mistake
+    // that must stop the service rather than degrade it.
+    const parts = {
+      SERVICE_PRINCIPAL_CLIENT_ID: env.SERVICE_PRINCIPAL_CLIENT_ID,
+      SERVICE_PRINCIPAL_SECRET_HASH: env.SERVICE_PRINCIPAL_SECRET_HASH,
+    };
+    const present = Object.values(parts).filter(supplied);
+    if (present.length === 0 || present.length === Object.keys(parts).length) return;
+
+    for (const [name, value] of Object.entries(parts)) {
+      if (supplied(value)) continue;
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [name],
+        // Names the field and the rule. Never the value: configuration errors are read from
+        // consoles and log files that are not necessarily as protected as configuration is.
+        message:
+          'is required when any other service-principal variable is set. The service principal ' +
+          'is configured as a whole or not at all.',
+      });
+    }
+  });
 
 export type IamEnv = z.infer<typeof iamEnvSchema>;
 

@@ -32,6 +32,7 @@ import { UserMfaFactorEntity } from '../src/mfa/entities/user-mfa-factor.entity.
 import { UserMfaRecoveryCodeEntity } from '../src/mfa/entities/user-mfa-recovery-code.entity.js';
 import { VaultStub } from './support/vault-stub.js';
 import type { JwtPayload } from '../src/auth/jwt/jwt-payload.interface.js';
+import { TokenUse } from '../src/auth/jwt/jwt-payload.interface.js';
 import { assertNotManualSmokeDatabase } from './support/manual-smoke-guard.js';
 
 /**
@@ -99,7 +100,8 @@ describeIfInfra('Stage B MFA adversarial proofs (real PostgreSQL + Redis)', () =
   let audit: { write: jest.Mock; writeInTransaction: jest.Mock; writeAndWait: jest.Mock };
 
   const META = { ipAddress: '198.51.100.7', userAgent: 'Proof/1.0', clientIp: '198.51.100.7' };
-  const ACTOR: JwtPayload = { sub: USER, org: ORG, role: 'admin' };
+  // A VALID authenticated caller, so it carries token_use exactly as a real minted token does.
+  const ACTOR: JwtPayload = { sub: USER, org: ORG, role: 'admin', token_use: TokenUse.User };
 
   /** Config the real services read. */
   const config = (overrides: Record<string, unknown> = {}): ConfigService => {

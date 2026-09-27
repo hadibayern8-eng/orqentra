@@ -50,6 +50,51 @@ export const RateLimits = {
    * lockout by their own successful attempts.
    */
   DISABLE_FACTOR: { bucket: 'sec:disable-factor', limit: 5, windowSeconds: 900 } as RateLimitRule,
+
+  /**
+   * FAILED service-principal authentications, per principal PER SOURCE ADDRESS.
+   *
+   * <p>
+   * WHY THE ADDRESS IS IN THE KEY, AND WHY THIS IS FAILURE-ONLY. There is exactly ONE service
+   * principal, so a bucket keyed on the client id alone would be a GLOBAL bucket: anyone able to
+   * reach this endpoint could spray wrong secrets and lock out the real caller for every tenant at
+   * once. Including the socket address confines an attacker to their own address. Counting only
+   * FAILURES means legitimate, successful minting never accumulates lockout state — the same
+   * reasoning DISABLE_FACTOR already applies, enforced through check/penalize rather than consume.
+   * </p>
+   */
+  SERVICE_TOKEN_FAILURE: {
+    bucket: 'svc:token-fail',
+    limit: 10,
+    windowSeconds: 900,
+  } as RateLimitRule,
+
+  /**
+   * SUCCESSFUL service-token issuance, per principal PER ORGANIZATION.
+   *
+   * <p>
+   * THE ORGANIZATION IS IN THE KEY SPECIFICALLY SO TENANTS CANNOT THROTTLE EACH OTHER. A single
+   * client-id-only ceiling would let one organization's runaway minting return 429 to every other
+   * organization — the same cross-tenant denial loginAccountIdentity exists to avoid, where
+   * keying on the company would let one attacker lock out a whole company.
+   * </p>
+   *
+   * <p>
+   * There is deliberately NO global hard ceiling. Aggregate volume is an observability concern; as
+   * an enforced limit it would reintroduce exactly the cross-tenant denial this key prevents.
+   * </p>
+   *
+   * <p>
+   * Charged only AFTER the credential verifies, so an unauthenticated caller can never consume a
+   * legitimate tenant's allowance. The limit is generous because a caller is expected to cache a
+   * token for most of its lifetime: steady state is roughly one request per organization per TTL.
+   * </p>
+   */
+  SERVICE_TOKEN_ISSUE: {
+    bucket: 'svc:token-issue',
+    limit: 60,
+    windowSeconds: 900,
+  } as RateLimitRule,
 } as const;
 
 /**
@@ -314,5 +359,31 @@ export class RateLimitService {
    */
   static userIdentity(organizationId: string, userId: string): string {
     return `${organizationId.trim().toLowerCase()}|${userId.trim().toLowerCase()}`;
+  }
+
+  /**
+   * FAILURE identity for a service principal: the principal AND the source address.
+   *
+   * The address comes from {@link clientIp} — the socket, never a forwarded header — so a caller
+   * cannot obtain a fresh budget by varying what they send. Both components are required: without
+   * the address this bucket would be global, and a single attacker could deny every tenant at once
+   * by exhausting the only service principal's allowance.
+   */
+  static servicePrincipalFailureIdentity(clientId: string, clientIp: string): string {
+    return `svcfail|${clientId.trim()}|${clientIp.trim().toLowerCase()}`;
+  }
+
+  /**
+   * ISSUANCE identity for a service principal: the principal AND the organization.
+   *
+   * The organization is what makes this bucket tenant-isolating. It is taken from the validated
+   * request after the credential has been verified, so it is not an unauthenticated caller's
+   * choice of whose budget to spend.
+   *
+   * clientId is NOT lowercased: it is an opaque configured identifier, and case-folding it would
+   * merge two principals that a future deployment deliberately spelled differently.
+   */
+  static servicePrincipalIssueIdentity(clientId: string, organizationId: string): string {
+    return `svcissue|${clientId.trim()}|${organizationId.trim().toLowerCase()}`;
   }
 }
