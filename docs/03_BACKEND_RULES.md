@@ -105,7 +105,7 @@ because IAM now publishes a token endpoint that looks like it implies a caller:
 | `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
 | `orqentra-api` → `orqentra-iam` token acquisition | **DOES NOT EXIST.** No client, no URL configuration, no call |
 | `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **unauthenticated** |
-| `orqentra-ingest` bearer validation | **DOES NOT EXIST.** The service validates no tokens |
+| `orqentra-ingest` bearer validation | **NOT MOUNTED.** A service-token verifier exists in code (Item 12, S3a) but nothing on the request path calls it: `POST /v1/events` still validates no token and still accepts `organization_id` from the body. See "The ingest service-token verifier" below |
 
 **SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
 on, and the order matters in one direction only. **`orqentra-api` now validates the audience
@@ -140,6 +140,25 @@ cryptography. Because it is a property of the address rather than of an environm
 no variable an operator can set wrongly — and the check belongs with the client that actually dials
 out, not with the endpoint that answers. **No such validator exists today**, because no production
 caller does.
+
+### The ingest service-token verifier (Item 12, S3a) — built, NOT mounted
+
+`services/orqentra-ingest/src/auth/` holds `ServiceTokenVerifier`, the component S5 will mount
+fail-closed on `POST /v1/events`. **Today nothing on the request path uses it**: `AppModule` does
+not import it, no guard, interceptor or middleware consumes it, and the service needs no key or
+issuer configuration to start. `service-token-unmounted.spec.ts` pins all three, and pins that an
+unauthenticated `POST /v1/events` is still a 202 — a test S5 must INVERT, not delete.
+
+| | |
+|---|---|
+| Verification material | IAM's RS256 **public** key as a static PEM plus the exact issuer, passed to the constructor — the same static-PEM model `orqentra-api` uses. No JWKS. Private key material is refused at construction, because `createPublicKey` silently derives a public key from a private PEM. RSA only, ≥ 2048 bits. |
+| Configuration source | **Not decided in S3a.** The verifier takes explicit options; which environment variables feed them is an S5 decision, made when something actually needs them. No variable is read and none is added to any launcher or compose file. |
+| Library | `jsonwebtoken` (^9.0.3, already in the lockfile as the verifier inside IAM's `passport-jwt`). It establishes only the signature and `algorithms: ['RS256']`; every other check is the verifier's own code, so each refusal is classified by our code rather than by parsing a library message. |
+| Contract copy | `service-token.contract.ts` keeps an ingest-local copy of the audience, `token_use` and scope values, as IAM does, rather than depending on `@orqentra/shared-auth`: no service consumes that package, its entry point is its built `dist/`, and the pipeline image builds only one service. A spec pins the copy against both shared-auth and IAM's own vocabulary. |
+| Result | A closed `ServiceTokenVerification`: either a frozen principal (`organizationId`, `subject`, `tokenId`, `expiresAt`) or a closed `ServiceTokenRejection` class. It is **internal** — not an HTTP status, not an error code, not a client contract. Public failure semantics are S5's decision. |
+| Never throws, never logs | Every input, including non-strings and garbage, returns a result. No claim value and no library message leaves `verify()`. |
+
+The exact claim contract is in `docs/08_SECURITY_RULES.md` → "The ingest service-token verifier".
 
 ---
 

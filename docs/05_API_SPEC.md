@@ -96,7 +96,7 @@ Authenticates the one service principal (`clientId` + `clientSecret`, verified a
 - **DEPLOYMENT REQUIREMENT — the configuration MUST REMAIN UNCONFIGURED IN EVERY DEPLOYED ENVIRONMENT until `orqentra-api` audience/`token_use` enforcement has been deployed and verified there.** The enforcement now exists in the repository — `orqentra-api` validates `aud = orqentra-api` and `token_use = user` at authentication, rejecting a service token with 401 — but **code in Git is not a deployed environment**, and this gate is satisfied per environment by verified deployment, never by a merge. See `docs/08_SECURITY_RULES.md` → "Service-principal activation gate". This gate is independent of the human-token promotion soak.
 - **Root authority is platform-wide and explicitly accepted**: this principal may mint for any organization, because `orqentra-api` executes connectors for every tenant. The leaf token is still bounded to one organization.
 - **Reachable statuses are 200, 400, 401, 429, 503 — there is no 403.** Platform-wide authority is structural, so no per-organization authorization branch exists to fail.
-- **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens today, and `orqentra-api` does not call this endpoint — see `docs/03_BACKEND_RULES.md`.
+- **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens today — an unmounted verifier exists in code (Item 12, S3a) but nothing on the request path calls it — and `orqentra-api` does not call this endpoint — see `docs/03_BACKEND_RULES.md`. `POST /v1/events` has no authentication contract yet; its 401/403 semantics are decided when S5 mounts the verifier.
 
 ---
 

@@ -76,6 +76,47 @@ to a different service, and must prove it **at authentication** rather than at a
   `format: uuid` is the worked example: it refers to RFC 4122 and a strict consumer would reject
   Orqentra's seeded `00000000-...-0001` organization ids, which the service genuinely accepts.
 
+### A verifier built before its mount point (Item 12, S3a)
+
+`orqentra-ingest`'s `ServiceTokenVerifier` is tested by calling `verify()` directly, which the
+first rule above says proves nothing about a guarded route. That is deliberate and temporary: S3a
+has **no route to guard**, and it does its own algorithm, lifetime, issuer and audience checks, so a
+direct call does exercise the whole decision. **It does not discharge the rule.** When S5 mounts the
+verifier, every case must also be driven through the real `POST /v1/events` over HTTP.
+
+- **Sign the positive case the way the issuer does.** One accepted token is minted with jsonwebtoken
+  `sign()` using IAM `ServicePrincipalService`'s exact payload and options, so compatibility is
+  proven against the issuer's library path rather than a hand-written imitation. Every negative
+  case is assembled byte-by-byte, because that is the only way to express what no honest signer
+  produces: duplicate member names, `alg: none`, HS256 keyed with the public PEM, a claim of the wrong
+  primitive type.
+- **Use a fixed clock for lifetime boundaries.** The verifier takes an injectable clock; tests pin
+  exactly-at-`exp`, one second either side, and `nbf` one second ahead. A real-clock case also runs,
+  so the default clock is not left untested.
+- **Prove the unmounted state three ways, because each can break alone.** A source fence (no
+  production file outside `src/auth` reaches the verifier or `jsonwebtoken`), a composition check
+  (the real `AppModule` registers no `APP_GUARD`, no `APP_INTERCEPTOR` and no verifier instance, and
+  the ingest handler carries no guard metadata), and a behavioural check over real HTTP (no token, a
+  garbage token and a valid service token for another organization are all still a 202). The
+  behavioural check is written for S5 to **invert**, not delete.
+- **Canary every rejected claim through every channel.** A hostile value is non-vacuously present in
+  the token, and then asserted absent from console, the Nest `Logger` (instance and static),
+  `stdout`/`stderr`, the returned result and any exception.
+- **Pin a local copy of a cross-service vocabulary against its sources.** The ingest copy of the
+  audience, `token_use` and scope values is asserted equal to both `@orqentra/shared-auth` and IAM's
+  own minting vocabulary.
+- **Prove the REAL issuer against the REAL verifier, on the issuer's side.** A verifier stricter
+  than "a valid JWT" (required `iat`, single-string `aud`, forbidden `role`) can reject every token
+  production actually mints while passing every hand-built one.
+  `services/orqentra-iam/test/ingest-verifier-compatibility.spec.ts` builds the signer from the
+  JwtModule factory registered in the real `AuthModule` (read from its module metadata, not
+  restated), issues through `ServicePrincipalService.issueToken` with a real Argon2id secret check
+  and through `AuthService.issueAccessToken`, and feeds both to the real ingest verifier. It pins
+  the EXACT service header and claim key set, so a claim added or removed on either side fails. It
+  lives in IAM's suite because IAM's source cannot be compiled under ingest's test configuration.
+  The ingest import is test-only and relative: neither service gains a package or runtime
+  dependency on the other.
+
 ### Connector Tests
 
 - Every connector tested with a mock server that simulates the source system

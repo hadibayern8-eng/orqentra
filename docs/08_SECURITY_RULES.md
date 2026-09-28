@@ -179,6 +179,35 @@ Nothing in this repository can prove the state of an environment it cannot see, 
 - **Transport.** The secret and the minted token are both bearer material. A future production caller must reach this endpoint over HTTPS or over a loopback address that cannot leave the host. **That rule is approved and frozen; no client-side validator exists yet, because no production caller exists yet.**
 - **No 403.** With one principal whose organization-minting authority is platform-wide *structurally*, there is no per-organization authorization branch that can fail, so the endpoint cannot answer 403. Its reachable statuses are **200, 400, 401, 429, 503**. A 403 will be documented when a real branch produces one — multi-principal or per-organization authority would be such a branch — and not before. Dead authorization code must not be written to make a contract look complete.
 
+### The ingest service-token verifier (Item 12, S3a) — BUILT, NOT MOUNTED
+
+**`orqentra-ingest` still authenticates nothing.** S3a adds `ServiceTokenVerifier` (`services/orqentra-ingest/src/auth/`) as a foundation. No guard, interceptor or middleware calls it, `POST /v1/events` behaves exactly as before, and the service starts with no verification material. S5 mounts it fail-closed. Do not describe the ingest boundary as authenticated because this code exists.
+
+**The contract a token must satisfy — every check exact and ordinal, with no trimming, case folding or aliasing:**
+
+| Check | Rule |
+|---|---|
+| Size and shape | At most 8192 characters, three base64url segments, a header and a payload that each decode to a JSON **object** — checked before any cryptography |
+| Duplicate member names | **Refused** in the header and in the payload, compared after JSON unescaping (so `"token_use"` duplicates `"token_use"`). `JSON.parse` keeps the last duplicate silently, so a body declaring `token_use` twice could mean `service` here and `user` to another parser. RFC 7519 §4 permits rejection; this boundary rejects. This is what "exactly one `token_use`" means for a JSON claim set |
+| Algorithm | `RS256` only — `alg: none`, `HS256` (including the public-PEM-as-HMAC-secret forgery), `RS384` and `PS256` are refused even when the genuine IAM key signed them |
+| Signature | IAM's RS256 public key, static PEM |
+| Lifetime | `exp` **required** and numeric; `iat` required and numeric; `nbf` honoured when present and must be numeric. **Zero clock tolerance**, the posture `orqentra-api` already uses (`ClockSkew = TimeSpan.Zero`): a token is expired AT `exp` |
+| `iss` | Exactly the configured IAM issuer |
+| `aud` | Exactly the **single string** `orqentra-ingest`. An **array is refused even if it contains `orqentra-ingest`** — IAM never mints one for a service token, and membership matching is how a token addressed to several recipients would pass |
+| `token_use` | Exactly the string `service`. `user`, case variants, whitespace variants and arrays are refused |
+| `scope` | Exactly the string `events:publish`. Not a space-delimited list, not an array, no wildcard |
+| Forbidden claims | `role`, `platform_role` or `amr` present at all → refused. IAM's service payload type makes them unexpressible; a signed body carrying one is not a service token |
+| `org` | Canonical **lowercase** PostgreSQL UUID text, 8-4-4-4-12 hex, no version-nibble requirement (so seeded `00000000-…-000000000001` ids pass). Upper case, braces, no hyphens, whitespace, URN form and non-strings are refused |
+| `sub`, `jti` | Non-empty strings |
+
+A human access token fails on `aud` (an array naming `orqentra-api` and `orqentra-iam`), and a human claim shape re-aimed at `orqentra-ingest` fails on `token_use`; either would also fail on the forbidden `role`.
+
+**Rejected values never leave the verifier.** A refused token is attacker-controlled text. The result is `{ ok: false, rejection }` with a closed classification only — no claim value, no library message, no exception, no log line. Tests inject canaries through `aud`, `iss`, `scope`, `org`, `token_use`, `jti`, the header `kid` and a forged signature, and assert them absent from every console and Nest `Logger` channel, from `stdout`/`stderr`, and from the result. Configuration errors are fixed sentences that never echo the key or the issuer.
+
+> **KNOWN INTEROPERABILITY EDGE — fail-closed, recorded, not changed.** IAM validates `organizationId` with a case-INSENSITIVE PostgreSQL-UUID pattern and stamps the requested value into `org` verbatim. A token requested with an upper-case organization id is therefore minted by IAM and **refused** here. That is the safe direction: two spellings of one organization must not both authorize. The S4 token client must request the canonical lowercase form (which `Guid.ToString("D")` already produces).
+
+> **ACCEPTED TRUST-BOUNDARY LIMITATION — a service token is ORGANIZATION-scoped, not CONNECTOR-scoped.** A verified token proves only that IAM authenticated its service principal and bound the token to one organization. It names no connector, and IAM performs no connector lookup — IAM is not the connector authority and must not become one. A holder of a valid token for organization X can therefore present it for ANY connector id; nothing in the token distinguishes one of X's connectors from another. **This is accepted by design and is not to be closed by redesigning the token to carry connector authority.** The connector-level binding — does this connector id exist, is it enabled, and does its `source_system` match, under RLS scoped to the token's organization — is **S3b**, and the comparison of the request body's `organization_id` with the token's `org` is orchestration **S5** mounts. Until both land and are mounted, the verifier by itself authorizes nothing.
+
 ## Membership and role authority
 
 **`organization_memberships` is the authoritative source of organization membership and organization role.** `orqentra-iam` reads it on every login and every refresh, and is its only writer.
@@ -399,7 +428,7 @@ ingest service, and they live in the shared dispatcher so a connector cannot get
 | A guarantee no runtime query can observe must be asserted in the catalog (Item 11, O5) | Removing `FORCE ROW LEVEL SECURITY` changes nothing any behavioural test can see while the runtime role is not the owner — a probe confirmed it failed the catalog assertion and NO cross-tenant test. So `relforcerowsecurity`, the policy `qual` and a non-null `with_check` are read from `pg_class`/`pg_policy` directly. Match semantically (key present, `NULLIF` present, `with_check` equals `qual`), never on raw expression text: `pg_get_expr` normalises casts and whitespace, so a literal-string assertion is fragile, not strict. |
 | RLS is the ORGANIZATION boundary; the connector-instance boundary is keys and predicates (Item 11, O5) | `odoo_synced_records` has a GLOBAL primary key on `idempotency_key` alone. Two connector instances of one tenant sit inside the same organization, so no policy could ever separate them — and a collision would not raise, it would return AlreadyDispatched and be counted as a duplicate skip. Silent data loss, one tenant, green suite. `connectorId` therefore belongs in the idempotency preimage and in the application predicates, and **must not be added to an RLS policy for symmetry**. |
 | An unrestored backup is not a backup (Item 11, O5) | Before an irreversible migration touches real development, take a fresh custom-format dump, keep it outside the repository, and **restore it into a disposable database and verify it** — migration head, the absence of the pending version, the shape the migration is about to change, and row counts against the live baseline. `pg_restore --list` proves a file is readable, not that a database can be rebuilt from it. Apply through Flyway alone, never by running the statements by hand, with the application stack stopped and zero client sessions against the target. |
-| Ingest authentication is STILL MISSING, and is named as such | No connector authenticates to `orqentra-ingest`, because the service enforces nothing and a token nothing validates would hide the gap. This is HIGH-PRIORITY Item 12 security and tenant-isolation debt. A hardening slice may neither worsen it nor pretend to have closed it. Retiring the dead Odoo-specific ingest client in O4 neither closed nor altered it. |
+| Ingest authentication is STILL MISSING, and is named as such | No connector authenticates to `orqentra-ingest`, because the service enforces nothing and a token nothing validates would hide the gap. This is HIGH-PRIORITY Item 12 security and tenant-isolation debt. A hardening slice may neither worsen it nor pretend to have closed it. Retiring the dead Odoo-specific ingest client in O4 neither closed nor altered it. Item 12 S3a added an **unmounted** service-token verifier to `orqentra-ingest`; it is not on the request path, so it too neither closed nor altered this debt. |
 
 ---
 
