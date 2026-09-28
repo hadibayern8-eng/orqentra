@@ -21,7 +21,16 @@
       7.  step 5 refuses until ingest runs the authenticated configuration
       8.  the playbook lists the frozen order; -Execute is required; step 4 snapshots before it
           activates; no step drops a role or offers an unauthenticated fallback
-      9.  the read-only preflight against real development mutates nothing
+      9.  the read-only preflight against real development mutates nothing, and the role state it
+          leaves is a SAFE one for whichever phase real development is in:
+            9b  a full role snapshot (attributes, password-verifier fingerprint, memberships,
+                ownership, table/schema/database privileges of every orqentra_ingest* role) is
+                identical before and after the preflight
+            9c  either NO orqentra_ingest* role (pre-activation, before step 1), or EXACTLY ONE role,
+                literally orqentra_ingest, that the committed posture helper
+                (ingest-db-credential.ps1 -Action verify-role: frozen attributes, no membership, owns
+                nothing, the S2 privileges only, SCRAM direct login) accepts
+            9d  the same decision function refuses every unsafe state it is fed (non-vacuity)
 #>
 $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -124,18 +133,97 @@ Check '8d. every run evaluates the gate first' ($code -match "'run' \{\s*if \(-n
 Check '8e. no step drops a role' ($code -notmatch 'DROP\s+ROLE')
 Check '8f. no unauthenticated fallback is offered' ($code -notmatch 'AUTH_OPTIONAL|ALLOW_ANONYMOUS|DISABLE_SERVICE_TOKEN|-NoServicePrincipal\s*$')
 
-Write-Host '=== 9: real read-only preflight mutates nothing ===' -ForegroundColor Cyan
-$q = "SELECT (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'orqentra\_ingest%') || '|' || (SELECT max(version) FROM flyway_schema_history WHERE success) || '|' || (SELECT count(*) FROM flyway_schema_history);"
-$before = Invoke-DevReadOnlyQuery $q
-if ($null -eq $before) {
+Write-Host '=== 9: real read-only preflight mutates nothing and leaves a SAFE role state ===' -ForegroundColor Cyan
+
+<#
+    PURE. The role-state invariant for real development, in whichever phase it is:
+      - the preflight changed nothing ($Before -ceq $After, the FULL snapshot below);
+      - pre-activation: no orqentra_ingest* role at all;
+      - post-activation: exactly one role, literally orqentra_ingest, that the committed posture
+        helper verified. Existence alone is never enough, and no other orqentra_ingest* name is.
+    Returns the list of reasons the state is unsafe; empty means safe.
+#>
+function Get-RoleStateRefusals {
+    param([string]$Before, [string]$After, [string[]]$Roles, [bool]$PostureVerified)
+    $r = [System.Collections.Generic.List[string]]::new()
+    if ($Before -notlike 'snapshot:*' -or $After -notlike 'snapshot:*') { $r.Add('role state could not be read') }
+    elseif ($Before -cne $After) { $r.Add('the preflight changed role state') }
+    $Roles = @($Roles | Where-Object { $_ })
+    if ($Roles.Count -gt 0) {
+        if ($Roles.Count -ne 1 -or $Roles[0] -cne 'orqentra_ingest') { $r.Add("unexpected orqentra_ingest* role set: $($Roles -join ',')") }
+        elseif (-not $PostureVerified) { $r.Add('orqentra_ingest exists but the posture helper did not verify it') }
+    }
+    return , $r
+}
+
+# Everything that defines an orqentra_ingest* role, one line per role. The password verifier enters only
+# as an md5 FINGERPRINT, compared in memory and never printed; it detects a changed password without
+# revealing anything. pg_authid is readable by the database owner the read-only helper connects as.
+# The fixed 'snapshot:' prefix makes an EMPTY role set (pre-activation) a readable value, distinct from a
+# query that could not run at all (the helper returns nothing).
+$RoleSnapshotSql = @"
+SELECT 'snapshot:'||coalesce(string_agg(
+  a.rolname||'|'||a.rolcanlogin||a.rolsuper||a.rolcreatedb||a.rolcreaterole||a.rolreplication||a.rolbypassrls||a.rolinherit
+  ||'|'||a.rolconnlimit||'|'||coalesce(a.rolvaliduntil::text,'-')||'|'||coalesce(md5(a.rolpassword),'-')
+  ||'|'||(SELECT count(*) FROM pg_auth_members m WHERE m.member = a.oid OR m.roleid = a.oid)
+  ||'|'||(SELECT count(*) FROM pg_class c WHERE c.relowner = a.oid)
+  ||'|'||coalesce((SELECT string_agg(table_schema||'.'||table_name||':'||privilege_type, ',' ORDER BY table_schema, table_name, privilege_type)
+                   FROM information_schema.role_table_grants g WHERE g.grantee = a.rolname), '-')
+  ||'|'||has_schema_privilege(a.oid, 'public', 'USAGE')||has_schema_privilege(a.oid, 'public', 'CREATE')
+  ||'|'||has_database_privilege(a.oid, current_database(), 'CONNECT')||has_database_privilege(a.oid, current_database(), 'CREATE'),
+  E'\n' ORDER BY a.rolname), '')
+FROM pg_authid a WHERE a.rolname LIKE 'orqentra\_ingest%';
+"@
+$RoleNamesSql = "SELECT coalesce(string_agg(rolname, ',' ORDER BY rolname), '') FROM pg_roles WHERE rolname LIKE 'orqentra\_ingest%';"
+
+Write-Host '  9d: the invariant refuses every unsafe state (hermetic, non-vacuity)' -ForegroundColor DarkCyan
+$none = 'snapshot:'
+$snap = 'snapshot:orqentra_ingest|truefalsefalsefalsefalsefalsefalse|-1|-|fp|0|0|public.connectors:SELECT|truefalse|truefalse'
+$inheritFlipped = 'snapshot:orqentra_ingest|truefalsefalsefalsefalsefalsetrue|-1|-|fp|0|0|public.connectors:SELECT|truefalse|truefalse'
+Check '9d-1. pre-activation (no role, unchanged) is safe' ((Get-RoleStateRefusals $none $none @() $false).Count -eq 0)
+Check '9d-2. post-activation (exactly orqentra_ingest, verified, unchanged) is safe' ((Get-RoleStateRefusals $snap $snap @('orqentra_ingest') $true).Count -eq 0)
+Check '9d-3. a role state CHANGED by the preflight is refused (even if the result is then verified)' ($inheritFlipped -cne $snap -and (Get-RoleStateRefusals $snap $inheritFlipped @('orqentra_ingest') $true).Count -gt 0)
+Check '9d-4. an unreadable role state is refused' ((Get-RoleStateRefusals $null $null @() $false).Count -gt 0 -and (Get-RoleStateRefusals '' $none @() $false).Count -gt 0)
+Check '9d-8. a role CREATED by the preflight is refused' ((Get-RoleStateRefusals $none $snap @('orqentra_ingest') $true).Count -gt 0)
+Check '9d-5. an existing role the posture helper REJECTS (e.g. INHERIT, BYPASSRLS, broader grants) is refused' ((Get-RoleStateRefusals $snap $snap @('orqentra_ingest') $false).Count -gt 0)
+Check '9d-6. an extra orqentra_ingest* role is refused' ((Get-RoleStateRefusals $snap $snap @('orqentra_ingest', 'orqentra_ingest_extra') $true).Count -gt 0)
+Check '9d-7. a lookalike role name alone is refused' ((Get-RoleStateRefusals $snap $snap @('orqentra_ingest_v2') $true).Count -gt 0)
+
+$before = Invoke-DevReadOnlyQuery $RoleSnapshotSql
+$headBefore = Invoke-DevReadOnlyQuery 'SELECT max(version) FROM flyway_schema_history WHERE success;'
+if ($null -eq $headBefore) {
     Write-Host '  [SKIP] real development is not reachable; the read-only preflight proof did not run' -ForegroundColor Yellow
 }
 else {
     $pf = & powershell -NoProfile -ExecutionPolicy Bypass -File $Playbook -Action preflight -Step 1 2>&1 | Out-String
-    $after = Invoke-DevReadOnlyQuery $q
+    $after = Invoke-DevReadOnlyQuery $RoleSnapshotSql
+    $headAfter = Invoke-DevReadOnlyQuery 'SELECT max(version) FROM flyway_schema_history WHERE success;'
+    $roles = @(((Invoke-DevReadOnlyQuery $RoleNamesSql) -split ',') | Where-Object { $_ })
+
+    # Post-activation only: the COMMITTED posture helper, not a second grant matrix. It checks the frozen
+    # attributes, zero memberships, no ownership, SELECT on connectors with no write verb and no other
+    # public table, then proves the direct login over the SCRAM path. It exits non-zero on any deviation,
+    # and also when the credential store it proves the login with is missing - fail closed.
+    $postureVerified = $false
+    $helperOut = ''
+    if ($roles.Count -gt 0) {
+        $helperOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ingest-db-credential.ps1') -Action verify-role 2>&1 | Out-String)
+        # Exit code AND the helper's own completion line: "verified" is evidence, never an assumption.
+        $postureVerified = ($LASTEXITCODE -eq 0 -and $helperOut -match 'posture now : exact' -and $helperOut -match 'orqentra_ingest verified\.')
+    }
+    $phase = if ($roles.Count -eq 0) { 'pre-activation (no role)' } else { 'post-activation (role present)' }
+    $refusals = Get-RoleStateRefusals $before $after $roles $postureVerified
+
     Check '9a. the preflight ran and reported facts' ($pf -match 'Flyway head: 040')
-    Check '9b. real development catalog identical before and after (roles|head|history rows)' ($before -eq $after) "$before -> $after"
-    Check '9c. real development still has no orqentra_ingest* role' ($after -match '^0\|040\|')
+    Check '9b. the FULL role state is identical before and after the preflight, and Flyway head is unchanged' (
+        -not [string]::IsNullOrEmpty($before) -and $before -ceq $after -and $headBefore -eq $headAfter) 'role snapshot or Flyway head differs (values withheld)'
+    Check "9c. real development's role state is safe for its phase: $phase" ($refusals.Count -eq 0) ($refusals -join '; ')
+    if ($roles.Count -gt 0) {
+        Check '9c-2. the posture helper actually ran and proved the SCRAM login (not assumed)' (
+            $helperOut -match 'posture now : exact' -and $helperOut -match 'wrong password: refused' -and $helperOut -match 'orqentra_ingest verified\.')
+    }
+    $helperOut = $null
+    $before = $null; $after = $null
 }
 
 Write-Host ''
