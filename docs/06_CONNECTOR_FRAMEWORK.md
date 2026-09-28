@@ -6286,3 +6286,29 @@ certainty model, `ConnectorDispatchResult` and the Odoo claim lease are all unch
 When S5 wires it, token acquisition happens BEFORE `SendAsync` is entered and inside the existing
 15-second deadline, so every acquisition failure is structurally `DefinitelyNotSent` and a claim-owning
 caller sees exactly the pairs it already understands (see `docs/08_SECURITY_RULES.md`).
+
+---
+
+## Item 12, S5a — the dispatcher authenticates (code complete, activated by S5b)
+
+`ConnectorRawEventDispatcher` now takes `IIngestServiceTokenProvider` and sends
+`Authorization: Bearer <service token>` on every dispatch — the ONE generic place; no Odoo or Business
+Central file holds a token, a client or an IAM address, which a permanent source fence pins. The token is
+requested for the event's TRUSTED `OrganizationId` inside the existing 15-second deadline, before the
+request is built. Exactly one token and one POST per dispatch; an ingest 401 or 403 is an answer, never a
+reason to fetch another token and resend.
+
+**What each caller now sees before the send.** A transient acquisition failure, or the deadline expiring
+during acquisition, is `TransientFailed + DefinitelyNotSent` — Odoo Sync RELEASES its claim on it (the
+pair it always released on; nothing was sent). Every other acquisition failure is the new, parameterless
+`ConnectorDispatchResult.ProtocolFailedBeforeSend()` (`ProtocolFailed + DefinitelyNotSent`, frozen D5):
+Odoo Sync RETAINS its claim for the lease (its release predicate reads both fields), Business Central
+aborts the run exactly as for `ProtocolFailed`, and Odoo Backfill writes nothing. Caller cancellation is the
+typed cancellation carrying `DefinitelyNotSent`. **After** the send, every non-202 keeps its existing
+conservative classification; exactly 202 is `Accepted + Acknowledged`. No Odoo or Business Central
+behaviour changed — only two Odoo comments that described `DefinitelyNotSent` as reachable from one
+factory were corrected.
+
+**Activation.** S5a is committed locally only. The real-development activation — service principal,
+`orqentra_ingest` role, API and ingest configuration, rebuilt ingest image — is S5b, reviewed separately,
+and the S5 commits are pushed only after it succeeds.

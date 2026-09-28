@@ -33,6 +33,7 @@ public sealed class HealthTestFactory(params IReadinessProbe[] probes) : WebAppl
         // The ingest destination is required configuration with no repository default. It is
         // deliberately unroutable here: this host never dispatches a connector event.
         builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
+        ApiWebApplicationFactory.UseTestIamServiceToken(builder);
     }
 
     protected override IHost CreateHost(IHostBuilder builder)

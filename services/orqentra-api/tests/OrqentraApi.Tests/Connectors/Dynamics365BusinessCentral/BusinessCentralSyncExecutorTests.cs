@@ -563,6 +563,29 @@ public sealed class BusinessCentralSyncExecutorTests
             "the source answered fine; the ingest deployment did not");
     }
 
+    /// <summary>
+    /// ITEM 12, S5a — a DEPLOYMENT failure proven before the send (the service token could not be obtained)
+    /// is handled exactly like any other <c>ProtocolFailed</c>: Business Central reads the OUTCOME, so the run
+    /// aborts and the record is a transient failure. Built with the real factory.
+    /// </summary>
+    [Fact]
+    public async Task AProtocolFailureBeforeSend_AbortsTheWholeRun_ExactlyLikeProtocolFailed()
+    {
+        var ingest = new RecordingRawEventDispatcher();
+        ingest.Respond(ConnectorDispatchResult.ProtocolFailedBeforeSend());
+
+        var rig = Build(ingest: ingest);
+        Token(rig.Http);
+        rig.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
+
+        var outcome = await RunAsync(rig);
+
+        outcome.Status.Should().Be(ConnectorOperationStatus.Failed);
+        rig.Store.Failed.Should().ContainSingle().Which.Class.Should().Be(ConnectorClaimFailureClass.Transient);
+        rig.Gets.Should().ContainSingle("the run aborts rather than starting the second stream");
+    }
+
     [Fact]
     public async Task AnAcceptedEventWhoseMarkIsLost_StillCounts_ButEndsTheTerminalPrefix()
     {

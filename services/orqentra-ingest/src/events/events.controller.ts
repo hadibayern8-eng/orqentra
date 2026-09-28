@@ -3,34 +3,67 @@ import {
   Controller,
   HttpCode,
   HttpStatus,
+  Inject,
+  Logger,
   Post,
   Req,
+  UseGuards,
 } from '@nestjs/common';
 import { Request } from 'express';
 import { EventsService } from './events.service';
 import { IngestEventDto } from './dto/ingest-event.dto';
+import { ConnectorBinder } from '../auth/connector-binding';
+import { bindingRefusal } from '../auth/binding-refusal';
+import { CONNECTOR_BINDER } from '../auth/ingest-auth.module';
+import { ServiceTokenGuard, VerifiedPrincipal } from '../auth/service-token.guard';
+import type { VerifiedServicePrincipal } from '../auth/service-token-verifier';
 
 @Controller('v1/events')
 export class EventsController {
-  constructor(private readonly eventsService: EventsService) {}
+  private readonly logger = new Logger(EventsController.name);
+
+  constructor(
+    private readonly eventsService: EventsService,
+    @Inject(CONNECTOR_BINDER) private readonly binder: ConnectorBinder,
+  ) {}
 
   /**
    * Accept a raw connector event and publish it to orqentra.raw.events.
    *
-   * Returns 202 Accepted — the event is durably queued in Kafka
-   * but not yet validated or normalized.
+   * ITEM 12, S5a — AUTHENTICATED AND BOUND, IN THIS ORDER:
+   *   1. ServiceTokenGuard: a verified IAM service token (401 otherwise, one body for every reason);
+   *   2. the global ValidationPipe: the existing DTO rules (400);
+   *   3. the S3b binder, with the VERIFIED principal and the body's three identity values — the token's
+   *      organization is the only tenant authority; the body's is compared for equality and discarded;
+   *   4. only then the existing ingestion and Kafka publish, using the BINDING's values.
+   * Nothing reaches Kafka unless 1–3 succeeded. Returns 202 only after the publish resolves.
    *
    * X-Request-Id header (set by orqentra-gateway) is forwarded to Kafka headers
    * for end-to-end trace correlation.
    */
   @Post()
   @HttpCode(HttpStatus.ACCEPTED)
+  @UseGuards(ServiceTokenGuard)
   async ingest(
     @Body() dto: IngestEventDto,
     @Req() req: Request,
+    @VerifiedPrincipal() principal: VerifiedServicePrincipal,
   ) {
     const requestId =
       (req.headers['x-request-id'] as string) ?? crypto.randomUUID();
-    return this.eventsService.ingest(dto, requestId);
+
+    const bound = await this.binder.bind(principal, {
+      organizationId: dto.organization_id,
+      connectorId: dto.connector_id,
+      sourceSystem: dto.source_system,
+    });
+
+    if (!bound.ok) {
+      // The closed category only — never the organization, connector or source system that was refused.
+      this.logger.warn(JSON.stringify({ msg: 'Connector binding refused', category: bound.rejection }));
+      throw bindingRefusal(bound.rejection);
+    }
+
+    return this.eventsService.ingest(bound.binding, dto, requestId);
   }
 }

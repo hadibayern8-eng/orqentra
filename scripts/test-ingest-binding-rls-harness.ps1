@@ -28,9 +28,11 @@
 
 .PARAMETER AfterSpec
     Optional script block run after the spec, with the same connection environment and cluster.
-    Used for mutation probing; the spec's own result still decides this harness's exit code. It
-    receives one argument: a script block that runs SQL as the DISPOSABLE cluster's owner, so a
-    probe can mutate the throwaway schema (never real development) and restore it.
+    Used for mutation probing and by the Item 12 S5a end-to-end harness; the spec's own result still
+    decides this harness's exit code unless the block throws. It receives three arguments, all scoped
+    to the DISPOSABLE cluster (never real development): a script block running SQL as its owner via
+    -c, one running SQL as its owner via STDIN (use it for anything carrying a secret), and the
+    disposable owner password (per-run random).
 #>
 [CmdletBinding()]
 param(
@@ -218,7 +220,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     if ($AfterSpec) {
         Write-Host ''
         Write-Host '=== 6. After-spec block ===' -ForegroundColor Cyan
-        & $AfterSpec ${function:DisposableSql}
+        & $AfterSpec ${function:DisposableSql} ${function:DisposableSqlStdin} $OwnerPw
     }
 }
 finally {

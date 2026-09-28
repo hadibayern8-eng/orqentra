@@ -691,9 +691,11 @@ public sealed class OdooModelSyncOrchestrator(
         // Releasing a claim makes the record immediately re-dispatchable, and duplicate suppression downstream
         // is a one-hour Redis window rather than an exactly-once guarantee. So a release demands AFFIRMATIVE
         // PROOF of non-delivery, and the complete production-valid pair is what that proof looks like:
-        // TransientFailed together with DefinitelyNotSent is the only shape the dispatcher can construct for
-        // "this attempt transmitted nothing", because only the transport classifier's certainty reaches a
-        // result, and it reaches it through TransientFailed alone.
+        // TransientFailed together with DefinitelyNotSent is the dispatcher's shape for "this attempt
+        // transmitted nothing, and a later attempt may succeed" — reached from the transport classifier and,
+        // since Item 12 S5a, from a transient failure to obtain an ingest service token BEFORE any request
+        // existed. It is NOT the only DefinitelyNotSent shape: S5a's ProtocolFailedBeforeSend also carries
+        // DefinitelyNotSent, but it blames the DEPLOYMENT, and this predicate reads BOTH fields, so it retains.
         //
         // CERTAINTY ALONE WOULD NOT DO. The public result type permits pairs no factory produces — most
         // dangerously Accepted + DefinitelyNotSent, and default(...) which is Accepted + PossiblyDelivered. A
@@ -755,19 +757,24 @@ public sealed class OdooModelSyncOrchestrator(
     /// sent" therefore publishes an event the platform already holds, while a false "ambiguous" costs one
     /// lease of delay — so the bar is AFFIRMATIVE EVIDENCE, and anything short of it retains.
     ///
-    /// WHY BOTH FIELDS. <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/> is reachable from exactly
-    /// one place in the dispatcher: the transport classifier's verdict, which is carried out through
-    /// <see cref="ConnectorDispatchResult.TransientFailed"/> and through no other factory. That pair is
-    /// therefore the complete production-valid shape of the proof. The public record struct nonetheless
-    /// PERMITS pairs nothing constructs — <c>Accepted + DefinitelyNotSent</c> most dangerously of all — and a
-    /// predicate reading certainty alone would accept such a contradictory value as proof and release a live
-    /// claim on it. Reading both fields makes every contradictory pair fall through to the ambiguous branch,
+    /// WHY BOTH FIELDS. <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/> reaches a result through two
+    /// factories. <see cref="ConnectorDispatchResult.TransientFailed"/> carries it for the transport
+    /// classifier's verdict and — since Item 12 S5a — for a transient failure to obtain an ingest service
+    /// token, or the dispatch deadline expiring while one was being obtained, before any request existed.
+    /// <see cref="ConnectorDispatchResult.ProtocolFailedBeforeSend"/> (S5a, frozen D5) carries it with
+    /// <see cref="ConnectorDispatchOutcome.ProtocolFailed"/> for a DEPLOYMENT failure proven before the send;
+    /// that pair deliberately RETAINS here, so the claim waits for its lease while the deployment is fixed.
+    /// The release shape is therefore exactly TransientFailed + DefinitelyNotSent. The public record struct
+    /// also PERMITS pairs nothing constructs — <c>Accepted + DefinitelyNotSent</c> most dangerously of all —
+    /// and a predicate reading certainty alone would accept such a contradictory value as proof and release a
+    /// live claim on it. Reading both fields makes every other pair fall through to the ambiguous branch,
     /// which retains: the safe direction.
     ///
-    /// THE PROOF ITSELF IS THE DISPATCHER'S, AND IT IS NARROW. A failed name resolution, or a connect attempt
-    /// the operating system refused, cannot have written an application byte. Our own deadline is emphatically
-    /// NOT that — it fires because no RESPONSE arrived, and ingest answers 202 only after its publish resolves,
-    /// so a slow answer is indistinguishable from a lost one and classifies as PossiblyDelivered.
+    /// THE PROOF ITSELF IS THE DISPATCHER'S, AND IT IS NARROW. A failed name resolution, a connect attempt the
+    /// operating system refused, or a request that was never built cannot have written an application byte.
+    /// Our own deadline AFTER the send is emphatically NOT that — it fires because no RESPONSE arrived, and
+    /// ingest answers 202 only after its publish resolves, so a slow answer is indistinguishable from a lost
+    /// one and classifies as PossiblyDelivered.
     /// </summary>
     private static bool IsProvablyNeverSent(ConnectorDispatchResult dispatch)
         => dispatch.Outcome   == ConnectorDispatchOutcome.TransientFailed

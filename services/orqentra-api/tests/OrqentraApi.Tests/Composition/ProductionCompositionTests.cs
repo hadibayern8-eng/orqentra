@@ -442,6 +442,10 @@ public sealed class ProductionCompositionTests
                 ["Jwt:Issuer"] = "orqentra-iam-composition-test",
                 ["Vault:Address"] = "http://127.0.0.1:1",
                 ["Vault:EnvironmentSegment"] = "development",
+                // Item 12, S5a — required IAM service-token edge; TEST values that reach nothing.
+                ["IamServiceToken:BaseUrl"] = ApiWebApplicationFactory.UnusedTestIamBaseUrl,
+                ["IamServiceToken:ClientId"] = ApiWebApplicationFactory.TestServicePrincipalClientId,
+                ["IamServiceToken:ClientSecret"] = ApiWebApplicationFactory.TestServicePrincipalClientSecret,
             })
             .Build();
 

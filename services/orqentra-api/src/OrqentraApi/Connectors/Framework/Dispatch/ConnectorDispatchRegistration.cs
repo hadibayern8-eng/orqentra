@@ -1,7 +1,9 @@
 using System.Net;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
 
 namespace OrqentraApi.Connectors.Framework.Dispatch;
 
@@ -66,6 +68,51 @@ public static class ConnectorDispatchRegistration
                 UseProxy               = false,
                 AutomaticDecompression = DecompressionMethods.None,
             });
+
+        services.AddIngestServiceTokenAcquisition(configuration);
+
+        return services;
+    }
+
+    /// <summary>
+    /// ITEM 12, S5a — THE API → IAM SERVICE-TOKEN EDGE, WIRED.
+    ///
+    /// REQUIRED CONFIGURATION, VALIDATED AT STARTUP, NO DEFAULT. <c>IamServiceToken:BaseUrl</c>,
+    /// <c>:ClientId</c> and <c>:ClientSecret</c> (environment <c>IamServiceToken__*</c>) are platform secrets
+    /// supplied by deployment; a missing or malformed one stops the service. The dispatcher cannot send an
+    /// authenticated event without them, so a quietly degraded start would only move the failure to the
+    /// first sync.
+    ///
+    /// LIFETIMES. The caching provider is a SINGLETON — its per-organization cache, single-flight table and
+    /// credential back-off are process-wide by design (frozen D1/D2) — and it depends only on singletons: the
+    /// exchange, <see cref="TimeProvider"/>, and through the exchange the <see cref="IHttpClientFactory"/> and
+    /// validated options. The scoped dispatcher depends on it, which is the safe direction.
+    ///
+    /// THE NAMED CLIENT uses exactly the reviewed S4 handler and no timer of its own; the exchange's 5-second
+    /// deadline is the only bound, and it sits inside the dispatcher's 15. No retry or resilience handler.
+    /// </summary>
+    public static IServiceCollection AddIngestServiceTokenAcquisition(
+        this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddOptions<IamServiceTokenOptions>()
+            .Bind(configuration.GetSection(IamServiceTokenOptions.SectionName))
+            .ValidateOnStart();
+        services.AddSingleton<IValidateOptions<IamServiceTokenOptions>, IamServiceTokenOptionsValidator>();
+
+        services.TryAddSingleton(TimeProvider.System);
+
+        services.AddHttpClient(IamServiceTokenClient.ClientName, IamServiceTokenHttp.ConfigureClient)
+            .ConfigurePrimaryHttpMessageHandler(IamServiceTokenHttp.CreatePrimaryHandler);
+
+        services.AddSingleton<IIamServiceTokenExchange>(sp => new IamServiceTokenClient(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<IOptions<IamServiceTokenOptions>>(),
+            sp.GetRequiredService<ILogger<IamServiceTokenClient>>(),
+            sp.GetRequiredService<TimeProvider>()));
+
+        services.AddSingleton<IIngestServiceTokenProvider>(sp => new CachingIngestServiceTokenProvider(
+            sp.GetRequiredService<IIamServiceTokenExchange>(),
+            sp.GetRequiredService<TimeProvider>()));
 
         return services;
     }

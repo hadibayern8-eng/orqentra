@@ -82,9 +82,10 @@ public sealed class OdooSyncDispatcherConvergenceTests
     }
 
     /// <summary>
-    /// THE ONE RELEASE. This is the only pair the production dispatcher can construct carrying
-    /// <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/>, because only the transport classifier's
-    /// verdict reaches a result and it reaches it through <c>TransientFailed</c> alone.
+    /// THE ONE RELEASE. <c>TransientFailed + DefinitelyNotSent</c> is the only pair that releases. Since Item 12
+    /// S5a it is not the only pair carrying <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/> —
+    /// <c>ProtocolFailedBeforeSend</c> carries it too, and RETAINS (see
+    /// <c>ProtocolFailedBeforeSend_RetainsTheClaim_EvenThoughNothingWasSent</c>).
     /// </summary>
     [Fact]
     public async Task TransientFailedAndDefinitelyNotSent_ReleasesTheClaim_FencedAndReacquirable()
@@ -127,6 +128,7 @@ public sealed class OdooSyncDispatcherConvergenceTests
     [InlineData(ConnectorDispatchOutcome.PermanentRejected, ConnectorDeliveryCertainty.Acknowledged)]
     [InlineData(ConnectorDispatchOutcome.PermanentRejected, ConnectorDeliveryCertainty.DefinitelyNotSent)]
     [InlineData(ConnectorDispatchOutcome.ProtocolFailed,    ConnectorDeliveryCertainty.Acknowledged)]
+    // ── Item 12 S5a: ProtocolFailedBeforeSend PRODUCES this pair; it still retains (see the Fact below) ──
     [InlineData(ConnectorDispatchOutcome.ProtocolFailed,    ConnectorDeliveryCertainty.DefinitelyNotSent)]
     // ── ordinary production failures: ambiguous by construction ──
     [InlineData(ConnectorDispatchOutcome.TransientFailed,   ConnectorDeliveryCertainty.PossiblyDelivered)]
@@ -149,6 +151,32 @@ public sealed class OdooSyncDispatcherConvergenceTests
         rig.History.GetClaimToken(rig.Key(1)).Should().Be(acquired.Value,
             "the row keeps THIS worker's token, so only the lease can free it");
         rig.History.Marks.Should().BeEmpty("nothing may be written on a verdict that proves nothing");
+    }
+
+    /// <summary>
+    /// ITEM 12, S5a — A DEPLOYMENT FAILURE PROVEN BEFORE THE SEND STILL RETAINS.
+    ///
+    /// <see cref="ConnectorDispatchResult.ProtocolFailedBeforeSend"/> carries DefinitelyNotSent — nothing was
+    /// transmitted — yet it must NOT release: the release predicate reads the outcome too, and a deployment
+    /// failure (credentials refused, IAM misconfigured) is not "try again at once". Built with the REAL factory,
+    /// so a change to its pairing, or a release predicate that reads certainty alone, fails here.
+    /// </summary>
+    [Fact]
+    public async Task ProtocolFailedBeforeSend_RetainsTheClaim_EvenThoughNothingWasSent()
+    {
+        var verdict = ConnectorDispatchResult.ProtocolFailedBeforeSend();
+        verdict.Certainty.Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent, "anti-vacuity");
+
+        var rig = new Rig { Dispatcher = new ScriptedDispatcher(verdict) };
+        rig.Put(1);
+        var acquired = rig.CaptureAcquiredToken();
+
+        var result = await rig.RunAsync();
+
+        result.TotalDispatched.Should().Be(0);
+        rig.History.GetKeyStatus(rig.Key(1)).Should().Be("claimed");
+        rig.History.GetClaimToken(rig.Key(1)).Should().Be(acquired.Value);
+        rig.History.Marks.Should().BeEmpty("a before-send DEPLOYMENT failure is not a release");
     }
 
     /// <summary>

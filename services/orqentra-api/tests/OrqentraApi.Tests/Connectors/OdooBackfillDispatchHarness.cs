@@ -41,6 +41,7 @@ internal static class OdooBackfillDispatchHarness
         => new ConnectorRawEventDispatcher(
             clients,
             Options.Create(new ConnectorIngestOptions { IngestBaseUrl = ingestBaseUrl }),
+            new TestIngestServiceTokens(),
             NullLogger<ConnectorRawEventDispatcher>.Instance,
             deadline);
 }

@@ -36,6 +36,7 @@ public sealed class RuntimeSecretStoreRegistrationTests
         // The ingest destination is required configuration with no repository default. It is
         // deliberately unroutable here: this host never dispatches a connector event.
         builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
+        ApiWebApplicationFactory.UseTestIamServiceToken(builder);
                 builder.ConfigureServices(services => captured = [.. services]);
             });
 

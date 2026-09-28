@@ -180,6 +180,25 @@ public readonly record struct ConnectorDispatchResult(ConnectorDispatchOutcome O
     public static ConnectorDispatchResult ProtocolFailed() =>
         new(ConnectorDispatchOutcome.ProtocolFailed, ConnectorDispatchMessages.ProtocolFailed)
         { Certainty = ConnectorDeliveryCertainty.PossiblyDelivered };
+
+    /// <summary>
+    /// ITEM 12, S5a (frozen D5) — A PROTOCOL/CONFIGURATION FAILURE PROVEN BEFORE ANY INGEST SEND.
+    ///
+    /// Reached only when the dispatcher could not obtain an ingest service token for a non-transient reason
+    /// (credentials refused, IAM misconfigured, a malformed IAM answer, a non-canonical organization, the
+    /// credential back-off) — before the ingest request was even built. Its pairing is FIXED, not a
+    /// parameter: <see cref="ConnectorDispatchOutcome.ProtocolFailed"/> WITH
+    /// <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/>. There is deliberately no general
+    /// <c>ProtocolFailed(message, certainty)</c>: every factory pins one valid pair, and
+    /// <see cref="ProtocolFailed()"/> — the verdict on an ingest HTTP ANSWER — stays
+    /// <see cref="ConnectorDeliveryCertainty.PossiblyDelivered"/>.
+    ///
+    /// A claim-owning caller still does not release on this: Odoo Sync releases only on
+    /// <c>TransientFailed + DefinitelyNotSent</c>, so the claim waits for its lease while the deployment is fixed.
+    /// </summary>
+    public static ConnectorDispatchResult ProtocolFailedBeforeSend() =>
+        new(ConnectorDispatchOutcome.ProtocolFailed, ConnectorDispatchMessages.ProtocolFailed)
+        { Certainty = ConnectorDeliveryCertainty.DefinitelyNotSent };
 }
 
 /// <summary>Fixed operator-facing text. No status code, no URL, no service response is interpolated.</summary>

@@ -39,6 +39,7 @@ public sealed class ConnectorRawEventDispatcherTests
         return (new ConnectorRawEventDispatcher(
             new PlainClientFactory(http),
             Options.Create(new ConnectorIngestOptions { IngestBaseUrl = baseUrl }),
+            new TestIngestServiceTokens(),
             NullLogger<ConnectorRawEventDispatcher>.Instance), http);
     }
 
@@ -54,8 +55,9 @@ public sealed class ConnectorRawEventDispatcherTests
         var request = http.Requests.Single();
         request.Method.Should().Be(HttpMethod.Post);
         request.RequestUri!.ToString().Should().Be("http://ingest.internal:3001/v1/events");
-        request.Headers.Authorization.Should().BeNull(
-            "ingest enforces no authentication today; sending an unvalidated token would be theatre");
+        // INVERTED by Item 12, S5a: ingest now authenticates, and the dispatcher sends the provider's token.
+        request.Headers.Authorization!.Scheme.Should().Be("Bearer");
+        request.Headers.Authorization.Parameter.Should().Be(TestIngestServiceTokens.Token);
     }
 
     [Theory]

@@ -103,9 +103,9 @@ because IAM now publishes a token endpoint that looks like it implies a caller:
 | Edge | State |
 |---|---|
 | `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
-| `orqentra-api` → `orqentra-iam` token acquisition | **BUILT, NOT REGISTERED (Item 12, S4).** The client and caching provider exist in code; nothing registers them, no IAM configuration is bound or required, and no call is ever made. S5 wires them. See "The API → IAM service-token provider" below |
-| `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **unauthenticated** |
-| `orqentra-ingest` bearer validation | **NOT MOUNTED.** A service-token verifier (Item 12, S3a) and a tenant-scoped connector binder (S3b) exist in code, but nothing on the request path calls either: `POST /v1/events` still validates no token and still accepts `organization_id` from the body. See "The ingest service-token verifier" and "The ingest connector binding" below |
+| `orqentra-api` → `orqentra-iam` token acquisition | **WIRED IN CODE (Item 12, S5a).** Registered and REQUIRED at startup (`IamServiceToken__*`); the generic dispatcher acquires a per-organization token before every send. Not active in any environment until the S5b activation. See "Authenticated ingest (Item 12, S5a)" below |
+| `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **authenticated with `Authorization: Bearer <service token>`** since S5a |
+| `orqentra-ingest` bearer validation | **MOUNTED IN CODE (Item 12, S5a)** on `POST /v1/events` only: the S3a verifier in a route guard, then the S3b binder. `/health` and `/health/ready` stay anonymous. Not active in any environment until S5b. |
 
 **SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
 on, and the order matters in one direction only. **`orqentra-api` now validates the audience
@@ -144,6 +144,8 @@ mesh-protected service-DNS shape.)*
 
 ### The API → IAM service-token provider (Item 12, S4) — built, NOT registered
 
+> **SUPERSEDED BY S5a** — the provider is now registered and wired; see "Authenticated ingest (Item 12, S5a)". The S4 text below is the S4 checkpoint.
+
 `services/orqentra-api/src/OrqentraApi/Connectors/Framework/Dispatch/IngestAuthentication/`:
 
 | Type | Role | Lifetime in S5 |
@@ -169,6 +171,8 @@ provider".
 
 ### The ingest service-token verifier (Item 12, S3a) — built, NOT mounted
 
+> **SUPERSEDED BY S5a** — the verifier is now mounted in `ServiceTokenGuard` and fed by the S5a configuration loader; see "Authenticated ingest (Item 12, S5a)". The S3a text below is the S3a checkpoint.
+
 `services/orqentra-ingest/src/auth/` holds `ServiceTokenVerifier`, the component S5 will mount
 fail-closed on `POST /v1/events`. **Today nothing on the request path uses it**: `AppModule` does
 not import it, no guard, interceptor or middleware consumes it, and the service needs no key or
@@ -188,6 +192,8 @@ The exact claim contract is in `docs/08_SECURITY_RULES.md` → "The ingest servi
 
 ### The ingest connector binding (Item 12, S3b) — built, NOT mounted
 
+> **SUPERSEDED BY S5a** — the binder is now mounted after the guard, over the S5a pool; see "Authenticated ingest (Item 12, S5a)". The S3b text below is the S3b checkpoint.
+
 `ConnectorBinder` takes a verified S3a principal plus the three identity values the existing
 `IngestEventDto` already carries (`organization_id`, `connector_id`, `source_system`) — no new
 request field and no public contract. It is not reachable from `POST /v1/events`; S5 mounts it after
@@ -202,6 +208,46 @@ the verifier.
 
 The security contract — authority, order, RLS, foreign-equals-missing — is in
 `docs/08_SECURITY_RULES.md` → "The ingest connector binding".
+
+### Authenticated ingest (Item 12, S5a) — code complete, NOT YET ACTIVATED
+
+S5a wires S3a, S3b and S4 into the live code path. **It is committed locally only and activated by
+S5b**: no deployed or real-development environment runs it until the S5b operator activation (service
+principal, `orqentra_ingest` role, configuration) is reviewed and done.
+
+**`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
+`IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
+the service does not start without a valid value, and there is no default. `TimeProvider.System`, the
+`iam-service-token` named client (the reviewed S4 handler, no timer, no extra handlers),
+`IIamServiceTokenExchange → IamServiceTokenClient` and `IIngestServiceTokenProvider →
+CachingIngestServiceTokenProvider` are singletons; the dispatcher stays scoped and now takes the
+provider. The test host supplies explicit TEST values (`ApiWebApplicationFactory`).
+
+**The dispatch sequence.** One 15-second deadline covers everything: the provider is asked for a token
+for `rawEvent.OrganizationId` (≤ 5 s of it); a transient failure → `TransientFailed(DefinitelyNotSent)`,
+any other → `ProtocolFailedBeforeSend()`, caller cancellation → the typed cancellation with
+`DefinitelyNotSent`, the deadline firing before the send → `TransientFailed(DefinitelyNotSent)`. Only then
+is the request built, `Authorization: Bearer` set, and `SendAsync` entered; after that, classification is
+exactly as before. One token and one POST per dispatch — no refresh-and-replay.
+
+**`orqentra-ingest`.** `main.ts` → `prepareIngestRuntime` (`bootstrap.ts`) runs BEFORE Nest exists: the
+zod loader (`config/ingest-env.ts`: `JWT_PUBLIC_KEY`, `JWT_ISSUER`, `POSTGRES_HOST`, `POSTGRES_PORT`,
+`POSTGRES_DB`, `POSTGRES_USER` = exactly `orqentra_ingest`, `POSTGRES_PASSWORD`), the binding pool
+(`database/binding-database.ts`: direct login, max 10, 3 s connection wait, 3 s `statement_timeout`), and a
+read-only catalog posture check of that login. Any failure exits the process with a requirement-only
+message. `AppModule.forRoot(runtime)` composes `IngestAuthModule` (the verifier, `ServiceTokenGuard`, the
+binder over `PgConnectorBindingLookup`, the pool's shutdown). `configureIngestApp` is the one global pipe
+setup, shared with the E2E harness.
+
+**The request order** on `POST /v1/events`: `ServiceTokenGuard` (401) → the global `ValidationPipe`
+(400) → the handler binds with the VERIFIED principal and the DTO's three identity values → on success
+`EventsService.ingest(binding, dto, requestId)` publishes with the BINDING's organization, connector
+and persisted source system. Nothing reaches Kafka unless all three steps succeeded.
+
+**Readiness is unchanged.** `/health` and `/health/ready` stay anonymous, and `/health/ready` remains the
+established Kafka/runtime readiness probe. It is NOT an attestation of PostgreSQL, JWT or service-token
+security posture: that posture is enforced at STARTUP (the process does not start without it), and a
+runtime binding-database outage answers 503 on `/v1/events`.
 
 ---
 

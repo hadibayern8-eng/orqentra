@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
 
 namespace OrqentraApi.Connectors.Framework.Dispatch;
 
@@ -15,9 +16,12 @@ namespace OrqentraApi.Connectors.Framework.Dispatch;
 /// CONFIGURATION AND NO SOURCE RECORD MAY INFLUENCE IT. The URL is composed once, from configuration
 /// only, and validated as an absolute http/https address at composition time.
 ///
-/// NO AUTHENTICATION IS SENT. The ingest service currently enforces none, and inventing a bearer token
-/// that nothing validates would be security theatre that hides the real gap. The missing ingest
-/// authentication is recorded platform debt, not something this connector slice papers over.
+/// EVERY DISPATCH IS AUTHENTICATED (Item 12, S5a). Before the ingest request is even built, the dispatcher
+/// obtains a short-lived, organization-scoped IAM service token for the event's TRUSTED organization from
+/// <see cref="IIngestServiceTokenProvider"/>, inside the same single dispatch deadline, and sends it as
+/// <c>Authorization: Bearer</c>. This is the ONE generic place authentication happens — no connector holds
+/// a token, a client or an IAM address. One acquisition per dispatch, one POST per dispatch: an ingest 401
+/// or 403 is an ANSWER, classified like any other, never a trigger to fetch another token and replay.
 ///
 /// SERIALIZATION IS DETERMINISTIC. The payload is a <see cref="JsonObject"/> whose insertion order the
 /// serializer preserves, and no property is written by reflection over a dictionary, so the same source
@@ -30,6 +34,7 @@ namespace OrqentraApi.Connectors.Framework.Dispatch;
 public sealed class ConnectorRawEventDispatcher(
     IHttpClientFactory httpClientFactory,
     IOptions<ConnectorIngestOptions> options,
+    IIngestServiceTokenProvider serviceTokens,
     ILogger<ConnectorRawEventDispatcher> logger,
     TimeSpan? dispatchDeadline = null)
     : IConnectorRawEventDispatcher
@@ -73,15 +78,10 @@ public sealed class ConnectorRawEventDispatcher(
         var endpoint = ResolveEndpoint();
         var body = Serialize(rawEvent);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(body, Encoding.UTF8, "application/json"),
-        };
-
-        var client = httpClientFactory.CreateClient(ClientName);
-
-        // ONE deadline for the whole exchange, linked to the caller's token so whichever ends first ends
-        // this dispatch. The client carries no timeout of its own (Item 11, O3a), so this is the only timer.
+        // ONE deadline for the whole dispatch — token acquisition AND the exchange — linked to the caller's
+        // token so whichever ends first ends this dispatch. The client carries no timeout of its own (Item 11,
+        // O3a) and the IAM exchange's own 5-second bound lives inside this one, so the 15 seconds the Odoo
+        // claim lease counts on are not enlarged.
         using var exchange = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         // WHETHER THE SEND WAS ENTERED IS THE ONLY EVIDENCE OF NON-DELIVERY THERE WILL EVER BE. Once
@@ -96,6 +96,23 @@ public sealed class ConnectorRawEventDispatcher(
             // Cancelled before the send was entered: nothing was transmitted and we can prove it.
             if (ct.IsCancellationRequested)
                 throw new OperationCanceledException(ct);
+
+            // ── THE SERVICE TOKEN, BEFORE ANY INGEST REQUEST EXISTS (Item 12, S5a) ─────────────────────
+            // The organization is the event's TRUSTED execution organization — never payload text — and the
+            // provider refuses a non-canonical one rather than rewriting it, because this exact string is
+            // also the body's organization_id and one side of ingest's S3b equality check.
+            var acquisition = await serviceTokens.GetAsync(rawEvent.OrganizationId, exchange.Token);
+            if (acquisition.Token is not { } token)
+                return AcquisitionFailed(acquisition.Failure);
+
+            // The request — and the bearer credential on it — is built only once a token exists.
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            token.ApplyTo(request.Headers);
+
+            var client = httpClientFactory.CreateClient(ClientName);
 
             sendStarted = true;
 
@@ -118,14 +135,18 @@ public sealed class ConnectorRawEventDispatcher(
         }
         catch (OperationCanceledException)
         {
-            // OUR OWN DEADLINE, not the caller's — and it says nothing about delivery. It fires because no
-            // RESPONSE arrived in time, and ingest answers 202 only after its publish resolves, so a slow
-            // answer is indistinguishable from a lost one. Ambiguous is the only honest reading.
-            logger.LogWarning(
-                "Raw event dispatch exceeded the dispatch deadline certainty={Certainty}",
-                ConnectorDeliveryCertainty.PossiblyDelivered);
+            // OUR OWN DEADLINE, not the caller's. AFTER the send was entered it says nothing about delivery:
+            // it fires because no RESPONSE arrived in time, and ingest answers 202 only after its publish
+            // resolves, so a slow answer is indistinguishable from a lost one. BEFORE the send — the deadline
+            // expired while a service token was still being acquired — no ingest request existed at all.
+            var certainty = sendStarted
+                ? ConnectorDeliveryCertainty.PossiblyDelivered
+                : ConnectorDeliveryCertainty.DefinitelyNotSent;
 
-            return ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.PossiblyDelivered);
+            logger.LogWarning(
+                "Raw event dispatch exceeded the dispatch deadline certainty={Certainty}", certainty);
+
+            return ConnectorDispatchResult.TransientFailed(certainty);
         }
         catch (HttpRequestException ex)
         {
@@ -140,6 +161,25 @@ public sealed class ConnectorRawEventDispatcher(
 
             return ConnectorDispatchResult.TransientFailed(certainty);
         }
+    }
+
+    /// <summary>
+    /// ITEM 12, S5a — A SERVICE TOKEN COULD NOT BE OBTAINED, SO NO INGEST REQUEST WAS EVER BUILT.
+    ///
+    /// Every branch is provably before the send, so every branch is <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/>.
+    /// IAM availability (transport, the acquisition deadline, 429, 5xx) is transient and uses the existing
+    /// release-eligible pair; everything else — credentials refused, IAM misconfigured or answering outside its
+    /// contract, a non-canonical organization, the credential back-off — blames the DEPLOYMENT and uses the
+    /// narrow <see cref="ConnectorDispatchResult.ProtocolFailedBeforeSend"/>. Only the closed kind is logged.
+    /// </summary>
+    private ConnectorDispatchResult AcquisitionFailed(IngestServiceTokenFailure? failure)
+    {
+        var kind = failure ?? IngestServiceTokenFailure.MalformedResponse;
+        logger.LogWarning("Ingest service token unavailable; nothing was sent kind={Kind}", kind);
+
+        return IngestServiceTokenFailures.IsTransient(kind)
+            ? ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent)
+            : ConnectorDispatchResult.ProtocolFailedBeforeSend();
     }
 
     /// <summary>

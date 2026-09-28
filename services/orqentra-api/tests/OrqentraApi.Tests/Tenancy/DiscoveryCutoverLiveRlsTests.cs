@@ -320,6 +320,7 @@ public sealed class DiscoveryCutoverLiveRlsTests
             // The ingest destination is required configuration with no repository default. It is
             // deliberately unroutable here: this host never dispatches a connector event.
             builder.UseSetting("Connectors:IngestBaseUrl", ApiWebApplicationFactory.UnusedTestIngestBaseUrl);
+            ApiWebApplicationFactory.UseTestIamServiceToken(builder);
             builder.UseSetting("Vault:EnvironmentSegment", "development");
         }
 

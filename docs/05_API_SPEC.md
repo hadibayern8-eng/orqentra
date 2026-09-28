@@ -96,7 +96,25 @@ Authenticates the one service principal (`clientId` + `clientSecret`, verified a
 - **DEPLOYMENT REQUIREMENT — the configuration MUST REMAIN UNCONFIGURED IN EVERY DEPLOYED ENVIRONMENT until `orqentra-api` audience/`token_use` enforcement has been deployed and verified there.** The enforcement now exists in the repository — `orqentra-api` validates `aud = orqentra-api` and `token_use = user` at authentication, rejecting a service token with 401 — but **code in Git is not a deployed environment**, and this gate is satisfied per environment by verified deployment, never by a merge. See `docs/08_SECURITY_RULES.md` → "Service-principal activation gate". This gate is independent of the human-token promotion soak.
 - **Root authority is platform-wide and explicitly accepted**: this principal may mint for any organization, because `orqentra-api` executes connectors for every tenant. The leaf token is still bounded to one organization.
 - **Reachable statuses are 200, 400, 401, 429, 503 — there is no 403.** Platform-wide authority is structural, so no per-organization authorization branch exists to fail.
-- **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens today — an unmounted verifier exists in code (Item 12, S3a) but nothing on the request path calls it — and `orqentra-api` does not call this endpoint — see `docs/03_BACKEND_RULES.md`. `POST /v1/events` has no authentication contract yet; its 401/403 semantics are decided when S5 mounts the verifier.
+- **Consumers (Item 12, S5a — in code, pending S5b activation).** `orqentra-api`'s generic connector dispatcher acquires this token (cached per organization) and sends it to `orqentra-ingest`, which verifies it on `POST /v1/events` — see below. Until the S5b real-environment activation is reviewed and complete, no deployed environment runs this code with a configured principal.
+
+### `orqentra-ingest` `POST /v1/events` — internal, authenticated (Item 12, S5a)
+
+An INTERNAL route: its only caller is `orqentra-api`'s generic connector dispatcher. It is not part of the public API above and is not published in `contracts/openapi.yaml`. The request body is unchanged (`organization_id`, `connector_id`, `event_time`, `source_category`, `source_system`, `source_raw`, `payload`, optional `department`, `location`, `correlation_id`).
+
+**Authentication.** `Authorization: Bearer <IAM service token>` — exactly that scheme, one space, one token. The token must be an IAM service token for `orqentra-ingest` (see `docs/08_SECURITY_RULES.md` → "The ingest service-token verifier"). The token's `org` is the ONLY tenant authority; the body's `organization_id` must EQUAL it and is then discarded. `GET /health` and `GET /health/ready` stay unauthenticated.
+
+| Status | Body | When |
+|---|---|---|
+| **202** | `{ event_id, source_idempotency_key }` (unchanged) | authenticated, bound, and published to Kafka |
+| **401** | `{"statusCode":401,"message":"Unauthorized"}` + `WWW-Authenticate: Bearer` | any authentication failure — missing header, wrong scheme, empty or malformed token, wrong algorithm or key, wrong issuer, expired, not yet valid, wrong audience, a human token, wrong scope, malformed token organization. **One body for every reason.** Checked before the body is validated. |
+| **400** | the existing validation body | the DTO fails its existing rules |
+| **400** | `{"statusCode":400,"message":"Bad Request"}` | a malformed `connector_id` (not canonical lowercase UUID text) |
+| **403** | `{"statusCode":403,"message":"Forbidden"}` | body organization ≠ token organization; connector not found — **a connector of another organization answers identically**; connector disabled; `source_system` ≠ the persisted one |
+| **503** | `{"statusCode":503,"message":"Service Unavailable"}` | the binding read could not be completed (PostgreSQL unavailable or failing) |
+| **500** | `{"statusCode":500,"message":"Internal Server Error"}` | an internal invariant (no verified principal reached the handler); a Kafka publish failure after a successful binding keeps the pre-existing 500 |
+
+No response echoes a token, claim, organization, connector id, source system or database text. The API dispatcher reads only the status: exactly **202** is `Accepted + Acknowledged`; every other status keeps its existing conservative classification.
 
 ---
 

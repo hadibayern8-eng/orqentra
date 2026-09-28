@@ -4,6 +4,7 @@ import { KafkaProducerService } from '../kafka/kafka.producer';
 import { generateIdempotencyKey } from '../common/idempotency.util';
 import { resolveRawEventTopic } from '../common/topic-routing';
 import { IngestEventDto } from './dto/ingest-event.dto';
+import type { ConnectorBinding } from '../auth/connector-binding';
 import { RawEvent } from './interfaces/raw-event.interface';
 
 export interface IngestResult {
@@ -21,7 +22,18 @@ export class EventsService {
       process.env.KAFKA_RAW_EVENTS_TOPIC_PREFIX ?? 'orqentra.raw.events';
   }
 
-  async ingest(dto: IngestEventDto, requestId: string): Promise<IngestResult> {
+  /**
+   * Item 12 S5a: called only with a SUCCESSFUL S3b binding. The three identity values — organization,
+   * connector and source system — come from the BINDING (the token's organization, the bound connector,
+   * the persisted source system), never re-read from the DTO. They are byte-equal to the request's by the
+   * time a binding succeeds, so the wire, the idempotency key, the partition key and the headers are
+   * unchanged; the binding is simply the authority.
+   */
+  async ingest(
+    binding: ConnectorBinding,
+    dto: IngestEventDto,
+    requestId: string,
+  ): Promise<IngestResult> {
     const now = new Date();
     const processingTime = now.toISOString();
 
@@ -34,8 +46,8 @@ export class EventsService {
 
     const eventId = uuidv4();
     const sourceIdempotencyKey = generateIdempotencyKey(
-      dto.source_system,
-      dto.connector_id,
+      binding.sourceSystem,
+      binding.connectorId,
       dto.event_time,
       dto.payload,
     );
@@ -45,11 +57,11 @@ export class EventsService {
       source_idempotency_key: sourceIdempotencyKey,
       processing_time: processingTime,
       arrival_lag_sec: arrivalLagSec,
-      organization_id: dto.organization_id,
-      connector_id: dto.connector_id,
+      organization_id: binding.organizationId,
+      connector_id: binding.connectorId,
       event_time: dto.event_time,
       source_category: dto.source_category,
-      source_system: dto.source_system,
+      source_system: binding.sourceSystem,
       source_raw: dto.source_raw,
       payload: dto.payload,
       ...(dto.department !== undefined && { department: dto.department }),
@@ -63,9 +75,9 @@ export class EventsService {
       JSON.stringify({
         msg: 'Publishing raw event',
         event_id: eventId,
-        organization_id: dto.organization_id,
-        connector_id: dto.connector_id,
-        source_system: dto.source_system,
+        organization_id: binding.organizationId,
+        connector_id: binding.connectorId,
+        source_system: binding.sourceSystem,
         source_category: dto.source_category,
         arrival_lag_sec: arrivalLagSec,
         request_id: requestId,
@@ -77,11 +89,11 @@ export class EventsService {
       topic,
       // Partition key: org + connector ensures all events from the same connector
       // land on the same partition (ordering guarantee per connector).
-      key: `${dto.organization_id}:${dto.connector_id}`,
+      key: `${binding.organizationId}:${binding.connectorId}`,
       value: rawEvent,
       headers: {
         schema_version: '1',
-        organization_id: dto.organization_id,
+        organization_id: binding.organizationId,
         request_id: requestId,
         event_id: eventId,
       },
@@ -100,8 +112,8 @@ export class EventsService {
     // PostgreSQL data layer here to write it — see docs/06_CONNECTOR_FRAMEWORK.md for the
     // field-level ownership table.
     this.traceConnectorLastSeen(
-      dto.connector_id,
-      dto.organization_id,
+      binding.connectorId,
+      binding.organizationId,
       now,
     );
 

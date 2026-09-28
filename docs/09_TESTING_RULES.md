@@ -152,6 +152,30 @@ and provider before anything wires them.
   hand-built `ConnectorRawEventDispatcher` still sends no `Authorization` header — a test S5 must
   INVERT, not delete.
 
+### A cross-service authentication cutover (Item 12, S5a)
+
+- **Invert the fences; never delete them.** The S3a/S3b "not mounted" spec became
+  `ingest-auth-mounted.spec.ts` and the S4 "unwired" test became `IngestServiceTokenCompositionTests`
+  (both moved with history): what they pinned as absent is now pinned as present — and the old
+  "unauthenticated POST is a 202" assertion is now "is a 401". Older fences that pinned "no
+  Authorization is sent" were inverted in place.
+- **Prove the whole chain once, across processes, with only approved seams.**
+  `scripts/test-ingest-auth-e2e-harness.ps1` starts IAM from its BUILT production modules and ingest
+  through its PRODUCTION startup path (`prepareIngestRuntime`, `configureIngestApp`), then drives the
+  real .NET client, provider and dispatcher at them. Only IAM's Redis limiter and ingest's Kafka producer
+  are replaced; every other security component is the production one.
+- **Real defective roles, not rows.** The startup posture check is unit-tested against scripted catalog
+  rows AND against real roles in the throwaway cluster — superuser, BYPASSRLS, INHERIT with a membership,
+  a writer, an owner — and against a privileged login that `SET ROLE`s, which only `session_user` catches.
+- **Byte-identical means comparing bytes.** Every authentication failure's body is collected into a set
+  that must hold exactly one value; missing and foreign connectors are compared as whole responses.
+- **An outage is a real outage.** The 503 proof stops the throwaway PostgreSQL container under a running
+  ingest and sends a valid, bound request.
+- **One process per state.** A harness that runs its steps inside another harness's hook must not use
+  `$script:` scope for its counters or process list: that names the INNER script's variables. Use one
+  shared object found by dynamic scoping, and wait for started processes to exit before deleting their
+  log directory.
+
 ### Connector Tests
 
 - Every connector tested with a mock server that simulates the source system

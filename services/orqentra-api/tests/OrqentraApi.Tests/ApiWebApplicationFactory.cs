@@ -156,7 +156,34 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         // the dispatcher itself, so a test that accidentally reached the network would fail loudly
         // rather than posting somewhere real.
         builder.UseSetting("Connectors:IngestBaseUrl", UnusedTestIngestBaseUrl);
+
+        // ITEM 12, S5a — the IAM service-token edge is REQUIRED configuration with no repository default.
+        // TEST values only: a loopback port nothing listens on, and a client id and secret that are plainly
+        // fixtures. No suite reaches IAM through the host — dispatch suites replace the dispatcher — so a test
+        // that accidentally tried would fail at once rather than touch a real principal.
+        UseTestIamServiceToken(builder);
     }
+
+    /// <summary>
+    /// ITEM 12, S5a — the REQUIRED IAM service-token configuration, as TEST values, for every host this
+    /// suite builds (including the standalone hosts of the live-RLS and readiness suites). One definition,
+    /// so no host can drift to a different — or a real — value.
+    /// </summary>
+    public static void UseTestIamServiceToken(IWebHostBuilder builder)
+    {
+        builder.UseSetting("IamServiceToken:BaseUrl", UnusedTestIamBaseUrl);
+        builder.UseSetting("IamServiceToken:ClientId", TestServicePrincipalClientId);
+        builder.UseSetting("IamServiceToken:ClientSecret", TestServicePrincipalClientSecret);
+    }
+
+    /// <summary>ITEM 12, S5a — an IAM address that passes the destination rule and reaches nothing.</summary>
+    public const string UnusedTestIamBaseUrl = "http://127.0.0.1:1";
+
+    /// <summary>ITEM 12, S5a — fixture service-principal identity. Never a real credential.</summary>
+    public const string TestServicePrincipalClientId = "test-fixture-service-principal";
+
+    /// <summary>ITEM 12, S5a — fixture secret, IAM's minimum length. Never a real credential.</summary>
+    public const string TestServicePrincipalClientSecret = "test-fixture-secret-not-a-credential-0000";
 
     /// <summary>
     /// Mints a token matching orqentra-iam's issuance contract: RS256, the agreed issuer, and the

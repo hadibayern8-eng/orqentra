@@ -172,6 +172,7 @@ public sealed class ConnectorDispatchHardeningTests
         TimeSpan? deadline = null)
         => new(new SingleClientFactory(handler),
                Options.Create(new ConnectorIngestOptions { IngestBaseUrl = "http://ingest.internal:3001" }),
+               new TestIngestServiceTokens(),
                logger ?? NullLogger<ConnectorRawEventDispatcher>.Instance,
                deadline);
 
@@ -769,16 +770,15 @@ public sealed class ConnectorDispatchHardeningTests
     }
 
     [Fact]
-    public async Task ADispatch_CarriesNoAuthentication()
+    public async Task ADispatch_CarriesTheServiceTokenAsBearer()
     {
-        // Ingest enforces none today. Sending a token nothing validates would hide the real gap, which
-        // remains recorded Item 12 platform debt rather than something this slice pretends to close.
+        // INVERTED by Item 12, S5a. O3a sent nothing because ingest enforced nothing; ingest now requires a
+        // service token, and the ONE generic dispatcher sends it — no connector holds one.
         var handler = new DispatchHandler().Status(HttpStatusCode.Accepted);
 
         await Dispatcher(handler).DispatchAsync(Event());
 
         handler.Uris.Single().ToString().Should().Be("http://ingest.internal:3001/v1/events");
-        handler.AuthorizationHeaders.Single().Should().BeNull(
-            "O3a neither adds ingest authentication nor pretends the gap is closed");
+        handler.AuthorizationHeaders.Single().Should().Be($"Bearer {TestIngestServiceTokens.Token}");
     }
 }
