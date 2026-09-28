@@ -117,6 +117,41 @@ verifier, every case must also be driven through the real `POST /v1/events` over
   The ingest import is test-only and relative: neither service gains a package or runtime
   dependency on the other.
 
+### An outbound credential client and its cache (Item 12, S4)
+
+`tests/OrqentraApi.Tests/Connectors/IngestAuthentication/` proves the API → IAM service-token client
+and provider before anything wires them.
+
+- **Prove a redirect was not followed by asking the TARGET.** A real loopback server answers 302/307/308
+  pointing at a second loopback server; the assertion is that the second server received ZERO requests,
+  through the production `SocketsHttpHandler`. A redirect a handler silently followed would replay the
+  credential-bearing body.
+- **Error bodies are proven unread, not assumed unread.** Non-200 statuses carry a `PoisonContent` that
+  throws if serialized; a declared-oversize 200 does too. "We never read it" is then a property the test
+  observes.
+- **Cap tests need both a declared length and none.** Exactly 16 KiB is accepted (with and without a
+  `Content-Length`); cap+1 streamed with no length is refused, which is the case a `Content-Length`
+  check alone would miss.
+- **Stall the body, not only the headers.** A deadline that covers only the headers lets a peer that
+  sends headers and then nothing hold the caller forever. Both stalls run against a real socket with a
+  millisecond deadline seam, and every test awaits with its own outer timeout so a regression fails
+  rather than hangs.
+- **Anchor expiry at request START and prove it.** The scripted IAM advances the clock before answering;
+  the token's expiry must still be start + `expiresIn`.
+- **Single flight and independent cancellation are two tests.** Sixteen concurrent callers behind a
+  gated exchange must produce ONE exchange; separately, one waiter cancelling must not cancel another.
+- **The back-off boundary is a concurrency test.** After the window, twelve DIFFERENT organizations call
+  at once behind a gate: exactly one re-probe may reach IAM, the rest fail closed, and after the probe
+  succeeds other organizations acquire normally. A per-organization back-off, or an ungated boundary,
+  passes the single-caller tests and fails this one.
+- **Canary every secret-bearing value through every sink** — the client secret, the returned token and
+  error/malformed bodies — against logs (template, state values and exception object), result and token
+  `ToString()`, JSON serialization and the request URI.
+- **The unwired fence is three facts.** The production container resolves none of the S4 types and
+  configures no IAM named client; no production file outside the S4 folder names them; and a
+  hand-built `ConnectorRawEventDispatcher` still sends no `Authorization` header — a test S5 must
+  INVERT, not delete.
+
 ### Connector Tests
 
 - Every connector tested with a mock server that simulates the source system

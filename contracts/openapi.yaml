@@ -581,9 +581,11 @@ paths:
         today and `orqentra-api` does not call this endpoint — that runtime edge begins with the
         dispatcher work, not here.
 
-        **Transport.** The client secret and the minted token are both bearer material. When a
-        production caller is built it must reach this endpoint over HTTPS, or over a loopback
-        address that cannot leave the host. No other channel is approved.
+        **Transport.** The client secret and the minted token are both bearer material. A caller
+        must reach this endpoint over HTTPS, over a loopback address that cannot leave the host,
+        or over plain HTTP to exactly `orqentra-iam.<namespace>.svc.cluster.local`, where Istio
+        mesh mTLS protects pod-to-pod transport. No other channel is approved (Item 12, S4; see
+        `docs/08_SECURITY_RULES.md`).
       security: []
       tags: [Auth]
       requestBody:

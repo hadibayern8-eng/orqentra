@@ -6262,3 +6262,27 @@ None of these was promoted into O6, and none is required for Item 11 closure.
 
 **Next major roadmap item: ITEM 12.** Its sequencing is not defined here; the one already-documented
 high-priority Item 12 debt is **`orqentra-ingest` authentication**. Item 12 is **NOT STARTED**.
+
+> **SUPERSEDED — Item 12 has STARTED.** The ingest-authentication sequence is S1a/S1b (IAM service-token
+> issuance and API audience/principal enforcement), S2 (the `orqentra_ingest` grant model), S3a (the
+> ingest service-token verifier) and S3b (the tenant-scoped connector binding) — all pushed — and S4,
+> below. Ingest authentication is still **not enforced**: that is S5.
+
+---
+
+## Item 12, S4 — dispatcher authentication FOUNDATION (built, NOT wired)
+
+The generic connector → ingest dispatcher is still the ONE place a raw event leaves `orqentra-api`
+(Odoo Sync, Odoo Backfill and Business Central Sync all go through `IConnectorRawEventDispatcher`), and
+therefore the one place a bearer token will be attached — with no connector-specific authentication
+code, now or later.
+
+S4 builds what S5 will attach there: `CachingIngestServiceTokenProvider` over `IamServiceTokenClient`
+(`Connectors/Framework/Dispatch/IngestAuthentication/`). **`ConnectorRawEventDispatcher` is unchanged:
+it takes no provider and sends no `Authorization` header**, and nothing registers the S4 types. Odoo
+and Business Central call sites are untouched. The dispatcher's 15-second deadline, its delivery
+certainty model, `ConnectorDispatchResult` and the Odoo claim lease are all unchanged in S4.
+
+When S5 wires it, token acquisition happens BEFORE `SendAsync` is entered and inside the existing
+15-second deadline, so every acquisition failure is structurally `DefinitelyNotSent` and a claim-owning
+caller sees exactly the pairs it already understands (see `docs/08_SECURITY_RULES.md`).

@@ -103,7 +103,7 @@ because IAM now publishes a token endpoint that looks like it implies a caller:
 | Edge | State |
 |---|---|
 | `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
-| `orqentra-api` → `orqentra-iam` token acquisition | **DOES NOT EXIST.** No client, no URL configuration, no call |
+| `orqentra-api` → `orqentra-iam` token acquisition | **BUILT, NOT REGISTERED (Item 12, S4).** The client and caching provider exist in code; nothing registers them, no IAM configuration is bound or required, and no call is ever made. S5 wires them. See "The API → IAM service-token provider" below |
 | `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **unauthenticated** |
 | `orqentra-ingest` bearer validation | **NOT MOUNTED.** A service-token verifier (Item 12, S3a) and a tenant-scoped connector binder (S3b) exist in code, but nothing on the request path calls either: `POST /v1/events` still validates no token and still accepts `organization_id` from the body. See "The ingest service-token verifier" and "The ingest connector binding" below |
 
@@ -131,15 +131,41 @@ tokens** — that work is not in this change, and no configuration for it exists
 from a misconfiguration, and the fail-closed startup validation that governs internal service URLs
 cannot tell the difference either.
 
-**Transport rule for that future caller — approved and frozen, not yet enforced.** The client
-secret and the minted token are both bearer material, so when the token client is built its IAM
-endpoint URL must either use `https`, or name a **loopback** host. Nothing else is permitted, in
-any environment, under any flag. This is not a development exemption: it is one property of the
-address, since a loopback address cannot leave the machine and `https` is confidential by
-cryptography. Because it is a property of the address rather than of an environment name, there is
-no variable an operator can set wrongly — and the check belongs with the client that actually dials
-out, not with the endpoint that answers. **No such validator exists today**, because no production
-caller does.
+**Transport rule for the API → IAM caller — approved, and enforced by `IamServiceTokenDestination`
+since S4 (frozen D4).** The client secret and the minted token are both bearer material, so the IAM
+base URL must take one of exactly three shapes: `https`; `http` to a **loopback** host; or `http` to
+exactly `orqentra-iam.<namespace>.svc.cluster.local`, where Istio mesh mTLS protects pod-to-pod
+transport. The Kubernetes exception is for the `orqentra-iam` service name only — a sibling
+`.svc.cluster.local` service is not an accepted plain-HTTP destination. Every shape refuses userinfo,
+query, fragment, a path of its own, dot-segments and backslashes. It is a property of the address,
+not of an environment name, so there is no variable an operator can set wrongly, and the check lives
+with the client that dials out. *(Before S4 this rule allowed only https and loopback; D4 added the
+mesh-protected service-DNS shape.)*
+
+### The API → IAM service-token provider (Item 12, S4) — built, NOT registered
+
+`services/orqentra-api/src/OrqentraApi/Connectors/Framework/Dispatch/IngestAuthentication/`:
+
+| Type | Role | Lifetime in S5 |
+|---|---|---|
+| `IIngestServiceTokenProvider` / `CachingIngestServiceTokenProvider` | Per-organization cache, single flight, credential back-off | Singleton, `TimeProvider` injected |
+| `IIamServiceTokenExchange` / `IamServiceTokenClient` | ONE bounded HTTP exchange with `POST /v1/auth/service-token` | Singleton over `IHttpClientFactory` |
+| `IamServiceTokenHttp` | The named client's primary handler (redirects, cookies, proxy, decompression off) and infinite `HttpClient.Timeout` | — |
+| `IamServiceTokenOptions` + validator, `IamServiceTokenDestination` | Platform configuration (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) and the D4 address rule | bound + ValidateOnStart in S5 |
+| `IngestServiceToken`, `IngestServiceTokenResult`, `IngestServiceTokenFailure` | Redacted token wrapper; closed result; closed failure kinds | — |
+| `CanonicalOrganizationId` | The one spelling check (`"D"`, lowercase, round-trips ordinally) — refuses, never rewrites | — |
+
+**Nothing is wired.** The composition root registers none of it, binds no `IamServiceToken` section and
+requires none at startup, and `ConnectorRawEventDispatcher` takes no provider and still sends no
+`Authorization` header — pinned by `IngestServiceTokenUnwiredTests`. **S5** registers it, places
+acquisition inside the existing 15-second dispatch deadline (the exchange has its own 5-second
+sub-deadline, so the Odoo claim lease is not enlarged), sends the bearer token, and maps a failure
+before the send: transient kinds → `TransientFailed + DefinitelyNotSent`; every other kind → a new,
+narrowly named `ProtocolFailedBeforeSend` factory whose pairing is FIXED at
+`ProtocolFailed + DefinitelyNotSent` (frozen D5 — no general `ProtocolFailed(message, certainty)`);
+caller cancellation → `ConnectorDispatchCanceledException(DefinitelyNotSent)`. Nothing maps to
+`Accepted`. Security semantics are in `docs/08_SECURITY_RULES.md` → "The API → IAM service-token
+provider".
 
 ### The ingest service-token verifier (Item 12, S3a) — built, NOT mounted
 
