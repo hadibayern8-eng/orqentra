@@ -156,7 +156,8 @@ and provider before anything wires them.
 
 - **Invert the fences; never delete them.** The S3a/S3b "not mounted" spec became
   `ingest-auth-mounted.spec.ts` and the S4 "unwired" test became `IngestServiceTokenCompositionTests`
-  (both moved with history): what they pinned as absent is now pinned as present — and the old
+  (committed as delete + add: the rewrite left too little shared text — 37% and 6% — for Git's rename
+  detection, and content was not massaged to fake one): what they pinned as absent is now pinned as present — and the old
   "unauthenticated POST is a 202" assertion is now "is a 401". Older fences that pinned "no
   Authorization is sent" were inverted in place.
 - **Prove the whole chain once, across processes, with only approved seams.**
@@ -175,6 +176,33 @@ and provider before anything wires them.
   `$script:` scope for its counters or process list: that names the INNER script's variables. Use one
   shared object found by dynamic scoping, and wait for started processes to exit before deleting their
   log directory.
+
+### Activation tooling for a credentialed cutover (Item 12, S5b)
+
+- **Prove secret isolation where the OS enforces it.** `test-start-local-dev.ps1` launches REAL child
+  processes and reads what each one actually received: its environment block and its own command line.
+  The IAM child must hold the verifier and never the raw secret. The API child must hold the raw secret
+  and never the verifier. The frontend must hold neither, and no command line may carry any secret.
+- **Never touch the operator's real stores.** Every suite points its DPAPI stores at a TEMP directory
+  or supplies sentinels through the environment. A store-directory parameter exists on each tool for
+  exactly this purpose.
+- **Use the production primitive for a derived credential.** The service-principal verifier is checked
+  with IAM's OWN compiled `verifySecret`, and its Argon2id parameters are compared with IAM's source. A
+  second implementation would only prove that the test agrees with itself.
+- **Test the hermetic seam against the real thing, too.** Stubs cannot know that the postgres image
+  trusts loopback. `test-ingest-activation-harness.ps1` drives the REAL role wrapper against a disposable
+  cluster, and that is the run that found a login proof over `127.0.0.1` accepting a wrong password.
+  The hermetic suite now pins that every runtime-role login goes over the network address.
+- **Bytes, not text, for frozen SQL.** The committed grant script must reach psql unmodified. The stub
+  records the SHA-256 of the exact stdin bytes. A PowerShell pipe (which re-encodes) and a redirected
+  stdin that emits a BOM are both avoided (`scripts/lib/native-stdin.ps1`).
+- **Make the gate a pure function.** The cutover's ordering and preconditions are decided by
+  `Get-CutoverRefusals(facts, step)`. That lets every standing precondition and the ordering rule be
+  tested with fabricated facts. A single read-only preflight against real development then proves that
+  facts collection mutates nothing, by comparing catalog snapshots taken before and after.
+- **Render, don't recreate.** The container environment is proven through `docker compose config` from
+  a fixture `.env` built from the tracked template. That runs the real interpolation without touching
+  a daemon's state. Secrets are compared by SHA-256 fingerprint, never printed.
 
 ### Connector Tests
 

@@ -33,6 +33,12 @@
           whatever secrets had already been loaded (finally-block cleanup on failure)
       8.  the database-target guard refuses a non-'orqentra' target before any Docker/Vault
           action runs
+      9.  (Item 12, S5b) the ingest service principal is split at the process boundary: IAM's
+          child holds the client id + VERIFIER and never the raw secret; the API's child holds the
+          client id + RAW secret and never the verifier; the frontend holds neither; no child's
+          command line carries any secret; the API is told the IAM address it must use
+      10. (Item 12, S5b) an unconfigured service principal stops the run before IAM starts, and
+          the orchestrator still retains nothing
 
     Exit code 0 = all passed, 1 = at least one failure.
 #>
@@ -152,7 +158,8 @@ function Invoke-StartLocalDevScenario {
         # Forwarded to start-local-dev.ps1 ONLY when non-empty, so a scenario can exercise both the
         # supplied and the omitted case. Binding it unconditionally would make "omitted" untestable,
         # which is the very distinction the forwarding tests below exist to pin.
-        [string]$IngestBaseUrl
+        [string]$IngestBaseUrl,
+        [switch]$ServicePrincipalMissing
     )
     $runDir = Join-Path $FixtureRoot ([Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
@@ -166,7 +173,14 @@ function Invoke-StartLocalDevScenario {
         JwtPrivate = 'SENTINEL-JWT-PRIVATE-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
         JwtPublic  = 'SENTINEL-JWT-PUBLIC-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
         JwtIssuer  = 'orqentra-test-issuer'
+        SpClientId = 'SENTINEL-SP-CLIENT-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        SpSecret   = 'SENTINEL-SP-RAW-SECRET-' + [Guid]::NewGuid().ToString('N')
+        SpVerifier = 'SENTINEL-SP-VERIFIER-' + [Guid]::NewGuid().ToString('N')
     }
+    $env:ORQ_STUB_SP_CLIENT_ID = $sentinels.SpClientId
+    $env:ORQ_STUB_SP_SECRET    = $sentinels.SpSecret
+    $env:ORQ_STUB_SP_VERIFIER  = $sentinels.SpVerifier
+    $env:ORQ_STUB_SP_MISSING   = $(if ($ServicePrincipalMissing) { '1' } else { '0' })
 
     $vaultLog = Join-Path $runDir 'vault.log'
     $env:ORQ_STUB_VAULT_LOG      = $vaultLog
@@ -201,6 +215,7 @@ function Invoke-StartLocalDevScenario {
         IamCredentialPath   = Join-Path $TestSupport 'stub-iam-db-credential.ps1'
         ApiCredentialPath   = Join-Path $TestSupport 'stub-api-db-credential.ps1'
         JwtKeysPath         = Join-Path $TestSupport 'stub-jwt-keys.ps1'
+        ServicePrincipalPath = Join-Path $TestSupport 'stub-service-principal.ps1'
         IamLauncherPath     = $iamWrapper
         ApiLauncherPath     = $apiWrapper
         IamPort             = $iamPort
@@ -286,12 +301,48 @@ if ($apiDump) {
     Check 'API did NOT get the migration token'    ($null -eq $apiDump.Vars.ORQENTRA_MIGRATION_VAULT_TOKEN)
 }
 
+# ── A8 (Item 12, S5b): the ingest service principal is split at the OS process boundary ──────────
+$spSentinels = @($a.Sentinels.SpSecret, $a.Sentinels.SpVerifier)
+if ($iamDump) {
+    Section 'A8a: IAM holds the client id and the VERIFIER - never the raw secret'
+    Check 'IAM got the service-principal client id'  ($iamDump.Vars.SERVICE_PRINCIPAL_CLIENT_ID -eq $a.Sentinels.SpClientId)
+    Check 'IAM got the service-principal VERIFIER'   ($iamDump.Vars.SERVICE_PRINCIPAL_SECRET_HASH -eq $a.Sentinels.SpVerifier)
+    Check 'IAM did NOT get the RAW client secret'    ($null -eq $iamDump.Vars.IamServiceToken__ClientSecret)
+    Check 'IAM did NOT get the API-named client id'  ($null -eq $iamDump.Vars.IamServiceToken__ClientId)
+    $iamValues = @($iamDump.Vars.PSObject.Properties | ForEach-Object { [string]$_.Value })
+    Check 'the raw secret value appears in NO IAM variable' (@($iamValues | Where-Object { $_ -eq $a.Sentinels.SpSecret }).Count -eq 0)
+    Check 'IAM did NOT get the ingest DB credential' (($null -eq $iamDump.Vars.ORQENTRA_PG_INGEST_PASSWORD) -and ($null -eq $iamDump.Vars.ORQENTRA_INGEST_PG_PASSWORD))
+}
+if ($apiDump) {
+    Section 'A8b: API holds the client id and the RAW secret - never the verifier'
+    Check 'API got the service-principal client id'  ($apiDump.Vars.IamServiceToken__ClientId -eq $a.Sentinels.SpClientId)
+    Check 'API got the RAW client secret'            ($apiDump.Vars.IamServiceToken__ClientSecret -eq $a.Sentinels.SpSecret)
+    Check 'API did NOT get the VERIFIER'             ($null -eq $apiDump.Vars.SERVICE_PRINCIPAL_SECRET_HASH)
+    Check 'API did NOT get the IAM-named client id'  ($null -eq $apiDump.Vars.SERVICE_PRINCIPAL_CLIENT_ID)
+    $apiValues = @($apiDump.Vars.PSObject.Properties | ForEach-Object { [string]$_.Value })
+    Check 'the verifier value appears in NO API variable' (@($apiValues | Where-Object { $_ -eq $a.Sentinels.SpVerifier }).Count -eq 0)
+    Check 'API did NOT get the ingest DB credential' (($null -eq $apiDump.Vars.ORQENTRA_PG_INGEST_PASSWORD) -and ($null -eq $apiDump.Vars.ORQENTRA_INGEST_PG_PASSWORD))
+    Check 'API was told the IAM address this run started' ($apiDump.BoundParams.IamBaseUrl.Value -eq "http://127.0.0.1:$($iamDump.Port)") `
+        ("got: '$($apiDump.BoundParams.IamBaseUrl.Value)'")
+}
+Section 'A8c: no child process carries a secret on its command line'
+foreach ($d in @(@{ N = 'IAM'; D = $iamDump }, @{ N = 'API'; D = $apiDump }, @{ N = 'frontend'; D = $feDump })) {
+    if (-not $d.D) { continue }
+    Check "$($d.N) command line was captured" (-not [string]::IsNullOrWhiteSpace($d.D.CommandLine))
+    $allSecrets = @($a.Sentinels.IamDb, $a.Sentinels.ApiDb, $a.Sentinels.JwtPrivate) + $spSentinels
+    $inArgv = @($allSecrets | Where-Object { $d.D.CommandLine -and $d.D.CommandLine.Contains($_) })
+    Check "$($d.N) command line contains no secret" ($inArgv.Count -eq 0)
+}
+
 if ($feDump) {
     Section 'A3: frontend receives no backend secret at all'
     $backendVarNames = @(
         'ORQENTRA_PG_IAM_PASSWORD', 'ORQENTRA_VAULT_IAM_TOKEN', 'JWT_PRIVATE_KEY', 'JWT_PUBLIC_KEY', 'JWT_ISSUER',
         'ORQENTRA_PG_APP_PASSWORD', 'ORQENTRA_VAULT_APP_TOKEN', 'Jwt__PublicKey', 'Jwt__Issuer',
-        'ORQENTRA_MIGRATION_VAULT_TOKEN'
+        'ORQENTRA_MIGRATION_VAULT_TOKEN',
+        'SERVICE_PRINCIPAL_CLIENT_ID', 'SERVICE_PRINCIPAL_SECRET_HASH',
+        'IamServiceToken__ClientId', 'IamServiceToken__ClientSecret',
+        'ORQENTRA_PG_INGEST_PASSWORD', 'ORQENTRA_INGEST_PG_PASSWORD'
     )
     $leaked = $backendVarNames | Where-Object { $null -ne $feDump.Vars.$_ }
     Check 'frontend has zero backend secret variables' ($leaked.Count -eq 0) ("leaked: $($leaked -join ', ')")
@@ -422,6 +473,24 @@ $c = Invoke-StartLocalDevScenario -EnvFileOverride $badEnvFile -SkipFrontendLaun
 Check 'exit code is non-zero for a non-orqentra target' ($c.ExitCode -ne 0)
 Check 'no Vault action was ever invoked' (-not (Test-Path $c.VaultLog) -or (Get-Content $c.VaultLog).Count -eq 0)
 Check 'IAM was never started' (-not (Test-Path (Join-Path $c.DumpDir 'iam.json')))
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# Scenario D (Item 12, S5b): unconfigured service principal stops the run before IAM starts
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+Section 'D: missing ingest service principal fails closed'
+$dRun = Invoke-StartLocalDevScenario -ServicePrincipalMissing -SkipFrontendLaunch
+Check 'exit code is non-zero' ($dRun.ExitCode -ne 0)
+Check 'IAM was never started' (-not (Test-Path (Join-Path $dRun.DumpDir 'iam.json')) -and
+    -not (Test-Path (Get-ManagedStatePath -Name 'iam' -LogDir $dRun.LogDir)))
+Check 'API was never started' (-not (Test-Path (Join-Path $dRun.DumpDir 'api.json')))
+$dFinal = Read-Dump -Path $dRun.FinalEnv
+if ($dFinal) {
+    $stillPresentD = $dFinal.PSObject.Properties | Where-Object { $_.Value -eq $true }
+    Check 'secrets loaded before the refusal were still cleared' ($stillPresentD.Count -eq 0) ("remaining: $(($stillPresentD | ForEach-Object { $_.Name }) -join ', ')")
+}
+else {
+    Check 'final env dump was produced on the refusal' $false
+}
 
 # ── cleanup ─────────────────────────────────────────────────────────────────────────────────────
 # No lingering processes to reap here: the env-dump stub writes its file and exits immediately

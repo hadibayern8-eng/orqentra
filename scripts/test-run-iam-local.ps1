@@ -19,6 +19,13 @@
       9.  an occupied port is refused without terminating the owner
       10. the credential tool never prints the password in any action
       11. the credential store lives outside the repository
+      12. (Item 12, S5b) the ingest service principal: IAM receives the verifier, never the raw
+          secret; missing / partial / malformed principal fails closed; -NoServicePrincipal is an
+          explicit, unambiguous rollback mode; the real helper's store is loaded end to end from a
+          TEMP directory and neither the verifier nor the secret is ever printed
+
+    The service-principal tests never read the real DPAPI store: every one supplies values through
+    the child environment or points -ServicePrincipalStoreDir at a temporary directory.
 
     Exit code 0 = all passed, 1 = at least one failure.
 #>
@@ -33,6 +40,13 @@ $CredentialTool  = Join-Path $PSScriptRoot 'iam-db-credential.ps1'
 # Synthetic sentinels. NOT real credentials — they exist so the tests can prove the launcher
 # never echoes a secret.
 $SentinelDbPassword = 'SENTINEL-IAM-DB-PASSWORD-7f3a91c4'
+# Service-principal sentinels. The verifier has the Argon2id encoded SHAPE the launcher requires, but
+# verifies nothing; the raw secret is what IAM must never be handed.
+$SentinelSpClientId = 'sentinel-sp-client-5d0e'
+$SentinelSpVerifier = '$argon2id$v=19$m=65536,t=3,p=1$U0VOVElORUxTQUxU$U0VOVElORUwtVkVSSUZJRVItNWQwZTk5'
+$SentinelSpSecret   = 'SENTINEL-SP-RAW-SECRET-0123456789abcdef0123456789abcdef0123456789'
+$SpToolScript       = Join-Path $PSScriptRoot 'ingest-service-principal.ps1'
+$SpDefaults = @{ SERVICE_PRINCIPAL_CLIENT_ID = $SentinelSpClientId; SERVICE_PRINCIPAL_SECRET_HASH = $SentinelSpVerifier }
 
 $script:pass = $true
 function Check {
@@ -46,9 +60,15 @@ function Check {
     environment it sees is exactly what we hand it.
 #>
 function Invoke-Launcher {
-    param([string[]]$LauncherArgs, [hashtable]$Environment = @{})
+    param([string[]]$LauncherArgs, [hashtable]$Environment = @{}, [switch]$NoSpDefaults)
 
-    $assignments = ($Environment.GetEnumerator() | ForEach-Object {
+    # Service-principal sentinels are supplied by default so the pre-S5b scenarios keep testing what
+    # they always tested, and so no scenario ever falls through to the operator's real DPAPI store.
+    $merged = @{}
+    if (-not $NoSpDefaults) { foreach ($k in $SpDefaults.Keys) { $merged[$k] = $SpDefaults[$k] } }
+    foreach ($k in $Environment.Keys) { $merged[$k] = $Environment[$k] }
+
+    $assignments = ($merged.GetEnumerator() | ForEach-Object {
         "`$env:$($_.Key) = '$($_.Value)'"
     }) -join '; '
 
@@ -140,6 +160,63 @@ Check '11b. store path is under the user profile'            ($status -match [re
 $toolCode = (Get-Content -LiteralPath $CredentialTool | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 Check '11c. never persists to User/Machine environment'      ($toolCode -notmatch "SetEnvironmentVariable\([^)]*'(User|Machine)'")
 Check '11d. stores via DPAPI CurrentUser (Export-Clixml)'    ($toolCode -match 'Export-Clixml')
+
+Write-Host ''
+Write-Host '=== 12: ingest service principal (Item 12, S5b) ===' -ForegroundColor Cyan
+$emptyStore = Join-Path ([IO.Path]::GetTempPath()) "orq-sp-empty-$([guid]::NewGuid().ToString('N'))"
+$realStore  = Join-Path ([IO.Path]::GetTempPath()) "orq-sp-real-$([guid]::NewGuid().ToString('N'))"
+$env12 = @{ ORQENTRA_PG_IAM_PASSWORD = $SentinelDbPassword }
+try {
+    $r12 = Invoke-Launcher -LauncherArgs @('-ValidateOnly') -Environment $env12
+    Check '12a. verifier-bearing principal accepted'                ($r12.ExitCode -eq 0 -and $r12.Output -match 'service_principal:\s*configured')
+    Check '12b. client id reported (not a secret)'                  ($r12.Output -match "SERVICE_PRINCIPAL_CLIENT_ID:\s*$SentinelSpClientId")
+    Check '12c. verifier reported by presence only'                 ($r12.Output -match 'SERVICE_PRINCIPAL_SECRET_HASH_present:\s*true')
+    Check '12d. verifier value never printed'                       ($r12.Output -notmatch [regex]::Escape($SentinelSpVerifier))
+    Check '12e. states no raw client secret is present'             ($r12.Output -match 'raw_client_secret_present:\s*false')
+
+    $r12f = Invoke-Launcher -LauncherArgs @('-ValidateOnly') -Environment ($env12 + @{ IamServiceToken__ClientSecret = $SentinelSpSecret })
+    Check '12f. RAW client secret in the IAM environment is refused' ($r12f.ExitCode -ne 0 -and $r12f.Output -match 'must never receive it')
+    Check '12g. the raw secret is not echoed by the refusal'        ($r12f.Output -notmatch [regex]::Escape($SentinelSpSecret))
+
+    $r12h = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-ServicePrincipalStoreDir', $emptyStore) -Environment $env12 -NoSpDefaults
+    Check '12h. MISSING verifier fails closed'                      ($r12h.ExitCode -ne 0)
+    Check '12i. missing principal names the operator tool'          ($r12h.Output -match 'ingest-service-principal\.ps1')
+    Check '12j. missing principal: no IAM launch attempted'         ($r12h.Output -notmatch 'Starting orqentra-iam|validate_only: true')
+
+    $r12k = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-ServicePrincipalStoreDir', $emptyStore) -NoSpDefaults `
+                            -Environment ($env12 + @{ SERVICE_PRINCIPAL_CLIENT_ID = $SentinelSpClientId })
+    Check '12k. PARTIAL principal (id without verifier) fails closed' ($r12k.ExitCode -ne 0 -and $r12k.Output -match 'partially configured')
+
+    $r12l = Invoke-Launcher -LauncherArgs @('-ValidateOnly') -Environment ($env12 + @{ SERVICE_PRINCIPAL_SECRET_HASH = $SentinelSpSecret })
+    Check '12l. a plaintext value in the verifier slot is refused'  ($r12l.ExitCode -ne 0 -and $r12l.Output -match 'not an Argon2id encoded verifier')
+    Check '12m. the refused plaintext is not echoed'                ($r12l.Output -notmatch [regex]::Escape($SentinelSpSecret))
+
+    $r12n = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-NoServicePrincipal') -Environment $env12
+    Check '12n. -NoServicePrincipal with principal present is refused (ambiguous)' ($r12n.ExitCode -ne 0 -and $r12n.Output -match 'ambiguous')
+    $r12o = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-NoServicePrincipal') -Environment $env12 -NoSpDefaults
+    Check '12o. -NoServicePrincipal alone is the explicit rollback mode' ($r12o.ExitCode -eq 0 -and $r12o.Output -match 'service_principal:\s*disabled')
+
+    # END TO END through the REAL operator helper, against a TEMP store only.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $SpToolScript -Action create -StoreDir $realStore *> $null
+    $iamHalf = Import-Clixml -LiteralPath (Join-Path $realStore '.orqentra-sp-iam.xml')
+    $apiHalf = Import-Clixml -LiteralPath (Join-Path $realStore '.orqentra-sp-api.xml')
+    $plain = { param($s) $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) } }
+    $realVerifier = & $plain $iamHalf.SecretHash
+    $realSecret   = & $plain $apiHalf.ClientSecret
+    $r12p = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-ServicePrincipalStoreDir', $realStore) -Environment $env12 -NoSpDefaults
+    Check '12p. the real helper''s IAM half loads end to end'       ($r12p.ExitCode -eq 0 -and $r12p.Output -match 'SERVICE_PRINCIPAL_CLIENT_ID:\s*orqentra-api-connector-dispatch')
+    Check '12q. the real verifier is never printed'                 ($r12p.Output -notmatch [regex]::Escape($realVerifier))
+    Check '12r. the real raw secret is never printed'               ($r12p.Output -notmatch [regex]::Escape($realSecret))
+    $realVerifier = $null; $realSecret = $null
+
+    # A half deleted from the pair is PARTIAL, and IAM must refuse rather than load the half it has.
+    Remove-Item -LiteralPath (Join-Path $realStore '.orqentra-sp-api.xml') -Force
+    $r12s = Invoke-Launcher -LauncherArgs @('-ValidateOnly', '-ServicePrincipalStoreDir', $realStore) -Environment $env12 -NoSpDefaults
+    Check '12s. a store missing its API half is refused as PARTIAL'  ($r12s.ExitCode -ne 0 -and $r12s.Output -match 'PARTIALLY configured')
+}
+finally {
+    Remove-Item -LiteralPath $emptyStore, $realStore -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ''
 if ($script:pass) { Write-Host 'RUN-IAM-LOCAL LAUNCHER TESTS: PASS' -ForegroundColor Green; exit 0 }

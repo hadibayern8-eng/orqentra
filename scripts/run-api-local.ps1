@@ -19,6 +19,12 @@
         5. JWT verification key  - orqentra-iam's PUBLIC key plus the shared issuer. Since Batch
                                    C2 the API has no signature bypass and REFUSES TO START
                                    without these, so an un-injected API does not boot at all.
+        6. Ingest service token  - IamServiceToken__BaseUrl / __ClientId / __ClientSecret (Item 12,
+                                   S5a/S5b). The API half of scripts/ingest-service-principal.ps1's
+                                   DPAPI store supplies the id and the RAW secret, through this
+                                   process's environment only - never a command-line argument. The
+                                   API never receives the IAM-side verifier: the launcher refuses
+                                   to start if SERVICE_PRINCIPAL_SECRET_HASH is present.
 
     Since the Phase C cutover the runtime secret store is Vault-backed:
 
@@ -124,6 +130,15 @@ param(
     # port 3001 (scripts/start-local-stack.ps1). A bare default here would OVERWRITE a shell value the
     # operator had deliberately exported, which is why this parameter carries none - see section 3.
     [string]$IngestBaseUrl,
+
+    # orqentra-iam base address the dispatcher obtains ingest service tokens from (Item 12, S5a D4 rule:
+    # https, or http to loopback). SAME RESOLUTION SHAPE AS -IngestBaseUrl: this parameter wins, then an
+    # inherited IamServiceToken__BaseUrl, then the loopback IAM port scripts/start-local-dev.ps1 uses.
+    [string]$IamBaseUrl,
+
+    # Test/advanced seam: where scripts/ingest-service-principal.ps1 keeps its DPAPI halves. Defaults
+    # to the user profile; normal operation never sets it.
+    [string]$ServicePrincipalStoreDir,
 
     [switch]$DisableOdooPolling,
 
@@ -274,6 +289,10 @@ if (-not $VaultAddress) {
 if (-not $IngestBaseUrl) { $IngestBaseUrl = $env:Connectors__IngestBaseUrl }
 if (-not $IngestBaseUrl) { $IngestBaseUrl = 'http://127.0.0.1:3001' }
 
+# orqentra-iam (service-token issuer): parameter, then inherited value, then start-local-dev's IAM port.
+if (-not $IamBaseUrl) { $IamBaseUrl = $env:IamServiceToken__BaseUrl }
+if (-not $IamBaseUrl) { $IamBaseUrl = 'http://127.0.0.1:3101' }
+
 $clickHouseUrl = "http://${chHost}:${chPort}"
 
 # ── 3. Fail closed on missing required configuration ──────────────────────────
@@ -414,6 +433,46 @@ if ($env:Jwt__PublicKey -match 'PRIVATE KEY') {
 
 Write-Host "JWT verification key loaded (public half only). Issuer: $env:Jwt__Issuer"
 
+# ── 5d. Ingest service principal (Item 12, S5a/S5b) - the RAW secret only ─────
+# The API authenticates to IAM with the client secret. The Argon2id VERIFIER is IAM's and must never
+# reach this service: an inherited value is a refusal, not something to quietly clear.
+if (-not [string]::IsNullOrEmpty($env:SERVICE_PRINCIPAL_SECRET_HASH)) {
+    Stop-Launcher "SERVICE_PRINCIPAL_SECRET_HASH is present in this environment. That is IAM's service-principal VERIFIER and the API must never receive it. Open a clean shell and re-run."
+}
+$spNames = @('IamServiceToken__ClientId', 'IamServiceToken__ClientSecret')
+$spPresent = @($spNames | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_, 'Process')) })
+if ($spPresent.Count -eq 0) {
+    # An already-populated environment wins, as for every other credential here. Invoked in-process
+    # so the values land in THIS environment block and reach the API child through it, never argv.
+    $spTool = Join-Path $PSScriptRoot 'ingest-service-principal.ps1'
+    $spArgs = @{ Action = 'load-api' }
+    if ($ServicePrincipalStoreDir) { $spArgs['StoreDir'] = $ServicePrincipalStoreDir }
+    if (Test-Path $spTool) { & $spTool @spArgs }
+    $spPresent = @($spNames | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_, 'Process')) })
+}
+if ($spPresent.Count -ne 2) {
+    Stop-Launcher @"
+The ingest service principal is missing or only partially configured for the API.
+
+Since Item 12 S5a the API authenticates every connector dispatch with a service token from
+orqentra-iam and REFUSES TO START without IamServiceToken__ClientId and IamServiceToken__ClientSecret.
+Inspect or create the principal, then re-run this launcher:
+
+    .\scripts\ingest-service-principal.ps1 -Action status
+    .\scripts\ingest-service-principal.ps1 -Action create
+
+Refusing to start with a partial principal. There is no unauthenticated dispatch mode.
+"@
+}
+$spSecretLength = ([Environment]::GetEnvironmentVariable('IamServiceToken__ClientSecret', 'Process')).Length
+if ($spSecretLength -lt 48 -or $spSecretLength -gt 512) {
+    Stop-Launcher "IamServiceToken__ClientSecret does not have the shape of a generated service-principal secret (48-512 characters). Recreate it with: .\scripts\ingest-service-principal.ps1 -Action rotate"
+}
+if ($IamBaseUrl -notmatch '^https?://[^/?#@\s]+/?$') {
+    Stop-Launcher "IAM base url '$IamBaseUrl' must be an absolute http(s) base address with no path, query, fragment or userinfo."
+}
+Write-Host "Ingest service principal: $env:IamServiceToken__ClientId (secret loaded, not displayed). IAM: $IamBaseUrl"
+
 # ── 6. Validate-only mode (used by the focused tests) ─────────────────────────
 # Prints the mapped NON-SECRET configuration identifiers so the mapping can be asserted.
 # Secrets are reported by presence only and are never emitted.
@@ -446,6 +505,10 @@ if ($ValidateOnly) {
     # The RESOLVED local, not $env: - the export happens in section 9, which validate-only never reaches.
     # Reading $env: here printed an empty value (or a stale ambient one) rather than what a real run uses.
     Write-Host "Connectors__IngestBaseUrl: $IngestBaseUrl"
+    Write-Host "IamServiceToken__BaseUrl: $IamBaseUrl"
+    Write-Host "IamServiceToken__ClientId: $env:IamServiceToken__ClientId"
+    Write-Host "IamServiceToken__ClientSecret_present: true"
+    Write-Host "service_principal_verifier_present: false"
     Write-Host "auth_bypass_supported: false"
     exit 0
 }
@@ -488,6 +551,10 @@ $env:ConnectionStrings__Postgres = $pgConnectionString
 # SERVICE BASE only. Already resolved in section 3 (parameter, then inherited value, then local default),
 # so this re-export is idempotent when the value came from the environment in the first place.
 $env:Connectors__IngestBaseUrl = $IngestBaseUrl
+
+# REQUIRED since Item 12 S5a. The client id and secret are already in this environment (section 5d)
+# and are inherited as-is; only the non-secret base address is exported here.
+$env:IamServiceToken__BaseUrl = $IamBaseUrl
 
 # Overrides the appsettings value, which targets the disposable test Vault.
 $env:Vault__Address  = $VaultAddress

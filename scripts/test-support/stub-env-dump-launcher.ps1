@@ -35,14 +35,21 @@ param(
     # Declared so the orchestrator's forwarding of it can be OBSERVED. The real run-api-local.ps1
     # declares the same parameter; a stub that did not would leave it in $args, where no test could
     # tell "forwarded correctly" from "silently dropped".
-    [string]$IngestBaseUrl
+    [string]$IngestBaseUrl,
+    # Item 12 S5b: the IAM address forwarded to the API launcher. Not a secret.
+    [string]$IamBaseUrl
 )
 
 $tracked = @(
     'ORQENTRA_PG_IAM_PASSWORD', 'ORQENTRA_VAULT_IAM_TOKEN', 'JWT_PRIVATE_KEY', 'JWT_PUBLIC_KEY', 'JWT_ISSUER',
     'ORQENTRA_PG_APP_PASSWORD', 'ORQENTRA_VAULT_APP_TOKEN', 'Jwt__PublicKey', 'Jwt__Issuer',
     'ORQENTRA_MIGRATION_VAULT_TOKEN',
-    'VAULT_ADDR'
+    'VAULT_ADDR',
+    # Item 12 S5b: the two halves of the ingest service principal.
+    'SERVICE_PRINCIPAL_CLIENT_ID', 'SERVICE_PRINCIPAL_SECRET_HASH',
+    'IamServiceToken__ClientId', 'IamServiceToken__ClientSecret',
+    # The ingest runtime credential. No launcher started by start-local-dev.ps1 may ever hold it.
+    'ORQENTRA_PG_INGEST_PASSWORD', 'ORQENTRA_INGEST_PG_PASSWORD'
 )
 
 $vars = [ordered]@{}
@@ -66,18 +73,24 @@ if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path 
 # forward this" from "the orchestrator forwarded nothing" - and that distinction is exactly what keeps
 # run-api-local.ps1's own precedence chain (parameter -> inherited env -> local default) reachable.
 $boundParams = [ordered]@{}
-foreach ($name in @('Port', 'SkipBuild', 'VaultAddress', 'IngestBaseUrl')) {
+foreach ($name in @('Port', 'SkipBuild', 'VaultAddress', 'IngestBaseUrl', 'IamBaseUrl')) {
     $boundParams[$name] = [ordered]@{
         Bound = $PSBoundParameters.ContainsKey($name)
         Value = if ($PSBoundParameters.ContainsKey($name)) { [string]$PSBoundParameters[$name] } else { $null }
     }
 }
 
+# THIS PROCESS'S OWN COMMAND LINE, as Windows recorded it. A secret passed as an argument is readable by
+# every local process through the process table, so the tests assert no sentinel appears here. It is
+# recorded rather than any environment value: it must contain nothing secret by construction.
+$commandLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue).CommandLine
+
 [pscustomobject]@{
     Name        = $env:ORQ_STUB_DUMP_NAME
     Port        = $Port
     Vars        = $vars
     BoundParams = $boundParams
+    CommandLine = $commandLine
 } | ConvertTo-Json -Depth 5 | Set-Content -Path $outPath -Encoding utf8
 
 if ($Port -gt 0) {

@@ -1,0 +1,40 @@
+# =============================================================================
+# Orqentra - orqentra-ingest AUTHENTICATED RUNTIME overlay (Item 12, S5b)
+# =============================================================================
+# NOT AUTO-MERGED. Docker Compose only reads this file when it is named with -f, and only
+# scripts/ingest-runtime.ps1 does that (together with docker-compose.yml and
+# docker-compose.override.yml, so every other setting stays exactly what the stack already runs).
+#
+# WHY A SEPARATE FILE. The S5 ingest refuses to start without JWT verifier and direct
+# orqentra_ingest database settings. Putting the ${VAR:?} references below into docker-compose.yml
+# would make EVERY compose command in this project fail whenever the variables are not set -
+# including start-local-stack.ps1's read-only `compose ps`.
+#
+# CONTAINS NO SECRET AND NO DEFAULT FOR ONE. The three ${...:?} values come only from the
+# environment of the docker compose process that scripts/ingest-runtime.ps1 starts: the ingest
+# database password from its own DPAPI store, and the PUBLIC verification key + issuer from the
+# IAM key tool. `:?` makes an unset or empty value a hard compose error rather than a blank setting.
+# The launcher refuses to run if infra/docker/.env defines any of these names, so the gitignored
+# .env can never become a second source for them.
+#
+# THE ROLE IS A LITERAL. POSTGRES_USER is fixed to orqentra_ingest here and is not interpolated:
+# there is no variable through which the owner or any other role could be substituted. The service
+# itself also refuses any other value at startup.
+#
+# There is deliberately NO switch that makes authentication optional.
+# =============================================================================
+
+services:
+
+  orqentra-ingest:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: orqentra
+      POSTGRES_USER: orqentra_ingest
+      POSTGRES_PASSWORD: ${ORQENTRA_PG_INGEST_PASSWORD:?the orqentra_ingest password is supplied only by scripts/ingest-runtime.ps1}
+      JWT_PUBLIC_KEY: ${ORQENTRA_INGEST_JWT_PUBLIC_KEY:?the IAM public key is supplied only by scripts/ingest-runtime.ps1}
+      JWT_ISSUER: ${ORQENTRA_INGEST_JWT_ISSUER:?the JWT issuer is supplied only by scripts/ingest-runtime.ps1}

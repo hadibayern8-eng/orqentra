@@ -19,6 +19,13 @@
         message rather than starting a half-configured identity provider.
       * IAM binds loopback only.
 
+    SERVICE PRINCIPAL (Item 12, S5b). IAM receives the ingest service principal's client ID and
+    Argon2id VERIFIER (SERVICE_PRINCIPAL_CLIENT_ID / SERVICE_PRINCIPAL_SECRET_HASH) from the IAM
+    half of scripts/ingest-service-principal.ps1's DPAPI store - never from .env. It NEVER receives
+    the raw client secret: the launcher refuses to start if IamServiceToken__ClientSecret is present
+    in its environment. A missing or partial principal fails closed; -NoServicePrincipal is the
+    explicit rollback mode that starts IAM without the service-token endpoint.
+
     IAM connects to PostgreSQL as the least-privilege role orqentra_iam: non-superuser,
     non-BYPASSRLS, and fully subject to Row-Level Security. Its password lives in a SEPARATE
     DPAPI-protected artifact from the API's, so compromising one service's local credential does
@@ -51,7 +58,15 @@ param(
     # scripts/lib/db-target-guard.ps1. This launcher remains useful for deliberate disposable/
     # test environments, so the guard can be overridden explicitly; scripts/start-local-dev.ps1
     # never supplies this switch.
-    [switch]$AllowNonDevDatabase
+    [switch]$AllowNonDevDatabase,
+
+    # ROLLBACK MODE ONLY (Item 12, S5b). Starts IAM without the ingest service principal, so the
+    # service-token endpoint is not mounted. Refused if principal material is in the environment.
+    [switch]$NoServicePrincipal,
+
+    # Test/advanced seam: where scripts/ingest-service-principal.ps1 keeps its DPAPI halves. Defaults
+    # to the user profile; normal operation never sets it.
+    [string]$ServicePrincipalStoreDir
 )
 
 # Deliberately not $ErrorActionPreference = 'Stop': this drives native commands (node, npm)
@@ -215,6 +230,53 @@ if ([string]::IsNullOrWhiteSpace($env:JWT_ISSUER)) {
 Write-Host "Signing key loaded (private key not displayed)."
 Write-Host "JWT_ISSUER: $env:JWT_ISSUER"
 
+# ── 2b. Ingest service principal (Item 12, S5b) - the VERIFIER only ───────────
+# The raw client secret belongs to orqentra-api alone. IAM verifies it; it must never hold it, so a
+# value inherited from the operator's shell is a refusal, not something to quietly clear.
+if (-not [string]::IsNullOrEmpty($env:IamServiceToken__ClientSecret)) {
+    Stop-Launcher "IamServiceToken__ClientSecret is present in this environment. That is the API's RAW service-principal secret and IAM must never receive it. Open a clean shell and re-run."
+}
+$spPresent = @('SERVICE_PRINCIPAL_CLIENT_ID', 'SERVICE_PRINCIPAL_SECRET_HASH') |
+    Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) }
+
+if ($NoServicePrincipal) {
+    if ($spPresent) {
+        Stop-Launcher "-NoServicePrincipal was given but service-principal configuration is present ($($spPresent -join ', ')). Refusing an ambiguous start."
+    }
+    $spState = 'disabled'
+    Write-Host "Ingest service principal: NOT configured (-NoServicePrincipal). The service-token endpoint will not be mounted."
+}
+else {
+    if (@($spPresent).Count -eq 0) {
+        # An already-populated environment wins, as for every other credential here.
+        $spTool = Join-Path $PSScriptRoot 'ingest-service-principal.ps1'
+        $spArgs = @{ Action = 'load-iam' }
+        if ($ServicePrincipalStoreDir) { $spArgs['StoreDir'] = $ServicePrincipalStoreDir }
+        if (Test-Path $spTool) { & $spTool @spArgs }
+        $spPresent = @('SERVICE_PRINCIPAL_CLIENT_ID', 'SERVICE_PRINCIPAL_SECRET_HASH') |
+            Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) }
+    }
+    if (@($spPresent).Count -ne 2) {
+        Stop-Launcher @"
+The ingest service principal is missing or only partially configured for IAM.
+
+IAM needs BOTH SERVICE_PRINCIPAL_CLIENT_ID and SERVICE_PRINCIPAL_SECRET_HASH (the Argon2id verifier),
+loaded from the IAM half of the DPAPI store. Inspect or create it with:
+
+    .\scripts\ingest-service-principal.ps1 -Action status
+    .\scripts\ingest-service-principal.ps1 -Action create
+
+Refusing to start with a partial principal. To start IAM deliberately WITHOUT one (rollback), pass
+-NoServicePrincipal.
+"@
+    }
+    if ($env:SERVICE_PRINCIPAL_SECRET_HASH -notmatch '^\$argon2id\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+$') {
+        Stop-Launcher "SERVICE_PRINCIPAL_SECRET_HASH is not an Argon2id encoded verifier. IAM holds the VERIFIER of the client secret, never the secret itself."
+    }
+    $spState = 'configured'
+    Write-Host "Ingest service principal: $env:SERVICE_PRINCIPAL_CLIENT_ID (verifier loaded, not displayed)."
+}
+
 # ── 3. Validate-only mode (used by focused tests) ─────────────────────────────
 # Prints mapped NON-SECRET identifiers only; secrets are reported by presence.
 if ($ValidateOnly) {
@@ -229,6 +291,12 @@ if ($ValidateOnly) {
     Write-Host "REDIS_PASSWORD_present: true"
     Write-Host "JWT_ISSUER: $env:JWT_ISSUER"
     Write-Host "JWT_PRIVATE_KEY_present: true"
+    Write-Host "service_principal: $spState"
+    if ($spState -eq 'configured') {
+        Write-Host "SERVICE_PRINCIPAL_CLIENT_ID: $env:SERVICE_PRINCIPAL_CLIENT_ID"
+        Write-Host "SERVICE_PRINCIPAL_SECRET_HASH_present: true"
+    }
+    Write-Host "raw_client_secret_present: false"
     Write-Host "PORT: $Port"
     exit 0
 }

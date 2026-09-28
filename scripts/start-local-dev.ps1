@@ -11,10 +11,16 @@
     IAM and API each receive ONLY the secrets they need, and nothing more:
 
         IAM receives : ORQENTRA_PG_IAM_PASSWORD, ORQENTRA_VAULT_IAM_TOKEN, VAULT_ADDR,
-                        JWT_PRIVATE_KEY, JWT_PUBLIC_KEY, JWT_ISSUER
+                        JWT_PRIVATE_KEY, JWT_PUBLIC_KEY, JWT_ISSUER,
+                        SERVICE_PRINCIPAL_CLIENT_ID, SERVICE_PRINCIPAL_SECRET_HASH (the VERIFIER)
         API receives : ORQENTRA_PG_APP_PASSWORD, ORQENTRA_VAULT_APP_TOKEN, VAULT_ADDR,
-                        Jwt__PublicKey, Jwt__Issuer
-        Frontend receives : no backend database/Vault/JWT credential of any kind
+                        Jwt__PublicKey, Jwt__Issuer,
+                        IamServiceToken__ClientId, IamServiceToken__ClientSecret (the RAW secret)
+        Frontend receives : no backend database/Vault/JWT/service-principal credential of any kind
+
+    The ingest service principal (Item 12, S5b) is split across two DPAPI halves by
+    scripts/ingest-service-principal.ps1, so the IAM phase decrypts only the verifier and the API
+    phase only the secret. Neither service ever holds the other's half.
 
     Because Start-Process snapshots the PARENT's environment into the child at the moment it is
     called, this script loads each service's secrets into ITS OWN environment, starts exactly
@@ -118,6 +124,7 @@ param(
     [string]$IamCredentialPath,
     [string]$ApiCredentialPath,
     [string]$JwtKeysPath,
+    [string]$ServicePrincipalPath,
     [string]$IamLauncherPath,
     [string]$ApiLauncherPath,
     [string]$FrontendDir,
@@ -144,6 +151,7 @@ if (-not $BootstrapScriptPath)  { $BootstrapScriptPath   = Join-Path $RepoRoot '
 if (-not $IamCredentialPath)    { $IamCredentialPath     = Join-Path $PSScriptRoot 'iam-db-credential.ps1' }
 if (-not $ApiCredentialPath)    { $ApiCredentialPath     = Join-Path $PSScriptRoot 'api-db-credential.ps1' }
 if (-not $JwtKeysPath)          { $JwtKeysPath           = Join-Path $PSScriptRoot 'iam-jwt-keys.ps1' }
+if (-not $ServicePrincipalPath) { $ServicePrincipalPath  = Join-Path $PSScriptRoot 'ingest-service-principal.ps1' }
 if (-not $IamLauncherPath)      { $IamLauncherPath       = Join-Path $PSScriptRoot 'run-iam-local.ps1' }
 if (-not $ApiLauncherPath)      { $ApiLauncherPath       = Join-Path $PSScriptRoot 'run-api-local.ps1' }
 if (-not $FrontendDir)          { $FrontendDir           = Join-Path $RepoRoot 'apps\web-dashboard' }
@@ -196,8 +204,10 @@ function Read-DotEnvValue {
 # Exact IAM/API secret variable names, grouped by owner. Used both to clear them and, before the
 # frontend starts, to assert none remain - a runtime self-check of the isolation property this
 # script exists to enforce.
-$script:IamSecretVars = @('ORQENTRA_PG_IAM_PASSWORD', 'ORQENTRA_VAULT_IAM_TOKEN', 'JWT_PRIVATE_KEY', 'JWT_PUBLIC_KEY', 'JWT_ISSUER')
-$script:ApiSecretVars  = @('ORQENTRA_PG_APP_PASSWORD', 'ORQENTRA_VAULT_APP_TOKEN', 'Jwt__PublicKey', 'Jwt__Issuer')
+$script:IamSecretVars = @('ORQENTRA_PG_IAM_PASSWORD', 'ORQENTRA_VAULT_IAM_TOKEN', 'JWT_PRIVATE_KEY', 'JWT_PUBLIC_KEY', 'JWT_ISSUER',
+                          'SERVICE_PRINCIPAL_CLIENT_ID', 'SERVICE_PRINCIPAL_SECRET_HASH')
+$script:ApiSecretVars  = @('ORQENTRA_PG_APP_PASSWORD', 'ORQENTRA_VAULT_APP_TOKEN', 'Jwt__PublicKey', 'Jwt__Issuer',
+                          'IamServiceToken__ClientId', 'IamServiceToken__ClientSecret')
 
 function Clear-EnvVars {
     param([string[]]$Names)
@@ -296,6 +306,13 @@ try {
         Stop-Startup "IAM signing key did not load. Run: . .\scripts\iam-jwt-keys.ps1 -Action init  (only if no key exists yet)"
     }
 
+    # The IAM half ONLY: client id + Argon2id verifier. Invoked with & (not dot-sourced) so a refusal's
+    # `exit` ends the tool rather than this orchestrator; $env: writes still land in this process.
+    & $ServicePrincipalPath -Action load-iam | Out-Null
+    if ([string]::IsNullOrWhiteSpace($env:SERVICE_PRINCIPAL_CLIENT_ID) -or [string]::IsNullOrWhiteSpace($env:SERVICE_PRINCIPAL_SECRET_HASH)) {
+        Stop-Startup "The ingest service principal (IAM half) did not load. Run: .\scripts\ingest-service-principal.ps1 -Action status"
+    }
+
     Write-Host ''
     Write-Host '  Vault IAM runtime token required.' -ForegroundColor Yellow
     Write-Host '  This is the one privileged, human-confirmed step in this script.'
@@ -365,7 +382,16 @@ try {
         Stop-Startup "API JWT verification key did not load. Run: . .\scripts\iam-jwt-keys.ps1 -Action status"
     }
 
-    $apiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ApiLauncherPath, '-Port', $ApiPort, '-VaultAddress', $script:VaultAddr)
+    # The API half ONLY: client id + RAW secret, through the environment - never an argument below.
+    & $ServicePrincipalPath -Action load-api | Out-Null
+    if ([string]::IsNullOrWhiteSpace($env:IamServiceToken__ClientId) -or [string]::IsNullOrWhiteSpace($env:IamServiceToken__ClientSecret)) {
+        Stop-Startup "The ingest service principal (API half) did not load. Run: .\scripts\ingest-service-principal.ps1 -Action status"
+    }
+
+    # The IAM address the API obtains service tokens from is the IAM this script just started. It is not a
+    # secret, so it travels as an argument.
+    $apiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ApiLauncherPath, '-Port', $ApiPort, '-VaultAddress', $script:VaultAddr,
+                 '-IamBaseUrl', "http://127.0.0.1:$IamPort")
     # Only when supplied. Forwarding an empty string would bind run-api-local.ps1's parameter to '' and
     # suppress its own fallback chain, turning "not specified" into "specified as nothing".
     if ($IngestBaseUrl) { $apiArgs += @('-IngestBaseUrl', $IngestBaseUrl) }

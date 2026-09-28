@@ -215,6 +215,18 @@ S5a wires S3a, S3b and S4 into the live code path. **It is committed locally onl
 S5b**: no deployed or real-development environment runs it until the S5b operator activation (service
 principal, `orqentra_ingest` role, configuration) is reviewed and done.
 
+**Local start-up after S5b (tooling only; the cutover itself is a separate run).**
+- `start-local-dev.ps1` loads the service principal's IAM half (the verifier) into the IAM phase only,
+  and its API half (the raw secret) into the API phase only.
+- It forwards `-IamBaseUrl http://127.0.0.1:<IamPort>` to `run-api-local.ps1`.
+- Both launchers fail closed on a missing or partial principal, and each refuses the other service's
+  half.
+- The ingest container gets its S5 settings only through `scripts/ingest-runtime.ps1` and the
+  `docker-compose.ingest-auth.yml` overlay.
+
+The ordered, gated real-development sequence is `scripts/ingest-auth-cutover.ps1`. See "Authenticated
+ingest activation tooling (Item 12, S5b)" in `docs/08_SECURITY_RULES.md`.
+
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
 the service does not start without a valid value, and there is no default. `TimeProvider.System`, the

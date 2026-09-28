@@ -283,6 +283,76 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 **Proved end to end** by `scripts/test-ingest-auth-e2e-harness.ps1`: real IAM issuance (real Argon2id, real RS256, AuthModule's own JwtModule factory) → the real S4 client and provider → the real dispatcher with its real header → the real mounted Nest route → the real verifier and binder → real PostgreSQL as the literal `orqentra_ingest` under real RLS. The ONLY seams are IAM's Redis rate limiter (an in-memory stub) and ingest's Kafka producer (a recorder); no request reaches a development service.
 
+### Authenticated ingest activation tooling (Item 12, S5b) — LOCAL DEVELOPMENT
+
+**Status.** S5b adds the operator tooling that activates S5a in local development. The tooling is built and tested only in disposable infrastructure. **Real development has NOT been cut over**: no `orqentra_ingest` role and no service principal exist there, and no running service uses the S5 configuration. That is a separate, explicitly authorised run of the playbook below.
+
+**Service-secret isolation, at the OS process boundary.** Each process receives only its own half:
+
+| Process | Receives | Never receives |
+|---|---|---|
+| `orqentra-iam` | `SERVICE_PRINCIPAL_CLIENT_ID`, `SERVICE_PRINCIPAL_SECRET_HASH` (the Argon2id **verifier**) | the raw client secret: `run-iam-local.ps1` **refuses to start** if `IamServiceToken__ClientSecret` is in its environment |
+| `orqentra-api` | `IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret` (the **raw** secret), environment only, never argv | the verifier: `run-api-local.ps1` **refuses to start** if `SERVICE_PRINCIPAL_SECRET_HASH` is present |
+| `orqentra-ingest` (container) | `JWT_PUBLIC_KEY` (public half), `JWT_ISSUER`, `POSTGRES_*` with the literal `orqentra_ingest` and its own password | any service-principal half, IAM's or the API's database credential, any private key. `ingest-runtime.ps1` refuses to run while any of those is in its environment |
+| frontend | nothing secret | everything above (asserted by `start-local-dev.ps1` before it starts the dashboard) |
+
+`scripts/test-start-local-dev.ps1` proves the split from each real child process's own environment block and command line.
+
+**The service principal** (`scripts/ingest-service-principal.ps1`: `status | create | rotate | disable | load-iam | load-api`):
+
+- **One platform client id**, `orqentra-api-connector-dispatch`. It is not a secret and is not configurable, so IAM and the API cannot disagree about it.
+- **One 64-character CSPRNG secret.**
+- **One verifier**, derived by IAM's own compiled `hashSecret` (the secret goes on stdin, never argv) rather than by Argon2 parameters re-implemented in PowerShell.
+- **Storage.** The two halves live in two separate DPAPI (CurrentUser) files outside the repository, `.orqentra-sp-api.xml` and `.orqentra-sp-iam.xml`, which share a random generation id.
+- **Fail-closed loading.** A missing, corrupt or mismatched half is **partial**, and every load refuses it. `create` never overwrites. `rotate` always yields a new secret and verifier under the same client id.
+- **No secret output.** Nothing prints the secret or the verifier.
+
+**The ingest runtime role** (`scripts/ingest-db-credential.ps1`: `status | load | provision-role | rotate-password | verify-role`):
+
+- **Provisioning is one-way.** `provision-role` refuses unless the committed S2 grant script is byte-identical to its `HEAD` blob. It **refuses if `orqentra_ingest` already exists and never alters an existing role into compliance**.
+- **Creation.** It creates exactly `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT` with a fresh 48-character password.
+  - The SQL goes over stdin, with statement and error logging suppressed for that session, and the password is stored (DPAPI) immediately.
+  - The committed S2 grant script, sent byte-for-byte, is the **only** source of privileges. The wrapper contains no grant matrix of its own.
+- **Verification.** It then checks the posture read-only and proves a direct login: `session_user` = `current_user` = `orqentra_ingest`, zero rows without tenant context, and writes, other tables and `SET ROLE` denied. It also proves a wrong password is refused.
+- **Proofs never use loopback.** Inside the postgres image `pg_hba.conf` **trusts** `127.0.0.1`/`::1` and requires `scram-sha-256` everywhere else. This was verified on real development. A loopback login would therefore succeed with any password, so every runtime-role proof connects to the container's own network address, the path the ingest container itself uses.
+
+**Injecting the ingest container's configuration** (`scripts/ingest-runtime.ps1`, `infra/docker/docker-compose.ingest-auth.yml`):
+
+- **Source.** The password comes from its DPAPI store and the public key and issuer from the IAM key tool. They reach ONE `docker compose` child through its environment and are interpolated by `${VAR:?}` into the overlay. They never pass through arguments, a file or `.env`.
+- **The overlay.** It is never auto-merged and hard-codes `POSTGRES_USER: orqentra_ingest`.
+- **Refusals.** The tool refuses if `.env` defines an injected name, or if a bypass variable (`AUTH_OPTIONAL`, `ALLOW_ANONYMOUS_INGEST`, `DISABLE_SERVICE_TOKEN_VALIDATION`) is set. No such switch exists anywhere.
+- **Accepted local limitation.** A container's environment is readable through `docker inspect`, the same trust boundary that already exposes the database owner's `POSTGRES_PASSWORD`.
+
+**Cutover** (`scripts/ingest-auth-cutover.ps1 -Action plan | preflight | run -Step N [-Execute]`). The frozen order is:
+
+1. role
+2. principal
+3. IAM, then the S5 API (the old ingest ignores the header, so this step is compatible on its own)
+4. ingest, **refused until IAM serves the service-token endpoint and both IAM and the API have restarted after the principal was created**
+5. an authenticated delivery proof
+
+Every step first re-checks the standing preconditions, and any refusal stops before anything changes. There is no automatic fallback to anonymous ingest. The preconditions are:
+
+- `HEAD` is the S5a commit or a descendant touching only approved tooling
+- `origin/main` is still S4
+- the tracked working tree is clean
+- the V040 hash is unchanged and no V041 exists
+- the real Flyway head is 040
+- no unexpected `orqentra_ingest*` role exists
+- the service principal is not partial
+- the IAM and API port owners are known
+- the continuity documents are outside Git
+
+**Rollback — explicit operator actions only:**
+
+- **Ingest image.** `ingest-runtime.ps1 -Action rollback -ConfirmRollbackToPreS5Image` restores the image snapshotted before activation. That is the previous **build**, not an auth-optional mode, and it is never taken automatically.
+- **Principal.** Use `-Action rotate`, or `-Action disable -ConfirmDisable` together with `run-iam-local.ps1 -NoServicePrincipal`. That flag is refused while principal material is present. **Accepted limitation:** service tokens already issued stay valid until their own expiry, at most `SERVICE_TOKEN_EXPIRES_IN` (≤ 900 s).
+- **Ingest role.** Use `-Action rotate-password`. **No tool drops `orqentra_ingest`.** Removing it is a destructive, auditable manual decision:
+  1. record who decided and why
+  2. stop ingest
+  3. `DROP ROLE orqentra_ingest` as the owner
+  4. delete `.orqentra-pg-ingest.xml`
+
 ## Membership and role authority
 
 **`organization_memberships` is the authoritative source of organization membership and organization role.** `orqentra-iam` reads it on every login and every refresh, and is its only writer.

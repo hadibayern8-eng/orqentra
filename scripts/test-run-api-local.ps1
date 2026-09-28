@@ -22,6 +22,10 @@
       12. the launcher never unseals Vault (stub records zero unseal attempts)
       13. AES is neither required nor requested
       14. the Vault address comes from .env/parameter, never the disposable-test appsettings value
+      20. (Item 12, S5b) the ingest service principal: the API receives the client id and RAW
+          secret, never the IAM-side verifier; missing / partial / malformed principal fails
+          closed; the IAM base url resolves parameter -> inherited -> loopback IAM port; the real
+          helper's store is loaded end to end from a TEMP directory and the secret is never printed
 
     Exit code 0 = all passed, 1 = at least one failure.
 #>
@@ -43,6 +47,12 @@ $SentinelPgPassword     = 'SENTINEL-PG-PASSWORD-9c41ae5b'
 $SentinelPublicKey      = "-----BEGIN PUBLIC KEY-----`nSENTINEL-PUBLIC-KEY-4e9d17c2`n-----END PUBLIC KEY-----"
 # A stand-in for the PRIVATE half. The API must never receive this, in any circumstance.
 $SentinelPrivateKey     = "-----BEGIN PRIVATE KEY-----`nSENTINEL-PRIVATE-KEY-8a2f45db`n-----END PRIVATE KEY-----"
+# Service-principal sentinels (Item 12, S5b). The raw secret is the API's; the verifier is IAM's and
+# must never reach this launcher.
+$SentinelSpClientId = 'sentinel-sp-client-api-71b2'
+$SentinelSpSecret   = 'SENTINEL-SP-RAW-SECRET-API-00112233445566778899aabbccddeeff0011'
+$SentinelSpVerifier = '$argon2id$v=19$m=65536,t=3,p=1$U0VOVElORUxTQUxU$U0VOVElORUwtQVBJLVZFUklGSUVS'
+$SpToolScript       = Join-Path $PSScriptRoot 'ingest-service-principal.ps1'
 
 $script:pass = $true
 function Check {
@@ -131,7 +141,13 @@ function Invoke-Wrapper {
         # resolution sources. Empty means "not set in the shell at all" - and it is actively REMOVED
         # rather than left alone, so an operator who happens to export Connectors__IngestBaseUrl cannot
         # silently turn the default-path assertion below green.
-        [string]$IngestBaseUrlEnv = ''
+        [string]$IngestBaseUrlEnv = '',
+        # Item 12 S5b. Pre-set by default for the same reason as the JWT key: these tests must never read
+        # the operator's real service-principal store. Empty means "absent from the environment".
+        [string]$SpClientId  = $SentinelSpClientId,
+        [string]$SpSecret    = $SentinelSpSecret,
+        [string]$SpVerifierEnv = '',
+        [string]$IamBaseUrlEnv = ''
     )
     # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
     # token is passed through the child's environment, exactly as the operator workflow does.
@@ -140,12 +156,17 @@ function Invoke-Wrapper {
     $prevKey   = $env:Jwt__PublicKey
     $prevIss   = $env:Jwt__Issuer
     $prevIngest = $env:Connectors__IngestBaseUrl
+    $spNames = @('IamServiceToken__ClientId', 'IamServiceToken__ClientSecret', 'SERVICE_PRINCIPAL_SECRET_HASH', 'IamServiceToken__BaseUrl')
+    $prevSp = @{}; foreach ($n in $spNames) { $prevSp[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
     $env:ORQENTRA_VAULT_APP_TOKEN = $AppToken
     $env:ORQENTRA_PG_APP_PASSWORD = $PgPassword
     $env:Jwt__PublicKey           = $JwtPublicKey
     $env:Jwt__Issuer              = $JwtIssuer
     if ($IngestBaseUrlEnv) { $env:Connectors__IngestBaseUrl = $IngestBaseUrlEnv }
     elseif (Test-Path Env:Connectors__IngestBaseUrl) { Remove-Item Env:Connectors__IngestBaseUrl -Force }
+    $spValues = @{ IamServiceToken__ClientId = $SpClientId; IamServiceToken__ClientSecret = $SpSecret
+                   SERVICE_PRINCIPAL_SECRET_HASH = $SpVerifierEnv; IamServiceToken__BaseUrl = $IamBaseUrlEnv }
+    foreach ($n in $spNames) { [Environment]::SetEnvironmentVariable($n, $(if ($spValues[$n]) { $spValues[$n] } else { $null }), 'Process') }
     try {
         # This suite's fixture .env deliberately uses a non-'orqentra' POSTGRES_DB (fixture_pgdb)
         # to stay hermetic rather than depending on the real repo .env, so every scenario here
@@ -170,6 +191,7 @@ function Invoke-Wrapper {
         # so this suite leaves the operator's environment byte-for-byte unchanged either way.
         if ($prevIngest) { $env:Connectors__IngestBaseUrl = $prevIngest }
         elseif (Test-Path Env:Connectors__IngestBaseUrl) { Remove-Item Env:Connectors__IngestBaseUrl -Force }
+        foreach ($n in $spNames) { [Environment]::SetEnvironmentVariable($n, $prevSp[$n], 'Process') }
     }
 }
 
@@ -281,6 +303,53 @@ INJECTED=`$(New-Item -ItemType File -Path '$($FixtureRoot -replace '\\','\\')\in
                                     '-IngestBaseUrl', 'http://ingest.param:1111') -IngestBaseUrlEnv 'http://ingest.inherited:7777'
     Check "19g. the explicit parameter outranks an inherited value" (($rIngestBoth.Output -match 'Connectors__IngestBaseUrl:\s*http://ingest\.param:1111') -and ($rIngestBoth.Output -notmatch 'ingest\.inherited'))
 
+    # ── Ingest service principal (Item 12, S5b) ─────────────────────────────
+    Write-Host "=== 20: ingest service principal - the API holds the RAW secret, never the verifier ==="
+    Check "20a. client id reported (not a secret)" ($r.Output -match "IamServiceToken__ClientId:\s*$SentinelSpClientId")
+    Check "20b. raw secret reported by presence only" ($r.Output -match 'IamServiceToken__ClientSecret_present:\s*true')
+    Check "20c. raw secret value never printed" ($r.Output -notmatch [regex]::Escape($SentinelSpSecret))
+    Check "20d. states no verifier is present" ($r.Output -match 'service_principal_verifier_present:\s*false')
+    Check "20e. IAM base url defaults to start-local-dev's loopback IAM port" ($r.Output -match 'IamServiceToken__BaseUrl:\s*http://127\.0\.0\.1:3101')
+
+    $r20f = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-IamBaseUrl', 'http://127.0.0.1:3999')
+    Check "20f. explicit -IamBaseUrl wins" ($r20f.Output -match 'IamServiceToken__BaseUrl:\s*http://127\.0\.0\.1:3999')
+    $r20g = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -IamBaseUrlEnv 'http://127.0.0.1:3888'
+    Check "20g. an inherited IamServiceToken__BaseUrl is honoured" ($r20g.Output -match 'IamServiceToken__BaseUrl:\s*http://127\.0\.0\.1:3888')
+    $r20h = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-IamBaseUrl', 'http://127.0.0.1:3101/v1/auth')
+    Check "20h. an IAM base url with a path is refused" ($r20h.ExitCode -ne 0 -and $r20h.Output -match 'no path')
+
+    $r20i = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -SpVerifierEnv $SentinelSpVerifier
+    Check "20i. the IAM VERIFIER in the API environment is refused" ($r20i.ExitCode -ne 0 -and $r20i.Output -match 'must never receive it')
+    Check "20j. the refused verifier is not echoed" ($r20i.Output -notmatch [regex]::Escape($SentinelSpVerifier))
+    Check "20k. no API launch attempted with the verifier present" ($r20i.Output -notmatch 'validate_only: true|Launching Orqentra API')
+
+    $spEmpty = Join-Path $FixtureRoot 'sp-empty'
+    $r20l = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-ServicePrincipalStoreDir', $spEmpty) -SpClientId '' -SpSecret ''
+    Check "20l. MISSING client secret fails closed" ($r20l.ExitCode -ne 0)
+    Check "20m. missing principal names the operator tool" ($r20l.Output -match 'ingest-service-principal\.ps1')
+    Check "20n. states there is no unauthenticated dispatch mode" ($r20l.Output -match 'no unauthenticated dispatch mode')
+
+    $r20o = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-ServicePrincipalStoreDir', $spEmpty) -SpSecret ''
+    Check "20o. PARTIAL principal (id without secret) fails closed" ($r20o.ExitCode -ne 0 -and $r20o.Output -match 'partially configured')
+
+    $r20p = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') -SpSecret 'SENTINEL-SHORT-SECRET-4a1f'
+    Check "20p. a secret too short to be generated is refused" ($r20p.ExitCode -ne 0 -and $r20p.Output -match '48-512')
+    Check "20q. the refused secret is not echoed" ($r20p.Output -notmatch 'SENTINEL-SHORT-SECRET-4a1f')
+
+    # END TO END through the REAL operator helper, against a TEMP store only.
+    $spReal = Join-Path $FixtureRoot 'sp-real'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $SpToolScript -Action create -StoreDir $spReal *> $null
+    $apiHalf = Import-Clixml -LiteralPath (Join-Path $spReal '.orqentra-sp-api.xml')
+    $iamHalf = Import-Clixml -LiteralPath (Join-Path $spReal '.orqentra-sp-iam.xml')
+    $plain = { param($s) $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) } }
+    $realSecret = & $plain $apiHalf.ClientSecret
+    $realVerifier = & $plain $iamHalf.SecretHash
+    $r20r = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-ServicePrincipalStoreDir', $spReal) -SpClientId '' -SpSecret ''
+    Check "20r. the real helper's API half loads end to end" ($r20r.ExitCode -eq 0 -and $r20r.Output -match 'IamServiceToken__ClientId:\s*orqentra-api-connector-dispatch')
+    Check "20s. the real raw secret is never printed" ($r20r.Output -notmatch [regex]::Escape($realSecret))
+    Check "20t. the real verifier is never printed" ($r20r.Output -notmatch [regex]::Escape($realVerifier))
+    $realSecret = $null; $realVerifier = $null
+
     Write-Host "=== 18: PRIVATE signing material is refused — the API verifies, it never mints ==="
     $r18 = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly') `
             -JwtPublicKey $SentinelPrivateKey
@@ -364,10 +433,13 @@ CLICKHOUSE_USER=fixture_user
     # guard itself is actually reached: refused without the override, permitted with it.
     $prevToken = $env:ORQENTRA_VAULT_APP_TOKEN; $prevPg = $env:ORQENTRA_PG_APP_PASSWORD
     $prevKey = $env:Jwt__PublicKey; $prevIss = $env:Jwt__Issuer
+    $prevSpId = $env:IamServiceToken__ClientId; $prevSpSecret = $env:IamServiceToken__ClientSecret
     $env:ORQENTRA_VAULT_APP_TOKEN = $SentinelAppToken
     $env:ORQENTRA_PG_APP_PASSWORD = $SentinelPgPassword
     $env:Jwt__PublicKey           = $SentinelPublicKey
     $env:Jwt__Issuer              = 'orqentra-iam-test-fixture'
+    $env:IamServiceToken__ClientId     = $SentinelSpClientId
+    $env:IamServiceToken__ClientSecret = $SentinelSpSecret
     try {
         $rDbRefused = & powershell -NoProfile -ExecutionPolicy Bypass -File $WrapperScript `
             -EnvFile $validEnv -VaultAddress $unsealedVault.Address -ValidateOnly 2>&1 | Out-String
@@ -385,6 +457,7 @@ CLICKHOUSE_USER=fixture_user
     finally {
         $env:ORQENTRA_VAULT_APP_TOKEN = $prevToken; $env:ORQENTRA_PG_APP_PASSWORD = $prevPg
         $env:Jwt__PublicKey = $prevKey; $env:Jwt__Issuer = $prevIss
+        $env:IamServiceToken__ClientId = $prevSpId; $env:IamServiceToken__ClientSecret = $prevSpSecret
     }
 }
 finally {
