@@ -224,4 +224,84 @@ public sealed class IamTokenContractTests(ApiWebApplicationFactory factory)
             .Should().Be(HttpStatusCode.Forbidden,
                 "an organization-level super_admin must never reach platform surfaces");
     }
+
+    // ── The resource boundary: which service a token is for, and which kind of caller ─────────
+    //
+    // IAM began minting `aud` and `token_use` in S1a; this API began enforcing them in S1b. These
+    // pin BOTH halves of that contract from the API side, through the real authentication
+    // pipeline, so neither can drift alone. Every case below targets /v1/connectors — the same
+    // endpoint ValidIamToken_IsAcceptedUnderProtectedConfiguration proves returns 200 for a valid
+    // token — so a 401 can only mean the token was rejected, never that the route was unreachable.
+
+    [Fact]
+    public async Task ValidIamToken_CarriesBothHumanAudiencesAndIsAccepted()
+    {
+        // The shape IAM actually mints: addressed to the API and to IAM, class 'user'. The API's
+        // single-audience check is satisfied by MEMBERSHIP of the array, not by an exact array match.
+        var client = WithToken(ProtectedApi().CreateClient(), ApiWebApplicationFactory.MintToken(
+            issuer: Issuer,
+            audiences: [ApiWebApplicationFactory.ApiAudience, ApiWebApplicationFactory.IamAudience]));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.OK,
+            "a token naming this API among its audiences, with token_use=user, is the valid human shape");
+    }
+
+    [Fact]
+    public async Task TokenWithNoAudienceClaim_IsRejected()
+    {
+        // Absent, not empty. Every token minted before S1a had this shape, and there is no
+        // compatibility path for them.
+        var client = WithToken(ProtectedApi().CreateClient(),
+            ApiWebApplicationFactory.MintToken(issuer: Issuer, includeAudience: false));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "a token that names no audience cannot be addressed to this API");
+    }
+
+    [Fact]
+    public async Task TokenAddressedOnlyToIam_IsRejected()
+    {
+        // A real human token minus this API. It is otherwise perfectly valid — signature, issuer,
+        // lifetime, org, role and token_use are all correct — so only the audience can reject it.
+        var client = WithToken(ProtectedApi().CreateClient(), ApiWebApplicationFactory.MintToken(
+            issuer: Issuer, audiences: [ApiWebApplicationFactory.IamAudience]));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "a token minted for orqentra-iam must not be replayable against orqentra-api");
+    }
+
+    [Fact]
+    public async Task TokenWithValidAudienceButNoTokenUse_IsRejected()
+    {
+        // The audience is CORRECT here, which is what makes this an independent control: the only
+        // thing wrong with the token is the missing principal class.
+        var client = WithToken(ProtectedApi().CreateClient(),
+            ApiWebApplicationFactory.MintToken(issuer: Issuer, includeTokenUse: false));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "audience alone must not admit a token; the principal class is a separate requirement");
+    }
+
+    [Fact]
+    public async Task TokenWithValidAudienceButServiceTokenUse_IsRejected()
+    {
+        var client = WithToken(ProtectedApi().CreateClient(), ApiWebApplicationFactory.MintToken(
+            issuer: Issuer, tokenUse: ApiWebApplicationFactory.ServiceTokenUse));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "a machine principal must never authenticate at a human resource server");
+    }
+
+    [Fact]
+    public async Task LegacyTokenLackingBothNewClaims_IsRejected()
+    {
+        // Exactly what a pre-S1a IAM emitted: correct signature, issuer, lifetime, sub/org/role —
+        // and neither of the two claims this boundary now depends on. There is no soak, no grace
+        // window and no compatibility flag; the client refreshes and gets a compliant token.
+        var client = WithToken(ProtectedApi().CreateClient(), ApiWebApplicationFactory.MintToken(
+            issuer: Issuer, includeAudience: false, includeTokenUse: false));
+
+        (await client.GetAsync("/v1/connectors")).StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "legacy tokens are rejected rather than grandfathered");
+    }
 }

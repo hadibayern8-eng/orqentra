@@ -105,15 +105,34 @@ Tokens are issued exclusively by `orqentra-iam` (RS256) and verified by `orqentr
 
 ### Audience and principal class — CURRENT STATE
 
-Every token `orqentra-iam` mints carries `aud` (the services it may be presented to) and `token_use` (the kind of caller). **Which resource servers enforce them differs today, and this section states that difference exactly rather than the finished posture.**
+Every token `orqentra-iam` mints carries `aud` (the services it may be presented to) and `token_use` (the kind of caller). **Both human resource servers now enforce both claims.**
 
 | | Mints `aud` + `token_use` | Validates `aud` | Validates `token_use` |
 |---|---|---|---|
 | `orqentra-iam` | **yes** — on login, MFA verify and refresh alike | **yes** — requires `orqentra-iam` | **yes** — requires exactly `user` |
-| `orqentra-api` | n/a — it never mints | **NOT YET** — `ValidateAudience` is still `false` | **NOT YET** |
+| `orqentra-api` | n/a — it never mints | **yes** — ordinal-exact custom `AudienceValidator` requiring `orqentra-api` | **yes** — requires exactly one `token_use` claim equal to `user` |
 | `orqentra-ingest` | n/a | n/a — it validates no bearer token at all | n/a |
 
-**`orqentra-api` therefore still accepts any correctly signed, correctly issued, unexpired IAM token regardless of who it was addressed to.** That is the state after this change, not a finished boundary. It matters because the API's `FallbackPolicy` admits any authenticated principal, so a service token would reach every endpoint carrying no explicit authorization attribute. Closing it is the next deployable unit; until that ships, this table is the truth.
+**`orqentra-api` now rejects a token that was not addressed to it, and a token of the wrong principal class, during AUTHENTICATION.** Wrong or missing audience → **401**. Wrong, missing or duplicated `token_use` → **401**. Never a 403: the rejection happens before a principal is constructed, so such a token cannot reach the `FallbackPolicy`, the organization context middleware or any handler — which matters because that policy admits any authenticated principal and would otherwise have let a wrong-resource token reach every endpoint carrying no explicit authorization attribute.
+
+**The audience is matched as a COLLECTION, by a custom validator, and EXACTLY.** A human token names both `orqentra-api` and `orqentra-iam`; the API accepts it on membership — one of the token's audiences must be this service's own identity. That identity is a compiled protocol constant, deliberately not an environment variable: an operator must not be able to widen or re-aim what this API accepts. `ValidAudiences` listing a second resource would defeat the isolation and must never be introduced.
+
+The matching is done by a custom `TokenValidationParameters.AudienceValidator`, **not** by the IdentityModel default matcher, and the custom validator is the load-bearing enforcement. `ValidateAudience = true` and `ValidAudience = orqentra-api` remain as declarative configuration and as the single place this service's identity is written down — the validator reads the accepted value from `ValidAudience` rather than repeating it — but the flag alone no longer decides the outcome: the custom validator runs regardless of it. Anyone reasoning about this boundary, or mutating it to test it, must target the validator.
+
+**Comparison is ordinal, so a near miss is a miss.** `orqentra-api/`, `ORQENTRA-API`, `Orqentra-Api`, `orqentra-api ` and ` orqentra-api` are all rejected with **401**. The trailing-slash case is the one worth stating explicitly: IdentityModel's default audience matching treats a single trailing slash as insignificant, so under the default matcher `orqentra-api/` would have SATISFIED `orqentra-api`. Our resource identity is a protocol constant, not a URL, and has exactly one spelling. `IgnoreTrailingSlashWhenValidatingAudience = false` is also set as declarative defence in depth, though the custom validator is what enforces it.
+
+**`token_use` is the class discriminator, and exactly one claim is required.** A JSON array claim materialises as one claim per element, so a token carrying `token_use: ["user","service"]` arrives as two claims; reading only the first would authenticate a machine credential as a human. The comparison is ordinal, so `User`, `USER` and `user ` are all rejected. Class is never inferred from `role`, `scope`, `platform_role` or the absence of service fields.
+
+**A REJECTED AUDIENCE IS ATTACKER-CONTROLLED TEXT AND MUST NOT BE REPEATED BACK.** The audience is the one part of a refused token that the caller chose freely, and an unauthenticated caller can retry with any value at all. The default audience validator builds its rejection out of that value — `IDX10214: Audience validation failed. Audiences: '<whatever the caller sent>'` — and `JwtBearerHandler` then logs the resulting exception. Left alone, that lets an anonymous caller write text of their choosing into this service's authentication log, and (with the framework's default error-detail setting) have it returned to them in the challenge. The rule for the S1b audience path is therefore:
+
+- the custom validator **throws its own** `SecurityTokenInvalidAudienceException` with a **fixed message**, `Token is not valid for this resource.`, and never interpolates the audiences, the token, the issuer, `org` or `sub`;
+- `InvalidAudience` is deliberately **left unset** — populating it would put the caller's value straight back into the exception;
+- the validator must **throw** rather than return `false`: returning `false` hands control back to the library, which raises `IDX10231` carrying the serialised audience list — the same disclosure by a different code path;
+- a rejected audience value must appear in **neither** the authentication log, **nor** the response body, **nor** `WWW-Authenticate`.
+
+**`JwtBearerOptions.IncludeErrorDetails = false`** closes the client half. At its default of `true` the handler renders the validation exception into `WWW-Authenticate`'s `error_description`; with it off, a 401 says only that the token was refused. Why is not the client's to learn from a challenge. This is a property of **this API's bearer scheme** — it is not a claim that IdentityModel failures are redacted platform-wide.
+
+> **KNOWN DEBT — pre-existing framework authentication-log exposure (wrong issuer, expired token).** Measured during S1b verification: IdentityModel's **issuer** (`IDX10205`) and **lifetime** (`IDX10223`) failure messages still carry token-derived values into SERVER LOG text, and the issuer value is caller-supplied in the same way an audience is. This behaviour **predates S1b**, was **not introduced or worsened by it**, and is **not fixed by this slice**. It does not reach `WWW-Authenticate`, because `IncludeErrorDetails = false` covers the whole scheme. It is not excused by the values being non-secret. It remains separate API/framework authentication-log hardening debt, to be scheduled on its own. It says nothing about `orqentra-ingest`.
 
 **IAM's own protected routes are closed now.** `JwtStrategy` requires `aud` to contain `orqentra-iam` and `token_use` to equal `user`, both enforced by passport-jwt and `validate()` **during authentication** — before any guard, interceptor or authorization rule. An ingest service token presented to `/v1/auth/logout` or `/v1/auth/mfa/status` is a 401, not a later 403. `test/jwt-strategy.spec.ts` drives every case through the real passport chain over real HTTP.
 

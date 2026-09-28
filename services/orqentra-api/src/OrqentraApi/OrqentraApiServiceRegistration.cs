@@ -51,6 +51,30 @@ namespace OrqentraApi;
 public static class OrqentraApiServiceRegistration
 {
     /// <summary>
+    /// THIS service's identity as a token recipient. A protocol constant, not configuration.
+    ///
+    /// Deliberately not an environment variable: an audience is a resource identity that both sides of
+    /// the contract must agree on exactly, not a per-deployment address. Making it operator-settable
+    /// would let a deployment widen or re-aim what this API accepts, which is the opposite of what the
+    /// claim is for. The matching value is minted by orqentra-iam.
+    /// </summary>
+    private const string ApiResourceAudience = "orqentra-api";
+
+    /// <summary>The raw claim name; raw because MapInboundClaims is false. Never a mapped URI type.</summary>
+    private const string TokenUseClaimType = "token_use";
+
+    /// <summary>The only principal class this resource server accepts. Machine tokens carry 'service'.</summary>
+    private const string HumanTokenUse = "user";
+
+    /// <summary>
+    /// The single, fixed failure reason for a resource or token-class rejection.
+    ///
+    /// JwtBearerHandler logs authentication failure messages, so this must never carry the offending
+    /// audience, the token_use value, the organization, the subject or any token material.
+    /// </summary>
+    private const string ResourceTokenRejected = "Token is not valid for this resource.";
+
+    /// <summary>
     /// Registers every orqentra-api service, and applies the STARTUP GUARDS that must fail closed:
     /// the PostgreSQL runtime-identity checks and the JWT public-key/issuer checks. Those guards
     /// belong here rather than in Program.cs precisely so the validation test exercises them too - a
@@ -650,6 +674,13 @@ public static class OrqentraApiServiceRegistration
             .AddJwtBearer(options =>
             {
                 options.MapInboundClaims = false; // preserve raw claim names, including 'org'
+
+                // The challenge must carry NO exception-derived detail. Left at its default of true,
+                // JwtBearerHandler renders the validation exception into WWW-Authenticate's
+                // error_description, which for a wrong audience meant echoing the caller's own aud
+                // value straight back to an unauthenticated client. A 401 says only that the token
+                // was not accepted; WHY is not the client's to learn from the challenge.
+                options.IncludeErrorDetails = false;
                 options.TokenValidationParameters = new TokenValidationParameters
                 {
                     ValidateIssuerSigningKey = true,
@@ -659,11 +690,83 @@ public static class OrqentraApiServiceRegistration
                     ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
                     ValidateIssuer = true,
                     ValidIssuer = jwtIssuer,
-                    // No approved audience value exists in Orqentra, so audience is not validated rather
-                    // than validated against an invented one.
-                    ValidateAudience = false,
+                    // THIS service's own identity, and only it. A human token names both orqentra-api and
+                    // orqentra-iam and satisfies this by membership: the audiences are matched as a
+                    // COLLECTION and the token is rejected only when none of them is this resource. A
+                    // token addressed solely to orqentra-iam or to orqentra-ingest therefore does not
+                    // match and is rejected here, during authentication.
+                    //
+                    // Never widen this to ValidAudiences listing a second resource: the whole point is that
+                    // a token minted for another service cannot be replayed against this one.
+                    ValidateAudience = true,
+                    ValidAudience = ApiResourceAudience,
+
+                    // EXACT means exact. The library's default audience matching treats a single trailing
+                    // slash as insignificant, so 'orqentra-api/' would otherwise satisfy 'orqentra-api'.
+                    // Our resource identity is a protocol constant, not a URL, and has no such spelling.
+                    // AudienceValidator below is authoritative; this is declarative defence in depth.
+                    IgnoreTrailingSlashWhenValidatingAudience = false,
+
+                    // WHY AUDIENCE MATCHING IS DONE HERE RATHER THAN BY THE LIBRARY DEFAULT.
+                    //
+                    // The default validator builds its rejection out of the CALLER'S OWN aud value
+                    // (IDX10214: "Audience validation failed. Audiences: '<whatever the caller sent>'").
+                    // JwtBearerHandler then logs that exception, so an unauthenticated caller could write
+                    // arbitrary text of their choosing into this service's authentication log, and - with
+                    // the framework default for error details - have it returned to them in
+                    // WWW-Authenticate. Neither is acceptable for a value we do not control.
+                    //
+                    // This validator THROWS its own exception rather than returning false. Returning false
+                    // would hand control back to the library, which then raises IDX10231 carrying the
+                    // serialised audience list - the same leak by a different code path.
+                    //
+                    // The accepted value is read from ValidAudience so there is exactly one place this
+                    // service's identity is written down, and InvalidAudience is deliberately left unset:
+                    // populating it would put the caller's value back into the exception.
+                    AudienceValidator = static (audiences, _, parameters) =>
+                        audiences is not null
+                        && audiences.Any(audience =>
+                               string.Equals(audience, parameters.ValidAudience, StringComparison.Ordinal))
+                            ? true
+                            : throw new SecurityTokenInvalidAudienceException(ResourceTokenRejected),
                     ValidateLifetime = true,
                     ClockSkew = TimeSpan.Zero,
+                };
+
+                // PRINCIPAL CLASS, checked during AUTHENTICATION rather than authorization.
+                //
+                // The audience says which service a token is for; token_use says which KIND of caller
+                // minted it. They are independent controls and neither is allowed to be the only thing
+                // separating a human session from a machine credential. Doing this here - and not in an
+                // authorization policy - is what makes a wrong-class token a 401 that never becomes an
+                // authenticated principal, so it cannot reach the fallback policy, the organization
+                // context middleware or any handler.
+                //
+                // No JwtBearerEvents existed on this options object before this assignment, so nothing is
+                // being replaced. If one is ever added elsewhere, COMPOSE with it rather than overwriting.
+                options.Events = new JwtBearerEvents
+                {
+                    OnTokenValidated = context =>
+                    {
+                        // FindAll, not FindFirst. A JSON array claim materialises as one Claim per
+                        // element, so a token carrying token_use: ["user","service"] would arrive as two
+                        // claims and FindFirst would silently accept the first. Exactly one is required.
+                        var tokenUse = context.Principal?.FindAll(TokenUseClaimType).ToArray() ?? [];
+
+                        if (tokenUse.Length != 1 ||
+                            !string.Equals(tokenUse[0].Value, HumanTokenUse, StringComparison.Ordinal))
+                        {
+                            // Ordinal and case-sensitive: 'User', 'USER' and 'user ' are different values
+                            // and must not authenticate.
+                            //
+                            // The reason string is a FIXED CONSTANT. JwtBearerHandler logs authentication
+                            // failure messages, so interpolating the offending value, the audience, the
+                            // organization or any token material here would write it to a durable log.
+                            context.Fail(ResourceTokenRejected);
+                        }
+
+                        return Task.CompletedTask;
+                    },
                 };
             });
 

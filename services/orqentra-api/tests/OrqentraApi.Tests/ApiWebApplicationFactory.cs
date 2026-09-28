@@ -43,6 +43,25 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
     /// <summary>Default organization for tests that only need "some tenant".</summary>
     public const string DefaultOrgId = "00000000-0000-0000-0000-000000000001";
 
+    /// <summary>The API's own resource identity. A token must name it to authenticate here.</summary>
+    public const string ApiAudience = "orqentra-api";
+
+    /// <summary>IAM's resource identity. A human token names it too; the API must NOT accept it alone.</summary>
+    public const string IamAudience = "orqentra-iam";
+
+    /// <summary>The ingest boundary's identity, carried by service tokens and never accepted here.</summary>
+    public const string IngestAudience = "orqentra-ingest";
+
+    /// <summary>Principal classes. The API accepts only <see cref="HumanTokenUse"/>.</summary>
+    public const string HumanTokenUse = "user";
+    public const string ServiceTokenUse = "service";
+
+    /// <summary>
+    /// Exactly what orqentra-iam mints for a human session: both human resource servers, in order.
+    /// A token carrying this satisfies the API's single-audience check by MEMBERSHIP.
+    /// </summary>
+    public static readonly string[] DefaultHumanAudiences = [ApiAudience, IamAudience];
+
     /// <summary>
     /// A syntactically valid ingest base URL that resolves to nothing. Startup validation must pass;
     /// dispatch must never actually travel here.
@@ -141,8 +160,16 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
 
     /// <summary>
     /// Mints a token matching orqentra-iam's issuance contract: RS256, the agreed issuer, and the
-    /// sub/org/role/jti (+ optional platform_role) claim set.
+    /// sub/org/role/jti (+ optional platform_role) claim set, PLUS the resource audience and the
+    /// principal class the API now enforces.
     /// </summary>
+    /// <remarks>
+    /// THE DEFAULT IS A VALID POST-S1a HUMAN TOKEN. That is deliberate: roughly forty call sites
+    /// across the suite want "a legitimate caller", and making each one restate the audience and
+    /// token_use would be noise that drifts. The negatives opt OUT through the flags below, which
+    /// exist so a test can present a genuinely ABSENT claim rather than an empty one — only a
+    /// missing claim proves there is no default-admitting path.
+    /// </remarks>
     /// <param name="key">
     /// Signing key. Defaults to a fresh instance of the trusted test key; pass a different one to
     /// prove that a valid signature from the wrong key is still rejected.
@@ -158,7 +185,20 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         // A token with NO role claim at all, as distinct from one carrying an empty value. Both
         // must fail closed, and only a genuinely absent claim proves there is no fallback path.
         bool includeRole = true,
-        string? userId = null)
+        string? userId = null,
+        // ── S1b: resource audience and principal class ──────────────────────────────────────────
+        // false emits NO aud claim at all, which is the shape of every token minted before S1a.
+        bool includeAudience = true,
+        // Overrides the audience set; null means DefaultHumanAudiences. An empty array with
+        // includeAudience still true emits no aud claim, same as omitting it.
+        IReadOnlyCollection<string>? audiences = null,
+        // false emits NO token_use claim — the legacy shape, and the case D negative.
+        bool includeTokenUse = true,
+        // A single token_use value other than "user", for the wrong-class and case-variant cases.
+        string tokenUse = HumanTokenUse,
+        // SEVERAL token_use claims, for the duplicate-claim invariant. A JSON array claim
+        // materialises as one Claim per element, so this is how a duplicate genuinely arrives.
+        IReadOnlyCollection<string>? tokenUseValues = null)
     {
         var claims = new List<Claim>
         {
@@ -168,6 +208,25 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
         if (includeRole) claims.Add(new Claim("role", role));
         if (includeOrg) claims.Add(new Claim("org", org));
         if (platformRole is not null) claims.Add(new Claim("platform_role", platformRole));
+
+        // aud is written as CLAIMS rather than through the JwtSecurityToken audience parameter, so a
+        // token can carry zero, one or several audiences. Several same-named claims serialise as a
+        // JSON array, which is exactly what orqentra-iam emits.
+        if (includeAudience)
+        {
+            foreach (var audience in audiences ?? DefaultHumanAudiences)
+            {
+                claims.Add(new Claim("aud", audience));
+            }
+        }
+
+        if (includeTokenUse)
+        {
+            foreach (var value in tokenUseValues ?? [tokenUse])
+            {
+                claims.Add(new Claim("token_use", value));
+            }
+        }
 
         // notBefore must precede expires, including on deliberately-expired fixtures.
         var exp = expires ?? DateTime.UtcNow.AddMinutes(15);

@@ -21,11 +21,12 @@ info:
     and `token_use: "user"`. Internal service tokens, from `POST /v1/auth/service-token`, carry a
     single service audience and `token_use: "service"`.
 
-    **Enforcement is partial today.** `orqentra-iam` validates both claims on its own protected
-    routes, during AUTHENTICATION, so a token addressed elsewhere is a 401 there before any
-    authorization rule runs. `orqentra-api` does **not** validate either claim yet and therefore
-    still accepts any correctly signed, correctly issued, unexpired token regardless of audience.
-    Extending the same check to `orqentra-api` is a separate, later change.
+    **Both human resource servers enforce both claims**, during AUTHENTICATION, so a token
+    addressed elsewhere or of the wrong principal class is a 401 before any authorization rule runs.
+    `orqentra-iam` requires `orqentra-iam` among the audiences; `orqentra-api` requires
+    `orqentra-api`. A human token names both and satisfies each by membership. Internal service
+    tokens name only `orqentra-ingest` and carry `token_use: "service"`, so they authenticate at
+    neither.
 
     This file is a structural placeholder. Full OpenAPI spec is generated from the orqentra-api service
     and published to the developer portal at Build Step 25.
@@ -57,15 +58,13 @@ components:
         A HUMAN token: `token_use: "user"`, addressed to both `orqentra-api` and `orqentra-iam`.
         This is the intended model for resource access.
 
-        **CURRENT STATE — `orqentra-api` does not yet validate `aud` or `token_use`**, so it does
-        not technically distinguish a human token from an internal service token; a correctly
-        signed, correctly issued, unexpired token authenticates there whatever it was addressed
-        to. `orqentra-iam`'s own protected routes DO validate both today.
+        **`orqentra-api` validates both claims.** It requires `orqentra-api` among the token's
+        audiences — an exact, case-sensitive match against a collection — and exactly one
+        `token_use` claim equal to `user`. A token addressed only to another service, a token with
+        no audience, and a token of the `service` class are each rejected with **401 during
+        authentication**, never a 403, so they never become an authenticated principal.
 
-        No safe deployment can currently present a service token here, but that is a deployment
-        rule rather than an API control: the service principal must remain unconfigured until the
-        API-side check ships, so the issuing route does not exist. **Once `orqentra-api` validates
-        audience and `token_use`, a service token will no longer be valid for it.**
+        An internal service token is therefore not valid here.
 
         POST /v1/auth/service-token does not use this scheme: it authenticates with client
         credentials in the request body and carries `security: []`.
@@ -553,12 +552,12 @@ paths:
         rather than reporting that the feature exists but is disabled. Supplying only part of the
         principal configuration stops the service from starting.
 
-        **ACTIVATION IS GATED ON THE API-SIDE VALIDATOR.** Until `orqentra-api` validates `aud` and
-        `token_use`, it authenticates any correctly signed, correctly issued, unexpired IAM token
-        regardless of audience — and its fallback authorization policy admits any authenticated
-        principal. A token minted here would therefore be accepted by the API as a tenant caller.
-        Deployed environments **MUST leave the service-principal configuration absent**, so that
-        this route stays unmapped, until that validator is live and verified there.
+        **ACTIVATION IS GATED ON VERIFIED DEPLOYMENT OF THE API-SIDE VALIDATOR.** `orqentra-api`
+        now validates `aud` and `token_use`, so a token minted here is rejected by it with 401.
+        That validator existing in the repository is not the same as it running in a given
+        environment. Deployed environments **MUST leave the service-principal configuration
+        absent**, so that this route stays unmapped, until that enforcement has been deployed and
+        verified **in that same environment**.
 
         **There is no 403.** This deployment has exactly one principal and its organization-minting
         authority is platform-wide *structurally* — there is no per-organization authorization
@@ -568,10 +567,9 @@ paths:
 
           * `aud` — `orqentra-ingest`. Server-derived from configuration; the caller cannot name
             an audience, and a request that tries is rejected with 400.
-          * `token_use` — `service`. Human tokens carry `user`. `orqentra-iam` checks this and the
-            audience during AUTHENTICATION today, so a service token presented to one of its user
-            routes is a 401 before any authorization rule is consulted. `orqentra-api` does not
-            check either claim yet — see the activation gate above.
+          * `token_use` — `service`. Human tokens carry `user`. Both `orqentra-iam` and
+            `orqentra-api` check this and the audience during AUTHENTICATION, so a service token
+            presented to a human route is a 401 before any authorization rule is consulted.
           * `scope` — `events:publish`. Server-derived, likewise not caller-selectable.
           * `org` — the organization named in the request.
           * `sub` — the service principal id.

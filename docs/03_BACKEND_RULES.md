@@ -108,14 +108,16 @@ because IAM now publishes a token endpoint that looks like it implies a caller:
 | `orqentra-ingest` bearer validation | **DOES NOT EXIST.** The service validates no tokens |
 
 **SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
-on, and the order matters in one direction only. **`orqentra-api` does not yet validate audience or
-`token_use`** — it still accepts any correctly signed, correctly issued, unexpired IAM token
-whatever it was addressed to — and its fallback authorization policy admits any authenticated
-principal, so a service token would be accepted by it as a tenant caller. **Deploying the code is
-safe; provisioning the service-principal configuration before that API check is live is not.** With
-the configuration absent the route is never mapped, so the safe state is also the default state and
-requires no flag. Full rule and rationale, with observed state kept separate from the deployment
-requirement, in `docs/08_SECURITY_RULES.md` → "Service-principal activation gate".
+on, and the order matters in one direction only. **`orqentra-api` now validates the audience
+(`orqentra-api`) and the principal class (`token_use = user`) during authentication**, so a token
+addressed elsewhere, or minted for a machine, is a 401 before it can become an authenticated tenant
+caller. **That closes the code-level gap — but it is a repository fact, not an environment fact.**
+Git containing the validator does not prove any environment is running it. The deployment rule is
+therefore unchanged: **provisioning the service-principal configuration in an environment remains
+prohibited until this API enforcement has been deployed AND verified in that same environment.**
+With the configuration absent the issuing route is never mapped, so the safe state is also the
+default state and requires no flag. Full rule and rationale, with observed state kept separate from
+the deployment requirement, in `docs/08_SECURITY_RULES.md` → "Service-principal activation gate".
 
 This is **separate from** the human-token promotion soak, which concerns only the 401 burst when
 API enforcement begins. Waiting out that soak does not authorize enabling the service principal;
