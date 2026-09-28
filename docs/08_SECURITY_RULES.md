@@ -456,6 +456,26 @@ PostgreSQL access uses separate, least-privilege roles. These are the **approved
 
 `orqentra_bootstrap_resolver` (V033) is a NOLOGIN, non-superuser, non-BYPASSRLS role that exists solely to own the two `SECURITY DEFINER` routing functions for `refresh_token_tenant_index`. Its only privilege anywhere is `SELECT, INSERT` on that one routing table; it can reach no tenant table. `orqentra_auth` and `orqentra_migrator` remain approved-but-not-yet-created.
 
+### `orqentra_ingest` — the read-only connector-binding identity (Item 12, S2)
+
+**Repository model, not yet a live identity.** S2 delivers the grant script and its proof. The role has **not** been created and the grants have **not** been applied in real development; that is a separately authorised operator cutover. Do not read the presence of this section as a claim that the role exists.
+
+**The posture is checked BEFORE anything is granted, and the script refuses rather than reports.** Verifying posture afterwards would mean the privileges had already landed on an identity the script then declared unacceptable. The pre-grant guard refuses unless the out-of-band role is exactly:
+
+`LOGIN` · `NOSUPERUSER` · `NOCREATEDB` · `NOCREATEROLE` · `NOREPLICATION` · `NOBYPASSRLS` · `NOINHERIT` · **zero role memberships** · **owns nothing** in the target database.
+
+Three of those deserve their reasons stated, because they are the ones an ordinary least-privilege review misses:
+
+- **`NOREPLICATION`.** A replication role streams the cluster and reads every tenant's rows without ever issuing a `SELECT`, so no table grant matrix constrains it. It is a total RLS bypass wearing a different name than `BYPASSRLS`.
+- **Zero memberships, in ANY role.** `REVOKE ALL … FROM <role>` removes only what the role holds *directly*. Anything reachable through a parent survives the revoke and never appears in the role's own ACL entry, so the approved matrix would describe part of its privileges rather than all of them. The rule is zero, not a whitelist of known-dangerous parents: a whitelist needs maintaining forever and misses whatever is added next.
+- **Owns nothing.** An owner holds implicit rights over its object regardless of the matrix, and without `FORCE` would bypass that object's own RLS. The check is per-database, which is what `pg_class` can honestly answer; apply the script to each database the role should hold privileges in.
+
+**The granted matrix is one line:** `CONNECT` on the current database, `USAGE` on `public`, and `SELECT` on `connectors`. No write verb, no second table, no sequence, no function, no `GRANT OPTION`, no `ALTER DEFAULT PRIVILEGES`. The script never creates or alters a role.
+
+**Table-level `SELECT` is safe here only because `connectors` carries `FORCE ROW LEVEL SECURITY`.** The grant decides access to the *table*; the `tenant_isolation` policy decides which *rows*. Column-level grants were considered and rejected: the policy itself reads `organization_id`, so a column list would have to include it anyway, and pinning one would turn every future column addition into a privilege question.
+
+**Grants are not Flyway.** Role creation is a privileged operator action out-of-band; the grant script is applied by hand to an already-migrated database. S2 adds no migration.
+
 | Role | Type | Purpose |
 |------|------|---------|
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |
@@ -492,6 +512,12 @@ infra/docker/postgres/operator/orqentra_api_grants.sql
 ```
 
 It is declarative and idempotent: it revokes the role's table privileges in `public`, then grants back exactly the approved matrix, so re-running it also removes privilege drift. It refuses to run if the role is `SUPERUSER` or has `BYPASSRLS`, contains no password or secret, and never grants `ALL`, changes ownership, or creates roles. The runtime password is supplied out-of-band through `ORQENTRA_PG_APP_PASSWORD` and appears in no file in this repository.
+
+The same model, with a stricter pre-grant guard, covers `orqentra_ingest`:
+
+```
+infra/docker/postgres/operator/orqentra_ingest_grants.sql
+```
 
 Two tables are intentional exceptions worth stating explicitly:
 

@@ -88,10 +88,13 @@ Neither application service connects as the schema owner.
 |---------|------|-----------|-----------|-------|
 | `orqentra-api` | `orqentra_api` | false | false | Resource API. Grants in `infra/docker/postgres/operator/orqentra_api_grants.sql` |
 | `orqentra-iam` | `orqentra_iam` | false | false | Identity. Grants in `infra/docker/postgres/operator/orqentra_iam_grants.sql` |
+| `orqentra-ingest` | `orqentra_ingest` | false | false | Connector-binding read only. Grants in `infra/docker/postgres/operator/orqentra_ingest_grants.sql`. **Repository model only — the role is not created and the grants are not applied in real development yet** |
 | (function owner) | `orqentra_bootstrap_resolver` | false | false | NOLOGIN. Owns the two routing functions only |
 | Flyway / operator | `orqentra_dev` | true | true | Schema owner and migration identity **only** — never an application runtime identity |
 
 `orqentra_iam`'s exact surface: `organizations` SELECT · `users` SELECT,INSERT · `organization_memberships` SELECT,INSERT · `user_sessions` SELECT,INSERT,UPDATE · `session_refresh_tokens` SELECT,INSERT,UPDATE · `audit_log` INSERT only. No DELETE anywhere, no access to `invitations` or any resource table, no CREATE on `public`, no role memberships, owns nothing.
+
+`orqentra_ingest`'s exact surface is one line: **`connectors` SELECT**. Nothing else — no second table, no write verb on that one, no sequence, no function, no `CREATE` on `public`, no role memberships, owns nothing. It is deliberately narrower than `orqentra_api` because the S3 connector binding only ever asks a question: given an authenticated organization, does this connector id exist, is it enabled, and is its `source_system` the claimed one. The tenant boundary is **not** an application `WHERE organization_id = …` predicate; it is the `connectors` RLS policy reading `app.current_organization_id`, which is why the role can hold table-level `SELECT` without being able to read another tenant's row. S2 changes no schema.
 
 **Both services fail closed without restricted database configuration.** Neither ships a working credential: the API refuses to start without `ConnectionStrings:Postgres` and refuses any string naming `orqentra_dev`; IAM's config schema requires `POSTGRES_PASSWORD` and its launcher fixes the role to `orqentra_iam`. Local passwords live in **separate** DPAPI CurrentUser artifacts outside the repository — `~/.orqentra-pg-iam.xml` (see `scripts/iam-db-credential.ps1`) and the API's own out-of-band `ORQENTRA_PG_APP_PASSWORD`. They are deliberately not shared: compromising one service's local credential must not hand over the other's database identity.
 
