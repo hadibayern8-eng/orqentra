@@ -208,12 +208,38 @@ The common shape: **the application code read correctly, and the database disagr
 - **Exercise the real committed grant script, not a restatement of it.** `scripts/test-ingest-rls-harness.ps1` (Item 12, S2) reads `infra/docker/postgres/operator/orqentra_ingest_grants.sql` and runs it, substituting only the GRANTEE identifier so the cluster-wide runtime role is never created or dropped. A harness that re-issued equivalent `GRANT` statements in PowerShell would pass while the operator script was broken.
 - **Prove the refusals, not only the happy path.** A privilege guard that has only ever seen a correctly created role is untested. The S2 harness creates a disposable role per defect — `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, `CREATEDB`, `CREATEROLE`, `INHERIT`, `NOLOGIN`, and membership in a disposable parent role — runs the real script against each, and requires both a refusal **and** that the defective role holds no `SELECT` afterwards, which is what proves the guard fires *before* privileges land. One case needs care: a `SUPERUSER` is reported as holding every privilege by definition, so for that defect the ACL is inspected directly instead of `has_table_privilege`.
 - **Never use a live runtime role as a test fixture.** PostgreSQL roles are cluster-wide, not per-database, so creating or dropping `orqentra_api`, `orqentra_iam` or `orqentra_ingest` in a harness reaches outside the disposable database. Every harness role is uniquely named, dropped in a `finally` block, and the S2 harness asserts before *and* after that the real `orqentra_ingest` role does not exist.
+  **The one exception is a throwaway CLUSTER, not a throwaway database.** Where the proof must be a direct login of the literal runtime role — `session_user = orqentra_ingest`, which a renamed grantee cannot show — the harness starts its own PostgreSQL container on its own Docker network, where that role reaches nothing else. `scripts/test-ingest-binding-rls-harness.ps1` (Item 12, S3b) does exactly that: per-run random passwords passed only by environment name or on stdin, a label so it only ever removes its own container, a check that the cluster's `system_identifier` differs from real development's, the real Flyway chain, the committed grant script **unmodified**, and read-only before/after checks that real development still has no such role.
 - **Assert the positive read before the isolation claim.** A cross-tenant test where the role simply has no `SELECT` looks identical to RLS working. The same role, under a valid tenant context, must first read its *own* row.
 - **Prove idempotent replay** where the operator script is declared idempotent: run it twice and require the effective privilege set to be identical.
 - **Keep semantic probes separate from catalog and structural guards.** Disabling `FORCE ROW LEVEL SECURITY` changes nothing observable for a non-owner, non-superuser, non-`BYPASSRLS` role, so it is a *catalog* invariant, not a behavioural probe; `DISABLE ROW LEVEL SECURITY` in a disposable database is the behavioural mutation. Likewise, a guard whose absence only changes an error message — a role-existence check whose statements would fail anyway — is a *structural* script contract, not a semantic probe. Do not count a source-text difference as a behaviour difference.
 - Assert the **real behaviour and the real privileges**: the row actually landed, the update actually applied to zero or one row, the denial actually occurred.
 - Where the generated SQL matters, **capture and assert the SQL** rather than trusting an API name. `insert()` is not guaranteed to omit `RETURNING` merely because it is called `insert()`.
 - Where privilege posture is the point, assert both halves: the permitted operation **succeeds** and the withheld operation **is refused**.
+
+### Tenant context on a pooled connection (Item 12, S3b)
+
+`connector-binding.integration.spec.ts` drives the production binder and lookup as the direct
+`orqentra_ingest` login. What it adds to the rules above:
+
+- **"Zero database use" is measured on a real pool, not a mock.** A refusal that must precede the
+  database (organization mismatch, malformed connector id) is asserted with a recording pool AND a
+  fresh `pg.Pool` whose `totalCount` stays 0 — no physical connection was ever opened.
+- **Reuse is proved on the SAME physical connection.** Leak tests use a pool of one and assert the
+  second checkout returns the very `Client` object the binding used, then read
+  `current_setting('app.current_organization_id', true)`, `transaction_read_only` and a bare
+  `count(*)` there. A leak test on a pool that hands out a different connection proves nothing.
+- **Rollback cleanup needs a fault AFTER the context reached the server.** The fault is injected by
+  proxying the real client so the connector SELECT fails after `BEGIN` and `set_config` have really
+  executed; everything else is production code. The same test requires the connection to be
+  RETURNED (same `Client`), which is what makes an omitted ROLLBACK visible — a lookup that
+  destroyed every failed connection would hide it.
+- **Foreign equals missing, byte for byte.** Prove the foreign row exists (its own organization binds
+  it) before asserting the other organization's result is identical to a never-existing id's.
+- **Belt and braces need separate probes.** The lookup keeps an explicit `organization_id`
+  predicate under RLS. Removing only the predicate, or only RLS (`DISABLE ROW LEVEL SECURITY` on the
+  disposable cluster), is invisible to a cross-tenant behavioural test by design; the predicate is
+  therefore pinned structurally (`CONNECTOR_BINDING_SQL`), RLS by the catalog and the no-context
+  read, and only BOTH removed together must surface a foreign connector.
 
 ### Ownership fencing: prove every guard is load-bearing
 

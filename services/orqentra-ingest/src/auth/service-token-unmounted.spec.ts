@@ -10,14 +10,18 @@ import { sign as jwtSign } from 'jsonwebtoken';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { EventsController } from '../events/events.controller';
 import { ServiceTokenVerifier } from './service-token-verifier';
+import { ConnectorBinder } from './connector-binding';
+import { PgConnectorBindingLookup } from './pg-connector-binding-lookup';
 
 /**
- * Item 12, S3a is a FOUNDATION: the verifier exists, and NOTHING on the live request path uses it.
- * S5 mounts it fail-closed. Until then these tests pin three separate facts, because each can
- * become false on its own:
+ * Item 12, S3a and S3b are FOUNDATIONS: the verifier and the connector binder exist, and NOTHING on
+ * the live request path uses either. S5 mounts them fail-closed. Until then these tests pin three
+ * separate facts, because each can become false on its own:
  *
- *   1. no production file outside src/auth reaches the verifier or the JWT library;
- *   2. the composed application registers no guard, interceptor or verifier instance;
+ *   1. no production file outside src/auth reaches the verifier, the binder, the JWT library or
+ *      the PostgreSQL driver;
+ *   2. the composed application registers no guard, interceptor, verifier, binder or lookup, and
+ *      starts with NO JWT and NO PostgreSQL configuration at all;
  *   3. POST /v1/events behaves exactly as before — no token, a garbage token and a VALID service
  *      token for another organization are all accepted, because nothing reads the header.
  *
@@ -60,7 +64,8 @@ describe('S3a verifier is UNMOUNTED — source fence', () => {
       return /from\s+['"][^'"]*\/auth(\/|['"])/.test(text)
         || /require\(\s*['"][^'"]*\/auth(\/|['"])/.test(text)
         || /['"]jsonwebtoken['"]/.test(text)
-        || /ServiceTokenVerifier/.test(text);
+        || /['"]pg['"]/.test(text)
+        || /ServiceTokenVerifier|ConnectorBinder|PgConnectorBindingLookup/.test(text);
     });
     expect(offenders.map((f) => relative(SRC_ROOT, f))).toEqual([]);
   });
@@ -74,9 +79,10 @@ describe('S3a verifier is UNMOUNTED — composed application and request path', 
   const savedEnv = { ...process.env };
 
   beforeAll(async () => {
-    // Prove the service starts with NO verification material: nothing may require it before S5.
+    // Prove the service starts with NO verification material and NO database configuration:
+    // nothing may require either before S5.
     for (const key of Object.keys(process.env)) {
-      if (/JWT|ISSUER|PUBLIC_KEY|SERVICE_TOKEN/i.test(key)) {
+      if (/JWT|ISSUER|PUBLIC_KEY|SERVICE_TOKEN|^PG|DATABASE|POSTGRES|INGEST_BINDING/i.test(key)) {
         delete process.env[key];
       }
     }
@@ -119,10 +125,11 @@ describe('S3a verifier is UNMOUNTED — composed application and request path', 
     const container = app.get(ModulesContainer);
     const tokens: string[] = [];
     let verifierInstances = 0;
+    const s3Classes = [ServiceTokenVerifier, ConnectorBinder, PgConnectorBindingLookup];
     for (const moduleRef of container.values()) {
       for (const [token, wrapper] of moduleRef.providers) {
         tokens.push(typeof token === 'function' ? token.name : String(token));
-        if (wrapper.metatype === ServiceTokenVerifier || wrapper.instance instanceof ServiceTokenVerifier) {
+        if (s3Classes.some((cls) => wrapper.metatype === cls || wrapper.instance instanceof cls)) {
           verifierInstances += 1;
         }
       }

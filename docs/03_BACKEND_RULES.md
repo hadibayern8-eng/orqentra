@@ -105,7 +105,7 @@ because IAM now publishes a token endpoint that looks like it implies a caller:
 | `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
 | `orqentra-api` → `orqentra-iam` token acquisition | **DOES NOT EXIST.** No client, no URL configuration, no call |
 | `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **unauthenticated** |
-| `orqentra-ingest` bearer validation | **NOT MOUNTED.** A service-token verifier exists in code (Item 12, S3a) but nothing on the request path calls it: `POST /v1/events` still validates no token and still accepts `organization_id` from the body. See "The ingest service-token verifier" below |
+| `orqentra-ingest` bearer validation | **NOT MOUNTED.** A service-token verifier (Item 12, S3a) and a tenant-scoped connector binder (S3b) exist in code, but nothing on the request path calls either: `POST /v1/events` still validates no token and still accepts `organization_id` from the body. See "The ingest service-token verifier" and "The ingest connector binding" below |
 
 **SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
 on, and the order matters in one direction only. **`orqentra-api` now validates the audience
@@ -159,6 +159,23 @@ unauthenticated `POST /v1/events` is still a 202 — a test S5 must INVERT, not 
 | Never throws, never logs | Every input, including non-strings and garbage, returns a result. No claim value and no library message leaves `verify()`. |
 
 The exact claim contract is in `docs/08_SECURITY_RULES.md` → "The ingest service-token verifier".
+
+### The ingest connector binding (Item 12, S3b) — built, NOT mounted
+
+`ConnectorBinder` takes a verified S3a principal plus the three identity values the existing
+`IngestEventDto` already carries (`organization_id`, `connector_id`, `source_system`) — no new
+request field and no public contract. It is not reachable from `POST /v1/events`; S5 mounts it after
+the verifier.
+
+| | |
+|---|---|
+| Driver | `pg` (^8.12.0, the version already in the lockfile for `orqentra-iam`) — raw, no ORM. `PgConnectorBindingLookup` needs only `connect()` from a pool and never builds one |
+| Configuration | **None in S3b.** The pool, its connection settings and their environment variables are S5's decision; the application starts with no PostgreSQL configuration, pinned by `service-token-unmounted.spec.ts` |
+| Split | `ConnectorBinder` decides (order, equality, persisted-state checks, closed outcomes) and holds no SQL. `PgConnectorBindingLookup` owns the one transaction and its SQL, exported as `CONNECTOR_BINDING_SQL` so a test pins the exact text |
+| Failure | Never throws, never logs. Any lookup failure becomes `unavailable`; `ConnectorBindingLookupFailed` carries fixed text and no cause |
+
+The security contract — authority, order, RLS, foreign-equals-missing — is in
+`docs/08_SECURITY_RULES.md` → "The ingest connector binding".
 
 ---
 
