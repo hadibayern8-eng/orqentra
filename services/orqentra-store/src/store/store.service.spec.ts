@@ -3,6 +3,7 @@ import { JoinService } from './join.service';
 import { ClickHouseWriterService } from './clickhouse.writer';
 import { NormalizedEventShape, JoinEntry } from './interfaces/join-entry.interface';
 import { AnomalyEvent } from './interfaces/anomaly-event.interface';
+import { HandleSink, SourceHandle } from './partition-commit-tracker';
 
 function makeNormalized(overrides: Partial<NormalizedEventShape> = {}): NormalizedEventShape {
   return {
@@ -67,20 +68,37 @@ function makeAnomaly(overrides: Partial<AnomalyEvent> = {}): AnomalyEvent {
 function makeCompleteEntry(
   normalizedOverrides: Partial<NormalizedEventShape> = {},
   anomalyOverrides: Partial<AnomalyEvent> = {},
+  handles: { normalized?: SourceHandle[]; anomaly?: SourceHandle[] } = {},
 ): JoinEntry {
   return {
     normalized: makeNormalized(normalizedOverrides),
     anomaly: makeAnomaly(anomalyOverrides),
     normalizedAt: Date.now() - 100,
+    anomalyAt: Date.now() - 50,
+    normalizedHandles: handles.normalized ?? [],
+    anomalyHandles: handles.anomaly ?? [],
   };
 }
 
-function makeTimedOutEntry(overrides: Partial<NormalizedEventShape> = {}): JoinEntry {
+function makeTimedOutEntry(overrides: Partial<NormalizedEventShape> = {}, handles: SourceHandle[] = []): JoinEntry {
   return {
     normalized: makeNormalized(overrides),
     anomaly: null,
     normalizedAt: Date.now() - 65000,
+    anomalyAt: 0,
+    normalizedHandles: handles,
+    anomalyHandles: [],
   };
+}
+
+/** A recording sink: which source records were marked done, in order. */
+function makeSink(): { sink: HandleSink; completed: string[] } {
+  const completed: string[] = [];
+  return { sink: { complete: (h) => completed.push(`${h.topic}@${h.offset}`) }, completed };
+}
+
+function handle(sink: HandleSink, topic: string, offset: string): SourceHandle {
+  return { topic, partition: 0, offset, epoch: 1, sink };
 }
 
 describe('StoreService', () => {
@@ -94,6 +112,7 @@ describe('StoreService', () => {
       receiveAnomaly: jest.fn(),
       drainComplete: jest.fn().mockReturnValue([]),
       drainTimedOut: jest.fn().mockReturnValue([]),
+      drainOrphanAnomalies: jest.fn().mockReturnValue([]),
       pendingCount: jest.fn().mockReturnValue(0),
     } as unknown as jest.Mocked<JoinService>;
 
@@ -106,78 +125,103 @@ describe('StoreService', () => {
     } as unknown as jest.Mocked<ClickHouseWriterService>;
 
     svc = new StoreService(joinService, writer);
-    // Initialize buffer without starting intervals
     svc.onModuleInit();
   });
 
-  afterEach(() => {
-    svc.onModuleDestroy();
+  afterEach(async () => {
+    await svc.onModuleDestroy();
   });
 
-  describe('receiveNormalized', () => {
-    it('delegates to JoinService.receiveNormalized', () => {
+  const drainComplete = () => (svc as unknown as { drainComplete(): void }).drainComplete();
+  const drainTimedOut = () => (svc as unknown as { drainTimedOut(): void }).drainTimedOut();
+  const drainOrphans = () => (svc as unknown as { drainOrphanAnomalies(): void }).drainOrphanAnomalies();
+  const bufferSize = () => (svc as unknown as { buffer: { size(): number } }).buffer.size();
+
+  describe('receive', () => {
+    it('delegates a normalized event and its source handle to the join window', () => {
+      const { sink } = makeSink();
+      const h = handle(sink, 'norm', '7');
       const event = makeNormalized();
-      svc.receiveNormalized(event);
-      expect(joinService.receiveNormalized).toHaveBeenCalledWith('evt-001', event);
+      svc.receiveNormalized(event, h);
+      expect(joinService.receiveNormalized).toHaveBeenCalledWith('evt-001', event, h);
     });
 
-    it('stores commitFn in pendingNormalizedCommits for later use', async () => {
-      const commitFn = jest.fn().mockResolvedValue(undefined);
-      const event = makeNormalized();
-      svc.receiveNormalized(event, commitFn);
-      // commitFn should NOT be called yet
-      expect(commitFn).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('receiveAnomaly', () => {
-    it('delegates to JoinService.receiveAnomaly', () => {
+    it('delegates an anomaly and its source handle to the join window', () => {
+      const { sink } = makeSink();
+      const h = handle(sink, 'anom', '3');
       const anomaly = makeAnomaly();
-      svc.receiveAnomaly('evt-001', 'org-abc', anomaly);
-      expect(joinService.receiveAnomaly).toHaveBeenCalledWith('evt-001', anomaly);
+      svc.receiveAnomaly('evt-001', 'org-abc', anomaly, h);
+      expect(joinService.receiveAnomaly).toHaveBeenCalledWith('evt-001', anomaly, h);
     });
   });
 
-  describe('write success', () => {
-    it('writes batch to ClickHouse via insertEvents', async () => {
-      joinService.drainComplete.mockReturnValue([makeCompleteEntry()]);
-      await svc.flushBuffer(); // drain + flush
-      // Need to trigger drain manually since intervals aren't running in tests
-      const entry = makeCompleteEntry();
-      const commitFn = jest.fn().mockResolvedValue(undefined);
-      svc.receiveNormalized(entry.normalized!, commitFn);
+  describe('handles complete ONLY after a successful ClickHouse write', () => {
+    it('a joined row completes BOTH streams source records after the write succeeds', async () => {
+      const { sink, completed } = makeSink();
+      const entry = makeCompleteEntry({}, {}, { normalized: [handle(sink, 'norm', '5')], anomaly: [handle(sink, 'anom', '9')] });
       joinService.drainComplete.mockReturnValue([entry]);
-
-      // Simulate drain cycle
-      const stored = svc.assembleStoredEvent(entry, true);
-      await writer.insertEvents([stored]);
-      expect(writer.insertEvents).toHaveBeenCalled();
-    });
-
-    it('calls commitFn after successful write', async () => {
-      const commitFn = jest.fn().mockResolvedValue(undefined);
-      const entry = makeCompleteEntry();
-      svc.receiveNormalized(entry.normalized!, commitFn);
-
-      joinService.drainComplete.mockReturnValue([entry]);
-      // Manually trigger a drain+flush cycle
-      (svc as unknown as { drainComplete(): void }).drainComplete();
+      drainComplete();
       await svc.flushBuffer();
 
-      expect(commitFn).toHaveBeenCalledTimes(1);
+      expect(writer.insertEvents).toHaveBeenCalledTimes(1);
+      expect(completed).toEqual(['norm@5', 'anom@9']);
     });
 
-    it('does not call commitFn if writer.insertEvents throws', async () => {
-      writer.insertEvents.mockRejectedValue(new Error('ClickHouse timeout'));
-      const commitFn = jest.fn().mockResolvedValue(undefined);
-      const entry = makeCompleteEntry();
-      svc.receiveNormalized(entry.normalized!, commitFn);
+    it('nothing is marked done while the write is still in flight', async () => {
+      const { sink, completed } = makeSink();
+      let release!: () => void;
+      writer.insertEvents.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+      joinService.drainComplete.mockReturnValue([makeCompleteEntry({}, {}, { normalized: [handle(sink, 'norm', '1')] })]);
+      drainComplete();
+      const flushing = svc.flushBuffer();
+      await new Promise((r) => setImmediate(r));
 
-      joinService.drainComplete.mockReturnValue([entry]);
-      (svc as unknown as { drainComplete(): void }).drainComplete();
+      expect(writer.insertEvents).toHaveBeenCalledTimes(1);
+      expect(completed).toEqual([]); // the write has not resolved
+      release();
+      await flushing;
+      expect(completed).toEqual(['norm@1']);
+    });
 
-      await expect(svc.flushBuffer()).rejects.toThrow('ClickHouse timeout');
-      expect(commitFn).not.toHaveBeenCalled();
+    it('a failed write completes NO handle and RETAINS the row, which is retried and then completes', async () => {
+      const { sink, completed } = makeSink();
+      writer.insertEvents.mockRejectedValueOnce(new Error('ClickHouse timeout'));
+      joinService.drainComplete.mockReturnValue([makeCompleteEntry({}, {}, { normalized: [handle(sink, 'norm', '4')], anomaly: [handle(sink, 'anom', '2')] })]);
+      drainComplete();
+      joinService.drainComplete.mockReturnValue([]);
+
+      await svc.flushBuffer(); // resolves - never rejects - after the failed attempt
+      expect(completed).toEqual([]);
+      expect(bufferSize()).toBe(1); // retained, not dropped
+
+      await new Promise((r) => setTimeout(r, 450)); // the first retry fires at 200 ms
+      expect(writer.insertEvents).toHaveBeenCalledTimes(2);
+      expect(writer.insertEvents.mock.calls[1][0].map((r) => r.event_id)).toEqual(['evt-001']); // the same row
+      expect(completed).toEqual(['norm@4', 'anom@2']);
+      expect(bufferSize()).toBe(0);
+    });
+
+    it('a normalized event that timed out without an anomaly completes only its normalized records', async () => {
+      const { sink, completed } = makeSink();
+      joinService.drainTimedOut.mockReturnValue([makeTimedOutEntry({}, [handle(sink, 'norm', '8')])]);
+      drainTimedOut();
+      await svc.flushBuffer();
+
+      const rows = writer.insertEvents.mock.calls[0][0];
+      expect(rows[0].join_complete).toBe(false);
+      expect(rows[0].anomaly_score).toBeNull();
+      expect(completed).toEqual(['norm@8']);
+    });
+
+    it('replayed duplicates of one event_id complete EVERY accumulated source record', async () => {
+      const { sink, completed } = makeSink();
+      joinService.drainComplete.mockReturnValue([makeCompleteEntry({}, {}, {
+        normalized: [handle(sink, 'norm', '5'), handle(sink, 'norm', '6')],
+        anomaly: [handle(sink, 'anom', '1'), handle(sink, 'anom', '2')],
+      })]);
+      drainComplete();
+      await svc.flushBuffer();
+      expect(completed).toEqual(['norm@5', 'norm@6', 'anom@1', 'anom@2']);
     });
 
     it('writes multiple events in one batch call', async () => {
@@ -187,37 +231,58 @@ describe('StoreService', () => {
         makeCompleteEntry({ event_id: 'evt-003', source_idempotency_key: 'sha256-003' }, { event_id: 'evt-003' }),
       ];
       joinService.drainComplete.mockReturnValue(entries);
-      (svc as unknown as { drainComplete(): void }).drainComplete();
+      drainComplete();
       await svc.flushBuffer();
       expect(writer.insertEvents).toHaveBeenCalledTimes(1);
       expect(writer.insertEvents.mock.calls[0][0]).toHaveLength(3);
     });
   });
 
-  describe('write failure — offset commit safety', () => {
-    it('does not commit normalized offsets when ClickHouse write fails', async () => {
-      writer.insertEvents.mockRejectedValue(new Error('write failure'));
-      const normCommit = jest.fn().mockResolvedValue(undefined);
-      const anomCommit = jest.fn().mockResolvedValue(undefined);
+  describe('orphan anomaly (deliberate skip)', () => {
+    it('an anomaly whose event never arrived completes its records with NO ClickHouse write', () => {
+      const { sink, completed } = makeSink();
+      joinService.drainOrphanAnomalies.mockReturnValue([{
+        normalized: null, anomaly: makeAnomaly(), normalizedAt: 0, anomalyAt: Date.now() - 61000,
+        normalizedHandles: [], anomalyHandles: [handle(sink, 'anom', '11'), handle(sink, 'anom', '12')],
+      }]);
+      drainOrphans();
+      expect(completed).toEqual(['anom@11', 'anom@12']);
+      expect(writer.insertEvents).not.toHaveBeenCalled();
+      expect(joinService.drainOrphanAnomalies).toHaveBeenCalledWith(60000);
+    });
+  });
 
-      const entry = makeCompleteEntry();
-      svc.receiveNormalized(entry.normalized!, normCommit);
-      svc.receiveAnomaly('evt-001', 'org-abc', entry.anomaly!, anomCommit);
-      joinService.drainComplete.mockReturnValue([entry]);
-      (svc as unknown as { drainComplete(): void }).drainComplete();
+  describe('shutdown', () => {
+    it('awaits the in-flight write, completes its records on success, and starts nothing new', async () => {
+      const { sink, completed } = makeSink();
+      let release!: () => void;
+      writer.insertEvents.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+      joinService.drainComplete.mockReturnValue([makeCompleteEntry({}, {}, { normalized: [handle(sink, 'norm', '1')] })]);
+      drainComplete();
+      void svc.flushBuffer();
+      await new Promise((r) => setImmediate(r));
 
-      await expect(svc.flushBuffer()).rejects.toThrow('write failure');
-      expect(normCommit).not.toHaveBeenCalled();
-      expect(anomCommit).not.toHaveBeenCalled();
+      const stopping = svc.onModuleDestroy();
+      release();
+      await stopping;
+      expect(completed).toEqual(['norm@1']);
     });
 
-    it('propagates ClickHouse error to caller', async () => {
-      const err = new Error('connection refused');
-      writer.insertEvents.mockRejectedValue(err);
-      const entry = makeCompleteEntry();
-      joinService.drainComplete.mockReturnValue([entry]);
-      (svc as unknown as { drainComplete(): void }).drainComplete();
-      await expect(svc.flushBuffer()).rejects.toThrow('connection refused');
+    it('a write that FAILS during shutdown leaves its records unresolved and is not retried', async () => {
+      const { sink, completed } = makeSink();
+      let fail!: (e: Error) => void;
+      writer.insertEvents.mockImplementationOnce(() => new Promise<void>((_, rej) => (fail = rej)));
+      joinService.drainComplete.mockReturnValue([makeCompleteEntry({}, {}, { normalized: [handle(sink, 'norm', '1')] })]);
+      drainComplete();
+      void svc.flushBuffer();
+      await new Promise((r) => setImmediate(r));
+
+      const stopping = svc.onModuleDestroy();
+      fail(new Error('shutdown write failed'));
+      await stopping;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(completed).toEqual([]);
+      expect(writer.insertEvents).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -279,52 +344,11 @@ describe('StoreService', () => {
     });
 
     it('throws if normalized is null', () => {
-      const entry: JoinEntry = { normalized: null, anomaly: makeAnomaly(), normalizedAt: 0 };
+      const entry: JoinEntry = { normalized: null, anomaly: makeAnomaly(), normalizedAt: 0, anomalyAt: 1, normalizedHandles: [], anomalyHandles: [] };
       expect(() => svc.assembleStoredEvent(entry, true)).toThrow(
         'Cannot assemble StoredEvent without a normalized event',
       );
     });
   });
 
-  describe('timed-out join flush', () => {
-    it('writes timed-out entries with join_complete = false', async () => {
-      const entry = makeTimedOutEntry();
-      joinService.drainTimedOut.mockReturnValue([entry]);
-      (svc as unknown as { drainTimedOut(): void }).drainTimedOut();
-      await svc.flushBuffer();
-
-      expect(writer.insertEvents).toHaveBeenCalledTimes(1);
-      const rows = writer.insertEvents.mock.calls[0][0];
-      expect(rows[0].join_complete).toBe(false);
-      expect(rows[0].anomaly_score).toBeNull();
-    });
-
-    it('commits normalized offset even for timed-out entries after write', async () => {
-      const commitFn = jest.fn().mockResolvedValue(undefined);
-      const entry = makeTimedOutEntry();
-      svc.receiveNormalized(entry.normalized!, commitFn);
-      joinService.drainTimedOut.mockReturnValue([entry]);
-      (svc as unknown as { drainTimedOut(): void }).drainTimedOut();
-      await svc.flushBuffer();
-      expect(commitFn).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('replay safety', () => {
-    it('assembleStoredEvent with same source_idempotency_key can be called twice without error', () => {
-      const entry = makeCompleteEntry({ source_idempotency_key: 'sha256-dup' });
-      const first = svc.assembleStoredEvent(entry, true);
-      const second = svc.assembleStoredEvent(entry, true);
-      expect(first.source_idempotency_key).toBe(second.source_idempotency_key);
-    });
-
-    it('insertEvents can be called twice with same rows without throwing (ClickHouse handles dedup)', async () => {
-      writer.insertEvents.mockResolvedValue(undefined);
-      const entry = makeCompleteEntry({ source_idempotency_key: 'sha256-replay' });
-      const rows = [svc.assembleStoredEvent(entry, true)];
-      await writer.insertEvents(rows);
-      await writer.insertEvents(rows); // replay — ReplacingMergeTree handles dedup
-      expect(writer.insertEvents).toHaveBeenCalledTimes(2);
-    });
-  });
 });

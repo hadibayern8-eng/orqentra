@@ -47,6 +47,15 @@ Services discover each other via Kubernetes DNS. URLs are never hardcoded.
   Every failure before the mark propagates, so the source offset is not committed. The guarantee is
   at-least-once: an ambiguous publish or a failed mark may yield one extra copy with the SAME
   `event_id`; that bounded duplicate is accepted, silent loss is not, and nothing here is exactly-once.
+- **Commit a partition only across a CONTIGUOUS run of completed records.** Kafka keeps one position
+  per partition, and committing N means everything below N is done. A consumer that finishes records
+  out of order (batching, a join window, retries) must never commit a record's own `offset + 1` as it
+  completes: that carries the position past earlier records still pending, and a restart then skips them
+  forever. Register each record on receipt; commit only the position after the highest contiguous run of
+  records that are durable or deliberately skipped; keep one commit in flight per partition; fence
+  completions by consumer-group epoch so a record from a revoked assignment can never mark or commit
+  anything in the new one. A failed write is retained and retried, not dropped. `orqentra-store` is the
+  reference (`src/store/partition-commit-tracker.ts`).
 
 ---
 

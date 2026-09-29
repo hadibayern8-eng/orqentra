@@ -6531,3 +6531,96 @@ Store delivery integrity is **CONFIRMED BY SOURCE TRACE / NOT YET RUNTIME-REPROD
 the buffer before its ClickHouse write, a failed write is only logged, and a later batch's offset commit
 can pass the lost rows. That is the next focused reliability slice. The six Platform Pipeline Hardening
 debts are unchanged.
+
+---
+
+## Platform Pipeline Hardening — store delivery integrity
+
+*The second correction under the descriptive owner Platform Pipeline Hardening (not a numbered phase). It
+closes permanent event loss in `orqentra-store`, which the validate slice recorded as NEXT.*
+
+**Two permanent-loss mechanisms, reproduced at runtime** against disposable Kafka and ClickHouse with the
+real, unmodified store code before any change. Each record committed its own `offset + 1` as it
+completed, and a Kafka commit covers everything below it, so completion order decided what was
+"committed":
+
+1. A failed ClickHouse write dropped its batch from memory. A later record then committed past it, and a
+   restart never replayed it.
+2. With no ClickHouse failure at all, a joined record committed past an earlier record still waiting in
+   the 60-second join window. A restart never replayed that record either.
+
+**The invariant now.** Each consumer (normalized, anomalies) registers every record on receipt in a
+per-partition tracker. A record becomes DONE only when its row is durably in ClickHouse, or when it is an
+approved deliberate skip. A partition is committed only to the position after the highest CONTIGUOUS run
+of DONE records, with one commit in flight at a time. A failed commit keeps DONE state and retries the
+latest watermark.
+
+**Rebalances are epoch-fenced.** `GROUP_JOIN` opens a new epoch for exactly the assigned partitions, and
+`REBALANCING`, `STOP`, `CRASH` and `DISCONNECT` invalidate them. A completion from an older epoch marks
+and commits nothing; the fence check and the commit call happen in one synchronous turn. kafkajs retries
+a rejected commit internally with the generation current at retry time. That retry can only carry a
+watermark computed from already-persisted records, so it is loss-safe.
+
+**Batches.** The batch buffer is one state machine (IDLE, PENDING, FLUSHING, RETRY_WAIT). Exactly one
+write is in flight. A snapshot leaves the queue only after its write succeeds. A failed or ambiguous write
+retries the SAME snapshot with backoff from 200 ms doubling to a 30 s cap, indefinitely. That stalls
+visibly rather than discarding (the frozen decision), and no promise can reject unhandled.
+
+**Joins.** Join entries carry ARRAYS of source handles for both streams, so a replayed duplicate
+`event_id` cannot overwrite an unresolved offset. A joined row completes both streams' records after its
+write; a timed-out event completes only its own.
+
+**Orphan anomaly rule.** An anomaly without its event waits 60 s from its own arrival, then is skipped:
+no row, no retroactive update, and its offset marked done. This also applies to an anomaly arriving after
+its event was stored. The skip remains recorded DLQ and data-quality debt.
+
+**Deliberate skips keep today's policy.** An empty record, unparseable JSON or a missing `event_id` is
+done at receipt; a row the writer skips for a bad timestamp is done with its batch.
+
+**Shutdown** awaits an in-flight write and then makes a best-effort commit of the valid watermark.
+Everything else stays uncommitted and replays.
+
+**Delivery is at-least-once, not exactly-once.** A replay can write the same `event_id`, and
+`orqentra.events` (`ReplacingMergeTree(processing_time) ORDER BY (organization_id, category, event_time,
+event_id)`) converges such copies on merge and under `FINAL`, which the API uses. It does NOT deduplicate
+on `source_idempotency_key`; the master documentation, the store README and the init SQL comment now say
+so.
+
+**Scope.** Seven production files in `services/orqentra-store/src`:
+- `store/store.service.ts`
+- `store/batch.buffer.ts`
+- `store/join.service.ts`
+- `store/interfaces/join-entry.interface.ts`
+- `kafka/normalized.consumer.ts`
+- `kafka/anomalies.consumer.ts`
+- new `store/partition-commit-tracker.ts`
+
+The ClickHouse writer is unchanged. There is no migration and no schema, topic, Kafka, ClickHouse or
+compose change. The only change in `infra/docker/clickhouse/init/01_events_table.sql` is a comment: its
+executable SQL hashes identically before and after.
+
+**Evidence.**
+- Store unit suite **112 total / 107 passed / 0 failed / 5 skipped**. The 5 skips are the
+  environment-gated real-infrastructure spec.
+- `scripts/test-store-delivery-harness.ps1` ran against a disposable KRaft broker (per-run cluster id)
+  and a disposable ClickHouse (per-run database): spec **5 / 5**, harness **9 / 9**, nothing skipped. It
+  proves scenarios A (failed write retained; a later record cannot commit past it), B (a join-window gap
+  holds the commit; restart replays), C (a stale epoch after a forced rebalance commits nothing; the
+  current epoch commits), D (orphan anomalies are skipped, so the partition keeps moving) and E (a failed
+  Kafka commit keeps DONE; restart replays and converges).
+- Non-vacuity: seven semantic mutations were all DETECTED and restored byte-identically (SHA-256):
+  remove-before-write, swallow-and-drop, per-record direct commit, DONE-before-persistence, accepting a
+  stale epoch, no orphan completion, and overwriting handles. The per-record commit mutation was also
+  detected by the real harness in scenarios B, C and E.
+
+**Still open (recorded, not changed here).**
+- consumer backpressure: memory can grow in a long outage, but nothing is discarded;
+- poison-row isolation and a DLQ: a permanently failing batch stalls;
+- the equal-version replacement nuance;
+- tenant scoping of the join key;
+- validation of correlation and forecast records;
+- the missing correlation and forecast tables;
+- the wrong default events-table name;
+- consumers that still commit parse failures past themselves elsewhere in the pipeline.
+
+The six original Platform Pipeline Hardening debts are unchanged.

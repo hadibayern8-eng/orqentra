@@ -1,4 +1,5 @@
 import type { AnomalyEvent } from './anomaly-event.interface';
+import type { SourceHandle } from '../partition-commit-tracker';
 
 export interface NormalizedEventShape {
   event_id: string;
@@ -55,4 +56,13 @@ export interface JoinEntry {
   normalized: NormalizedEventShape | null;
   anomaly: AnomalyEvent | null;
   normalizedAt: number;
+  /** When the FIRST anomaly for this event_id arrived (0 if none); an orphan's window runs from here. */
+  anomalyAt: number;
+  /**
+   * EVERY source record that contributed, per stream. Arrays, not one slot per event_id: a replayed
+   * duplicate must not overwrite an earlier record whose offset is still unresolved, or that offset
+   * could never complete and would hold its partition's commit watermark forever.
+   */
+  normalizedHandles: SourceHandle[];
+  anomalyHandles: SourceHandle[];
 }

@@ -7,10 +7,19 @@ import { JoinEntry, NormalizedEventShape } from './interfaces/join-entry.interfa
 import { AnomalyEvent } from './interfaces/anomaly-event.interface';
 import { CorrelationRecord } from './interfaces/correlation-record.interface';
 import { ForecastRecord } from './interfaces/forecast-record.interface';
+import { PartitionCommitTracker, SourceHandle } from './partition-commit-tracker';
 
+/**
+ * One row awaiting its ClickHouse write, with the source records it will retire. Their handles are
+ * completed only after the write succeeds - for a joined row, BOTH streams' records.
+ */
 interface PendingWrite {
   event: StoredEvent;
-  commitFns: Array<() => Promise<void>>;
+  handles: SourceHandle[];
+}
+
+function completeAll(handles: SourceHandle[]): void {
+  for (const h of handles) h.sink.complete(h);
 }
 
 @Injectable()
@@ -21,10 +30,8 @@ export class StoreService implements OnModuleInit, OnModuleDestroy {
   private drainInterval!: ReturnType<typeof setInterval>;
   private timeoutInterval!: ReturnType<typeof setInterval>;
 
-  // Track pending Kafka offset commit functions keyed by event_id.
-  // Committed only after successful ClickHouse write.
-  private readonly pendingNormalizedCommits = new Map<string, () => Promise<void>>();
-  private readonly pendingAnomalyCommits = new Map<string, () => Promise<void>>();
+  // One contiguous commit watermark per consumer (normalized, anomalies), retried from the tick.
+  private readonly trackers = new Set<PartitionCommitTracker>();
 
   private readonly joinWindowMs: number;
   private readonly batchMaxSize: number;
@@ -40,51 +47,52 @@ export class StoreService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
-    // maxAgeMs = 0: time-based flush driven by drainInterval below, not internally
-    this.buffer = new BatchBuffer<PendingWrite>(
-      this.batchMaxSize,
-      0,
-      (items) => this.writeBatch(items),
-    );
+    // A failed write keeps its snapshot and retries it (see BatchBuffer); nothing is dropped.
+    this.buffer = new BatchBuffer<PendingWrite>(this.batchMaxSize, (items) => this.writeBatch(items));
 
-    // Drain complete joins and flush batch every BATCH_MAX_AGE_MS (100ms)
+    // Every BATCH_MAX_AGE_MS (100ms): drain complete joins, start a write if none is in flight, and
+    // retry any commit watermark Kafka has not confirmed yet.
     this.drainInterval = setInterval(() => {
       this.drainComplete();
-      void this.buffer.flush().catch((err: unknown) => {
-        this.logger.error(
-          JSON.stringify({ msg: 'Batch flush error', error: String(err) }),
-        );
-      });
+      void this.buffer.flush();
+      for (const t of this.trackers) t.flushCommits();
     }, this.batchMaxAgeMs);
 
-    // Flush normalized events that never received an anomaly within the join window
+    // Normalized events that never received an anomaly, and anomalies that never received their event
     this.timeoutInterval = setInterval(() => {
       this.drainTimedOut();
+      this.drainOrphanAnomalies();
     }, 5000);
   }
 
-  onModuleDestroy(): void {
+  /**
+   * Shutdown: stop the timers, let an in-flight write finish (its handles complete only if it
+   * succeeded), then make a best-effort commit of the currently valid watermarks. Rows still queued
+   * or waiting in the join window were never marked done, so they stay uncommitted and are replayed.
+   */
+  async onModuleDestroy(): Promise<void> {
     clearInterval(this.drainInterval);
     clearInterval(this.timeoutInterval);
+    await this.buffer?.stop();
+    for (const t of this.trackers) t.flushCommits();
   }
 
-  receiveNormalized(event: NormalizedEventShape, commitFn?: () => Promise<void>): void {
-    this.joinService.receiveNormalized(event.event_id, event);
-    if (commitFn) {
-      this.pendingNormalizedCommits.set(event.event_id, commitFn);
-    }
+  /** A consumer registers its tracker so the store tick can retry unconfirmed commits. */
+  registerCommitTracker(tracker: PartitionCommitTracker): void {
+    this.trackers.add(tracker);
+  }
+
+  receiveNormalized(event: NormalizedEventShape, handle?: SourceHandle): void {
+    this.joinService.receiveNormalized(event.event_id, event, handle);
   }
 
   receiveAnomaly(
     eventId: string,
     _organizationId: string,
     anomaly: AnomalyEvent,
-    commitFn?: () => Promise<void>,
+    handle?: SourceHandle,
   ): void {
-    this.joinService.receiveAnomaly(eventId, anomaly);
-    if (commitFn) {
-      this.pendingAnomalyCommits.set(eventId, commitFn);
-    }
+    this.joinService.receiveAnomaly(eventId, anomaly, handle);
   }
 
   private drainComplete(): void {
@@ -101,18 +109,29 @@ export class StoreService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * An anomaly whose normalized event never arrived within its own window is deliberately SKIPPED:
+   * no row, no retroactive update (recorded debt). Its offsets complete so they cannot hold the
+   * anomaly partition's commit watermark forever.
+   */
+  private drainOrphanAnomalies(): void {
+    for (const entry of this.joinService.drainOrphanAnomalies(this.joinWindowMs)) {
+      this.logger.warn(
+        JSON.stringify({
+          msg: 'Orphan anomaly skipped: no normalized event within the join window',
+          event_id: entry.anomaly?.event_id,
+          organization_id: entry.anomaly?.organization_id,
+          source_records: entry.anomalyHandles.length,
+        }),
+      );
+      completeAll(entry.anomalyHandles);
+    }
+  }
+
   private enqueueEntry(entry: JoinEntry, joinComplete: boolean): void {
     if (!entry.normalized) return;
-    const eventId = entry.normalized.event_id;
     const stored = this.assembleStoredEvent(entry, joinComplete);
-
-    const commitFns: Array<() => Promise<void>> = [];
-    const normFn = this.pendingNormalizedCommits.get(eventId);
-    const anomFn = this.pendingAnomalyCommits.get(eventId);
-    if (normFn) { commitFns.push(normFn); this.pendingNormalizedCommits.delete(eventId); }
-    if (anomFn) { commitFns.push(anomFn); this.pendingAnomalyCommits.delete(eventId); }
-
-    this.buffer.add({ event: stored, commitFns });
+    this.buffer.add({ event: stored, handles: [...entry.normalizedHandles, ...entry.anomalyHandles] });
   }
 
   assembleStoredEvent(entry: JoinEntry, joinComplete: boolean): StoredEvent {
@@ -164,9 +183,11 @@ export class StoreService implements OnModuleInit, OnModuleDestroy {
   private async writeBatch(items: PendingWrite[]): Promise<void> {
     const rows = items.map((i) => i.event);
 
-    // ClickHouse write — Kafka offsets committed only after this succeeds.
-    // ClickHouse ReplacingMergeTree on source_idempotency_key handles duplicate
-    // rows from Kafka replays transparently.
+    // ClickHouse write first. If it throws, NO handle completes and the buffer retains this batch.
+    // At-least-once, not exactly-once: a replay can write the same event_id again. orqentra.events is
+    // ReplacingMergeTree(processing_time) ORDER BY (organization_id, category, event_time, event_id),
+    // so such copies converge by event_id on merge and under FINAL - it does NOT dedup on
+    // source_idempotency_key. Rows the writer skips for a bad timestamp complete with the batch.
     await this.writer.insertEvents(rows);
 
     this.logger.log(
@@ -178,9 +199,8 @@ export class StoreService implements OnModuleInit, OnModuleDestroy {
       }),
     );
 
-    // Commit Kafka offsets — reached only on write success
-    const allCommits = items.flatMap((i) => i.commitFns);
-    await Promise.all(allCommits.map((fn) => fn()));
+    // Only now are these source records done; each tracker commits only a contiguous watermark.
+    completeAll(items.flatMap((i) => i.handles));
   }
 
   async storeCorrelation(record: CorrelationRecord): Promise<void> {

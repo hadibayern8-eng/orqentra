@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/commo
 import { Kafka, Consumer } from 'kafkajs';
 import { StoreService } from '../store/store.service';
 import { NormalizedEventShape } from '../store/interfaces/join-entry.interface';
+import { PartitionCommitTracker, SourceHandle } from '../store/partition-commit-tracker';
 
 @Injectable()
 export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
@@ -20,6 +21,7 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
   }
   private readonly logger = new Logger(NormalizedConsumer.name);
   private consumer!: Consumer;
+  private tracker!: PartitionCommitTracker;
 
   private readonly topic: string;
   private readonly brokers: string[];
@@ -39,6 +41,18 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
       groupId: `${process.env.KAFKA_CONSUMER_GROUP ?? 'orqentra-store'}-normalized`,
     });
 
+    // Offsets are committed ONLY as a per-partition contiguous watermark of records whose rows are
+    // durable (or deliberately skipped) - never per record, never in completion order.
+    this.tracker = new PartitionCommitTracker('normalized', (topic, partition, offset) =>
+      this.consumer.commitOffsets([{ topic, partition, offset }]),
+    );
+    const { GROUP_JOIN, REBALANCING, STOP, CRASH, DISCONNECT } = this.consumer.events;
+    this.consumer.on(GROUP_JOIN, (e) => this.tracker.onAssigned(e.payload.memberAssignment));
+    for (const ev of [REBALANCING, STOP, CRASH, DISCONNECT] as const) {
+      this.consumer.on(ev, () => this.tracker.invalidate());
+    }
+    this.storeService.registerCommitTracker(this.tracker);
+
     await this.consumer.connect();
     await this.consumer.subscribe({ topic: this.topic, fromBeginning: false });
 
@@ -46,7 +60,11 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
       autoCommit: false,
       eachMessage: async ({ topic, partition, message, heartbeat }) => {
         await heartbeat();
-        if (!message.value) return;
+        const handle = this.tracker.register(topic, partition, message.offset);
+        if (!message.value) {
+          this.skip(handle); // deliberate skip (existing policy): an empty record holds no event
+          return;
+        }
 
         let parsed: unknown;
         try {
@@ -55,15 +73,20 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
           this.logger.warn(
             JSON.stringify({ msg: 'Failed to parse normalized event JSON', topic, partition, offset: message.offset }),
           );
+          this.skip(handle); // deliberate skip (existing policy; DLQ is separate debt)
           return;
         }
 
         const event = parsed as NormalizedEventShape;
-        const offsetToCommit = (BigInt(message.offset) + 1n).toString();
-        const commitFn = () =>
-          this.consumer.commitOffsets([{ topic, partition, offset: offsetToCommit }]);
+        if (typeof event?.event_id !== 'string' || event.event_id.length === 0) {
+          this.logger.warn(
+            JSON.stringify({ msg: 'Normalized event without event_id skipped', topic, partition, offset: message.offset }),
+          );
+          this.skip(handle);
+          return;
+        }
 
-        this.storeService.receiveNormalized(event, commitFn);
+        this.storeService.receiveNormalized(event, handle);
 
         this.logger.debug(
           JSON.stringify({
@@ -81,6 +104,10 @@ export class NormalizedConsumer implements OnModuleInit, OnModuleDestroy {
     this.connected = true;
 
     this.logger.log(`NormalizedConsumer subscribed to ${this.topic}`);
+  }
+
+  private skip(handle: SourceHandle): void {
+    handle.sink.complete(handle);
   }
 
   async onModuleDestroy(): Promise<void> {

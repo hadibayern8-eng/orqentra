@@ -272,6 +272,20 @@ and provider before anything wires them.
 - **Warm the consumer up before asserting on offsets.** A consumer subscribed with
   `fromBeginning: false` never sees a record produced before its group join completes; produce a
   harmless record until the group commits past it, then assert relative to that baseline.
+- **A sink stage (Kafka -> database) is proved against a real broker AND the real database.**
+  `scripts/test-store-delivery-harness.ps1` adds a disposable ClickHouse (per-run database and
+  credentials) to the disposable broker, and its spec refuses to run unless the cluster id matches, its
+  per-run database exists, and no `orqentra` database exists on that server. Its scenarios are the
+  shape to copy:
+  - a genuinely failing write (the table absent) is retained, and a later record cannot commit past it;
+  - a record still in a join window holds the commit, and a restart replays it;
+  - a rebalance forced by a second group member makes the old epoch's completion commit nothing. The
+    member takes the partition deterministically because its client id sorts first under the
+    round-robin assigner;
+  - an orphan is skipped after its window, so its partition keeps moving;
+  - an injected Kafka commit failure after a successful write keeps DONE state, and a restart replays.
+- **Prove a restart replay against a LIVE consumer.** "Record X was not redelivered" is vacuous if the
+  restarted consumer is dead. Produce a fresh record and require the new instance to receive it.
 - **Unit tests for a dedup stage use a STATEFUL stand-in**, so a "redelivery" is a real second call
   against whatever the first left behind — not a scripted return value — and they assert the exact
   order `exists` → publish → mark, the failure of each step, and the bounded concurrent duplicate

@@ -1,8 +1,11 @@
 -- =============================================================================
 -- ClickHouse initialization — orqentra.events table
 -- This is the central event store. All normalized events land here.
--- Uses ReplacingMergeTree so re-processed events (same source_idempotency_key)
--- replace older versions rather than creating duplicates.
+-- ReplacingMergeTree(processing_time) keyed by the ORDER BY tuple
+-- (organization_id, category, event_time, event_id): a re-processed event with the SAME
+-- event_id converges to one row on merge, and reads using FINAL see one row. It does NOT
+-- deduplicate on source_idempotency_key, and it is not exactly-once: until a merge, a
+-- query without FINAL can see a replayed copy.
 --
 -- Production: 4-tier storage policy (hot SSD → warm HDD → cold S3 → archive S3 Glacier)
 --             TTL MOVE rules reference named volumes defined in storage_configuration.
