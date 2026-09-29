@@ -4457,6 +4457,10 @@ platform debt and were deliberately left untouched by this slice.** What is now 
 sufficient for S5: a Business Central connector cannot be registered or updated through the supported
 application path without declaring the event families its future sync will emit.
 
+> **SUPERSEDED in part (Item 12, 2026-09-29):** `orqentra-ingest` authentication has since been DELIVERED
+> and is enforced in real development. The other three items moved to **Platform Pipeline Hardening**. See
+> **Item 12 — FINAL CLOSEOUT (S6)** at the end of this document.
+
 ### Evidence
 
 - **Business Central + ConnectorService + composition — 0 failures.** New cases: create accepts the
@@ -4584,6 +4588,10 @@ A new generic `IConnectorRawEventDispatcher` (plus its implementation and the na
 client) owns the internal URL, deterministic serialization, the send, classification and disposal — and
 owns no claims, checkpoints, mapping, vendor URL or health. No authentication is sent: the ingest service
 enforces none, and a token nothing validates would be theatre. That gap remains recorded platform debt.
+
+> **SUPERSEDED (Item 12 S5a, `74f2030`; live since the 2026-09-29 cutover):** this same generic dispatcher now
+> acquires an organization-scoped IAM service token and sends `Authorization: Bearer`, and `orqentra-ingest`
+> enforces it. See **Item 12 — FINAL CLOSEOUT (S6)**.
 
 > **Item 11, O3a hardened this boundary.** The 15-second bound MOVED from `HttpClient.Timeout` to one
 > linked deadline the dispatcher owns; the client now carries `Timeout.InfiniteTimeSpan`, redirects,
@@ -5289,6 +5297,12 @@ needs its own audit first.
 - a generic `retry_policy` / `rate_limit_policy` runtime policy engine
 - future Business Central connector-suite features: Backfill, dedicated UI, live acceptance, overlap
   refinement
+
+> **SUPERSEDED (Item 12 closeout, S6):** ingest authentication is **DELIVERED** — the body `organization_id`
+> is no longer authority; the token's organization is. The pipeline items above (global event-type
+> enforcement, validate/classify placeholders, the classify `source_raw` defect, DLQ alignment, the mapping
+> interpreter, the runtime policy engine) were **not** Item 12 deliveries: they moved to the descriptive owner
+> **Platform Pipeline Hardening**. See **Item 12 — FINAL CLOSEOUT (S6)**.
 
 **Status:** **Phase C+ RESOLVED. ITEM 10 DONE. Second connector DELIVERED AS FRAMEWORK PROOF.** V038 APPLIED
 TO REAL DEVELOPMENT and FROZEN (`c84e025f…d565`); no V039. **Next: ITEM 11 — HARDEN ODOO AS REFERENCE
@@ -6105,8 +6119,9 @@ pass-through and the question of a source-neutral safe-failure contract.
 > **SUPERSEDED — this is the O2c checkpoint status, accurate on 2026-09-20.** O2c was reviewed and pushed
 > (`7434af4`), and O3, O4, O5 and the RequiredEventTypes closure have all since been delivered and pushed.
 > **V040 is no longer "absent, not reserved" — it is APPLIED and FROZEN**, and it is the real-development
-> head. Connector Scheduler Identity and Item 12 remain NOT STARTED, which is still true. The authoritative
-> current status is the **Item 11 — FINAL CLOSEOUT** section at the end of this document.
+> head. Connector Scheduler Identity remains NOT STARTED. *(Item 12 was NOT STARTED at that time; it has
+> since been delivered and is CLOSED — see **Item 12 — FINAL CLOSEOUT (S6)**.)* The authoritative Item 11
+> status is the **Item 11 — FINAL CLOSEOUT** section near the end of this document.
 
 
 ### RequiredEventTypes (Item 11 closure) — ODOO'S NULL IS THE CORRECT DECLARATION
@@ -6268,9 +6283,17 @@ high-priority Item 12 debt is **`orqentra-ingest` authentication**. Item 12 is *
 > ingest service-token verifier) and S3b (the tenant-scoped connector binding) — all pushed — and S4,
 > below. Ingest authentication is still **not enforced**: that is S5.
 
+> **SUPERSEDED AGAIN — Item 12 is DONE / CLOSED.** S4, S5a and S5b were delivered and pushed, the real-
+> development cutover ran on 2026-09-29, and ingest authentication is **enforced**. See **Item 12 — FINAL
+> CLOSEOUT (S6)** at the end of this document.
+
 ---
 
 ## Item 12, S4 — dispatcher authentication FOUNDATION (built, NOT wired)
+
+> **SUPERSEDED BY S5a (`74f2030`):** the S4 provider is registered and the dispatcher sends
+> `Authorization: Bearer` on every dispatch. The "unchanged / nothing registers" statements below describe
+> the S4 commit (`f941b3a`) only.
 
 The generic connector → ingest dispatcher is still the ONE place a raw event leaves `orqentra-api`
 (Odoo Sync, Odoo Backfill and Business Central Sync all go through `IConnectorRawEventDispatcher`), and
@@ -6312,3 +6335,157 @@ factory were corrected.
 **Activation.** S5a is committed locally only. The real-development activation — service principal,
 `orqentra_ingest` role, API and ingest configuration, rebuilt ingest image — is S5b, reviewed separately,
 and the S5 commits are pushed only after it succeeds.
+
+> **SUPERSEDED — activation is DONE.** S5a (`74f2030`) and the S5b tooling (`a92e7f7`) are pushed, the
+> runtime-only real-development cutover ran on 2026-09-29, and `93f9b8b` made the cutover suite phase-aware
+> afterwards. See **Item 12 — FINAL CLOSEOUT (S6)** below.
+
+---
+
+## Item 12 — FINAL CLOSEOUT (S6) — AUTHENTICATED INGEST SECURITY WORKSTREAM
+
+> **ITEM 12 IS DONE / CLOSED.** This section is the authoritative current status for Item 12. Every earlier
+> Item 12 "built, NOT mounted / NOT wired / committed locally / pending activation" statement is a
+> checkpoint — true when written, superseded here.
+
+### Ledger — ten entries: nine Git commits and one runtime-only cutover
+
+| Slice | Purpose | Commit | Status |
+|---|---|---|---|
+| **S1a** | IAM service-token issuance (`POST /v1/auth/service-token`) | `1b74188` | **DONE + PUSHED** |
+| **S1b** | `orqentra-api` audience / `token_use` enforcement at authentication | `f34bad0` | **DONE + PUSHED** |
+| **S2** | `orqentra_ingest` least-privilege grant model and real-PostgreSQL proof | `b1d402c` | **DONE + PUSHED** |
+| **S3a** | Ingest service-token verifier | `7b1e60c` | **DONE + PUSHED** |
+| **S3b** | Tenant-scoped connector binding, real RLS proof | `dd93bd0` | **DONE + PUSHED** |
+| **S4** | `orqentra-api` IAM token-acquisition provider | `f941b3a` | **DONE + PUSHED** |
+| **S5a** | Authenticated ingest composition: verifier and binder mounted, provider wired | `74f2030` | **DONE + PUSHED** |
+| **S5b** | Operator / cutover tooling | `a92e7f7` | **DONE + PUSHED** |
+| **S5 cutover** | Live real-development activation | *none — runtime-only, 2026-09-29* | **DONE** |
+| **Post-cutover correction** | Phase-aware cutover-suite invariant (test-only) | `93f9b8b` | **DONE + PUSHED** |
+| **S6** | Final verification and documentation closeout | *this section* | **CLOSEOUT** |
+
+`79b1698` is pre-Item-12 documentation alignment and is **not** an Item 12 delivery commit.
+
+### Final architecture
+
+Authenticated service-to-service ingest with tenant/connector RLS binding:
+
+connector → generic raw-event dispatcher (`ConnectorRawEventDispatcher`) → IAM organization-scoped service
+token (cached per organization) → `Authorization: Bearer` → `orqentra-ingest` `POST /v1/events` → service-token
+verifier → trusted principal → body `organization_id` must EQUAL the token's organization (equality only; the
+token is the tenant authority) → connector binding (exists in the token's organization, enabled, exact
+`source_system`) → transaction-local RLS read as a DIRECT LOGIN of `orqentra_ingest` → the existing Kafka
+publication, keyed on the binding's identity.
+
+**Public behaviour.** All authentication verification failures answer one generic `401` with
+`WWW-Authenticate: Bearer`. Binding refusals answer the generic `403` (a foreign connector is
+indistinguishable from a missing one); a malformed request identity answers `400`; a binding-database
+failure answers `503`; a Kafka failure after a successful binding keeps the existing `500`. Exactly `202`
+is the only dispatch acknowledgement. `GET /health` and `GET /health/ready` stay anonymous. The full status
+table is in `docs/05_API_SPEC.md`; the security rules are in `docs/08_SECURITY_RULES.md`.
+
+**Dispatcher semantics are unchanged by the cutover.** Acquisition transient failure →
+`TransientFailed + DefinitelyNotSent`; acquisition protocol/configuration failure →
+`ProtocolFailedBeforeSend` (`ProtocolFailed + DefinitelyNotSent`); no token refresh or replay on an ingest
+401; one attempt is one POST. Odoo releases a claim only on the complete `TransientFailed + DefinitelyNotSent`
+pair.
+
+### Current truth
+
+- **Real development is S5-active.** `orqentra-ingest` runs the S5 image through
+  `docker-compose.ingest-auth.yml`; the service principal (client id `orqentra-api-connector-dispatch`) is
+  configured; anonymous `POST /v1/events` answers 401.
+- **`orqentra_ingest` is provisioned** with the frozen posture — LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT,
+  NOCREATEDB, NOCREATEROLE, NOREPLICATION, no memberships, owns nothing — and exactly the approved privilege
+  surface: CONNECT on the database, USAGE on schema `public`, SELECT on `connectors`. PostgreSQL's built-in
+  PUBLIC defaults (for example TEMP on the database) apply to every role and are not Item 12 grants. The
+  committed S2 script `infra/docker/postgres/operator/orqentra_ingest_grants.sql` remains the only grant
+  authority.
+- **Migration.** V040 remains the frozen head (`b216879a…c440`); V041 is absent. **Item 12 added no
+  migration.**
+- **No functional production code changed in S6.** S6 corrected documentation and four stale source comments,
+  aligned `services/orqentra-ingest/.env.example` placeholder names, made the three disposable real-PostgreSQL
+  harnesses phase-aware (`scripts/lib/ingest-dev-role-state.ps1`, proven by
+  `scripts/test-ingest-dev-role-state.ps1`), and added `INGEST_AUTH_DISABLED` to the runtime tool's
+  forbidden-bypass test.
+
+### Rollback assets — retained
+
+| Asset | Disposition |
+|---|---|
+| Docker image `orqentra-ingest:pre-s5` | **RETAINED** until a later operator decision explicitly closes the rollback window. Rollback restores the previous build, never an optional-auth mode, and never touches RLS, grants or the role. |
+| DPAPI credential stores (`.orqentra-sp-api.xml`, `.orqentra-sp-iam.xml`, `.orqentra-pg-ingest.xml`) | **RETAINED** — live credentials, outside the repository. |
+| `ingest-runtime.ps1`, `ingest-db-credential.ps1`, `ingest-service-principal.ps1` | **RETAINED** — container recreation, password rotation, principal rotation and disable. |
+| `ingest-auth-cutover.ps1` (+ `lib/ingest-cutover-checks.ps1`) | **RETAINED as a ONE-SHOT HISTORICAL CUTOVER TOOL.** Its frozen-origin guard (origin/main must be the S4 commit) now refuses by design and is not weakened. |
+
+Service tokens already issued stay valid until expiry (at most 900 seconds) after a principal is rotated or
+disabled. Removing the role is a manual, recorded operator decision (`docs/08_SECURITY_RULES.md`).
+
+### Debt disposition
+
+| Debt | Disposition |
+|---|---|
+| **`orqentra-ingest` authentication** | **DELIVERED** by Item 12 |
+| Global `event_type_definitions` enforcement in validate/classify | Moved to **Platform Pipeline Hardening** |
+| Replacing the validate/classify permissive contract placeholders | Moved to **Platform Pipeline Hardening** |
+| Classify comparing declared types against `source_raw` instead of the event type | Moved to **Platform Pipeline Hardening** |
+| DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** |
+| Generic `ues_mapping` interpretation | Moved to **Platform Pipeline Hardening** |
+| Runtime `retry_policy` / `rate_limit_policy` policy engine | Moved to **Platform Pipeline Hardening** |
+| `GlobalExceptionFilter` message pass-through | Platform debt (unchanged) |
+| `default(ConnectorDispatchResult)` | Generic hardening candidate — not Item 12 closure work |
+| Connector Scheduler Identity | Separate security frontier — NOT STARTED |
+| IAM mixed-case `organizationId` input (minted verbatim; ingest refuses it — fails closed) | Recorded fail-closed IAM hardening debt |
+| Unvalidated caller `X-Request-Id` forwarded to Kafka and logs | Pre-existing, non-Item-12 debt |
+
+**Platform Pipeline Hardening** is a descriptive owner, **not** a numbered roadmap phase. None of the moved
+items was implemented by Item 12, and none was pulled into S6.
+
+### Closing evidence (S6 gate, 2026-09-29)
+
+These counts **supersede every earlier Item 12 total** (for example S4's 3984-case API figure and S3b's
+294-case ingest figure), because S5a added tests after those were recorded.
+
+| Gate | Result |
+|---|---|
+| Full API, under the AUTHORITATIVE RLS harness (restricted `orqentra_api` against the disposable `orqentra_rls_test`, V040) | **4050 total / 4002 passed / 0 failed / 48 skipped** — **zero** PostgreSQL/RLS skips; the 48 are the 38 established Vault-gated cases plus the 10 S5 end-to-end cases, which run in the E2E harness below |
+| Full `orqentra-ingest` Jest | **390 total / 337 passed / 0 failed / 53 skipped** — the 53 are the two real-PostgreSQL suites, run below |
+| Full `orqentra-iam` Jest | **572 total / 431 passed / 0 failed / 141 skipped**; the 141 infrastructure-gated cases then ran in `test-mfa-proof-harness.ps1`: **141 / 141** |
+| `test-ingest-rls-harness.ps1` (S2) | **73 / 73** |
+| `test-ingest-binding-rls-harness.ps1` (S3b) | **20 / 20**; integration spec **37 / 37**, nothing skipped |
+| `test-ingest-activation-harness.ps1` (S5b) | **38 / 38** |
+| `test-ingest-auth-e2e-harness.ps1` (S5a) | **18 / 18**; mounted-ingest spec **16 / 16**; .NET end-to-end **10 / 10, 0 skipped** |
+| `test-ingest-auth-cutover.ps1` (post-cutover) | **56 / 56** |
+| `test-ingest-dev-role-state.ps1` (S6, hermetic) | **63 / 63** |
+| `test-ingest-service-principal` / `-db-credential` / `-runtime` | **53 / 53**, **47 / 47**, **65 / 65** |
+| `test-run-api-local` / `test-run-iam-local` / `test-start-local-dev` | **102 / 102**, **47 / 47**, **80 / 80** |
+
+**Live real development** (read-only, after the normal `start-local-dev.ps1` restart): IAM `/v1/health`, API
+`/health` and `/health/ready`, and ingest `/health` and `/health/ready` all answer 200. The IAM service-token
+route is mapped (a bogus credential gets 401, not 404), and `ingest-service-principal.ps1 -Action status`
+reports `configured`. `ingest-db-credential.ps1 -Action verify-role` passes, including the SCRAM direct
+login. `ingest-runtime.ps1 -Action status` reports the authenticated configuration, role `orqentra_ingest`,
+and the `pre-s5` snapshot present. An anonymous `POST /v1/events` answers
+`401 {"statusCode":401,"message":"Unauthorized"}` with `WWW-Authenticate: Bearer`.
+
+**Non-vacuity.** Eleven S6 mutation probes were all DETECTED and restored byte-identically (SHA-256):
+- five against the shared role-state invariant (snapshot comparison, lookalike names, existence without
+  posture verification, exit code without evidence, refusing the zero-role phase);
+- three against the harnesses' use of it;
+- three against the bypass-name guard.
+
+The guard probes exposed a **pre-existing vacuous check**. `test-ingest-runtime.ps1` 13g scanned
+`services/*/src` as a git pathspec, which matched no file. It now uses `:(glob)services/*/src/**`, and a new
+anti-vacuity check, 13g-0, requires the scan to include `ingest-env.ts`.
+
+**Environment note, not a finding.** One earlier full-API attempt aborted when the test host crashed natively
+inside librdkafka (`rd_kafka_metadata`, reached from `KafkaTelemetryWarmup`). That health-telemetry code is
+unchanged since `d238cd4`. The identical rerun completed cleanly with the counts above.
+
+**Known non-blocking baseline, unchanged.** `test-start-local-stack` has a pre-existing 91/1 result that was
+reproduced on the clean S5a baseline and is unrelated to S5b/S6. S6 did not run, edit or fix that suite.
+
+### Next
+
+Item 12 is closed. No next numbered phase is opened by this closeout: **Platform Pipeline Hardening** and
+Connector Scheduler Identity are separate frontiers, and S6 does not start either.

@@ -23,7 +23,8 @@
       G. scans both servers' output for the client secret and private-key material.
 
     Real development is never written: the only real-development interaction is the S3b harness's
-    read-only check that no orqentra_ingest role exists there, before and after. Keys, secrets and
+    read-only, phase-aware role-state check (scripts/lib/ingest-dev-role-state.ps1: no orqentra_ingest*
+    role, or exactly the verified literal role, with an identical full snapshot before and after). Keys, secrets and
     passwords are generated per run, passed by environment or stdin (never argv), never printed, and the
     working directory holding them is deleted at the end.
 #>

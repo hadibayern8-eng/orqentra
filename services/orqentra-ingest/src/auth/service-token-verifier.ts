@@ -14,9 +14,9 @@ import {
 /**
  * WHY a token was refused — a CLOSED internal classification, and nothing more.
  *
- * It is not an HTTP status, not an error code and not a client contract: public failure semantics
- * are decided when S5 mounts this verifier on POST /v1/events. It exists so that decision, and the
- * tests, can tell the refusals apart. It never carries a claim value — a rejected token is
+ * It is not an HTTP status, not an error code and not a client contract: the public failure semantics
+ * belong to ServiceTokenGuard on POST /v1/events (S5a), which maps EVERY rejection class to the same
+ * generic 401. It exists so the tests can tell the refusals apart. It never carries a claim value — a rejected token is
  * attacker-controlled text, and echoing any of it into a log, a response or a diagnostic would let
  * an unauthenticated caller write into them.
  */
@@ -99,11 +99,12 @@ type UntrustedClaims = Readonly<Record<string, unknown>>;
 /**
  * Verifies an orqentra-iam SERVICE token addressed to orqentra-ingest (Item 12, S3a).
  *
- * <h3>NOT MOUNTED</h3>
+ * <h3>MOUNTED (S5a)</h3>
  * <p>
- * Nothing in the live request path constructs or calls this class: AppModule does not import it,
- * POST /v1/events does not consult it, and the service needs no key or issuer configuration to start.
- * S5 mounts it fail-closed. The unmounted state is pinned by service-token-unmounted.spec.ts.
+ * IngestAuthModule constructs exactly one instance from the validated JWT_PUBLIC_KEY and JWT_ISSUER,
+ * and ServiceTokenGuard consults it on POST /v1/events only, fail-closed: the service does not start
+ * without that configuration, and /health and /health/ready stay anonymous. The mounted state is pinned
+ * by ingest-auth-mounted.spec.ts.
  * </p>
  *
  * <h3>What it establishes, and what it does not</h3>
@@ -112,7 +113,8 @@ type UntrustedClaims = Readonly<Record<string, unknown>>;
  * organization. It says nothing about any CONNECTOR: IAM is not the connector authority and performs
  * no connector lookup. Whether a connector id exists, is enabled and belongs to that organization is
  * the tenant-scoped binding query (S3b), and whether the request body's organization matches the
- * token's is the orchestration S5 mounts. Neither belongs here.
+ * token's is ConnectorBinder's equality check, run after this verifier on the mounted route. Neither
+ * belongs here.
  * </p>
  *
  * <h3>It never throws and never logs</h3>

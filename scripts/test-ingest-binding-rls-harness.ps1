@@ -10,7 +10,10 @@
     create it for real development too. S3b must prove the binding as that EXACT role, so this
     harness starts its own postgres:16-alpine container, on its own Docker network, with a per-run
     random owner password, and destroys the whole thing afterwards. Real development is only ever
-    READ, to prove the role still does not exist there.
+    READ: phase-aware since the S5 cutover (Item 12, S6), via scripts/lib/ingest-dev-role-state.ps1.
+    Real development must hold either no orqentra_ingest* role or exactly the literal role that the
+    committed verify-role helper accepts, and a full role snapshot must be IDENTICAL before and after
+    the run - this harness never changes real-development role or grant state.
 
     WHAT RUNS, AND WHAT IS REAL:
       * the repository's Flyway chain, V001 -> V040, into the disposable cluster;
@@ -42,6 +45,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib\local-postgres-credential.ps1')
+. (Join-Path $PSScriptRoot 'lib\ingest-dev-role-state.ps1')
 
 # ── Names ─────────────────────────────────────────────────────────────────────────────────────────
 $Container  = 'orqentra-ingest-binding-rls-disposable'
@@ -110,16 +114,24 @@ function Remove-Disposable {
 }
 
 $specExit = 1
+$DevStateBefore = $null
 try {
     Write-Host ''
     Write-Host '=== 0. Pre-flight (real development is READ, never written) ===' -ForegroundColor Cyan
 
     $script:DevOwnerPw = Get-LocalPostgresOwnerPassword
-    $devRoleBefore = DevReadOnly "SELECT count(*) FROM pg_roles WHERE rolname='$Role'"
-    Check "real development has no $Role role before the run (found $devRoleBefore)" ($devRoleBefore -eq '0')
+    # Phase-aware: no orqentra_ingest* role (pre-activation) or exactly the literal role the committed
+    # verify-role helper accepts (post-activation). Anything else refuses the run.
+    $DevStateBefore = Read-IngestDevRoleState -OwnerPassword $script:DevOwnerPw
+    Check 'real-development role state is readable before the run' $DevStateBefore.Readable
+    $pre = Test-IngestDevRolePreflight -State $DevStateBefore -ScriptsDir $PSScriptRoot -OwnerPassword $script:DevOwnerPw
+    Check "real-development role state is safe for its phase before the run: $($pre.Phase)$(if ($pre.Refusals.Count) { ' - ' + ($pre.Refusals -join '; ') })" ($pre.Refusals.Count -eq 0)
+    if ($pre.RolePresent) { Check "the committed verify-role helper actually ran and proved the $Role SCRAM login (pre-flight)" $pre.HelperRan }
     $devSysId = DevReadOnly 'SELECT system_identifier FROM pg_control_system()'
     Check 'real development cluster identity captured' ($devSysId -match '^\d+$')
     Check 'committed S2 grant script is present' (Test-Path -LiteralPath $GrantFile)
+
+    if ($script:Failures -gt 0) { throw 'Pre-flight failed: refusing to create the disposable cluster.' }
 
     # Only a container carrying THIS harness's label is ever removed.
     Remove-Disposable
@@ -231,8 +243,16 @@ finally {
     $left = & docker ps -aq --filter "label=$Label" 2>$null
     Check 'disposable container removed' (-not $left)
 
-    $devRoleAfter = DevReadOnly "SELECT count(*) FROM pg_roles WHERE rolname='$Role'"
-    Check "real development still has no $Role role (found $devRoleAfter)" ($devRoleAfter -eq '0')
+    # The run never changed real-development role or grant state, and that state is still safe.
+    if ($null -ne $DevStateBefore -and $script:DevOwnerPw) {
+        $devStateAfter = Read-IngestDevRoleState -OwnerPassword $script:DevOwnerPw
+        $post = Test-IngestDevRoleState -Before $DevStateBefore -After $devStateAfter -ScriptsDir $PSScriptRoot -OwnerPassword $script:DevOwnerPw
+        Check "real-development role state is IDENTICAL after the run and safe for its phase: $($post.Phase)$(if ($post.Refusals.Count) { ' - ' + ($post.Refusals -join '; ') })" ($post.Refusals.Count -eq 0)
+        if ($post.RolePresent) { Check "the committed verify-role helper actually ran and proved the $Role SCRAM login (after)" $post.HelperRan }
+        $devStateAfter = $null
+    }
+    else { Check 'real-development role state was read before the run' $false }
+    $DevStateBefore = $null
 
     foreach ($v in 'INGEST_BINDING_RLS_HOST', 'INGEST_BINDING_RLS_PORT', 'INGEST_BINDING_RLS_DATABASE',
                    'INGEST_BINDING_RLS_USER', 'INGEST_BINDING_RLS_PASSWORD', 'PGPASSWORD', 'FLYWAY_PASSWORD',

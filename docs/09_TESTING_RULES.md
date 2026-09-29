@@ -78,6 +78,8 @@ to a different service, and must prove it **at authentication** rather than at a
 
 ### A verifier built before its mount point (Item 12, S3a)
 
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the "deliberate and temporary" direct-call state and the "unmounted state" proof below are the S3a checkpoint. S5a mounted the verifier and inverted the fence (`ingest-auth-mounted.spec.ts`); see "A cross-service authentication cutover (Item 12, S5a)" → "Invert the fences; never delete them". The signing, clock, canary and vocabulary rules below still apply.
+
 `orqentra-ingest`'s `ServiceTokenVerifier` is tested by calling `verify()` directly, which the
 first rule above says proves nothing about a guarded route. That is deliberate and temporary: S3a
 has **no route to guard**, and it does its own algorithm, lifetime, issuer and audience checks, so a
@@ -151,6 +153,7 @@ and provider before anything wires them.
   configures no IAM named client; no production file outside the S4 folder names them; and a
   hand-built `ConnectorRawEventDispatcher` still sends no `Authorization` header — a test S5 must
   INVERT, not delete.
+  > **SUPERSEDED (Item 12 S5a):** S5a inverted this fence into `IngestServiceTokenCompositionTests`; see "Invert the fences; never delete them" below.
 
 ### A cross-service authentication cutover (Item 12, S5a)
 
@@ -203,6 +206,23 @@ and provider before anything wires them.
 - **Render, don't recreate.** The container environment is proven through `docker compose config` from
   a fixture `.env` built from the tracked template. That runs the real interpolation without touching
   a daemon's state. Secrets are compared by SHA-256 fingerprint, never printed.
+- **Refuse every bypass name, by name.** `test-ingest-runtime.ps1` asserts that `ingest-runtime.ps1`
+  refuses each forbidden auth-bypass name — `AUTH_OPTIONAL`, `ALLOW_ANONYMOUS_INGEST`,
+  `DISABLE_SERVICE_TOKEN_VALIDATION` and `INGEST_AUTH_DISABLED` — and that none reaches the overlay or
+  the container.
+
+### Phase-aware real-development fences (Item 12, S6)
+
+- **A fence that was right before activation is false by design after it.** The real-PostgreSQL
+  harnesses (`test-ingest-rls-harness.ps1`, `test-ingest-binding-rls-harness.ps1`,
+  `test-ingest-activation-harness.ps1`) no longer assert that real development has no `orqentra_ingest`
+  role. They share `scripts/lib/ingest-dev-role-state.ps1`: real development must hold either no
+  `orqentra_ingest*` role or exactly the literal role that `ingest-db-credential.ps1 -Action verify-role`
+  accepts; a full role snapshot must be identical before and after; and the pre-flight refuses to mutate
+  anything if the state is unsafe. The S2 harness, which shares the real cluster, excludes only its own
+  `orqentra_ingest_rls_*` namespace, which it fences empty before and after. The hermetic proof of the
+  rule is `scripts/test-ingest-dev-role-state.ps1`.
+- Final S6 counts supersede earlier Item 12 totals; they are recorded in docs/06 → Item 12 closeout.
 
 ### Connector Tests
 
@@ -294,8 +314,8 @@ The common shape: **the application code read correctly, and the database disagr
 - Connect as the **actual runtime role** (non-superuser, non-`BYPASSRLS`), not as the schema owner. A test that passes as the owner proves nothing about the runtime.
 - **Exercise the real committed grant script, not a restatement of it.** `scripts/test-ingest-rls-harness.ps1` (Item 12, S2) reads `infra/docker/postgres/operator/orqentra_ingest_grants.sql` and runs it, substituting only the GRANTEE identifier so the cluster-wide runtime role is never created or dropped. A harness that re-issued equivalent `GRANT` statements in PowerShell would pass while the operator script was broken.
 - **Prove the refusals, not only the happy path.** A privilege guard that has only ever seen a correctly created role is untested. The S2 harness creates a disposable role per defect — `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, `CREATEDB`, `CREATEROLE`, `INHERIT`, `NOLOGIN`, and membership in a disposable parent role — runs the real script against each, and requires both a refusal **and** that the defective role holds no `SELECT` afterwards, which is what proves the guard fires *before* privileges land. One case needs care: a `SUPERUSER` is reported as holding every privilege by definition, so for that defect the ACL is inspected directly instead of `has_table_privilege`.
-- **Never use a live runtime role as a test fixture.** PostgreSQL roles are cluster-wide, not per-database, so creating or dropping `orqentra_api`, `orqentra_iam` or `orqentra_ingest` in a harness reaches outside the disposable database. Every harness role is uniquely named, dropped in a `finally` block, and the S2 harness asserts before *and* after that the real `orqentra_ingest` role does not exist.
-  **The one exception is a throwaway CLUSTER, not a throwaway database.** Where the proof must be a direct login of the literal runtime role — `session_user = orqentra_ingest`, which a renamed grantee cannot show — the harness starts its own PostgreSQL container on its own Docker network, where that role reaches nothing else. `scripts/test-ingest-binding-rls-harness.ps1` (Item 12, S3b) does exactly that: per-run random passwords passed only by environment name or on stdin, a label so it only ever removes its own container, a check that the cluster's `system_identifier` differs from real development's, the real Flyway chain, the committed grant script **unmodified**, and read-only before/after checks that real development still has no such role.
+- **Never use a live runtime role as a test fixture.** PostgreSQL roles are cluster-wide, not per-database, so creating or dropping `orqentra_api`, `orqentra_iam` or `orqentra_ingest` in a harness reaches outside the disposable database. Every harness role is uniquely named and dropped in a `finally` block. *(Before the S5 cutover the S2 harness asserted before and after that the real `orqentra_ingest` role did not exist; since S6 it applies the phase-aware rule in "Phase-aware real-development fences (Item 12, S6)" — no `orqentra_ingest*` role or exactly the verified literal one, an identical full role snapshot before and after, and its own `orqentra_ingest_rls_*` namespace fenced empty.)*
+  **The one exception is a throwaway CLUSTER, not a throwaway database.** Where the proof must be a direct login of the literal runtime role — `session_user = orqentra_ingest`, which a renamed grantee cannot show — the harness starts its own PostgreSQL container on its own Docker network, where that role reaches nothing else. `scripts/test-ingest-binding-rls-harness.ps1` (Item 12, S3b) does exactly that: per-run random passwords passed only by environment name or on stdin, a label so it only ever removes its own container, a check that the cluster's `system_identifier` differs from real development's, the real Flyway chain, the committed grant script **unmodified**, and read-only before/after checks of real development's role state — before the S5 cutover, that it still had no such role; since S6, the phase-aware rule (Item 12, S6) above.
 - **Assert the positive read before the isolation claim.** A cross-tenant test where the role simply has no `SELECT` looks identical to RLS working. The same role, under a valid tenant context, must first read its *own* row.
 - **Prove idempotent replay** where the operator script is declared idempotent: run it twice and require the effective privilege set to be identical.
 - **Keep semantic probes separate from catalog and structural guards.** Disabling `FORCE ROW LEVEL SECURITY` changes nothing observable for a non-owner, non-superuser, non-`BYPASSRLS` role, so it is a *catalog* invariant, not a behavioural probe; `DISABLE ROW LEVEL SECURITY` in a disposable database is the behavioural mutation. Likewise, a guard whose absence only changes an error message — a role-existence check whose statements would fail anyway — is a *structural* script contract, not a semantic probe. Do not count a source-text difference as a behaviour difference.

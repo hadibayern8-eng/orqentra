@@ -13,9 +13,9 @@ namespace OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
 /// <c>IamServiceToken__ClientId</c>, <c>IamServiceToken__ClientSecret</c>); local development may keep using
 /// the established out-of-repository DPAPI convention.
 ///
-/// NOT BOUND IN S4. Nothing in the composition root reads this section and nothing requires it at startup —
-/// that is S5, when a caller actually needs the edge. <c>docs/03</c> forbids a dead IAM address in
-/// anticipation.
+/// BOUND AND REQUIRED (S5a). <c>ConnectorDispatchRegistration</c> binds this section and validates it at
+/// startup (<c>ValidateOnStart</c>, no default): the API does not start without it, because the connector
+/// dispatcher cannot reach orqentra-ingest without a service token.
 ///
 /// A CLASS, NOT A RECORD, ON PURPOSE. A record's compiler-generated <c>ToString()</c> prints every property,
 /// which would put the client secret into any log line or exception that formatted this object.
@@ -108,8 +108,8 @@ public static class IamServiceTokenDestination
 }
 
 /// <summary>
-/// Startup validation for <see cref="IamServiceTokenOptions"/>, for S5 to register with ValidateOnStart. S4
-/// defines it and tests it; nothing registers it yet. Messages name the requirement, never the value.
+/// Startup validation for <see cref="IamServiceTokenOptions"/>, registered with ValidateOnStart by
+/// <c>ConnectorDispatchRegistration</c> (S5a). Messages name the requirement, never the value.
 /// </summary>
 public sealed class IamServiceTokenOptionsValidator : IValidateOptions<IamServiceTokenOptions>
 {

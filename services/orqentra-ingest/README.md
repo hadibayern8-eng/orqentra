@@ -1,41 +1,76 @@
 # orqentra-ingest
 
 **Layer:** Ingestion  
-**Language:** TypeScript / NestJS  
-**Replicas:** 3–20 (scales on inbound event volume)
+**Language:** TypeScript / NestJS
 
 ## Responsibility
 
-Accepts raw events from all data source connectors and the Native Agent. Attaches the `source_idempotency_key`, validates org quotas, determines Kafka topic routing, and publishes to `orqentra.raw.events.*`.
+The ingest boundary. Accepts raw connector events from `orqentra-api`'s connector raw-event
+dispatcher, authenticates the caller's IAM service token, binds the event to a connector of the
+token's organization, stamps `event_id`, `source_idempotency_key`, `processing_time` and
+`arrival_lag_sec`, and publishes to `orqentra.raw.events.<source_category>`. It does not validate
+event types, normalize, resolve or enrich — the pipeline downstream does that. It writes nothing to
+PostgreSQL.
 
-This service is the single entry point for all event data. It does not validate, normalize, or enrich events — it queues them.
+## HTTP surface
 
-## Input Transport Modes
+| Route | Auth | Purpose |
+|---|---|---|
+| `POST /v1/events` | IAM service token (`Authorization: Bearer`) | Accept one raw connector event |
+| `GET /health` | anonymous | Liveness |
+| `GET /health/ready` | anonymous | Readiness (Kafka producer connected) |
 
-| Mode | Used By |
-|------|---------|
-| HTTP POST | Polling connectors (ERP, email, Jira) |
-| HMAC-signed webhooks | Push connectors (Slack, Jira webhooks) |
-| Bidirectional gRPC stream (mTLS) | Native Agent (high-throughput infrastructure events) |
+`POST /v1/events`, in order (Item 12):
 
-## Key Behaviors
+1. **Authentication** — the service token is verified (RS256, exact issuer, audience
+   `orqentra-ingest`, `token_use` `service`, scope `events:publish`, zero clock tolerance). Every
+   authentication failure is one generic `401 Unauthorized` + `WWW-Authenticate: Bearer`, checked
+   before the body.
+2. **Validation** — the DTO rules; failures (including a malformed `connector_id`) are `400`.
+3. **Connector binding** — the body's `organization_id` must equal the token's organization (the token
+   is the only tenant authority); the connector must exist in that organization, be enabled and have
+   the same `source_system`. Refusals are a generic `403 Forbidden` (a foreign connector answers like a
+   missing one). The read runs under transaction-local RLS as the direct-login `orqentra_ingest` role;
+   if that database is unavailable the answer is `503`.
+4. **Publish** — to Kafka with the binding's identity. Exactly `202 Accepted`
+   (`event_id`, `source_idempotency_key`) is the only acknowledgement; an internal invariant or Kafka failure after a successful binding is `500`.
 
-- Attaches `source_idempotency_key` = SHA-256 of `(source_system, connector_id, event_time, payload_hash)`
-- Checks `orqentra:throttle:{org_id}` Redis flag — rejects with 429 if quota exceeded for the day
-- Routes to org-specific or shared Kafka partitions based on tenant tier
-- Does **not** write to any database; publishes to Kafka only
-- Maintains `events_ingested_today` counter in Redis per connector
+The full status contract is in `docs/05_API_SPEC.md`.
 
-## Published Topics
+## Configuration
 
-- `orqentra.raw.events.*`
+Required — the process refuses to start without them (`src/config/ingest-env.ts`); refusals name the
+variable, never its value:
 
-## Primary Dependencies
+| Variable | Meaning |
+|---|---|
+| `JWT_PUBLIC_KEY` | IAM's RS256 **public** key (PEM, ≥ 2048-bit RSA; `\n`-escaped newlines accepted) |
+| `JWT_ISSUER` | IAM's issuer, compared exactly |
+| `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` | The connector-binding database |
+| `POSTGRES_USER` | Must be exactly `orqentra_ingest` |
+| `POSTGRES_PASSWORD` | The `orqentra_ingest` password — never stored in a tracked file |
 
-- Kafka (publish raw events)
-- Redis (quota throttle flags, ingestion counters)
-- PostgreSQL (connector registry read — event type contracts)
+Optional: `PORT` (default `3001`), `LOG_LEVEL` (default `info`), `KAFKA_BROKERS`, `KAFKA_CLIENT_ID`,
+`KAFKA_RAW_EVENTS_TOPIC_PREFIX` (default `orqentra.raw.events`). See `.env.example`.
 
-## Status
+**Fail-closed startup.** Before the application is created, `src/bootstrap.ts` validates the
+configuration and asks PostgreSQL itself to confirm the approved posture of the login: `session_user`
+and `current_user` are `orqentra_ingest`; LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, NOCREATEDB,
+NOCREATEROLE, NOREPLICATION; no memberships; owns nothing; `SELECT` on `connectors` and no write on
+it. Any failure stops the process.
 
-Structure placeholder. Implementation begins at Build Step 6 (connector framework) per `/docs/02_BUILD_ORDER.md`.
+There is **no auth-bypass or optional-authentication mode**, and no unauthenticated composition of
+the application.
+
+## Running locally
+
+The ingest container is created with its authenticated configuration by
+`.\scripts\ingest-runtime.ps1 -Action activate` (applies `infra/docker/docker-compose.ingest-auth.yml`
+and injects the public key, issuer and the DPAPI-held database password); `-Action status` shows what
+it is running. IAM and `orqentra-api` are started with `.\scripts\start-local-dev.ps1`. An anonymous
+`POST /v1/events` is refused with `401`. See `docs/integration/LOCAL_PIPELINE_TEST.md`.
+
+## References
+
+- Security rules (service token, `orqentra_ingest` role, binding): `docs/08_SECURITY_RULES.md`
+- Item 12 closeout and connector dispatch: `docs/06_CONNECTOR_FRAMEWORK.md`

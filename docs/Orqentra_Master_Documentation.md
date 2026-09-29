@@ -169,12 +169,16 @@ Orqentra is built on a layered architecture where every layer depends on the one
 |-------|---------|----------------------|
 | Ingestion | Accept, authenticate, and queue all incoming signals | No data enters the platform |
 
-> **INGESTION AUTHENTICATION IS TARGET ARCHITECTURE, NOT CURRENT IMPLEMENTATION.** The row above states
-> the layer's intended responsibility. **Today `orqentra-ingest` authenticates nothing**: `POST
-> /v1/events` has no authentication or authorization, and `organization_id` and `connector_id` are taken
-> from the request body without any check that the connector belongs to that organization. Closing this
-> is **high-priority Item 12 security / tenant-isolation debt** and is not yet designed. The platform
-> must not be described as having an authenticated ingest boundary until that work lands.
+> **INGESTION AUTHENTICATION IS DELIVERED (Item 12, closed; live in real development since the S5
+> cutover, 2026-09-29).** `POST /v1/events` on `orqentra-ingest` requires an IAM organization-scoped
+> service token: connector → `orqentra-api` raw-event dispatcher → IAM `POST /v1/auth/service-token`
+> (cached per organization) → `Authorization: Bearer` → ingest verifies the token (RS256, exact issuer,
+> audience, `token_use`, scope) → the body `organization_id` must equal the token's organization (the
+> token is the only tenant authority) → the connector is bound (exists in that organization, enabled,
+> exact `source_system`) under PostgreSQL RLS as the read-only `orqentra_ingest` role → Kafka
+> publication. Anonymous requests are refused `401`; binding refusals are `403`. No auth-bypass mode
+> exists. Security rules: `docs/08_SECURITY_RULES.md`; contract: `docs/05_API_SPEC.md`; Item 12
+> closeout: `docs/06_CONNECTOR_FRAMEWORK.md`.
 | Normalization | Validate, deduplicate, resolve entities, classify, enrich | AI cannot correlate across systems — events are raw noise |
 | Processing | Score anomalies, embed, store, build dependency graph | No baseline intelligence, no semantic search, no persistent record |
 | Intelligence | Root cause analysis, forecasting, knowledge reasoning | Platform detects events but cannot explain or predict them |
@@ -910,7 +914,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 
 **orqentra-iam** — Sole owner of authentication and identity/session writes. Issues JWT RS256 access tokens (15-min expiry); verification keys are distributed as a static PEM today, with a JWKS endpoint as the approved target for production key distribution (not yet implemented). Validates credentials with Argon2id, owns TOTP MFA enrollment and verification, and owns the refresh-token/session lifecycle. The only service that writes identity and session records — `users` (including user activation/deactivation), `user_sessions`, organization-membership rows, and invitation acceptance. (Approved target refresh model — not yet implemented — is a session family plus an append-only refresh-token history keyed by a selector with an Argon2id verifier, with replay detection, idle expiry, and absolute expiry; the current schema through V030 stores a single per-session Argon2id hash.)
 
-**orqentra-ingest** — Accepts raw events from all data source connectors and the Native Agent. Validates quotas (via Redis throttle flag), determines Kafka topic routing, publishes events. Receives events via: HTTP POST (polling connectors), HMAC-signed webhooks (Slack, Jira), bidirectional gRPC stream (Native Agent, mTLS).
+**orqentra-ingest** — Accepts raw events from all data source connectors and the Native Agent. Authenticates the IAM service token and binds the connector to the token's organization (Item 12). Validates quotas (via Redis throttle flag), determines Kafka topic routing, publishes events. Receives events via: HTTP POST (polling connectors), HMAC-signed webhooks (Slack, Jira), bidirectional gRPC stream (Native Agent, mTLS).
 
 **orqentra-validate** — First normalization stage. Schema validation against the connector's registered event type contract. Deduplication via Redis `SETNX` on `source_idempotency_key` (TTL 3600s) with ClickHouse `ReplacingMergeTree` as a secondary safety net. Late arrival detection — computes `arrival_lag_sec` and sets `is_late_arrival`. Events failing validation are rejected with `CONNECTOR_UNKNOWN_EVENT_TYPE` and logged to the connector's sync log. Scales on `raw.events` consumer lag.
 
@@ -1836,9 +1840,11 @@ Every connector — regardless of source system — must implement the standard 
 | — | **`orqentra-ingest`** | **No persisted `connectors` health column.** See below |
 
 **Why the previous rule assigning runtime health to `orqentra-ingest` was invalid.** It was never
-implemented and could not be. `orqentra-ingest` has no PostgreSQL data layer at all — no `pg`, no
-ORM, and its connector-status code is a log-only placeholder that names a `last_seen_at` column no
-migration ever created. More fundamentally, it is the wrong vantage point: ingest sees events
+implemented and could not be. `orqentra-ingest` writes nothing to PostgreSQL — no ORM, and its
+connector-status code is a log-only placeholder that names a `last_seen_at` column no migration ever
+created. (Since Item 12 its only PostgreSQL access is one narrow read-only connector-binding pool
+(`pg`), connecting as the direct-login `orqentra_ingest` role with `SELECT` on `connectors` only,
+under RLS.) More fundamentally, it is the wrong vantage point: ingest sees events
 arriving, so it never observes an authentication refusal, and a clean sync with no upstream changes
 is indistinguishable from a total credential failure from where it stands. Health describes whether
 a SOURCE answered, which only the code that dialled the source knows.

@@ -20,8 +20,8 @@ public interface IIamServiceTokenExchange
 /// <summary>
 /// ITEM 12, S4 — THE ONE HTTP EXCHANGE WITH <c>POST /v1/auth/service-token</c>.
 ///
-/// NOT REGISTERED IN S4. It is constructed only by tests; S5 registers it (Singleton, behind the caching
-/// provider) with the named client composed by <see cref="IamServiceTokenHttp"/>.
+/// REGISTERED (S5a). <c>ConnectorDispatchRegistration</c> registers it as a Singleton behind the caching
+/// provider, with the named client composed by <see cref="IamServiceTokenHttp"/>.
 ///
 /// THE REQUEST. Exactly three JSON properties — <c>clientId</c>, <c>clientSecret</c>,
 /// <c>organizationId</c> — in the body of a POST to the one validated endpoint. The credentials never appear
@@ -33,7 +33,7 @@ public interface IIamServiceTokenExchange
 ///
 /// ONE DEADLINE, OWNED HERE. <see cref="AcquisitionDeadline"/> (5 s) covers DNS, connect, TLS, the request,
 /// the response headers AND the streamed body, linked to the caller's token. The named client has an
-/// infinite <see cref="HttpClient.Timeout"/>, so this is the only timer. S5 runs the exchange inside the
+/// infinite <see cref="HttpClient.Timeout"/>, so this is the only timer. The dispatcher runs the exchange inside the
 /// existing 15-second dispatch deadline; the Odoo claim lease is not enlarged.
 ///
 /// NOTHING ESCAPES. No exception object reaches the logger, no body is logged, no token, secret or URI
@@ -256,7 +256,7 @@ public sealed class IamServiceTokenClient : IIamServiceTokenExchange
 }
 
 /// <summary>
-/// The named client's primary handler, defined once so S5's registration and S4's tests use the SAME
+/// The named client's primary handler, defined once so the production registration and the tests use the SAME
 /// settings: redirects, cookies, proxy and decompression off; certificate validation at platform defaults.
 /// A redirect is therefore a status the client classifies — it never receives a second request, and the
 /// credentials in the body can never be replayed to the redirect target.

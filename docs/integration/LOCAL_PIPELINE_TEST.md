@@ -32,6 +32,14 @@ connector-runtime Vault since the Phase C cutover), and it cannot detect a servi
 `created` state — which `restart: unless-stopped` will never recover, because that policy only
 restarts containers that previously ran.
 
+> **`orqentra-ingest` is authenticated (Item 12).** Its container is created only by
+> `.\scripts\ingest-runtime.ps1 -Action activate`, which applies the
+> `infra/docker/docker-compose.ingest-auth.yml` overlay and injects IAM's public key, the issuer and
+> the `orqentra_ingest` database password (from its DPAPI store) — the base compose file alone does
+> not configure authentication, and ingest refuses to start without it. `start-local-stack.ps1`
+> `docker start`s an existing ingest container with its recorded configuration; if the container is
+> absent, or must be recreated, run `-Action activate` (check with `-Action status`).
+
 The script is **state-first**: it inspects each container and does the least possible. A
 service that is already running and healthy receives **no** command at all; a `created` or
 stopped container is brought up with `docker start`, preserving its existing configuration;
@@ -205,6 +213,8 @@ All five pipeline services are now Dockerized. Their environment variables are c
 
 The `REDIS_PASSWORD` is the only value injected from `infra/docker/.env` at runtime. It must match `REDIS_PASSWORD` in that file.
 
+**Exception — `orqentra-ingest`:** its mandatory `JWT_PUBLIC_KEY`, `JWT_ISSUER` and `POSTGRES_*` settings (`POSTGRES_USER` is always `orqentra_ingest`) are NOT in `docker-compose.yml` or `.env`; `scripts/ingest-runtime.ps1 -Action activate` supplies them through `docker-compose.ingest-auth.yml` (see §2).
+
 **Kafka broker address inside Docker:** The pipeline services use `KAFKA_BROKERS=kafka:9092` (Docker internal listener). They do **not** use `localhost:29092`.
 
 ---
@@ -225,7 +235,7 @@ All other vars (PORT, NODE_ENV, KAFKA_CLIENT_ID, topic names, thresholds) are id
 
 ## 5. Service Startup
 
-All five services start automatically as part of `docker compose up -d --build` (Section 2). No separate terminals are needed.
+All pipeline services start automatically as part of the stack start in Section 2 (`start-local-stack.ps1`; `orqentra-ingest` in its authenticated configuration from `ingest-runtime.ps1 -Action activate`). No separate terminals are needed.
 
 Expected startup log per service (visible via `docker compose logs -f`):
 
@@ -242,21 +252,24 @@ Services depend on `kafka-init` completing (`service_completed_successfully`) be
 
 **Alternative: on-host start (hot-reload dev mode)**
 
-```powershell
-# Terminal 1 — ingest
-cd e:\orqentra
-pnpm --filter "./services/orqentra-ingest" run start:dev
+`orqentra-ingest` is not part of the on-host option: it refuses to start without `JWT_PUBLIC_KEY`,
+`JWT_ISSUER` and `POSTGRES_HOST/PORT/DB/USER/PASSWORD` (`POSTGRES_USER` must be `orqentra_ingest`),
+and the supported way to supply them is the container started by
+`.\scripts\ingest-runtime.ps1 -Action activate` (§2). IAM and the API (which dispatches connector
+events to ingest) are started with `.\scripts\start-local-dev.ps1` (§2a).
 
-# Terminal 2 — validate
+```powershell
+# Terminal 1 — validate
+cd e:\orqentra
 pnpm --filter "./services/orqentra-validate" run start:dev
 
-# Terminal 3 — resolve
+# Terminal 2 — resolve
 pnpm --filter "./services/orqentra-resolve" run start:dev
 
-# Terminal 4 — classify
+# Terminal 3 — classify
 pnpm --filter "./services/orqentra-classify" run start:dev
 
-# Terminal 5 — enrich
+# Terminal 4 — enrich
 pnpm --filter "./services/orqentra-enrich" run start:dev
 ```
 
@@ -282,7 +295,7 @@ Leave this running throughout the test. Each successfully processed event prints
 
 ---
 
-## 7. Send a Mock Odoo ERP Test Event
+## 7. Send an Odoo ERP Test Event (through a connector sync)
 
 ### 7.1 What this request represents
 
@@ -290,8 +303,8 @@ The body sent to orqentra-ingest is a **raw connector event** — it is not yet 
 
 1. The **Odoo connector** reads a `sale.order` from the Odoo API.
 2. The connector maps and cleans the record into a flat payload.
-3. The connector sends the mapped event to `POST http://localhost:3001/v1/events`.
-4. **orqentra-ingest** receives the request, assigns an `event_id` and `source_idempotency_key`, and publishes to `orqentra.raw.events.erp`.
+3. The connector's raw-event dispatcher in `orqentra-api` obtains an organization-scoped service token from `orqentra-iam` and sends the mapped event to `POST http://localhost:3001/v1/events` with `Authorization: Bearer <token>`.
+4. **orqentra-ingest** verifies the token, checks that the body's `organization_id` equals the token's organization and that the connector exists in that organization, is enabled and has the same `source_system`, then assigns an `event_id` and `source_idempotency_key`, and publishes to `orqentra.raw.events.erp`.
 5. The pipeline then validates, resolves, classifies, and enriches the event across four stages.
 6. The final normalized UES event is produced on `orqentra.normalized.events`.
 
@@ -302,80 +315,70 @@ The `payload` field contains two kinds of data:
 
 orqentra-ingest does **not** inspect or normalize the payload — it passes it through opaquely.
 
-### 7.2 PowerShell test script
+### 7.2 Run a connector sync through orqentra-api (the supported path)
 
-Run this in a separate PowerShell terminal. The script generates a unique order number and `event_time` per run to avoid deduplication.
+`orqentra-ingest` accepts an event only with an IAM service token for the event's organization, and
+that token is acquired by `orqentra-api`'s raw-event dispatcher — never by hand. So the test event is
+produced by running a real connector sync, not by posting to ingest directly. Prerequisites: IAM and
+the API running (`.\scripts\start-local-dev.ps1`, §2a), the authenticated ingest container running
+(`.\scripts\ingest-runtime.ps1 -Action status`, §2), and a registered, **enabled** connector in your
+organization (for example an Odoo connector with its credential configured).
+
+Sign in through the dashboard (or IAM's `/auth/login`) as a user with connector **operate**
+permission to obtain a user access token, exactly as in §10.2, then:
 
 ```powershell
-$orderNo   = Get-Random -Minimum 1000 -Maximum 9999
-$eventTime = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+$headers     = @{ Authorization = "Bearer $accessToken" }
+$connectorId = "<your connector id>"   # from GET http://localhost:5000/v1/connectors
 
-$body = @{
-    organization_id = "00000000-0000-0000-0000-000000000001"
-    connector_id    = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-    event_time      = $eventTime
-    source_category = "erp"
-    source_system   = "odoo"
-    source_raw      = "SO/2026/$orderNo"
-    payload         = @{
-        # Mapped Odoo sale.order fields
-        order_name   = "SO/2026/$orderNo"
-        partner_name = "Acme Corp"
-        amount_total = 45600
-        state        = "sale"
-        date_order   = $eventTime
-
-        # Connector metadata — hints for downstream classification
-        _source_event_type    = "order_created"
-        _source_record_id     = "$orderNo"
-        _source_record_model  = "sale.order"
-        _category             = "financial"
-        _subcategory          = "order_created"
-        _preliminary_severity = "info"
-        _entities             = @(
-            @{
-                type         = "customer"
-                canonical_id = "odoo:partner:42"
-                name         = "Acme Corp"
-                role         = "causal"
-            }
-        )
-    }
-    department = "Enterprise Sales"
-    location   = "Main Warehouse"
-} | ConvertTo-Json -Depth 5
-
-$response = Invoke-RestMethod `
-    -Uri "http://localhost:3001/v1/events" `
+$sync = Invoke-RestMethod `
+    -Uri "http://localhost:5000/v1/connectors/$connectorId/sync" `
     -Method POST `
-    -ContentType "application/json" `
-    -Body $body
+    -Headers $headers
 
-Write-Host "event_id returned: $($response.event_id)"
-Write-Host "Search for this ID in the normalized events consumer output to find your event."
-$response | ConvertTo-Json -Depth 5
+$sync | ConvertTo-Json -Depth 5
 ```
 
-### 7.3 Expected HTTP response from orqentra-ingest
+The organization comes from your access token and `source_system` from the persisted connector row;
+the request carries neither. Only new or changed source records are dispatched, so a second run with
+no upstream change publishes nothing.
 
-```json
-{
-  "event_id": "<uuid-v4>",
-  "source_idempotency_key": "<sha256-hex>"
+### 7.3 Expected result
+
+The sync response reports `run_id`, `records_fetched`, `events_published`, `duplicates_skipped` and
+`failed_records`. Each published event was acknowledged by ingest with exactly `202 Accepted`
+(`event_id` + `source_idempotency_key`), which the dispatcher consumes. Identify your events in the
+consumer output (Section 6) by `organization_id`, `source_system` and `event_time`.
+
+**Negative check — anonymous ingest is refused.** A direct request without a token must fail:
+
+```powershell
+try {
+    Invoke-WebRequest -Uri "http://localhost:3001/v1/events" -Method POST `
+        -ContentType "application/json" -Body '{}' -UseBasicParsing | Out-Null
+    Write-Host "UNEXPECTED: anonymous request was accepted" -ForegroundColor Red
 }
+catch {
+    $r = $_.Exception.Response
+    "{0} / WWW-Authenticate: {1}" -f [int]$r.StatusCode, $r.Headers['WWW-Authenticate']
+}
+# Expected: 401 / WWW-Authenticate: Bearer   (body: {"statusCode":401,"message":"Unauthorized"})
 ```
 
-Copy the `event_id` value — use it to identify your event in the consumer output (Section 6).
+Never copy a service-principal secret or a service token into a shell, script or document to call
+ingest directly; there is no supported manual path and no auth-bypass setting. The full
+`POST /v1/events` status contract (401 authentication, 400 validation, 403 binding refusal, 503
+binding database unavailable, 202 acknowledgement) is in `docs/05_API_SPEC.md`.
 
 ---
 
 ## 8. Expected Normalized Event on `orqentra.normalized.events`
 
-After ~1–3 seconds the consumer terminal should print a JSON message. Identify it by matching the `event_id` returned in Section 7.3. Key fields to verify:
+After ~1–3 seconds the consumer terminal should print a JSON message. Identify it by `organization_id`, `source_system` and `event_time` (Section 7.3). Key fields to verify — the values below illustrate an Odoo `sale.order` event; yours reflect your organization and the records your connector fetched:
 
 | Field | Expected value |
 |---|---|
-| `event_id` | matches the UUID returned by orqentra-ingest |
+| `event_id` | the UUID orqentra-ingest assigned (returned to the dispatcher in its 202) |
 | `schema_version` | `"1.0.0"` |
 | `organization_id` | `"00000000-0000-0000-0000-000000000001"` |
 | `source_category` | `"erp"` |
@@ -631,11 +634,11 @@ The value must match `REDIS_PASSWORD` in `infra/docker/.env`.
 
 ### 10.6 Event silently deduped on repeat runs
 
-**Symptom:** orqentra-ingest returns `202 accepted` but nothing appears on `orqentra.normalized.events`.
+**Symptom:** the sync reports events published (orqentra-ingest acknowledged them with `202 Accepted`) but nothing appears on `orqentra.normalized.events`.
 
 **Root cause:** orqentra-validate deduplicates events by `source_idempotency_key` (SHA-256 of source fields + payload). If `event_time` and `payload` are identical to a recent event, it is dropped.
 
-**Fix:** The PowerShell test script in Section 7 generates a fresh `$eventTime` via `[DateTime]::UtcNow` and a new random `$orderNo` on every run, which produces a different `source_idempotency_key` each time. If you craft events by hand, always use a new `event_time`.
+**Fix:** Change or create a record in the source system before re-running the sync in Section 7, so the connector dispatches an event with a new `event_time` and payload — and therefore a different `source_idempotency_key`. (A sync with no upstream change dispatches nothing at all; its `duplicates_skipped` count shows this.)
 
 ---
 
@@ -651,7 +654,7 @@ The value must match `REDIS_PASSWORD` in `infra/docker/.env`.
 | Kafka internal broker (Docker only) | `kafka:9092` |
 | orqentra-api HTTP | `http://localhost:5000` (default dev port; exact port shown at startup) |
 | orqentra-api Swagger | `http://localhost:5000/swagger` |
-| orqentra-ingest HTTP | `http://localhost:3001/v1/events` |
+| orqentra-ingest HTTP | `http://localhost:3001/v1/events` (IAM service token required; anonymous → `401`) |
 | Redis password (local dev) | set in `infra/docker/.env` → `REDIS_PASSWORD` |
 | ClickHouse HTTP | `http://localhost:8123` |
 | ClickHouse user | `orqentra_dev` (password from `infra/docker/.env` → `CLICKHOUSE_PASSWORD`) |
@@ -671,7 +674,7 @@ The value must match `REDIS_PASSWORD` in `infra/docker/.env`.
 ## 12. Full Test Run Checklist
 
 ```
-[ ] docker compose up -d --build  — all containers started
+[ ] start-local-stack.ps1  — all containers started (never a bare `docker compose up -d --build`: it would recreate orqentra-ingest without its authenticated configuration, and ingest then refuses to start)
 [ ] docker compose ps  — all 11 containers running or exited-0 (kafka-init)
 [ ] kafka-init exited 0  — verify with: docker logs orqentra-kafka-init
 [ ] Pipeline topics present (Section 3.2 verify command)
@@ -683,7 +686,9 @@ The value must match `REDIS_PASSWORD` in `infra/docker/.env`.
 [ ] orqentra-store healthy  — curl http://localhost:3006/health
 [ ] orqentra-store log shows: NormalizedConsumer subscribed to orqentra.normalized.events
 [ ] kafka-console-consumer running on orqentra.normalized.events
-[ ] PowerShell test event sent — HTTP 202 accepted; event_id captured
+[ ] ingest-runtime.ps1 -Action status — authenticated ingest configuration running
+[ ] Anonymous POST :3001/v1/events refused — 401 + WWW-Authenticate: Bearer
+[ ] Connector sync run via POST :5000/v1/connectors/{id}/sync — events_published >= 1
 [ ] Normalized event appears on orqentra.normalized.events within 3 seconds
 [ ] source_category = "erp" in normalized event
 [ ] No AJV errors in orqentra-enrich log

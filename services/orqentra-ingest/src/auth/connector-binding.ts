@@ -4,8 +4,8 @@ import type { VerifiedServicePrincipal } from './service-token-verifier';
 /**
  * WHY a binding was refused — a CLOSED internal classification (Item 12, S3b).
  *
- * Like ServiceTokenRejection it is not an HTTP status and not a client contract: S5 decides the
- * public mapping when it mounts the boundary. It never carries a request value, a persisted value,
+ * Like ServiceTokenRejection it is not an HTTP status and not a client contract: the public mapping
+ * belongs to the mounted boundary (binding-refusal.ts, S5a). It never carries a request value, a persisted value,
  * an organization id or database text.
  */
 export const ConnectorBindingRejection = {
@@ -73,10 +73,11 @@ export interface ConnectorBindingLookup {
 /**
  * Binds an authenticated service principal to ONE connector of its own organization (Item 12, S3b).
  *
- * <h3>NOT MOUNTED</h3>
+ * <h3>MOUNTED (S5a)</h3>
  * <p>
- * Nothing on the live request path constructs or calls this class; S5 mounts it after the S3a
- * verifier. service-token-unmounted.spec.ts pins that.
+ * IngestAuthModule constructs exactly one instance over PgConnectorBindingLookup, and the
+ * POST /v1/events handler calls it after ServiceTokenGuard has verified the S3a principal and before
+ * anything is published to Kafka. ingest-auth-mounted.spec.ts pins that order.
  * </p>
  *
  * <h3>The order is the security property</h3>

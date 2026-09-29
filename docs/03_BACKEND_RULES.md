@@ -96,16 +96,19 @@ schema deliberately has no URL field of any kind, and `login.microsoftonline.com
 
 ## Inter-service runtime edges
 
-**`orqentra-api` does NOT call `orqentra-iam` at runtime.** It validates tokens offline with IAM's
-public key and holds no IAM URL, no IAM HTTP client and no IAM credential. This is worth stating
-because IAM now publishes a token endpoint that looks like it implies a caller:
+**`orqentra-api` validates human tokens offline** with IAM's public key; it never calls IAM to
+authenticate a user. **Since Item 12 its ONE runtime call to `orqentra-iam` is organization-scoped
+service-token acquisition** for the connector dispatcher (`IamServiceToken__*`, required at startup) —
+active in real development since the S5 cutover (2026-09-29):
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the pre-Item-12 statement "`orqentra-api` does NOT call `orqentra-iam` at runtime … holds no IAM URL, no IAM HTTP client and no IAM credential" no longer holds; the edge table below is current.
 
 | Edge | State |
 |---|---|
-| `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Unconfigured, and therefore unmapped (404), in the current verified environment.** **REQUIRED: it must stay unconfigured in every deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
-| `orqentra-api` → `orqentra-iam` token acquisition | **WIRED IN CODE (Item 12, S5a).** Registered and REQUIRED at startup (`IamServiceToken__*`); the generic dispatcher acquires a per-organization token before every send. Not active in any environment until the S5b activation. See "Authenticated ingest (Item 12, S5a)" below |
+| `orqentra-iam` `POST /v1/auth/service-token` | Capability present in code. **Configured, and therefore mapped, in real development since the S5 cutover (2026-09-29)** for the one principal `orqentra-api-connector-dispatch` — reachable only once an API containing the `aud`/`token_use` enforcement (`f34bad0`) had been restarted alongside IAM (see the activation gate below). **REQUIRED: it must stay unconfigured in every other deployed environment until the API validates `aud` and `token_use` there.** See the activation gate below |
+| `orqentra-api` → `orqentra-iam` token acquisition | **WIRED (Item 12, S5a) and ACTIVE in real development since the S5 cutover (2026-09-29).** Registered and REQUIRED at startup (`IamServiceToken__*`); the generic dispatcher acquires a per-organization token before every send. See "Authenticated ingest (Item 12, S5a)" below |
 | `orqentra-api` → `orqentra-ingest` event dispatch | Exists (`Connectors:IngestBaseUrl`), **authenticated with `Authorization: Bearer <service token>`** since S5a |
-| `orqentra-ingest` bearer validation | **MOUNTED IN CODE (Item 12, S5a)** on `POST /v1/events` only: the S3a verifier in a route guard, then the S3b binder. `/health` and `/health/ready` stay anonymous. Not active in any environment until S5b. |
+| `orqentra-ingest` bearer validation | **MOUNTED IN CODE (Item 12, S5a)** on `POST /v1/events` only: the S3a verifier in a route guard, then the S3b binder. `/health` and `/health/ready` stay anonymous. **ACTIVE in real development since the S5 cutover (2026-09-29)**; an anonymous `POST /v1/events` answers 401. |
 
 **SERVICE-PRINCIPAL ACTIVATION GATE.** Shipping the token endpoint is not the same as turning it
 on, and the order matters in one direction only. **`orqentra-api` now validates the audience
@@ -116,12 +119,18 @@ Git containing the validator does not prove any environment is running it. The d
 therefore unchanged: **provisioning the service-principal configuration in an environment remains
 prohibited until this API enforcement has been deployed AND verified in that same environment.**
 With the configuration absent the issuing route is never mapped, so the safe state is also the
-default state and requires no flag. Full rule and rationale, with observed state kept separate from
+default state and requires no flag. **Real development satisfied the gate by ordering** at the S5
+cutover (2026-09-29): the issuing route became reachable only when IAM was restarted in cutover step 3,
+together with an API restarted from a tree containing the S1b enforcement (`f34bad0`, pinned by
+`CrossResourceTokenIsolationTests`), and the cutover gate refused to go further until both restarts had
+happened. It was not a separate runtime probe of the running API. Full rule and rationale, with observed state kept separate from
 the deployment requirement, in `docs/08_SECURITY_RULES.md` → "Service-principal activation gate".
 
 This is **separate from** the human-token promotion soak, which concerns only the 401 burst when
 API enforcement begins. Waiting out that soak does not authorize enabling the service principal;
 only a verified API validator does.
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the caller now exists — S5a wired acquisition into the connector dispatcher and `IamServiceToken__*` is required `orqentra-api` configuration. The paragraph below is the pre-S4 record; its no-dead-configuration principle still holds.
 
 The endpoint is deliberately built before its caller so the claim model, the audience vocabulary
 and the API-side validator can land as separate deployable units in the required order. **The
@@ -209,13 +218,16 @@ the verifier.
 The security contract — authority, order, RLS, foreign-equals-missing — is in
 `docs/08_SECURITY_RULES.md` → "The ingest connector binding".
 
-### Authenticated ingest (Item 12, S5a) — code complete, NOT YET ACTIVATED
+### Authenticated ingest (Item 12, S5a) — ACTIVE in real development
 
-S5a wires S3a, S3b and S4 into the live code path. **It is committed locally only and activated by
-S5b**: no deployed or real-development environment runs it until the S5b operator activation (service
-principal, `orqentra_ingest` role, configuration) is reviewed and done.
+S5a (`74f2030`) wires S3a, S3b and S4 into the live code path. S5b (`a92e7f7`) added the operator
+tooling, and the **runtime-only S5 cutover (2026-09-29, no commit) activated it in real development**:
+the service principal is configured, `orqentra_ingest` is provisioned, and the ingest container runs
+the S5 image. No auth-bypass or optional-auth mode exists.
 
-**Local start-up after S5b (tooling only; the cutover itself is a separate run).**
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the S5a checkpoint read "It is committed locally only and activated by S5b: no deployed or real-development environment runs it until the S5b operator activation … is reviewed and done." That activation is done; see above.
+
+**Local start-up (S5b tooling; used by the cutover and by every later start).**
 - `start-local-dev.ps1` loads the service principal's IAM half (the verifier) into the IAM phase only,
   and its API half (the raw secret) into the API phase only.
 - It forwards `-IamBaseUrl http://127.0.0.1:<IamPort>` to `run-api-local.ps1`.
@@ -224,7 +236,10 @@ principal, `orqentra_ingest` role, configuration) is reviewed and done.
 - The ingest container gets its S5 settings only through `scripts/ingest-runtime.ps1` and the
   `docker-compose.ingest-auth.yml` overlay.
 
-The ordered, gated real-development sequence is `scripts/ingest-auth-cutover.ps1`. See "Authenticated
+The ordered, gated real-development sequence was `scripts/ingest-auth-cutover.ps1` — retained as a
+one-shot historical cutover tool whose frozen-origin guard (origin/main must be S4 `f941b3a`) now
+refuses by design and must not be weakened. Container recreation, rotation and disable use
+`ingest-runtime.ps1`, `ingest-db-credential.ps1` and `ingest-service-principal.ps1`. See "Authenticated
 ingest activation tooling (Item 12, S5b)" in `docs/08_SECURITY_RULES.md`.
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
@@ -416,9 +431,12 @@ downstream stubs remain recorded platform debt.
 | No response body crosses the boundary | A caller receives a closed outcome and fixed connector-authored text. A service- or vendor-controlled string must never reach a run's error message, a log line or an operator's screen through this path. |
 | A connector reaches the platform only through this boundary | No connector may produce to Kafka, write ClickHouse, or call a dedup cache directly. |
 
-**Current limitation, recorded rather than hidden:** the ingest service enforces no authentication today,
-and no connector sends one. A bearer token nothing validates would be security theatre that hides the
-real gap; closing it is platform work, not connector work.
+**Ingest authentication — delivered by Item 12 as platform work, not connector work.** The dispatcher
+sends an organization-scoped IAM service token on every send, and `orqentra-ingest` verifies it and
+binds the connector before anything reaches Kafka; see "Authenticated ingest (Item 12, S5a)". No
+connector handles the token.
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** this previously recorded "the ingest service enforces no authentication today, and no connector sends one" as a current limitation.
 
 ### Connector health persistence
 

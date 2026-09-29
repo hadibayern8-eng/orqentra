@@ -577,9 +577,9 @@ paths:
         It carries no `role`, no `platform_role` and no `amr`, and there is **no refresh
         credential**: a machine principal re-authenticates rather than rotating.
 
-        **No consumer enforces this token yet.** `orqentra-ingest` does not validate bearer tokens
-        today and `orqentra-api` does not call this endpoint — that runtime edge begins with the
-        dispatcher work, not here.
+        **Consumers.** `orqentra-api`'s connector dispatcher calls this endpoint, and
+        `orqentra-ingest` verifies the token on its internal `POST /v1/events`, which is
+        deliberately not published in this file.
 
         **Transport.** The client secret and the minted token are both bearer material. A caller
         must reach this endpoint over HTTPS, over a loopback address that cannot leave the host,

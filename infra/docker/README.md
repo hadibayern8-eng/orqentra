@@ -189,6 +189,12 @@ All six services are built using `Dockerfile.pipeline-service` from the repo roo
 | `orqentra-store` | 3006 | `orqentra.normalized.events`, `orqentra.ai.anomalies` | ClickHouse `orqentra.events` (ReplacingMergeTree) |
 
 Ingest is the only service with an externally reachable HTTP endpoint — `POST http://localhost:3001/v1/events`.
+It requires an IAM organization-scoped service token (`Authorization: Bearer`, acquired by
+`orqentra-api`'s connector dispatcher); an anonymous request is refused with `401` (Item 12).
+The base `docker-compose.yml` alone does **not** configure that authentication, and ingest refuses to
+start without it: the authenticated configuration is applied through the
+`docker-compose.ingest-auth.yml` overlay by `scripts/ingest-runtime.ps1 -Action activate`, which is
+the only supported way to (re)create the ingest container. There is no auth-bypass mode.
 All other pipeline services communicate exclusively via Kafka.
 
 **Tail logs:**

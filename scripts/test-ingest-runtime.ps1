@@ -58,7 +58,10 @@ $EscapedPub     = ($SentinelPubPem -replace "`n", '\n')
 $Foreign = @('IamServiceToken__ClientSecret', 'SERVICE_PRINCIPAL_SECRET_HASH', 'ORQENTRA_PG_APP_PASSWORD', 'ORQENTRA_PG_IAM_PASSWORD',
              'ORQENTRA_VAULT_APP_TOKEN', 'ORQENTRA_VAULT_IAM_TOKEN', 'ORQENTRA_MIGRATION_VAULT_TOKEN', 'JWT_PRIVATE_KEY',
              'PGPASSWORD', 'POSTGRES_PASSWORD', 'FLYWAY_PASSWORD')
-$Managed = $Foreign + @('ORQENTRA_PG_INGEST_PASSWORD', 'Jwt__PublicKey', 'Jwt__Issuer', 'POSTGRES_USER', 'AUTH_OPTIONAL',
+# Every name that would describe an unauthenticated ingest mode. None may exist as a switch anywhere;
+# the tool must refuse each one when it is merely present.
+$Bypass = @('AUTH_OPTIONAL', 'ALLOW_ANONYMOUS_INGEST', 'DISABLE_SERVICE_TOKEN_VALIDATION', 'INGEST_AUTH_DISABLED')
+$Managed = $Foreign + $Bypass + @('ORQENTRA_PG_INGEST_PASSWORD', 'Jwt__PublicKey', 'Jwt__Issuer', 'POSTGRES_USER',
                         'ORQ_STUB_RT_LOG', 'ORQ_STUB_RT_IMAGES', 'ORQ_STUB_RT_CONTAINER_ENV')
 $Saved = @{}; foreach ($n in $Managed) { $Saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process'); [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
 
@@ -123,8 +126,10 @@ try {
         $o = Invoke-Rt @('-Action', 'validate') -Env @{ $n = "SENTINEL-FOREIGN-$n-7c1d" }
         Check "3. foreign secret $n in the environment is refused, not echoed" ($o.Exit -ne 0 -and $o.Out -match [regex]::Escape($n) -and $o.Out -notmatch "SENTINEL-FOREIGN-$n-7c1d")
     }
-    $o4 = Invoke-Rt @('-Action', 'validate') -Env @{ AUTH_OPTIONAL = 'true' }
-    Check '4. AUTH_OPTIONAL is refused' ($o4.Exit -ne 0 -and $o4.Out -match 'no unauthenticated ingest mode')
+    foreach ($n in $Bypass) {
+        $o4 = Invoke-Rt @('-Action', 'validate') -Env @{ $n = 'true' }
+        Check "4. bypass name $n is refused" ($o4.Exit -ne 0 -and $o4.Out -match [regex]::Escape($n) -and $o4.Out -match 'no unauthenticated ingest mode')
+    }
     $badEnv = Join-Path $Fixture 'bad.env'
     (Get-Content $FixtureEnv) + 'ORQENTRA_PG_INGEST_PASSWORD=from-dot-env' | Set-Content $badEnv -Encoding utf8
     $raw5 = & powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:ORQENTRA_PG_INGEST_PASSWORD='$SentinelPg'; `$env:Jwt__PublicKey='x'; & '$Tool' -Action validate -EnvFile '$badEnv' -DockerCommand '$StubDock'" 2>&1 | Out-String
@@ -219,8 +224,17 @@ try {
     Check '13e. the base compose file carries none of the injected names' ($base -notmatch 'ORQENTRA_PG_INGEST_PASSWORD|ORQENTRA_INGEST_JWT')
     $example = Get-Content (Join-Path $Compose '.env.example') -Raw
     Check '13f. the tracked .env.example carries none of the injected names' ($example -notmatch 'ORQENTRA_PG_INGEST_PASSWORD|ORQENTRA_INGEST_JWT')
-    $hits = & git -C $RepoRoot grep -l -E 'AUTH_OPTIONAL|ALLOW_ANONYMOUS_INGEST|DISABLE_SERVICE_TOKEN_VALIDATION' -- 'services/*/src' 'infra' 2>$null
+    # ':(glob)' with '**': a plain wildcard pathspec must match the WHOLE path, so 'services/*/src'
+    # matched the directory name and no file beneath it - the service half of this scan was vacuous.
+    $scope = @(':(glob)services/*/src/**', 'infra')
+    $scanned = @(& git -C $RepoRoot ls-files -- @scope 2>$null)
+    Check '13g-0. the bypass scan covers service source (anti-vacuity: ingest-env.ts is in scope)' (
+        $scanned -contains 'services/orqentra-ingest/src/config/ingest-env.ts' -and @($scanned | Where-Object { $_ -like 'infra/*' }).Count -gt 0) "files in scope: $($scanned.Count)"
+    $hits = & git -C $RepoRoot grep -l -E ($Bypass -join '|') -- @scope 2>$null
     Check '13g. no service source or infra file defines an auth-bypass switch' (-not $hits) ($hits -join ',')
+    $toolCode = Get-Content -LiteralPath $Tool -Raw
+    $listed = if ($toolCode -match '(?m)^\$BypassNames\s*=\s*@\(([^)]*)\)') { @([regex]::Matches($Matches[1], "'([A-Z_]+)'") | ForEach-Object { $_.Groups[1].Value }) } else { @() }
+    Check '13h. the tool''s own refusal list names every forbidden bypass name, INGEST_AUTH_DISABLED included' (@($Bypass | Where-Object { $_ -cnotin $listed }).Count -eq 0) ("listed: $($listed -join ',')")
 }
 finally {
     foreach ($n in $Managed) { [Environment]::SetEnvironmentVariable($n, $Saved[$n], 'Process') }

@@ -14,9 +14,16 @@
 
     WHY THE GRANTEE IS SUBSTITUTED. PostgreSQL roles are CLUSTER-wide, not per-database. Creating or
     dropping the real orqentra_ingest here would reach outside the disposable database and collide
-    with whatever an operator has provisioned. Each role below is therefore uniquely named and
-    dropped in the finally block, and the script asserts before AND after that the real
-    orqentra_ingest role does not exist.
+    with whatever an operator has provisioned. Each role below is therefore uniquely named in the
+    harness's OWN namespace (orqentra_ingest_rls_*) and dropped in the finally block.
+
+    REAL DEVELOPMENT IS PHASE-AWARE (Item 12, S6). Since the S5 cutover, real development
+    legitimately holds exactly one literal orqentra_ingest. The harness no longer asserts that role
+    is absent; it applies scripts/lib/ingest-dev-role-state.ps1 instead: before it creates anything,
+    real development must hold either no orqentra_ingest* role or exactly the literal role that the
+    committed verify-role helper accepts, and its own namespace must be empty; after cleanup, a full
+    role snapshot (attributes, password fingerprint, memberships, ownership, privileges) must be
+    IDENTICAL to the one taken before - the harness never changed real-development role state.
 
     THREE THINGS ARE PROVED, NOT ONE:
 
@@ -45,6 +52,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib\local-postgres-credential.ps1')
+. (Join-Path $PSScriptRoot 'lib\ingest-dev-role-state.ps1')
 
 # ── Names. All disposable, none of them a live runtime identity ──────────────────────────────────
 $Pg          = 'orqentra-postgres'
@@ -55,6 +63,10 @@ $HappyRole   = 'orqentra_ingest_rls_harness'
 $ParentRole  = 'orqentra_ingest_rls_parent'     # disposable stand-in; NEVER orqentra_api
 $GrantFile   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_ingest_grants.sql'
 $TargetVer   = '040'
+# This harness's OWN disposable-role namespace, as a PostgreSQL LIKE pattern ('\_' = literal '_').
+# Excluded from the real-development snapshot because the harness creates and drops it on purpose,
+# and fenced separately: empty before the run, empty after cleanup.
+$OwnLike     = 'orqentra\_ingest\_rls\_%'
 
 # Generated per run, never persisted, never printed.
 $HappyPw     = 'harness-' + [guid]::NewGuid().ToString('N')
@@ -127,13 +139,26 @@ function Invoke-GrantScript {
     return [pscustomobject]@{ Output = $out; ExitCode = $LASTEXITCODE }
 }
 
+$DevStateBefore = $null
 try {
     Write-Host ''
     Write-Host '=== 0. Pre-flight ===' -ForegroundColor Cyan
 
-    $realBefore = (Sql 'postgres' "SELECT count(*) FROM pg_roles WHERE rolname='$RealRole';")
-    Check "real $RealRole role is absent before the harness runs" ($realBefore -eq '0')
+    # Real development's role state, read-only, BEFORE the harness creates anything. Phase-aware: no
+    # orqentra_ingest* role (pre-activation) or exactly the literal role the committed verify-role
+    # helper accepts (post-activation). Anything else refuses the run.
+    $DevStateBefore = Read-IngestDevRoleState -OwnerPassword $OwnerPw -ExcludeLike $OwnLike
+    Check 'real-development role state is readable before the harness' $DevStateBefore.Readable
+    $pre = Test-IngestDevRolePreflight -State $DevStateBefore -ScriptsDir $PSScriptRoot -OwnerPassword $OwnerPw
+    Check "real-development role state is safe for its phase before the harness: $($pre.Phase)$(if ($pre.Refusals.Count) { ' - ' + ($pre.Refusals -join '; ') })" ($pre.Refusals.Count -eq 0)
+    if ($pre.RolePresent) { Check "the committed verify-role helper actually ran and proved the $RealRole SCRAM login (pre-flight)" $pre.HelperRan }
+
+    $ownBefore = Sql 'postgres' "SELECT count(*) FROM pg_roles WHERE rolname LIKE '$OwnLike';"
+    Check "no disposable harness role exists before the run (found $ownBefore)" ($ownBefore -eq '0')
     Check 'committed operator grant script is present' (Test-Path -LiteralPath $GrantFile)
+
+    # The target must satisfy the clean condition BEFORE the harness mutates anything of its own.
+    if ($script:Failures -gt 0) { throw 'Pre-flight failed: refusing to create any disposable database or role.' }
 
     Write-Host ''
     Write-Host "=== 1. Disposable database $HarnessDb, fresh V001 -> V$TargetVer ===" -ForegroundColor Cyan
@@ -380,11 +405,20 @@ finally {
 
     $leftDb   = Sql 'postgres' "SELECT count(*) FROM pg_database WHERE datname='$HarnessDb';"
     $leftRole = Sql 'postgres' "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'orqentra_ingest_rls_%';"
-    $realAfter = Sql 'postgres' "SELECT count(*) FROM pg_roles WHERE rolname='$RealRole';"
 
     if (-not $KeepDatabase) { Check 'disposable database dropped' ($leftDb -eq '0') }
     Check 'no disposable harness role left behind' ($leftRole -eq '0')
-    Check "real $RealRole role is still absent after the harness" ($realAfter -eq '0')
+
+    # The harness never changed real-development role or grant state, and that state is still safe.
+    if ($null -ne $DevStateBefore) {
+        $devStateAfter = Read-IngestDevRoleState -OwnerPassword $OwnerPw -ExcludeLike $OwnLike
+        $post = Test-IngestDevRoleState -Before $DevStateBefore -After $devStateAfter -ScriptsDir $PSScriptRoot -OwnerPassword $OwnerPw
+        Check "real-development role state is IDENTICAL after the harness and safe for its phase: $($post.Phase)$(if ($post.Refusals.Count) { ' - ' + ($post.Refusals -join '; ') })" ($post.Refusals.Count -eq 0)
+        if ($post.RolePresent) { Check "the committed verify-role helper actually ran and proved the $RealRole SCRAM login (after)" $post.HelperRan }
+        $devStateAfter = $null
+    }
+    else { Check 'real-development role state was read before the harness' $false }
+    $DevStateBefore = $null
 
     $HappyPw = $null
     $OwnerPw = $null

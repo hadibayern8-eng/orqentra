@@ -148,6 +148,15 @@ dotnet run --project services/orqentra-api/src/OrqentraApi/OrqentraApi.csproj
 | `CLICKHOUSE_PASSWORD` | _(empty)_ | ClickHouse password |
 | `CLICKHOUSE_DATABASE` | `orqentra` | ClickHouse database |
 | `CLICKHOUSE_EVENTS_TABLE` | `events` | Events table name |
+| `IamServiceToken__BaseUrl` | _(none — required)_ | `orqentra-iam` base address the connector dispatcher obtains ingest service tokens from (`POST /v1/auth/service-token`). Accepted: `https`, `http` to a loopback host, or `http` to exactly `orqentra-iam.<namespace>.svc.cluster.local` (Item 12) |
+| `IamServiceToken__ClientId` | _(none — required)_ | The service principal's non-secret client id (local dev: `orqentra-api-connector-dispatch`) |
+| `IamServiceToken__ClientSecret` | _(none — required)_ | The service principal's raw secret. **Environment only — never a tracked file**, never logged |
+
+The three `IamServiceToken__*` values are validated at startup with no default: the API does not start
+without them, because the connector dispatcher cannot reach `orqentra-ingest` without a service token.
+Locally they are loaded from the out-of-repository DPAPI store (`scripts/ingest-service-principal.ps1`)
+by `scripts/run-api-local.ps1`, which `scripts/start-local-dev.ps1` calls — so start the API through
+those scripts rather than a bare `dotnet run`.
 
 ---
 

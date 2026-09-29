@@ -132,7 +132,7 @@ The matching is done by a custom `TokenValidationParameters.AudienceValidator`, 
 
 **`JwtBearerOptions.IncludeErrorDetails = false`** closes the client half. At its default of `true` the handler renders the validation exception into `WWW-Authenticate`'s `error_description`; with it off, a 401 says only that the token was refused. Why is not the client's to learn from a challenge. This is a property of **this API's bearer scheme** — it is not a claim that IdentityModel failures are redacted platform-wide.
 
-> **KNOWN DEBT — pre-existing framework authentication-log exposure (wrong issuer, expired token).** Measured during S1b verification: IdentityModel's **issuer** (`IDX10205`) and **lifetime** (`IDX10223`) failure messages still carry token-derived values into SERVER LOG text, and the issuer value is caller-supplied in the same way an audience is. This behaviour **predates S1b**, was **not introduced or worsened by it**, and is **not fixed by this slice**. It does not reach `WWW-Authenticate`, because `IncludeErrorDetails = false` covers the whole scheme. It is not excused by the values being non-secret. It remains separate API/framework authentication-log hardening debt, to be scheduled on its own. It says nothing about `orqentra-ingest`.
+> **KNOWN DEBT — pre-existing framework authentication-log exposure (wrong issuer, expired token).** Measured during S1b verification: IdentityModel's **issuer** (`IDX10205`) and **lifetime** (`IDX10223`) failure messages still carry token-derived values into SERVER LOG text, and the issuer value is caller-supplied in the same way an audience is. This behaviour **predates S1b**, was **not introduced or worsened by it**, and is **not fixed by this slice**. It does not reach `WWW-Authenticate`, because `IncludeErrorDetails = false` covers the whole scheme. It is not excused by the values being non-secret. It remains separate API/framework authentication-log hardening debt, to be scheduled on its own — pre-existing, not Item 12 work, and not closed by the Item 12 closeout. It says nothing about `orqentra-ingest`.
 
 **IAM's own protected routes are closed now.** `JwtStrategy` requires `aud` to contain `orqentra-iam` and `token_use` to equal `user`, both enforced by passport-jwt and `validate()` **during authentication** — before any guard, interceptor or authorization rule. An ingest service token presented to `/v1/auth/logout` or `/v1/auth/mfa/status` is a 401, not a later 403. `test/jwt-strategy.spec.ts` drives every case through the real passport chain over real HTTP.
 
@@ -146,15 +146,16 @@ The matching is done by a custom `TokenValidationParameters.AudienceValidator`, 
 
 ### SERVICE-PRINCIPAL ACTIVATION GATE — configuration must stay absent until the API validator is live
 
-**The capability exists in code. It must not be switched on yet.**
+**The gate was honoured in real development and the principal is now configured there (Item 12 S5 cutover, 2026-09-29).** The gate was met by ordering, not by a separate runtime probe: the principal's material existed from cutover step 2, but the issuing route became reachable only in step 3, when IAM was restarted together with an API restarted from a tree containing the S1b enforcement (`f34bad0`, pinned by `CrossResourceTokenIsolationTests`); the cutover gate refused step 4 until both restarts had happened. The rule below still governs every other environment.
 
 Two different claims are made here, and they are kept apart deliberately: what has actually been **observed**, and what is **required** of every deployment. The first is evidence; the second is a rule that evidence from one environment cannot establish for another.
 
 | | | Kind |
 |---|---|---|
 | IAM service-token **code** | present; safe to deploy | observed |
-| Service-principal **configuration** | **absent** from the repository, from every launcher script, compose file and manifest, and from the current verified environment | **observed** |
-| `POST /v1/auth/service-token` | **unmapped — 404** in the current verified environment | **observed** |
+| API audience/`token_use` enforcement (S1b) | running in real development: the API was restarted from a tree containing `f34bad0` in the same cutover step that made the issuing route reachable | **observed** |
+| Service-principal **configuration** | **absent** from the repository and from every tracked launcher, compose file and manifest (no default credential); **configured** in real development since the S5 cutover (2026-09-29), client id `orqentra-api-connector-dispatch`, material held only in out-of-repository DPAPI stores | **observed** |
+| `POST /v1/auth/service-token` | **mapped** in real development since the S5 cutover; the dispatcher acquires ingest tokens through it | **observed** |
 | Service-principal **configuration** | **MUST REMAIN UNCONFIGURED IN EVERY DEPLOYED ENVIRONMENT** until API audience/`token_use` enforcement has been deployed and verified **there** | **required** |
 | Activation permitted | **only after** that enforcement is deployed and verified **in that same environment** | **required** |
 
@@ -164,7 +165,7 @@ Nothing in this repository can prove the state of an environment it cannot see, 
 
 **What makes the gate real rather than advisory.** It is enforced by absence, not by a flag: with no principal configured, `ServicePrincipalModule.register()` contributes no controller, Nest never maps the path, and the endpoint answers an ordinary 404. There is nothing to switch off, nothing to probe, and **no default credential in the repository** — provisioning is a deliberate operator act.
 
-**After the API validator is verified**, the configuration *may* be provisioned when something needs it. Nothing requires it to be enabled merely because the code exists; it can stay absent until a runtime caller appears, which is the dispatcher work, not this change.
+**After the API validator is verified**, the configuration *may* be provisioned when something needs it. Nothing requires it to be enabled merely because the code exists. *(In real development the runtime caller — the S5 dispatcher — now exists and the principal was provisioned by the S5 cutover on 2026-09-29, with the issuing route reachable only once the enforcing API was running. Any other environment still waits on its own verification.)*
 
 ### Service principal — the one machine identity
 
@@ -179,7 +180,9 @@ Nothing in this repository can prove the state of an environment it cannot see, 
 - **Transport.** The secret and the minted token are both bearer material. The caller must reach this endpoint over HTTPS, over a loopback address that cannot leave the host, or over plain HTTP to exactly `orqentra-iam.<namespace>.svc.cluster.local` under Istio mesh mTLS (frozen D4, Item 12 S4). The client-side validator is `IamServiceTokenDestination`; see "The API → IAM service-token provider" below.
 - **No 403.** With one principal whose organization-minting authority is platform-wide *structurally*, there is no per-organization authorization branch that can fail, so the endpoint cannot answer 403. Its reachable statuses are **200, 400, 401, 429, 503**. A 403 will be documented when a real branch produces one — multi-principal or per-organization authority would be such a branch — and not before. Dead authorization code must not be written to make a contract look complete.
 
-### The ingest service-token verifier (Item 12, S3a) — BUILT, NOT MOUNTED
+### The ingest service-token verifier (Item 12, S3a) — BUILT (S3a); MOUNTED BY S5a
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the status paragraph below records S3a at the time it landed. The verifier is now mounted fail-closed on `POST /v1/events` (S5a) and active in real development; `orqentra-ingest` authenticates every dispatch. See "Authenticated ingest (Item 12, S5a)" below. The token contract that follows is current.
 
 **`orqentra-ingest` still authenticates nothing.** S3a adds `ServiceTokenVerifier` (`services/orqentra-ingest/src/auth/`) as a foundation. No guard, interceptor or middleware calls it, `POST /v1/events` behaves exactly as before, and the service starts with no verification material. S5 mounts it fail-closed. Do not describe the ingest boundary as authenticated because this code exists.
 
@@ -204,11 +207,13 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 **Rejected values never leave the verifier.** A refused token is attacker-controlled text. The result is `{ ok: false, rejection }` with a closed classification only — no claim value, no library message, no exception, no log line. Tests inject canaries through `aud`, `iss`, `scope`, `org`, `token_use`, `jti`, the header `kid` and a forged signature, and assert them absent from every console and Nest `Logger` channel, from `stdout`/`stderr`, and from the result. Configuration errors are fixed sentences that never echo the key or the issuer.
 
-> **KNOWN INTEROPERABILITY EDGE — fail-closed, recorded, not changed.** IAM validates `organizationId` with a case-INSENSITIVE PostgreSQL-UUID pattern and stamps the requested value into `org` verbatim. A token requested with an upper-case organization id is therefore minted by IAM and **refused** here. That is the safe direction: two spellings of one organization must not both authorize. The S4 token client must request the canonical lowercase form (which `Guid.ToString("D")` already produces).
+> **KNOWN INTEROPERABILITY EDGE — fail-closed, recorded, not changed. Recorded fail-closed IAM hardening debt — not Item 12 closure work.** IAM validates `organizationId` with a case-INSENSITIVE PostgreSQL-UUID pattern and stamps the requested value into `org` verbatim. A token requested with an upper-case organization id is therefore minted by IAM and **refused** here. That is the safe direction: two spellings of one organization must not both authorize. The S4 token client must request the canonical lowercase form (which `Guid.ToString("D")` already produces).
 
-> **ACCEPTED TRUST-BOUNDARY LIMITATION — a service token is ORGANIZATION-scoped, not CONNECTOR-scoped.** A verified token proves only that IAM authenticated its service principal and bound the token to one organization. It names no connector, and IAM performs no connector lookup — IAM is not the connector authority and must not become one. A holder of a valid token for organization X can therefore present it for ANY connector id; nothing in the token distinguishes one of X's connectors from another. **This is accepted by design and is not to be closed by redesigning the token to carry connector authority.** The connector-level binding — does this connector id exist, is it enabled, and does its `source_system` match, under RLS scoped to the token's organization — is **S3b**, and the comparison of the request body's `organization_id` with the token's `org` is orchestration **S5** mounts. Until both land and are mounted, the verifier by itself authorizes nothing. *(S3b has since built both the connector binding and the body-versus-token organization comparison — see the next section — and neither is mounted yet.)*
+> **ACCEPTED TRUST-BOUNDARY LIMITATION — a service token is ORGANIZATION-scoped, not CONNECTOR-scoped.** A verified token proves only that IAM authenticated its service principal and bound the token to one organization. It names no connector, and IAM performs no connector lookup — IAM is not the connector authority and must not become one. A holder of a valid token for organization X can therefore present it for ANY connector id; nothing in the token distinguishes one of X's connectors from another. **This is accepted by design and is not to be closed by redesigning the token to carry connector authority.** The connector-level binding — does this connector id exist, is it enabled, and does its `source_system` match, under RLS scoped to the token's organization — is **S3b**, and the comparison of the request body's `organization_id` with the token's `org` is orchestration **S5** mounts. Until both land and are mounted, the verifier by itself authorizes nothing. *(S3b has since built both the connector binding and the body-versus-token organization comparison — see the next section — and neither is mounted yet.)* *(Both are now mounted by S5a and active in real development since the 2026-09-29 cutover.)*
 
-### The ingest connector binding (Item 12, S3b) — BUILT, NOT MOUNTED
+### The ingest connector binding (Item 12, S3b) — BUILT (S3b); MOUNTED BY S5a
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the status and "No real-development activation" paragraphs below record S3b at the time it landed. The binder is now on the request path of `POST /v1/events` (S5a), and `orqentra_ingest` exists in real development (provisioned by the cutover). The binding rules that follow are current.
 
 **Status: S3a is BUILT, PUSHED and NOT MOUNTED. S3b is BUILT and NOT MOUNTED.** `ConnectorBinder` and `PgConnectorBindingLookup` (`services/orqentra-ingest/src/auth/`) are not reachable from `POST /v1/events`, which still authenticates nothing. **S5 is the fail-closed request-path cutover**, and the public HTTP mapping of every refusal below is S5's decision. **S4 still owns `orqentra-api` → `orqentra-iam` token acquisition**, including requesting the canonical lowercase organization id.
 
@@ -233,7 +238,9 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 **No real-development activation.** The role exists only inside the throwaway cluster `scripts/test-ingest-binding-rls-harness.ps1` creates and destroys; the harness reads real development only to prove the role is still absent there, before and after.
 
-### The API → IAM service-token provider (Item 12, S4) — BUILT, NOT REGISTERED
+### The API → IAM service-token provider (Item 12, S4) — BUILT (S4); WIRED BY S5a
+
+> **SUPERSEDED (Item 12 S5 cutover, 2026-09-29):** the status paragraph below records S4 at the time it landed. The provider is now registered and wired into `ConnectorRawEventDispatcher` (S5a), `IamServiceToken__*` is required `orqentra-api` configuration, and every dispatch carries `Authorization: Bearer`. The provider rules that follow are current.
 
 **Status: S4 is built and unwired.** Nothing registers the provider or the client, nothing binds or requires IAM configuration, and `ConnectorRawEventDispatcher` still sends **no** `Authorization` header — so `orqentra-ingest` still receives anonymous dispatches, exactly as before. **S5** wires the provider into the dispatcher and mounts S3a/S3b on ingest.
 
@@ -263,9 +270,9 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 **Failure kinds and their S5 mapping.** `Transport`, `Timeout`, `RateLimited` (429) and `Unavailable` (5xx/503) are transient → `TransientFailed + DefinitelyNotSent`. `BadRequest`, `CredentialsRejected`, `Forbidden`, `NotFound`, `Redirected`, `UnexpectedStatus`, `MalformedResponse`, `InvalidExpiry`, `ResponseTooLarge`, `NonCanonicalOrganization`, `ConfigurationInvalid` and `CredentialBackoff` are credential/protocol/configuration failures → `ProtocolFailedBeforeSend` (frozen D5: ONE narrowly named factory with the FIXED pairing `ProtocolFailed + DefinitelyNotSent`; the existing `ProtocolFailed()` for an ingest HTTP answer stays unchanged and conservative). Caller cancellation → `ConnectorDispatchCanceledException(DefinitelyNotSent)`. Every one is provably before the ingest send, and **nothing maps to `Accepted`**. S4 performs none of this mapping.
 
-### Authenticated ingest (Item 12, S5a) — CODE COMPLETE, ACTIVATED BY S5b
+### Authenticated ingest (Item 12, S5a) — PUSHED; ACTIVE IN REAL DEVELOPMENT
 
-**Status.** S5a mounts S3a and S3b on `orqentra-ingest` and wires S4 into `orqentra-api`'s generic dispatcher. It is committed LOCALLY only; no environment runs it until the S5b activation (service principal, `orqentra_ingest` role, configuration) is reviewed and completed, and the S5 commits are pushed only after that. **Until S5b, the deployed ingest boundary is still unauthenticated** — do not describe it otherwise.
+**Status.** S5a (`74f2030`) mounts S3a and S3b on `orqentra-ingest` and wires S4 into `orqentra-api`'s generic dispatcher. It is pushed, and it has been **active in real development since the S5 cutover on 2026-09-29** (a runtime-only operator run of the S5b tooling; no commit). The deployed ingest boundary is authenticated: an anonymous `POST /v1/events` is refused with 401 (observed live). *(Before that cutover this paragraph read: committed locally only, and the deployed boundary still unauthenticated until S5b.)*
 
 **Route-local, never global.** `ServiceTokenGuard` is applied with `@UseGuards` to `POST /v1/events` alone; `GET /health` and `GET /health/ready` stay anonymous (pinned by composition and HTTP tests). There is no global guard, interceptor or middleware, and no "authentication optional" mode of any kind.
 
@@ -285,7 +292,7 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 ### Authenticated ingest activation tooling (Item 12, S5b) — LOCAL DEVELOPMENT
 
-**Status.** S5b adds the operator tooling that activates S5a in local development. The tooling is built and tested only in disposable infrastructure. **Real development has NOT been cut over**: no `orqentra_ingest` role and no service principal exist there, and no running service uses the S5 configuration. That is a separate, explicitly authorised run of the playbook below.
+**Status.** S5b (`a92e7f7`) adds the operator tooling that activates S5a in local development; it was built and tested in disposable infrastructure. **Real development was cut over on 2026-09-29** by an explicitly authorised run of the playbook below: `orqentra_ingest` was provisioned by `ingest-db-credential.ps1 -Action provision-role`, the service principal `orqentra-api-connector-dispatch` was created, IAM and the API run with their halves of it, and the ingest container runs the S5 image through `docker-compose.ingest-auth.yml` via `ingest-runtime.ps1 -Action activate`. *(Before the cutover this paragraph read: real development NOT cut over — no role, no principal.)*
 
 **Service-secret isolation, at the OS process boundary.** Each process receives only its own half:
 
@@ -320,7 +327,7 @@ A human access token fails on `aud` (an array naming `orqentra-api` and `orqentr
 
 - **Source.** The password comes from its DPAPI store and the public key and issuer from the IAM key tool. They reach ONE `docker compose` child through its environment and are interpolated by `${VAR:?}` into the overlay. They never pass through arguments, a file or `.env`.
 - **The overlay.** It is never auto-merged and hard-codes `POSTGRES_USER: orqentra_ingest`.
-- **Refusals.** The tool refuses if `.env` defines an injected name, or if a bypass variable (`AUTH_OPTIONAL`, `ALLOW_ANONYMOUS_INGEST`, `DISABLE_SERVICE_TOKEN_VALIDATION`) is set. No such switch exists anywhere.
+- **Refusals.** The tool refuses if `.env` defines an injected name, or if a bypass variable (`AUTH_OPTIONAL`, `ALLOW_ANONYMOUS_INGEST`, `DISABLE_SERVICE_TOKEN_VALIDATION`, `INGEST_AUTH_DISABLED`) is set. No such switch exists anywhere.
 - **Accepted local limitation.** A container's environment is readable through `docker inspect`, the same trust boundary that already exposes the database owner's `POSTGRES_PASSWORD`.
 
 **Cutover** (`scripts/ingest-auth-cutover.ps1 -Action plan | preflight | run -Step N [-Execute]`). The frozen order is:
@@ -343,6 +350,8 @@ Every step first re-checks the standing preconditions, and any refusal stops bef
 - the IAM and API port owners are known
 - the continuity documents are outside Git
 
+> **The cutover ran in real development on 2026-09-29. `ingest-auth-cutover.ps1` (with `scripts/lib/ingest-cutover-checks.ps1`) is now a ONE-SHOT HISTORICAL CUTOVER TOOL.** Its preconditions are a frozen gate: once the S5 commits were pushed, `origin/main` is no longer S4 (`f941b3a`), so the tool now refuses by design. That frozen-origin guard **must not be weakened** to make the tool runnable again; container recreation, rotation and disable go through the retained runtime, credential and principal tools.
+
 **Rollback — explicit operator actions only:**
 
 - **Ingest image.** `ingest-runtime.ps1 -Action rollback -ConfirmRollbackToPreS5Image` restores the image snapshotted before activation. That is the previous **build**, not an auth-optional mode, and it is never taken automatically.
@@ -352,6 +361,14 @@ Every step first re-checks the standing preconditions, and any refusal stops bef
   2. stop ingest
   3. `DROP ROLE orqentra_ingest` as the owner
   4. delete `.orqentra-pg-ingest.xml`
+
+**Rollback-asset disposition after the cutover (2026-09-29):**
+
+- **`orqentra-ingest:pre-s5` image — RETAINED** until a later, explicit operator decision closes the rollback window. Rolling back to it restores the previous build only; it never enables an optional-auth mode, never touches RLS or grants, and never drops the role.
+- **DPAPI credential stores** (`.orqentra-sp-api.xml`, `.orqentra-sp-iam.xml`, `.orqentra-pg-ingest.xml`) — **RETAINED**; they hold live credentials and are never committed.
+- **`ingest-runtime.ps1`, `ingest-db-credential.ps1`, `ingest-service-principal.ps1` — RETAINED** for container recreation, rotation and disable.
+- **Issued service tokens** stay valid until their own expiry (≤ 900 s) after a principal disable or rotation.
+- **Role removal** remains the manual, recorded decision above.
 
 ## Membership and role authority
 
@@ -573,7 +590,7 @@ ingest service, and they live in the shared dispatcher so a connector cannot get
 | A guarantee no runtime query can observe must be asserted in the catalog (Item 11, O5) | Removing `FORCE ROW LEVEL SECURITY` changes nothing any behavioural test can see while the runtime role is not the owner — a probe confirmed it failed the catalog assertion and NO cross-tenant test. So `relforcerowsecurity`, the policy `qual` and a non-null `with_check` are read from `pg_class`/`pg_policy` directly. Match semantically (key present, `NULLIF` present, `with_check` equals `qual`), never on raw expression text: `pg_get_expr` normalises casts and whitespace, so a literal-string assertion is fragile, not strict. |
 | RLS is the ORGANIZATION boundary; the connector-instance boundary is keys and predicates (Item 11, O5) | `odoo_synced_records` has a GLOBAL primary key on `idempotency_key` alone. Two connector instances of one tenant sit inside the same organization, so no policy could ever separate them — and a collision would not raise, it would return AlreadyDispatched and be counted as a duplicate skip. Silent data loss, one tenant, green suite. `connectorId` therefore belongs in the idempotency preimage and in the application predicates, and **must not be added to an RLS policy for symmetry**. |
 | An unrestored backup is not a backup (Item 11, O5) | Before an irreversible migration touches real development, take a fresh custom-format dump, keep it outside the repository, and **restore it into a disposable database and verify it** — migration head, the absence of the pending version, the shape the migration is about to change, and row counts against the live baseline. `pg_restore --list` proves a file is readable, not that a database can be rebuilt from it. Apply through Flyway alone, never by running the statements by hand, with the application stack stopped and zero client sessions against the target. |
-| Ingest authentication is STILL MISSING, and is named as such | No connector authenticates to `orqentra-ingest`, because the service enforces nothing and a token nothing validates would hide the gap. This is HIGH-PRIORITY Item 12 security and tenant-isolation debt. A hardening slice may neither worsen it nor pretend to have closed it. Retiring the dead Odoo-specific ingest client in O4 neither closed nor altered it. Item 12 S3a added an **unmounted** service-token verifier to `orqentra-ingest`, and S3b an **unmounted** tenant-scoped connector binder; neither is on the request path, so neither closed nor altered this debt. S5 closes it. |
+| Ingest authentication — **DELIVERED (Item 12 closed)** | **Current:** delivered by Item 12 and active in real development since the S5 cutover (2026-09-29): every dispatch carries an IAM organization-scoped service token, `POST /v1/events` verifies it (S3a) and binds the connector under the token organization's RLS (S3b), and an anonymous request is a 401. See the Item 12 closeout in `docs/06_CONNECTOR_FRAMEWORK.md`. *Historical record, kept as written before S5:* No connector authenticates to `orqentra-ingest`, because the service enforces nothing and a token nothing validates would hide the gap. This is HIGH-PRIORITY Item 12 security and tenant-isolation debt. A hardening slice may neither worsen it nor pretend to have closed it. Retiring the dead Odoo-specific ingest client in O4 neither closed nor altered it. Item 12 S3a added an **unmounted** service-token verifier to `orqentra-ingest`, and S3b an **unmounted** tenant-scoped connector binder; neither is on the request path, so neither closed nor altered this debt. S5 closes it. *(S5 did close it — see above.)* |
 
 ---
 
@@ -632,7 +649,7 @@ PostgreSQL access uses separate, least-privilege roles. These are the **approved
 
 ### `orqentra_ingest` — the read-only connector-binding identity (Item 12, S2)
 
-**Repository model, not yet a live identity.** S2 delivers the grant script and its proof. The role has **not** been created and the grants have **not** been applied in real development; that is a separately authorised operator cutover. Do not read the presence of this section as a claim that the role exists.
+**A live identity in real development since the S5 cutover (2026-09-29).** S2 delivered the grant script and its proof; the cutover created the role with `ingest-db-credential.ps1 -Action provision-role` and applied that same committed script byte-for-byte. The role is `LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION`, with no memberships and owning nothing, and its Item 12 privilege surface is exactly `CONNECT` on the database, `USAGE` on `public` and table-level `SELECT` on `connectors` (which has RLS enabled and forced, policy `tenant_isolation`). PostgreSQL's built-in `PUBLIC` defaults still apply to it as to every role — for example `TEMP` on the database, `USAGE` on `public` and `EXECUTE` on functions granted to `PUBLIC` — and are **not** Item 12 grants. The committed S2 script (unchanged since `b1d402c`) remains the **only** grant authority; no Flyway migration creates the role or owns its grants. *(Before the cutover this paragraph read: repository model only — role not created, grants not applied in real development.)*
 
 **The posture is checked BEFORE anything is granted, and the script refuses rather than reports.** Verifying posture afterwards would mean the privileges had already landed on an identity the script then declared unacceptable. The pre-grant guard refuses unless the out-of-band role is exactly:
 

@@ -21,6 +21,11 @@
       H. no password reached the server log
 
     Every credential store is a TEMP directory. The disposable owner password is generated per run.
+
+    REAL DEVELOPMENT is only READ, and phase-aware since the S5 cutover (Item 12, S6), via
+    scripts/lib/ingest-dev-role-state.ps1: it must hold either no orqentra_ingest* role or exactly the
+    literal role that the committed verify-role helper accepts, and a full role snapshot must be
+    IDENTICAL before and after the run.
 #>
 [CmdletBinding()]
 param()
@@ -29,8 +34,9 @@ $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib\local-postgres-credential.ps1')
 . (Join-Path $PSScriptRoot 'lib\native-stdin.ps1')
+. (Join-Path $PSScriptRoot 'lib\ingest-dev-role-state.ps1')
 
-$Container = 'orqentra-ingest-activation-disposable'
+$Container ='orqentra-ingest-activation-disposable'
 $Network   = 'orqentra-ingest-activation-net'
 $Label     = 'orqentra.harness=ingest-activation'
 $HostPort  = 55434
@@ -138,13 +144,21 @@ function Remove-Disposable {
 $PostureSql = "SELECT rolcanlogin::text||rolsuper::text||rolcreatedb::text||rolcreaterole::text||rolreplication::text||rolbypassrls::text||rolinherit::text FROM pg_roles WHERE rolname='$Role'"
 $Exact = 'truefalsefalsefalsefalsefalsefalse'
 
+$DevStateBefore = $null
 try {
     Write-Host ''
     Write-Host '=== 0. Pre-flight (real development is READ, never written) ===' -ForegroundColor Cyan
     $script:DevOwnerPw = Get-LocalPostgresOwnerPassword
-    $devBefore = DevReadOnly "SELECT (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'orqentra\_ingest%') || '|' || (SELECT system_identifier FROM pg_control_system())"
-    Check "real development has no orqentra_ingest* role ($devBefore)" ($devBefore -match '^0\|\d+$')
-    $devSysId = ($devBefore -split '\|')[1]
+    # Phase-aware: no orqentra_ingest* role (pre-activation) or exactly the literal role the committed
+    # verify-role helper accepts (post-activation). Anything else refuses the run.
+    $DevStateBefore = Read-IngestDevRoleState -OwnerPassword $script:DevOwnerPw
+    Check 'real-development role state is readable before the run' $DevStateBefore.Readable
+    $pre = Test-IngestDevRolePreflight -State $DevStateBefore -ScriptsDir $PSScriptRoot -OwnerPassword $script:DevOwnerPw
+    Check "real-development role state is safe for its phase before the run: $($pre.Phase)" ($pre.Refusals.Count -eq 0) ($pre.Refusals -join '; ')
+    if ($pre.RolePresent) { Check "the committed verify-role helper actually ran and proved the $Role SCRAM login (pre-flight)" $pre.HelperRan }
+    $devSysId = DevReadOnly 'SELECT system_identifier FROM pg_control_system()'
+    Check 'real development cluster identity captured' ($devSysId -match '^\d+$')
+    if ($script:Failures -gt 0) { throw 'Pre-flight failed: refusing to create the disposable cluster.' }
     Remove-Disposable
     New-Item -ItemType Directory -Path $Work -Force | Out-Null
 
@@ -236,8 +250,16 @@ finally {
     Remove-Disposable
     Check 'disposable container removed' (-not (& docker ps -aq --filter "label=$Label" 2>$null))
     Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
-    $devAfter = DevReadOnly "SELECT (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'orqentra\_ingest%') || '|' || (SELECT system_identifier FROM pg_control_system())"
-    Check "real development unchanged: still no orqentra_ingest* role ($devAfter)" ($devAfter -eq $devBefore)
+    # The run never changed real-development role or grant state, and that state is still safe.
+    if ($null -ne $DevStateBefore -and $script:DevOwnerPw) {
+        $devStateAfter = Read-IngestDevRoleState -OwnerPassword $script:DevOwnerPw
+        $post = Test-IngestDevRoleState -Before $DevStateBefore -After $devStateAfter -ScriptsDir $PSScriptRoot -OwnerPassword $script:DevOwnerPw
+        Check "real-development role state is IDENTICAL after the run and safe for its phase: $($post.Phase)" ($post.Refusals.Count -eq 0) ($post.Refusals -join '; ')
+        if ($post.RolePresent) { Check "the committed verify-role helper actually ran and proved the $Role SCRAM login (after)" $post.HelperRan }
+        $devStateAfter = $null
+    }
+    else { Check 'real-development role state was read before the run' $false }
+    $DevStateBefore = $null
     $OwnerPw = $null; $script:DevOwnerPw = $null
     Write-Host ''
     if ($script:Failures -eq 0) { Write-Host "ALL $($script:Checks) CHECKS PASSED" -ForegroundColor Green }
