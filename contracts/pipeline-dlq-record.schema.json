@@ -1,0 +1,168 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://orqentraiq.io/schemas/pipeline-dlq-record/v1",
+  "title": "Pipeline DLQ Record",
+  "description": "The canonical BODY of a record on orqentra.dlq.pipeline (dlq_schema_version 1). Metadata and source coordinates ONLY: no raw event, payload, source_raw or free-form detail, because the pipeline DLQ is tenant-mixed and retained longer than the raw topics. A refused record is located again by source_topic/source_partition/source_offset, which is also its duplicate identity. Reasons and detail codes are closed per refusing service. The Kafka envelope of a DLQ record is described in contracts/kafka-message-headers.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "dlq_schema_version",
+    "dlq_event_id",
+    "refused_by",
+    "failure_reason",
+    "failure_detail_code",
+    "source_topic",
+    "source_partition",
+    "source_offset",
+    "source_key",
+    "source_request_id",
+    "organization_id",
+    "organization_verified",
+    "connector_id",
+    "source_event_id",
+    "source_idempotency_key",
+    "refused_at"
+  ],
+  "properties": {
+    "dlq_schema_version": {
+      "description": "Version of THIS body contract. Incremented on a breaking change. Unrelated to the Kafka envelope schema_version header.",
+      "const": 1
+    },
+    "dlq_event_id": {
+      "description": "A fresh UUID identifying this DLQ record. Bounded duplicate DLQ records of the same refusal have different dlq_event_ids and the same source coordinates.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "refused_by": {
+      "description": "The service that refused the source record and produced this DLQ record.",
+      "type": "string",
+      "pattern": "^orqentra-[a-z]+$"
+    },
+    "failure_reason": {
+      "description": "A closed reason from the refusing service's own vocabulary (see allOf).",
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+    },
+    "failure_detail_code": {
+      "description": "A closed header or field identifier the refusal concerns, or null. Never a submitted value.",
+      "type": ["string", "null"],
+      "pattern": "^[a-z_]+(\\.[a-z_]+)?$",
+      "maxLength": 64
+    },
+    "source_topic": {
+      "description": "The Kafka topic of the refused record.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,249}$"
+    },
+    "source_partition": {
+      "description": "The partition of the refused record.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "source_offset": {
+      "description": "The offset of the refused record, as a DECIMAL STRING exactly as the broker reports it. Never a JSON number: a 64-bit offset exceeds the exact integer range of a double.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,18})$"
+    },
+    "source_key": {
+      "description": "The source record's Kafka key only when verified under the record's semantics; otherwise null.",
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "source_request_id": {
+      "description": "The source record's request_id only when it was canonical; otherwise null. A malformed submitted value is never copied.",
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "organization_id": {
+      "description": "The organization only when VERIFIED (see organization_verified); null when absent, malformed or conflicting.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "organization_verified": {
+      "description": "True only when the organization was established by the refusing service. Tooling must never authorize from an unverified record.",
+      "type": "boolean"
+    },
+    "connector_id": {
+      "description": "The connector only when the source body passed its schema and its organization was verified; otherwise null.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "source_event_id": {
+      "description": "The source event_id under the same condition as connector_id; otherwise null.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "source_idempotency_key": {
+      "description": "The source idempotency key under the same condition as connector_id; otherwise null.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "refused_at": {
+      "description": "UTC instant this DLQ record was created, in the producer form YYYY-MM-DDTHH:mm:ss.sssZ.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    }
+  },
+  "allOf": [
+    {
+      "description": "A verified organization is a canonical UUID; an unverified one is null, and nothing tenant-derived from the body is carried.",
+      "if": { "properties": { "organization_verified": { "const": true } } },
+      "then": { "properties": { "organization_id": { "type": "string" } } },
+      "else": {
+        "properties": {
+          "organization_id": { "type": "null" },
+          "connector_id": { "type": "null" },
+          "source_event_id": { "type": "null" },
+          "source_idempotency_key": { "type": "null" }
+        }
+      }
+    },
+    {
+      "description": "orqentra-validate's closed reason and detail-code vocabularies.",
+      "if": { "properties": { "refused_by": { "const": "orqentra-validate" } } },
+      "then": {
+        "properties": {
+          "failure_reason": {
+            "enum": [
+              "SCHEMA_VALIDATION_FAILED",
+              "CONNECTOR_UNKNOWN_EVENT_TYPE",
+              "MESSAGE_VALUE_MISSING",
+              "MESSAGE_NOT_JSON",
+              "ENVELOPE_HEADER_MISSING",
+              "ENVELOPE_HEADER_MALFORMED",
+              "ENVELOPE_VERSION_UNSUPPORTED",
+              "ENVELOPE_PRODUCER_UNEXPECTED",
+              "ENVELOPE_ORGANIZATION_MISMATCH"
+            ]
+          },
+          "failure_detail_code": {
+            "enum": [
+              null,
+              "schema_version",
+              "organization_id",
+              "request_id",
+              "service_name",
+              "produced_at",
+              "body",
+              "body.event_id",
+              "body.source_idempotency_key",
+              "body.organization_id",
+              "body.connector_id",
+              "body.event_time",
+              "body.source_category",
+              "body.source_system",
+              "body.source_raw",
+              "body.payload",
+              "body.arrival_lag_sec",
+              "body.processing_time",
+              "connector_contract"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

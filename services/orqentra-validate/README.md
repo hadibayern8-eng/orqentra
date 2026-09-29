@@ -22,7 +22,7 @@ The first normalization stage. Validates, deduplicates, and detects late arrival
 ## Published Topics
 
 - `orqentra.pipeline.validated`
-- `orqentra.dlq.pipeline` (rejected events)
+- `orqentra.dlq.pipeline` — refused records, as the canonical metadata-only record of `contracts/pipeline-dlq-record.schema.json`: closed reason and detail code, source coordinates (offset as a string), key `topic:partition:offset`, `organization_id` only when verified (header omitted otherwise), no raw event. No consumer exists.
 
 ## Primary Dependencies
 

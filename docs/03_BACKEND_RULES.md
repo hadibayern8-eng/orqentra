@@ -38,14 +38,14 @@ Services discover each other via Kubernetes DNS. URLs are never hardcoded.
   - `service_name` = the service that published **this record** (never the previous hop's); `produced_at` = ISO-8601 UTC minted at **this publication** (`new Date().toISOString()`), never copied from the event.
   - Delivered for the five pipeline producers (ingest, validate, resolve, classify, enrich), pinned by their producer specs and `scripts/test-pipeline-producer-headers.ps1`.
   - **Verified at raw ingress by `orqentra-validate`**: all five headers, `service_name` exactly `orqentra-ingest` (an integrity assertion, not authentication), header `organization_id` exactly equal to the body's, and a null or non-JSON value — each refused BEFORE dedup and any tenant-scoped work, as an awaited DLQ publication with a closed reason; a failed DLQ publish throws so the record is redelivered. Validate never mints a request id for an event. See "Raw-ingress verification" in `/contracts/kafka-message-headers.md`.
-  - **Not yet delivered:** header verification and header/body `organization_id` authority in resolve, classify and enrich (each needs its own offset/failure audit), and the envelope on DLQ publications (DLQ alignment).
+  - **Not yet delivered:** header verification and header/body `organization_id` authority in resolve, classify and enrich (each needs its own offset/failure audit), and the canonical DLQ record in classify and enrich (validate's is delivered — see "The pipeline DLQ" in `/contracts/kafka-message-headers.md`).
 - **Do not assume idempotent or transactional producers.** `orqentra-validate` uses the default
   kafkajs producer (non-idempotent, non-transactional, `acks=-1`). An acknowledgement is not
   exactly-once, and a failed send is ambiguous: the record may have been written anyway, so a retry or
   a redelivery can publish the SAME `event_id` again. The pipeline therefore accepts a bounded
   at-least-once duplicate in preference to silent loss (see the dedup rule below).
 - Kafka offsets are committed **only after** successful downstream processing — never pre-commit.
-- Dead-letter queue (DLQ) used for messages that fail after max retries.
+- **There is NO generic bounded Kafka retry engine** (no retry topic, no `retry_count`, no attempt counter). A dependency or publish failure THROWS, the offset stays uncommitted and KafkaJS redelivers the record. A record a consumer TERMINALLY refuses may be published to the pipeline DLQ `orqentra.dlq.pipeline` (canonical record: `/contracts/pipeline-dlq-record.schema.json`); the consumer must never return normally from a terminal refusal until that durable write has succeeded, so a DLQ outage blocks the partition rather than losing the record.
 - Consumers scale on Kafka consumer lag via HPA.
 - **A dedup key records a COMPLETED handoff, never a started attempt.** A stage that suppresses
   duplicates (today `orqentra-validate`, keyed on `source_idempotency_key`) checks the key first and
@@ -318,7 +318,7 @@ runtime binding-database outage answers 503 on `/v1/events`.
 
 - Use typed error classes — never `throw new Error("string")` for domain errors.
 - Unhandled promise rejections crash the process — Kubernetes will restart.
-- Kafka consumer errors write to DLQ after max retries — never silently discard.
+- Kafka consumer errors are never silently discarded: a transient failure throws and is redelivered (there is no max-retry engine); a terminal refusal returns only after its DLQ write succeeded. See the Kafka rules above.
 - HTTP errors always include the machine-readable `code` from `error-codes.md`.
 
 ---

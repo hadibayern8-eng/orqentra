@@ -1,6 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { IHeaders } from 'kafkajs';
-import { v4 as uuidv4 } from 'uuid';
 import { KafkaProducerService } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
 import { ConnectorContractService } from '../connector/connector-contract.service';
@@ -9,48 +8,21 @@ import {
   RAW_EVENT_REQUIRED_FIELDS,
 } from './interfaces/raw-event.interface';
 import { ValidatedEvent } from './interfaces/validated-event.interface';
-import { DlqEvent, DlqFailureReason } from './interfaces/dlq-event.interface';
+import { DlqFailureDetailCode } from './interfaces/dlq-event.interface';
 import {
   canonicalInboundRequestId,
-  MandatoryHeader,
   RawEnvelope,
   verifyRawEnvelope,
 } from './raw-envelope';
+import { buildDlqPublication, DlqRefusal, SourceCoordinates } from './dlq-record';
 
-/** Where a raw record came from. It is how a refused record is found again, since its bytes are not copied. */
-export interface SourceCoordinates {
-  readonly topic: string;
-  readonly partition: number;
-  readonly offset: string;
-}
+export type { SourceCoordinates } from './dlq-record';
 
 /** One raw Kafka record exactly as the consumer received it — nothing parsed, nothing defaulted. */
 export interface RawKafkaRecord extends SourceCoordinates {
   readonly value: Buffer | null;
   readonly headers: IHeaders | undefined;
 }
-
-type StructuralReason = Extract<
-  DlqFailureReason,
-  | 'MESSAGE_VALUE_MISSING'
-  | 'MESSAGE_NOT_JSON'
-  | 'ENVELOPE_HEADER_MISSING'
-  | 'ENVELOPE_HEADER_MALFORMED'
-  | 'ENVELOPE_VERSION_UNSUPPORTED'
-  | 'ENVELOPE_PRODUCER_UNEXPECTED'
-  | 'ENVELOPE_ORGANIZATION_MISMATCH'
->;
-
-/** Closed text for every structural refusal. No submitted value — header, body or bytes — is ever included. */
-const STRUCTURAL_DETAIL: Record<StructuralReason, string> = {
-  MESSAGE_VALUE_MISSING: 'message value is null',
-  MESSAGE_NOT_JSON: 'message value is not UTF-8 JSON',
-  ENVELOPE_HEADER_MISSING: 'missing header',
-  ENVELOPE_HEADER_MALFORMED: 'malformed header',
-  ENVELOPE_VERSION_UNSUPPORTED: 'unsupported envelope version',
-  ENVELOPE_PRODUCER_UNEXPECTED: 'unexpected producer',
-  ENVELOPE_ORGANIZATION_MISMATCH: 'header organization_id differs from body organization_id',
-};
 
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
@@ -90,8 +62,19 @@ export class ValidationService {
   async handleRecord(record: RawKafkaRecord): Promise<void> {
     const source: SourceCoordinates = { topic: record.topic, partition: record.partition, offset: record.offset };
 
+    // A structural refusal asserts no organization and no body metadata: nothing about the record is verified.
+    const refuse = (reason: DlqRefusal['reason'], detailCode: DlqFailureDetailCode | null) =>
+      this.publishToDlq({
+        reason,
+        detailCode,
+        source,
+        sourceRequestId: canonicalInboundRequestId(record.headers),
+        verifiedOrganizationId: null,
+        verifiedEventMetadata: null,
+      });
+
     if (record.value === null) {
-      await this.refuseStructurally('MESSAGE_VALUE_MISSING', null, null, this.dlqRequestId(record.headers), source);
+      await refuse('MESSAGE_VALUE_MISSING', null);
       return;
     }
 
@@ -100,13 +83,13 @@ export class ValidationService {
       raw = JSON.parse(STRICT_UTF8.decode(record.value));
     } catch {
       // The text is neither logged nor copied: the source coordinates are how it is found again.
-      await this.refuseStructurally('MESSAGE_NOT_JSON', null, null, this.dlqRequestId(record.headers), source);
+      await refuse('MESSAGE_NOT_JSON', null);
       return;
     }
 
     const verdict = verifyRawEnvelope(record.headers);
     if (!verdict.ok) {
-      await this.refuseStructurally(verdict.reason, verdict.header, raw, this.dlqRequestId(record.headers), source);
+      await refuse(verdict.reason, verdict.header);
       return;
     }
 
@@ -123,16 +106,17 @@ export class ValidationService {
     // ── 1. Schema validation ────────────────────────────────────────────────
     const schemaResult = this.checkSchema(raw);
     if (!schemaResult.valid) {
-      await this.publishToDlq(
-        raw,
-        requestId,
-        'SCHEMA_VALIDATION_FAILED',
-        schemaResult.reason,
-        null,
-        null,
-        null,
-        null,
-      );
+      // The organization is VERIFIED only when the body names exactly the verified header organization; the
+      // body failed its schema, so none of its other values are carried.
+      const bodyOrganization = (raw as { organization_id?: unknown } | null)?.organization_id;
+      await this.publishToDlq({
+        reason: 'SCHEMA_VALIDATION_FAILED',
+        detailCode: schemaResult.code,
+        source,
+        sourceRequestId: requestId,
+        verifiedOrganizationId: bodyOrganization === envelope.organizationId ? envelope.organizationId : null,
+        verifiedEventMetadata: null,
+      });
       return;
     }
 
@@ -142,9 +126,30 @@ export class ValidationService {
     // Two real identities that disagree: neither is chosen. Refused before dedup, before the contract lookup
     // and before any tenant-scoped work, and the DLQ record asserts neither organization.
     if (event.organization_id !== envelope.organizationId) {
-      await this.refuseStructurally('ENVELOPE_ORGANIZATION_MISMATCH', 'organization_id', raw, requestId, source);
+      await this.publishToDlq({
+        reason: 'ENVELOPE_ORGANIZATION_MISMATCH',
+        detailCode: 'organization_id',
+        source,
+        sourceRequestId: requestId,
+        verifiedOrganizationId: null,
+        verifiedEventMetadata: null,
+      });
       return;
     }
+
+    // From here the envelope, the body schema and the organization are all verified.
+    const verified = (detailCode: DlqFailureDetailCode): DlqRefusal => ({
+      reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE',
+      detailCode,
+      source,
+      sourceRequestId: requestId,
+      verifiedOrganizationId: event.organization_id,
+      verifiedEventMetadata: {
+        connectorId: event.connector_id,
+        eventId: event.event_id,
+        idempotencyKey: event.source_idempotency_key,
+      },
+    });
 
     // ── 2. Deduplication: has this idempotency key already been HANDED OFF? ──
     // The key means "successfully published to the next durable Kafka destination", never
@@ -177,16 +182,7 @@ export class ValidationService {
       event.organization_id,
     );
     if (!contract) {
-      await this.publishToDlq(
-        event,
-        requestId,
-        'CONNECTOR_UNKNOWN_EVENT_TYPE',
-        `No registered contract found for connector_id='${event.connector_id}' org='${event.organization_id}'`,
-        event.organization_id,
-        event.connector_id,
-        event.event_id,
-        event.source_idempotency_key,
-      );
+      await this.publishToDlq(verified('connector_contract'));
       await this.markHandedOff(dedupKey);
       return;
     }
@@ -196,16 +192,7 @@ export class ValidationService {
       contract.allowed_source_systems.length > 0 &&
       !contract.allowed_source_systems.includes(event.source_system)
     ) {
-      await this.publishToDlq(
-        event,
-        requestId,
-        'CONNECTOR_UNKNOWN_EVENT_TYPE',
-        `source_system '${event.source_system}' is not in the allowed list for connector '${event.connector_id}'`,
-        event.organization_id,
-        event.connector_id,
-        event.event_id,
-        event.source_idempotency_key,
-      );
+      await this.publishToDlq(verified('body.source_system'));
       await this.markHandedOff(dedupKey);
       return;
     }
@@ -261,106 +248,57 @@ export class ValidationService {
     await this.redis.markProcessed(dedupKey, this.dedupTtlSec);
   }
 
-  private checkSchema(raw: unknown): { valid: true } | { valid: false; reason: string } {
+  /** The body schema. A failure names the FIRST offending field as a closed code — never a value. */
+  private checkSchema(raw: unknown): { valid: true } | { valid: false; code: DlqFailureDetailCode } {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-      return { valid: false, reason: 'Event is not an object' };
+      return { valid: false, code: 'body' };
     }
 
     const obj = raw as Record<string, unknown>;
-    const missing = RAW_EVENT_REQUIRED_FIELDS.filter(
+    const missing = RAW_EVENT_REQUIRED_FIELDS.find(
       (field) => obj[field] === undefined || obj[field] === null,
     );
-
-    if (missing.length > 0) {
-      return {
-        valid: false,
-        reason: `Missing required fields: ${missing.join(', ')}`,
-      };
+    if (missing !== undefined) {
+      // Every required field has a closed code (pinned by dlq-record.spec.ts).
+      return { valid: false, code: `body.${missing}` as DlqFailureDetailCode };
     }
 
     if (typeof obj['arrival_lag_sec'] !== 'number') {
-      return { valid: false, reason: 'arrival_lag_sec must be a number' };
+      return { valid: false, code: 'body.arrival_lag_sec' };
     }
 
     // Compared with the header organization next; a present non-string is a body defect, not a "mismatch".
     if (typeof obj['organization_id'] !== 'string') {
-      return { valid: false, reason: 'organization_id must be a string' };
+      return { valid: false, code: 'body.organization_id' };
     }
 
     return { valid: true };
   }
 
   /**
-   * The request id for a structural refusal's OWN DLQ publication: the inbound one when its header alone is
-   * canonical, otherwise a fresh id minted for the DLQ record only. It never repairs the refused event.
+   * THE ONE DLQ PUBLICATION PATH: the canonical record (contracts/pipeline-dlq-record.schema.json), awaited.
+   * Only when it resolves may the caller return — and only then does the source offset commit. A publish failure
+   * PROPAGATES, so the source record is redelivered: a refusal is never a silent loss. A bounded duplicate DLQ
+   * record (published, then a crash before the commit) is accepted; it carries the same source coordinates and
+   * therefore the same key.
    */
-  private dlqRequestId(headers: IHeaders | undefined): string {
-    return canonicalInboundRequestId(headers) ?? uuidv4();
-  }
+  private async publishToDlq(refusal: DlqRefusal): Promise<void> {
+    const dlq = buildDlqPublication(refusal);
 
-  /**
-   * A structural refusal: an awaited DLQ publication with a closed reason, the closed header name when there is
-   * one, and the source coordinates. No organization is asserted — not even a header or body one that looks
-   * valid — and nothing is marked handed off. A publish failure propagates.
-   */
-  private async refuseStructurally(
-    reason: StructuralReason,
-    header: MandatoryHeader | null,
-    rawEvent: unknown,
-    requestId: string,
-    source: SourceCoordinates,
-  ): Promise<void> {
-    const details =
-      `${STRUCTURAL_DETAIL[reason]}${header === null ? '' : `: ${header}`}` +
-      ` (source ${source.topic}/${source.partition}/${source.offset})`;
-    await this.publishToDlq(rawEvent, requestId, reason, details, null, null, null, null);
-  }
+    await this.kafka.publish({ topic: this.dlqTopic, key: dlq.key, value: dlq.value, headers: dlq.headers });
 
-  private async publishToDlq(
-    rawEvent: unknown,
-    requestId: string,
-    reason: DlqFailureReason,
-    details: string,
-    organizationId: string | null,
-    connectorId: string | null,
-    sourceEventId: string | null,
-    sourceIdempotencyKey: string | null,
-  ): Promise<void> {
-    const dlqEventId = uuidv4();
-    const dlqEvent: DlqEvent = {
-      dlq_event_id: dlqEventId,
-      failure_reason: reason,
-      failure_details: details,
-      organization_id: organizationId,
-      connector_id: connectorId,
-      source_event_id: sourceEventId,
-      source_idempotency_key: sourceIdempotencyKey,
-      dlq_time: new Date().toISOString(),
-      raw_event: rawEvent,
-    };
-
-    await this.kafka.publish({
-      topic: this.dlqTopic,
-      key: organizationId ?? 'unknown',
-      value: dlqEvent,
-      headers: {
-        schema_version: '1',
-        organization_id: organizationId ?? 'unknown',
-        request_id: requestId,
-        failure_reason: reason,
-      },
-    });
-
+    // Closed metadata only: no payload, no submitted value, no organization unless verified.
     this.logger.warn(
       JSON.stringify({
         msg: 'Event rejected to DLQ',
-        dlq_event_id: dlqEventId,
-        failure_reason: reason,
-        failure_details: details,
-        organization_id: organizationId,
-        connector_id: connectorId,
-        source_event_id: sourceEventId,
-        request_id: requestId,
+        dlq_event_id: dlq.value.dlq_event_id,
+        failure_reason: dlq.value.failure_reason,
+        failure_detail_code: dlq.value.failure_detail_code,
+        source_topic: dlq.value.source_topic,
+        source_partition: dlq.value.source_partition,
+        source_offset: dlq.value.source_offset,
+        organization_id: dlq.value.organization_id,
+        request_id: dlq.headers.request_id,
         topic: this.dlqTopic,
       }),
     );

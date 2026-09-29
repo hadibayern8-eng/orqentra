@@ -1,0 +1,136 @@
+<#
+.SYNOPSIS
+    Hermetic structural guard for the canonical pipeline DLQ contract (Platform Pipeline Hardening).
+
+.DESCRIPTION
+    No Kafka and no services: it reads sources and contracts and pins what the canonical pipeline DLQ record
+    promises (contracts/pipeline-dlq-record.schema.json, "The pipeline DLQ" in contracts/kafka-message-headers.md).
+
+    Section 1 requires:
+      * the ONE pipeline DLQ topic is orqentra.dlq.pipeline - validate's default, compose and init-topics agree -
+        and the stale names orqentra.validate.dlq / orqentra.pipeline.dlq are gone from the ACTIVE contract docs;
+      * validate's DLQ builder emits schema_version, request_id, service_name (orqentra-validate) and produced_at,
+        adds organization_id ONLY when verified, never writes "unknown", keys by source coordinates and never
+        converts the offset to a number;
+      * the schema forbids raw_event and free-form failure_details (additionalProperties false), types the offset
+        as a string, and pins validate's closed reason and detail-code vocabularies to the TypeScript lists;
+      * validate publishes DLQ records only through the builder.
+    It deliberately makes NO claim that classify or enrich conform: they still publish the legacy record, and the
+    contract doc must say so.
+
+    Section 2 feeds the SAME checks mutated text and requires them to refuse, so the guard is non-vacuous.
+#>
+$ErrorActionPreference = 'Continue'
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$Canonical = 'orqentra.dlq.pipeline'
+$Stale = @('orqentra.validate.dlq', 'orqentra.pipeline.dlq')
+
+$Paths = [ordered]@{
+    Schema    = 'contracts/pipeline-dlq-record.schema.json'
+    Headers   = 'contracts/kafka-message-headers.md'
+    Master    = 'docs/Orqentra_Master_Documentation.md'
+    Backend   = 'docs/03_BACKEND_RULES.md'
+    Builder   = 'services/orqentra-validate/src/validation/dlq-record.ts'
+    Types     = 'services/orqentra-validate/src/validation/interfaces/dlq-event.interface.ts'
+    Service   = 'services/orqentra-validate/src/validation/validation.service.ts'
+    Compose   = 'infra/docker/docker-compose.yml'
+    Topics    = 'infra/docker/kafka/init-topics.sh'
+}
+$src = @{}
+foreach ($k in $Paths.Keys) { $src[$k] = [IO.File]::ReadAllText((Join-Path $RepoRoot $Paths[$k])) }
+
+$script:Pass = 0; $script:Fail = 0
+function Check {
+    param([string]$Name, [bool]$Ok, [string]$Detail)
+    if ($Ok) { Write-Host "  [PASS] $Name" -ForegroundColor Green; $script:Pass++ }
+    else { Write-Host "  [FAIL] $Name" -ForegroundColor Red; if ($Detail) { Write-Host "         $Detail" -ForegroundColor DarkGray }; $script:Fail++ }
+}
+
+<# PURE: the string items of a TypeScript `export const NAME = [ ... ] as const;` array. #>
+function Get-TsConstArray {
+    param([string]$Source, [string]$Name)
+    $m = [regex]::Match($Source, "export const $Name = \[(.*?)\] as const;", 'Singleline')
+    if (-not $m.Success) { return $null }
+    return , @([regex]::Matches($m.Groups[1].Value, "'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+}
+
+<# PURE: every reason validate's DLQ builder/service violates the contract; empty = conformant. #>
+function Get-BuilderRefusals {
+    param([string]$Builder, [string]$Service)
+    $r = [System.Collections.Generic.List[string]]::new()
+    if ($Builder -cnotmatch "DLQ_PRODUCER = 'orqentra-validate'") { $r.Add('DLQ service_name is not orqentra-validate') }
+    foreach ($h in 'schema_version: ENVELOPE_VERSION', 'request_id: sourceRequestId \?\? mintId\(\)', 'service_name: DLQ_PRODUCER', 'produced_at: refusedAt') {
+        if ($Builder -cnotmatch $h) { $r.Add("DLQ header missing or changed: $h") }
+    }
+    if ($Builder -cnotmatch 'if \(organizationId !== null\) headers\.organization_id = organizationId;') { $r.Add('organization_id header is not conditional on verification') }
+    if ($Builder -cmatch "'unknown'" -or $Service -cmatch "'unknown'") { $r.Add("the magic 'unknown' organization/key is back") }
+    if ($Builder -cnotmatch 'return `\$\{source\.topic\}:\$\{source\.partition\}:\$\{source\.offset\}`;') { $r.Add('the DLQ key is not the source coordinates') }
+    if ($Builder -cnotmatch 'key: dlqKey\(refusal\.source\)') { $r.Add('the publication key is not dlqKey(source)') }
+    if ($Builder -cmatch 'Number\(|parseInt\(|parseFloat\(|\+refusal\.source\.offset') { $r.Add('the builder converts something to a number') }
+    if ($Builder -cnotmatch 'source_offset: refusal\.source\.offset,') { $r.Add('source_offset is not the broker string verbatim') }
+    if ($Builder -cmatch 'raw_event' -or $Service -cmatch 'raw_event') { $r.Add('raw_event is written') }
+    if ($Builder -cmatch 'failure_details' -or $Service -cmatch 'failure_details') { $r.Add('free-form failure_details is written') }
+    if ($Service -cnotmatch 'const dlq = buildDlqPublication\(refusal\);') { $r.Add('the service does not build DLQ records through the builder') }
+    if ($Service -cnotmatch 'key: dlq\.key, value: dlq\.value, headers: dlq\.headers') { $r.Add('the service does not publish the built record verbatim') }
+    return , $r
+}
+
+<# PURE: every reason the schema or the topic docs violate the contract; empty = conformant. #>
+function Get-SchemaRefusals {
+    param([string]$SchemaText, [string]$Types)
+    $r = [System.Collections.Generic.List[string]]::new()
+    try { $s = $SchemaText | ConvertFrom-Json } catch { $r.Add('schema is not JSON'); return , $r }
+    if ($s.additionalProperties -ne $false) { $r.Add('additionalProperties is not false') }
+    $props = @($s.properties.PSObject.Properties.Name)
+    if ($props -contains 'raw_event') { $r.Add('schema declares raw_event') }
+    if ($props -contains 'failure_details') { $r.Add('schema declares free-form failure_details') }
+    if ($s.properties.source_offset.type -ne 'string') { $r.Add('source_offset is not typed string') }
+    if ($s.properties.source_partition.type -ne 'integer') { $r.Add('source_partition is not typed integer') }
+    if ($s.properties.dlq_schema_version.const -ne 1) { $r.Add('dlq_schema_version is not const 1') }
+    foreach ($req in 'source_topic', 'source_partition', 'source_offset', 'organization_verified', 'refused_by') {
+        if (@($s.required) -notcontains $req) { $r.Add("$req is not required") }
+    }
+    $branch = @($s.allOf | Where-Object { $_.if.properties.refused_by.const -eq 'orqentra-validate' })
+    if ($branch.Count -ne 1) { $r.Add('no single orqentra-validate vocabulary branch'); return , $r }
+    $reasons = Get-TsConstArray $Types 'VALIDATE_FAILURE_REASONS'
+    $codes = Get-TsConstArray $Types 'VALIDATE_FAILURE_DETAIL_CODES'
+    if ((@($branch[0].then.properties.failure_reason.enum) -join ',') -cne ($reasons -join ',')) { $r.Add('schema reason enum != VALIDATE_FAILURE_REASONS') }
+    $schemaCodes = @($branch[0].then.properties.failure_detail_code.enum | Where-Object { $null -ne $_ })
+    if (($schemaCodes -join ',') -cne ($codes -join ',')) { $r.Add('schema detail-code enum != VALIDATE_FAILURE_DETAIL_CODES') }
+    if (@($branch[0].then.properties.failure_detail_code.enum) -notcontains $null) { $r.Add('detail code cannot be null') }
+    return , $r
+}
+
+Write-Host '=== 1: the canonical pipeline DLQ contract ===' -ForegroundColor Cyan
+Check "1a. validate's DLQ default is $Canonical" ($src.Service -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
+Check "1b. compose points validate/classify/enrich at $Canonical (3 services)" (([regex]::Matches($src.Compose, "KAFKA_DLQ_TOPIC: $([regex]::Escape($Canonical))")).Count -eq 3)
+Check "1c. init-topics creates $Canonical" ($src.Topics -cmatch "create_topic `"$([regex]::Escape($Canonical))`"")
+foreach ($doc in 'Headers', 'Master', 'Backend') {
+    $hits = @($Stale | Where-Object { $src[$doc].Contains($_) })
+    Check "1d. no stale DLQ name in $($Paths[$doc])" ($hits.Count -eq 0) ($hits -join ', ')
+}
+$builder = Get-BuilderRefusals $src.Builder $src.Service
+Check '1e. validate builds and publishes the canonical record (headers, conditional org, coordinate key, string offset)' ($builder.Count -eq 0) ($builder -join '; ')
+$schema = Get-SchemaRefusals $src.Schema $src.Types
+Check '1f. the schema forbids raw_event and free-form detail, types the offset as a string, and pins the closed vocabularies' ($schema.Count -eq 0) ($schema -join '; ')
+Check '1g. the contract doc does NOT claim classify/enrich conform - it names them as legacy' ($src.Headers -cmatch 'orqentra-classify` and `orqentra-enrich` still publish their legacy DLQ record')
+
+Write-Host '=== 2: the guard refuses each drift (non-vacuity) ===' -ForegroundColor Cyan
+$b = $src.Builder; $v = $src.Service; $sc = $src.Schema; $ty = $src.Types
+Check '2a. aligned sources are accepted' ((Get-BuilderRefusals $b $v).Count -eq 0 -and (Get-SchemaRefusals $sc $ty).Count -eq 0)
+Check '2b. service_name copied from the source is refused' ((Get-BuilderRefusals $b.Replace('service_name: DLQ_PRODUCER', 'service_name: refusal.sourceService') $v).Count -gt 0)
+Check '2c. a missing produced_at is refused' ((Get-BuilderRefusals $b.Replace('    produced_at: refusedAt,', '') $v).Count -gt 0)
+Check '2d. an unconditional organization header is refused' ((Get-BuilderRefusals $b.Replace('if (organizationId !== null) headers.organization_id = organizationId;', "headers.organization_id = organizationId ?? 'unknown';") $v).Count -gt 0)
+Check '2e. a key by organization is refused' ((Get-BuilderRefusals $b.Replace('key: dlqKey(refusal.source)', "key: organizationId ?? 'unknown'") $v).Count -gt 0)
+Check '2f. a numeric offset is refused' ((Get-BuilderRefusals $b.Replace('source_offset: refusal.source.offset,', 'source_offset: Number(refusal.source.offset),') $v).Count -gt 0)
+Check '2g. a raw_event in the service is refused' ((Get-BuilderRefusals $b ($v + "`n// raw_event: raw")).Count -gt 0)
+Check '2h. raw_event added to the schema is refused' ((Get-SchemaRefusals $sc.Replace('"properties": {', '"properties": { "raw_event": {},') $ty).Count -gt 0)
+Check '2i. a numeric source_offset type is refused' ((Get-SchemaRefusals ($sc -replace '("source_offset": \{[^}]*?"type": )"string"', '$1"integer"') $ty).Count -gt 0)
+Check '2j. additionalProperties true is refused' ((Get-SchemaRefusals $sc.Replace('"additionalProperties": false', '"additionalProperties": true') $ty).Count -gt 0)
+Check '2k. a reason added to the code but not the schema is refused' ((Get-SchemaRefusals $sc $ty.Replace("'ENVELOPE_ORGANIZATION_MISMATCH',", "'ENVELOPE_ORGANIZATION_MISMATCH',`n  'SOMETHING_NEW',")).Count -gt 0)
+Check '2l. the stale topic in a contract doc is refused' (@($Stale | Where-Object { ($src.Headers + ' orqentra.validate.dlq').Contains($_) }).Count -gt 0)
+
+Write-Host ''
+Write-Host "pipeline-dlq-contract: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail -eq 0) { 'Green' } else { 'Red' })
+if ($script:Fail -gt 0) { exit 1 }
+exit 0

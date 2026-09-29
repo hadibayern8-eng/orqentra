@@ -110,7 +110,7 @@ describe('ValidationService', () => {
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.dlq.pipeline');
       expect((opts.value as any).failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
-      expect((opts.value as any).failure_details).toContain('organization_id');
+      expect((opts.value as any).failure_detail_code).toBe('body.organization_id');
     });
 
     it('rejects an event missing connector_id to the DLQ', async () => {
@@ -118,7 +118,7 @@ describe('ValidationService', () => {
       await validateBody(rest, 'req-1');
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
-      expect((opts.value as any).failure_details).toContain('connector_id');
+      expect((opts.value as any).failure_detail_code).toBe('body.connector_id');
     });
 
     it('rejects an event missing source_idempotency_key to the DLQ', async () => {
@@ -180,11 +180,14 @@ describe('ValidationService', () => {
       expect((opts.value as any).failure_reason).toBe('CONNECTOR_UNKNOWN_EVENT_TYPE');
     });
 
-    it('includes connector_id in the DLQ message', async () => {
-      await validateBody(buildRawEvent({ connector_id: 'conn-unknown-99' }), 'req-1');
+    it('carries the VERIFIED connector id in canonical form — and nulls a non-canonical one', async () => {
+      const connector = '0b1c0000-0000-4000-8000-0000000000c9';
+      await validateBody(buildRawEvent({ connector_id: connector }), 'req-1');
+      expect((publishMock.mock.calls[0][0].value as any).connector_id).toBe(connector);
 
-      const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
-      expect((opts.value as any).connector_id).toBe('conn-unknown-99');
+      publishMock.mockClear();
+      await validateBody(buildRawEvent({ connector_id: 'conn-unknown-99' }), 'req-1');
+      expect((publishMock.mock.calls[0][0].value as any).connector_id).toBeNull();
     });
 
     it('does not publish to the validated topic', async () => {
@@ -197,11 +200,29 @@ describe('ValidationService', () => {
       expect(validatedCalls).toHaveLength(0);
     });
 
-    it('includes organization_id in DLQ headers', async () => {
-      await validateBody(buildRawEvent({ organization_id: 'org-xyz' }), 'req-1');
+    it('carries the VERIFIED organization in the DLQ header and body — never a non-canonical one', async () => {
+      const org = '0b1c0000-0000-4000-8000-0000000000a9';
+      await validateBody(buildRawEvent({ organization_id: org }), 'req-1');
+      let opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
+      expect(opts.headers.organization_id).toBe(org);
+      expect((opts.value as any).organization_id).toBe(org);
+      expect((opts.value as any).organization_verified).toBe(true);
 
+      publishMock.mockClear();
+      await validateBody(buildRawEvent({ organization_id: 'org-xyz' }), 'req-1');
+      opts = publishMock.mock.calls[0][0];
+      expect(opts.headers).not.toHaveProperty('organization_id');
+      expect((opts.value as any).organization_verified).toBe(false);
+    });
+
+    it('never interpolates the connector, organization or source_system into the DLQ record', async () => {
+      await validateBody(
+        buildRawEvent({ connector_id: 'CANARY-CONNECTOR', organization_id: 'CANARY-ORG', source_system: 'CANARY-SYSTEM' }),
+        'req-1',
+      );
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
-      expect(opts.headers.organization_id).toBe('org-xyz');
+      expect((opts.value as any).failure_detail_code).toBe('connector_contract');
+      expect(JSON.stringify(opts)).not.toContain('CANARY');
     });
   });
 
@@ -594,6 +615,35 @@ describe('ValidationService', () => {
       expect(opts.topic).toBe(DLQ);
       return opts;
     };
+    /** The canonical record of a refusal whose organization is NOT verified (contracts/pipeline-dlq-record.schema.json). */
+    const expectCanonicalUnverified = (opts: KafkaPublishOptions) => {
+      const dlq = opts.value as Record<string, unknown>;
+      expect(Object.keys(dlq).sort()).toEqual([
+        'connector_id', 'dlq_event_id', 'dlq_schema_version', 'failure_detail_code', 'failure_reason',
+        'organization_id', 'organization_verified', 'refused_at', 'refused_by', 'source_event_id',
+        'source_idempotency_key', 'source_key', 'source_offset', 'source_partition', 'source_request_id', 'source_topic',
+      ]);
+      expect(dlq).toMatchObject({
+        dlq_schema_version: 1,
+        refused_by: 'orqentra-validate',
+        source_topic: 'orqentra.raw.events.erp',
+        source_partition: 3,
+        source_offset: '1234',
+        source_key: null,
+        organization_id: null,
+        organization_verified: false,
+        connector_id: null,
+        source_event_id: null,
+        source_idempotency_key: null,
+      });
+      expect(opts.key).toBe('orqentra.raw.events.erp:3:1234');
+      expect(Object.keys(opts.headers).sort()).toEqual(
+        ['failure_reason', 'produced_at', 'request_id', 'schema_version', 'service_name'],
+      ); // no organization_id header at all — never "unknown"
+      expect(opts.headers.service_name).toBe('orqentra-validate');
+      expect(opts.headers.schema_version).toBe('1');
+      expect(opts.headers.produced_at).toBe(dlq.refused_at);
+    };
     const expectNoBodyWork = () => {
       expect(existsMock).not.toHaveBeenCalled();
       expect(contractLookupMock).not.toHaveBeenCalled();
@@ -623,8 +673,9 @@ describe('ValidationService', () => {
 
       const opts = onlyDlq();
       expect((opts.value as any).failure_reason).toBe('MESSAGE_VALUE_MISSING');
-      expect((opts.value as any).raw_event).toBeNull();
-      expect((opts.value as any).failure_details).toBe('message value is null (source orqentra.raw.events.erp/3/1234)');
+      expect(opts.value).not.toHaveProperty('raw_event');
+      expect((opts.value as any).failure_detail_code).toBeNull();
+      expectCanonicalUnverified(opts);
       expectNoBodyWork();
     });
 
@@ -638,7 +689,8 @@ describe('ValidationService', () => {
 
       const opts = onlyDlq();
       expect((opts.value as any).failure_reason).toBe('MESSAGE_NOT_JSON');
-      expect((opts.value as any).raw_event).toBeNull();
+      expect(opts.value).not.toHaveProperty('raw_event');
+      expectCanonicalUnverified(opts);
       expect(JSON.stringify(opts)).not.toContain('CANARY');
       expect(logs.text()).not.toContain('CANARY');
       expectNoBodyWork();
@@ -651,21 +703,21 @@ describe('ValidationService', () => {
     });
 
     it.each<[string, Record<string, unknown>, string, string]>([
-      ['a missing header', { request_id: undefined }, 'ENVELOPE_HEADER_MISSING', 'missing header: request_id'],
-      ['a null header', { produced_at: null }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: produced_at'],
-      ['an empty header', { organization_id: Buffer.alloc(0) }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: organization_id'],
-      ['a repeated header', { service_name: [Buffer.from('orqentra-ingest'), Buffer.from('orqentra-ingest')] }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: service_name'],
-      ['schema_version "1.0"', { schema_version: Buffer.from('1.0') }, 'ENVELOPE_VERSION_UNSUPPORTED', 'unsupported envelope version: schema_version'],
-      ['another producer', { service_name: Buffer.from('orqentra-validate') }, 'ENVELOPE_PRODUCER_UNEXPECTED', 'unexpected producer: service_name'],
-      ['a malformed produced_at', { produced_at: Buffer.from('2026-09-29T10:00:00Z') }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: produced_at'],
-      ['an uppercase organization_id', { organization_id: Buffer.from(ORG_A.toUpperCase()) }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: organization_id'],
-    ])('%s → DLQ %s before dedup, lookup, publication or mark', async (_label, override, reason, detail) => {
+      ['a missing header', { request_id: undefined }, 'ENVELOPE_HEADER_MISSING', 'request_id'],
+      ['a null header', { produced_at: null }, 'ENVELOPE_HEADER_MALFORMED', 'produced_at'],
+      ['an empty header', { organization_id: Buffer.alloc(0) }, 'ENVELOPE_HEADER_MALFORMED', 'organization_id'],
+      ['a repeated header', { service_name: [Buffer.from('orqentra-ingest'), Buffer.from('orqentra-ingest')] }, 'ENVELOPE_HEADER_MALFORMED', 'service_name'],
+      ['schema_version "1.0"', { schema_version: Buffer.from('1.0') }, 'ENVELOPE_VERSION_UNSUPPORTED', 'schema_version'],
+      ['another producer', { service_name: Buffer.from('orqentra-validate') }, 'ENVELOPE_PRODUCER_UNEXPECTED', 'service_name'],
+      ['a malformed produced_at', { produced_at: Buffer.from('2026-09-29T10:00:00Z') }, 'ENVELOPE_HEADER_MALFORMED', 'produced_at'],
+      ['an uppercase organization_id', { organization_id: Buffer.from(ORG_A.toUpperCase()) }, 'ENVELOPE_HEADER_MALFORMED', 'organization_id'],
+    ])('%s → DLQ %s before dedup, lookup, publication or mark', async (_label, override, reason, code) => {
       await service.handleRecord(record(undefined, envelopeHeaders(override)));
 
       const opts = onlyDlq();
       expect((opts.value as any).failure_reason).toBe(reason);
-      expect((opts.value as any).failure_details).toBe(`${detail} (source orqentra.raw.events.erp/3/1234)`);
-      expect((opts.value as any).organization_id).toBeNull();
+      expect((opts.value as any).failure_detail_code).toBe(code);
+      expectCanonicalUnverified(opts);
       expectNoBodyWork();
     });
 
@@ -676,12 +728,45 @@ describe('ValidationService', () => {
         delete headers[name];
         await service.handleRecord(record(undefined, headers as IHeaders));
 
-        const dlq = onlyDlq().value as any;
+        const opts = onlyDlq();
+        const dlq = opts.value as any;
         expect(dlq.failure_reason).toBe('ENVELOPE_HEADER_MISSING');
-        expect(dlq.failure_details).toBe(`missing header: ${name} (source orqentra.raw.events.erp/3/1234)`);
+        expect(dlq.failure_detail_code).toBe(name);
+        expectCanonicalUnverified(opts);
         expectNoBodyWork();
       },
     );
+
+    it('a body refusal whose body names the verified header organization carries it as VERIFIED — and nothing else from the body', async () => {
+      await service.handleRecord(record(Buffer.from(JSON.stringify(
+        body({ arrival_lag_sec: 'late', payload: { note: 'CANARY-PAYLOAD' }, source_raw: 'CANARY-SOURCE-RAW' }),
+      ))));
+
+      const opts = onlyDlq();
+      const dlq = opts.value as any;
+      expect(dlq.failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
+      expect(dlq.failure_detail_code).toBe('body.arrival_lag_sec');
+      expect(opts.headers.organization_id).toBe(ORG_A);
+      expect(dlq.organization_id).toBe(ORG_A);
+      expect(dlq.organization_verified).toBe(true);
+      expect(dlq.connector_id).toBeNull(); // the body failed its schema: none of its other values are promoted
+      expect(dlq.source_event_id).toBeNull();
+      expect(dlq.source_idempotency_key).toBeNull();
+      expect(dlq.source_request_id).toBe('req-inbound-1');
+      expect(opts.key).toBe('orqentra.raw.events.erp:3:1234');
+      expect(dlq).not.toHaveProperty('raw_event');
+      expect(JSON.stringify(opts)).not.toContain('CANARY'); // no payload, no source_raw, no parsed event
+    });
+
+    it('a body refusal with NO body organization is unverified, even though the header organization was valid', async () => {
+      await service.handleRecord(record(Buffer.from(JSON.stringify(body({ organization_id: undefined })))));
+
+      const opts = onlyDlq();
+      expect((opts.value as any).failure_detail_code).toBe('body.organization_id');
+      expect(opts.headers).not.toHaveProperty('organization_id');
+      expect((opts.value as any).organization_verified).toBe(false);
+      expect((opts.value as any).organization_id).toBeNull();
+    });
 
     it('header Org A / body Org B → ENVELOPE_ORGANIZATION_MISMATCH, asserting NEITHER organization', async () => {
       await service.handleRecord(record(Buffer.from(JSON.stringify(body({ organization_id: ORG_B })))));
@@ -689,12 +774,12 @@ describe('ValidationService', () => {
       const opts = onlyDlq();
       const dlq = opts.value as any;
       expect(dlq.failure_reason).toBe('ENVELOPE_ORGANIZATION_MISMATCH');
-      expect(dlq.organization_id).toBeNull();
-      expect(opts.key).toBe('unknown');
-      expect(opts.headers.organization_id).toBe('unknown');
-      expect(dlq.failure_details).not.toContain(ORG_A);
-      expect(dlq.failure_details).not.toContain(ORG_B);
+      expect(dlq.failure_detail_code).toBe('organization_id');
+      expectCanonicalUnverified(opts);
+      expect(JSON.stringify(opts)).not.toContain(ORG_A); // neither side, anywhere — key, headers or body
+      expect(JSON.stringify(opts)).not.toContain(ORG_B);
       expect(opts.headers.request_id).toBe('req-inbound-1');
+      expect(dlq.source_request_id).toBe('req-inbound-1');
       expectNoBodyWork();
     });
 
@@ -723,9 +808,10 @@ describe('ValidationService', () => {
       await service.handleRecord(record(undefined, envelopeHeaders({ request_id: value })));
 
       const opts = onlyDlq();
-      expect(opts.headers.request_id).toMatch(UUID_V4);
+      expect(opts.headers.request_id).toMatch(UUID_V4); // the DLQ record's own id ...
+      expect((opts.value as any).source_request_id).toBeNull(); // ... never recorded as the source's
       expect((opts.value as any).failure_reason).toBe(value === undefined ? 'ENVELOPE_HEADER_MISSING' : 'ENVELOPE_HEADER_MALFORMED');
-      expect((opts.value as any).raw_event).toEqual(body()); // the body is carried as received, not rewritten
+      expect(JSON.stringify(opts)).not.toContain('bad id');
       expectNoBodyWork();
     });
 
@@ -747,8 +833,7 @@ describe('ValidationService', () => {
 
       for (const call of publishMock.mock.calls) {
         const opts = call[0] as KafkaPublishOptions;
-        expect(JSON.stringify(opts.headers)).not.toContain('CANARY');
-        expect((opts.value as any).failure_details).not.toContain('CANARY');
+        expect(JSON.stringify(opts)).not.toContain('CANARY');
       }
       expect(logs.text()).not.toContain('CANARY');
       logs.restore();

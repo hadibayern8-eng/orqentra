@@ -15,7 +15,9 @@
         network and label, bound to 127.0.0.1 on ports no real service or other harness uses;
       * runs src/validation/structural-verification.integration.spec.ts against them. The spec refuses to run
         unless the broker reports THIS run's cluster id, so it cannot reach real development. The spec creates
-        its own topics and leaves the DLQ topic ABSENT until it has proved an unwritable DLQ loses nothing;
+        its own topics and leaves the DLQ topic ABSENT until it has proved an unwritable DLQ loses nothing. The DLQ
+        is the CANONICAL orqentra.dlq.pipeline (disposable here), and every DLQ record is checked against
+        contracts/pipeline-dlq-record.schema.json: coordinate key, canonical headers, verified-only organization;
       * requires the spec to have actually run (nothing skipped);
       * removes only containers and the network carrying its own label, on success AND failure.
 
@@ -129,7 +131,7 @@ try {
     $summary = ($specOut -split "`r?`n") | Where-Object { $_ -match '^Tests:' } | Select-Object -First 1
     Write-Host "  $summary"
     Check 'integration spec passed' ($specExit -eq 0)
-    Check 'integration spec actually RAN (6 passed, nothing skipped)' (($summary -match '\b6 passed') -and ($summary -notmatch 'skipped'))
+    Check 'integration spec actually RAN (7 passed, nothing skipped)' (($summary -match '\b7 passed') -and ($summary -notmatch 'skipped'))
     if ($specExit -ne 0) { Write-Host $specOut }
 }
 finally {

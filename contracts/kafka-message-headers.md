@@ -34,7 +34,7 @@ This is pinned per producer by each service's producer spec and across all five 
 
 - **Consumer verification beyond validate.** `orqentra-resolve`, `orqentra-classify` and `orqentra-enrich` do not yet verify these headers: they read only `request_id` (minting a UUID when the header is missing) and do not reject a missing or incompatible `schema_version` (Rule 3 below is their target, not current behaviour). Each needs its own offset/failure audit before it may refuse.
 - **Header/body authority beyond validate.** Resolve, classify and enrich take `organization_id` from the message body and do not compare it with the header.
-- **DLQ publications** do not yet carry `service_name`/`produced_at`.
+- **DLQ record alignment beyond validate.** `orqentra-classify` and `orqentra-enrich` still publish their legacy DLQ record (body `organization_id` as key and header, free-form `failure_details`, a copied `raw_event`, no `service_name`/`produced_at`); they do NOT yet conform to the canonical pipeline DLQ record below. `orqentra-resolve` has no DLQ at all.
 - **Topics.** The pipeline still publishes one classified topic; the `priority`/`bulk` split below is not yet implemented.
 
 ### Raw-ingress verification in `orqentra-validate` (delivered)
@@ -52,9 +52,32 @@ This is pinned per producer by each service's producer spec and across all five 
 A missing header is `ENVELOPE_HEADER_MISSING`. A null Kafka value is `MESSAGE_VALUE_MISSING` (never read as `{}`), and a value that is not UTF-8 JSON is `MESSAGE_NOT_JSON` (no longer silently skipped). A body `organization_id` that is absent or not a string is the body failure `SCHEMA_VALIDATION_FAILED`, never a mismatch.
 
 - **`service_name` is an integrity and misrouting assertion, NOT producer authentication.** Anyone permitted to write a raw topic can set any header.
-- **A refusal is loss-safe.** It is an awaited publication to the DLQ with a closed reason, the closed header name and the source coordinates (`topic/partition/offset`) — never a submitted value, the malformed text or either organization of a mismatch (the DLQ record's `organization_id` is null). The handler returns, and the offset commits, only once that publication succeeded; a failed DLQ publish throws, the offset stays uncommitted and Kafka redelivers. A refused record reaches no dedup check, no lookup, no validated publication and no dedup mark.
+- **A refusal is loss-safe.** It is an awaited publication of the canonical pipeline DLQ record (below) with a closed reason, a closed detail code and the source coordinates — never a submitted value, the malformed text, the payload or either organization of a mismatch. The handler returns, and the offset commits, only once that publication succeeded; a failed DLQ publish throws, the offset stays uncommitted and Kafka redelivers. A refused record reaches no dedup check, no lookup, no validated publication and no dedup mark.
 - **DLQ-only request id.** The DLQ record reuses the inbound `request_id` when that header alone is canonical, otherwise it gets its own minted id. That id belongs to the DLQ publication only; it never repairs the refused event.
 - **Proved against a real broker** by `scripts/test-validate-structural-harness.ps1` (headers as KafkaJS actually delivers them, a DLQ outage that loses nothing, sentinels behind every poison record).
+
+### The pipeline DLQ (canonical record delivered for `orqentra-validate`)
+
+**Topic: `orqentra.dlq.pipeline`** — the one pipeline dead-letter topic (30-day retention, created by `infra/docker/kafka/init-topics.sh`). It is tenant-mixed. Its producers today are `orqentra-validate`, `orqentra-classify` and `orqentra-enrich`; it has NO consumer, and no review or replay tooling exists.
+
+**Body:** `contracts/pipeline-dlq-record.schema.json` (`dlq_schema_version` 1) — METADATA AND SOURCE COORDINATES ONLY. There is no raw event, payload, `source_raw`, malformed bytes or free-form detail: the DLQ is tenant-mixed and outlives the raw topics, so it must not copy business or personal data. A refused record is located again by `source_topic` / `source_partition` / `source_offset` (the offset a decimal STRING, never a number) while its source topic still retains it; replay beyond that retention is not guaranteed. Reasons and `failure_detail_code`s are closed per refusing service; `organization_id` is carried only when verified (`organization_verified: true`), and `connector_id` / `source_event_id` / `source_idempotency_key` only once the body passed its schema and its organization was verified.
+
+**Kafka envelope of a DLQ record — the documented exception to the five-header data-record rule:**
+
+| Header | Value |
+|---|---|
+| `schema_version` | `"1"` — the one Kafka envelope version (the body has its own `dlq_schema_version`) |
+| `request_id` | THIS record's id: the source's canonical `request_id` when there was one (also recorded as `source_request_id`), otherwise one minted for the DLQ record only — never a repair of the refused event |
+| `service_name` | the service that REFUSED the source record and produced this DLQ record — never the source's producer |
+| `produced_at` | when THIS DLQ record was published |
+| `organization_id` | ONLY when verified; otherwise the header is OMITTED — never `"unknown"`, never either side of a conflict |
+| `failure_reason` | the closed reason (a filter convenience) |
+
+**Key:** `${source_topic}:${source_partition}:${source_offset}` — no tenant claim.
+
+**Duplicates:** a DLQ publish can succeed and the process stop before the source offset commits, so a bounded duplicate DLQ record is possible. Its identity is `source_topic` + `source_partition` + `source_offset` (and therefore the same key); bounded duplicate terminal records are preferred to silent loss. There is no exactly-once DLQ production. Tooling must never authorize from a DLQ record whose organization is not verified.
+
+Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vectors in `dlq-record.spec.ts`, and the real-broker proof in `scripts/test-validate-structural-harness.ps1`.
 
 ### Request id (delivered)
 
@@ -135,10 +158,9 @@ orqentra.connector.health
 orqentra.audit.log
 
 # Dead letter queues
-orqentra.ingest.dlq
-orqentra.validate.dlq
-orqentra.pipeline.dlq
-orqentra.ai.dlq
+orqentra.dlq.ingest
+orqentra.dlq.pipeline      (the pipeline DLQ — see "The pipeline DLQ" above)
+orqentra.dlq.ai
 orqentra.embedding.dlq
 ```
 
@@ -162,4 +184,4 @@ orqentra.embedding.dlq
 | `orqentra.enrich.backfill` | 7 days | |
 | `orqentra.connector.health` | 7 days | |
 | `orqentra.audit.log` | 7 years | Compliance — S3 sink required |
-| `orqentra.*.dlq` | 30 days | All dead letter queues |
+| `orqentra.dlq.ingest`, `orqentra.dlq.pipeline`, `orqentra.dlq.ai`, `orqentra.embedding.dlq` | 30 days | All dead letter queues |

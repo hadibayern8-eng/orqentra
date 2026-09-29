@@ -1,6 +1,9 @@
 import 'reflect-metadata';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import Ajv from 'ajv';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Admin, Consumer, IHeaders, Kafka, Producer } from 'kafkajs';
 import { KafkaConsumerService } from '../kafka/kafka.consumer';
@@ -25,7 +28,10 @@ import { RawKafkaRecord, ValidationService } from './validation.service';
  *   3. every structural defect — produced for real, as the broker encodes it — is DLQ'd with its closed reason,
  *      never validated, and the partition keeps moving;
  *   4. headers reach the consumer as real KafkaJS runtime values (Buffer, null, arrays, empty Buffers);
- *   5. a valid record with an opaque request id is validated with that id and body unchanged.
+ *   5. a valid record with an opaque request id is validated with that id and body unchanged;
+ *   6. every DLQ record — on the CANONICAL topic orqentra.dlq.pipeline — is the canonical record of
+ *      contracts/pipeline-dlq-record.schema.json: coordinate key, canonical headers, the organization header only
+ *      when verified, the offset as a string, no raw event and no submitted value.
  */
 const env = {
   brokers: process.env.VALIDATE_STRUCTURAL_KAFKA_BROKERS,
@@ -60,7 +66,9 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
   const run = (env.runId ?? '').replace(/[^a-z0-9]/gi, '').toLowerCase();
   const rawTopic = `orqentra.raw.events.svtest${run}`; // matches validate's raw-topic subscription
   const validatedTopic = `orqentra.svtest.${run}.validated`;
-  const dlqTopic = `orqentra.svtest.${run}.dlq`;
+  // The CANONICAL pipeline DLQ topic, taken from the service's own default (no override): the broker is
+  // disposable and per-run, so the canonical name cannot collide with anything real.
+  const dlqTopic = 'orqentra.dlq.pipeline';
   const groupId = `orqentra-svtest-validate-${run}`;
 
   let kafka: Kafka;
@@ -71,7 +79,10 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
 
   const publishFailures: string[] = [];
   const validated: Array<{ value: Record<string, unknown>; headers: Record<string, string> }> = [];
-  const dlq: Array<Record<string, unknown>> = [];
+  const dlq: Array<{ key: string | null; headers: Record<string, string>; value: Record<string, unknown> }> = [];
+  const conformsToContract = new Ajv({ allErrors: true, strict: true, allowUnionTypes: true }).compile(
+    JSON.parse(readFileSync(join(__dirname, '..', '..', '..', '..', 'contracts', 'pipeline-dlq-record.schema.json'), 'utf8')),
+  );
   /** Every record the service was handed, with the RUNTIME shape of each header as KafkaJS delivered it. */
   const seen: Array<{ offset: string; valueIsNull: boolean; shapes: Record<string, string> }> = [];
 
@@ -158,8 +169,12 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
   const produceValid = async (eventId: string, headers: IHeaders = envelope()) =>
     produce(JSON.stringify(body(eventId)), headers);
 
+  /** The DLQ records of one source record, found by its STRUCTURED coordinates — the canonical duplicate identity. */
   const dlqFor = (offset: number) =>
-    dlq.filter((d) => String(d.failure_details).endsWith(`(source ${rawTopic}/0/${offset})`));
+    dlq.filter((d) => d.value.source_topic === rawTopic && d.value.source_partition === 0
+      && d.value.source_offset === String(offset)).map((d) => d.value);
+  const dlqRecordFor = (offset: number) =>
+    dlq.find((d) => d.value.source_topic === rawTopic && d.value.source_offset === String(offset))!;
 
   beforeAll(async () => {
     const brokerPorts = env.brokers!.split(',').map((b) => b.split(':').pop()!);
@@ -185,12 +200,12 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     rawProducer = kafka.producer();
     await rawProducer.connect();
 
+    delete process.env.KAFKA_DLQ_TOPIC; // the service must reach the canonical DLQ by its own default
     Object.assign(process.env, {
       KAFKA_BROKERS: env.brokers,
       KAFKA_CLIENT_ID: `orqentra-validate-svtest-${run}`,
       KAFKA_CONSUMER_GROUP: groupId,
       KAFKA_VALIDATED_TOPIC: validatedTopic,
-      KAFKA_DLQ_TOPIC: dlqTopic,
       REDIS_HOST: '127.0.0.1',
       REDIS_PORT: env.redisPort,
       DEDUP_TTL_SEC: '3600',
@@ -280,7 +295,12 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     const dlqObserver = kafka.consumer({ groupId: `${groupId}-dlq-observer` });
     await dlqObserver.connect();
     await dlqObserver.subscribe({ topics: [dlqTopic], fromBeginning: true });
-    await dlqObserver.run({ eachMessage: async ({ message }) => { dlq.push(JSON.parse(message.value!.toString())); } });
+    await dlqObserver.run({
+      eachMessage: async ({ message }) => {
+        const headers = Object.fromEntries(Object.entries(message.headers ?? {}).map(([k, v]) => [k, String(v)]));
+        dlq.push({ key: message.key?.toString() ?? null, headers, value: JSON.parse(message.value!.toString()) });
+      },
+    });
     observers.push(dlqObserver);
 
     await waitFor('the poison DLQ record', async () => (dlqFor(poison).length > 0 ? true : undefined), 180_000);
@@ -289,7 +309,7 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
 
     const refused = dlqFor(poison)[0];
     expect(refused.failure_reason).toBe('MESSAGE_NOT_JSON');
-    expect(refused.raw_event).toBeNull();
+    expect(refused).not.toHaveProperty('raw_event');
     expect(JSON.stringify(refused)).not.toContain('not json'); // the malformed text is never copied
     expect(validated.some((v) => String(v.value.event_id).includes('not json'))).toBe(false);
   });
@@ -317,6 +337,8 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
   add('header Org A / body Org B', 'ENVELOPE_ORGANIZATION_MISMATCH', () => envelope(),
     (id) => JSON.stringify(body(id, { organization_id: ORG_B })));
   add('null Kafka value', 'MESSAGE_VALUE_MISSING', () => envelope(), () => null);
+  add('verified-organization body refusal', 'SCHEMA_VALIDATION_FAILED', () => envelope({ request_id: 'req-verified-1' }),
+    (id) => JSON.stringify(body(id, { arrival_lag_sec: 'late', payload: { note: 'CANARY-PAYLOAD' }, source_raw: 'CANARY-RAW' })));
 
   const offsets = new Map<string, number>();
   const SENTINEL_2 = `sentinel-2-${randomUUID()}`;
@@ -337,7 +359,7 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     for (const c of cases) {
       const records = dlqFor(offsets.get(c.name)!);
       expect({ name: c.name, reason: records[0].failure_reason }).toEqual({ name: c.name, reason: c.reason });
-      expect(records[0].organization_id).toBeNull();
+      if (c.reason !== 'SCHEMA_VALIDATION_FAILED') expect(records[0].organization_id).toBeNull();
       expect(validated.some((v) => v.value.event_id === c.eventId)).toBe(false);
     }
   });
@@ -356,12 +378,13 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
   it('5. null value → MESSAGE_VALUE_MISSING (not SCHEMA_VALIDATION_FAILED, no {} body); mismatch asserts neither organization', () => {
     const nullRecord = dlqFor(offsets.get('null Kafka value')!)[0];
     expect(nullRecord.failure_reason).toBe('MESSAGE_VALUE_MISSING');
-    expect(nullRecord.raw_event).toBeNull();
+    expect(nullRecord).not.toHaveProperty('raw_event');
 
     const mismatch = dlqFor(offsets.get('header Org A / body Org B')!)[0];
     expect(mismatch.organization_id).toBeNull();
-    expect(String(mismatch.failure_details)).not.toContain(ORG_A);
-    expect(String(mismatch.failure_details)).not.toContain(ORG_B);
+    const mismatchRecord = dlqRecordFor(offsets.get('header Org A / body Org B')!);
+    expect(JSON.stringify(mismatchRecord)).not.toContain(ORG_A); // neither side: not in key, headers or body
+    expect(JSON.stringify(mismatchRecord)).not.toContain(ORG_B);
     expect(validated.some((v) => v.value.organization_id === ORG_B)).toBe(false);
   });
 
@@ -373,5 +396,37 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     const { is_late_arrival: _l, validation_time: _v, ...rest } = out.value;
     expect(rest.payload).toEqual(body(OPAQUE_EVENT).payload);
     expect(rest.source_idempotency_key).toBe(`svtest-key-${OPAQUE_EVENT}`);
+  });
+
+  it('7. every DLQ record is the CANONICAL record on orqentra.dlq.pipeline: schema, key, headers, verified-only organization', () => {
+    const offsetsToCheck: Array<[string, number]> = [['malformed JSON (outage record)', poison], ...[...offsets.entries()]];
+    for (const [name, offset] of offsetsToCheck) {
+      const record = dlqRecordFor(offset);
+      const ok = conformsToContract(record.value);
+      expect({ name, ok, errors: conformsToContract.errors ?? null }).toEqual({ name, ok: true, errors: null });
+
+      expect(record.key).toBe(`${rawTopic}:0:${offset}`);
+      expect(record.value.source_offset).toBe(String(offset));
+      expect(typeof record.value.source_offset).toBe('string');
+      expect(record.value).not.toHaveProperty('raw_event');
+      expect(record.value.refused_by).toBe('orqentra-validate');
+      expect(record.headers.schema_version).toBe('1');
+      expect(record.headers.service_name).toBe('orqentra-validate'); // the refusing service, never the source's
+      expect(record.headers.produced_at).toBe(record.value.refused_at);
+      expect(record.headers.request_id).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+      expect(record.headers).not.toHaveProperty('organization_id', 'unknown');
+      expect(record.key).not.toContain('unknown');
+      expect(JSON.stringify(record)).not.toContain('CANARY'); // no payload, no source_raw, nothing submitted
+
+      if (name === 'verified-organization body refusal') {
+        expect(record.headers.organization_id).toBe(ORG_A);
+        expect(record.value).toMatchObject({ organization_id: ORG_A, organization_verified: true, source_request_id: 'req-verified-1' });
+        expect(record.headers.request_id).toBe('req-verified-1');
+      } else {
+        expect(record.headers).not.toHaveProperty('organization_id');
+        expect(record.value).toMatchObject({ organization_id: null, organization_verified: false });
+      }
+    }
+    expect(dlq.every((d) => d.value.dlq_schema_version === 1)).toBe(true);
   });
 });
