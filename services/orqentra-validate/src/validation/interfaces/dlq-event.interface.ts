@@ -1,6 +1,14 @@
 export type DlqFailureReason =
   | 'SCHEMA_VALIDATION_FAILED'
-  | 'CONNECTOR_UNKNOWN_EVENT_TYPE';
+  | 'CONNECTOR_UNKNOWN_EVENT_TYPE'
+  // Structural refusals (contracts/kafka-message-headers.md): the record itself, before any body semantics.
+  | 'MESSAGE_VALUE_MISSING'
+  | 'MESSAGE_NOT_JSON'
+  | 'ENVELOPE_HEADER_MISSING'
+  | 'ENVELOPE_HEADER_MALFORMED'
+  | 'ENVELOPE_VERSION_UNSUPPORTED'
+  | 'ENVELOPE_PRODUCER_UNEXPECTED'
+  | 'ENVELOPE_ORGANIZATION_MISMATCH';
 
 /**
  * Message shape written to orqentra.dlq.pipeline when an event fails validation.

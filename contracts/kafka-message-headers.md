@@ -32,10 +32,29 @@ This is pinned per producer by each service's producer spec and across all five 
 
 **Not yet delivered** (tracked debt — do not assume it):
 
-- **Consumer verification.** No pipeline consumer yet verifies these headers: consumers read only `request_id` (minting a UUID when the header is missing) and do not reject a missing or incompatible `schema_version` (Rule 3 below is the target, not current behaviour).
-- **Header/body authority.** Downstream stages take `organization_id` from the message body; a header/body `organization_id` mismatch is not yet detected or rejected.
+- **Consumer verification beyond validate.** `orqentra-resolve`, `orqentra-classify` and `orqentra-enrich` do not yet verify these headers: they read only `request_id` (minting a UUID when the header is missing) and do not reject a missing or incompatible `schema_version` (Rule 3 below is their target, not current behaviour). Each needs its own offset/failure audit before it may refuse.
+- **Header/body authority beyond validate.** Resolve, classify and enrich take `organization_id` from the message body and do not compare it with the header.
 - **DLQ publications** do not yet carry `service_name`/`produced_at`.
 - **Topics.** The pipeline still publishes one classified topic; the `priority`/`bulk` split below is not yet implemented.
+
+### Raw-ingress verification in `orqentra-validate` (delivered)
+
+`orqentra-validate` is the first consumer after `orqentra-ingest`, and it verifies every raw record STRUCTURALLY before any body work — before the dedup check, the connector-contract lookup and any tenant-scoped dependency. Each of the five headers must be present exactly once (a repeated key, a null value or a non-UTF-8 value is malformed) and already canonical; nothing is normalized or filled in from the body:
+
+| Header | Required | Refusal |
+|---|---|---|
+| `schema_version` | exactly `"1"` | a well-formed other version (`"1.0"`, `"1.0.0"`, `"2"`) → `ENVELOPE_VERSION_UNSUPPORTED`; anything else → `ENVELOPE_HEADER_MALFORMED` |
+| `organization_id` | canonical lowercase UUID text, and exactly equal to the body's `organization_id` | malformed → `ENVELOPE_HEADER_MALFORMED`; two valid identities that differ → `ENVELOPE_ORGANIZATION_MISMATCH` |
+| `request_id` | `^[A-Za-z0-9._:-]{1,128}$` | `ENVELOPE_HEADER_MALFORMED` — validate never mints a replacement for the event |
+| `service_name` | exactly `orqentra-ingest` | a well-formed other name → `ENVELOPE_PRODUCER_UNEXPECTED` |
+| `produced_at` | `YYYY-MM-DDTHH:mm:ss.sssZ` naming a real instant | `ENVELOPE_HEADER_MALFORMED` (no skew or age policy) |
+
+A missing header is `ENVELOPE_HEADER_MISSING`. A null Kafka value is `MESSAGE_VALUE_MISSING` (never read as `{}`), and a value that is not UTF-8 JSON is `MESSAGE_NOT_JSON` (no longer silently skipped). A body `organization_id` that is absent or not a string is the body failure `SCHEMA_VALIDATION_FAILED`, never a mismatch.
+
+- **`service_name` is an integrity and misrouting assertion, NOT producer authentication.** Anyone permitted to write a raw topic can set any header.
+- **A refusal is loss-safe.** It is an awaited publication to the DLQ with a closed reason, the closed header name and the source coordinates (`topic/partition/offset`) — never a submitted value, the malformed text or either organization of a mismatch (the DLQ record's `organization_id` is null). The handler returns, and the offset commits, only once that publication succeeded; a failed DLQ publish throws, the offset stays uncommitted and Kafka redelivers. A refused record reaches no dedup check, no lookup, no validated publication and no dedup mark.
+- **DLQ-only request id.** The DLQ record reuses the inbound `request_id` when that header alone is canonical, otherwise it gets its own minted id. That id belongs to the DLQ publication only; it never repairs the refused event.
+- **Proved against a real broker** by `scripts/test-validate-structural-harness.ps1` (headers as KafkaJS actually delivers them, a DLQ outage that loses nothing, sentinels behind every poison record).
 
 ### Request id (delivered)
 
@@ -46,7 +65,7 @@ This is pinned per producer by each service's producer spec and across all five 
 - **One operation, one id.** `orqentra-api`'s `RequestIdMiddleware` is the authority for an HTTP request: a caller's `X-Request-ID` is honoured only when exactly one value arrived and it is canonical. A connector operation started by that request carries the id in its `ConnectorRequestProvenance`, and **every event the operation dispatches carries the same id**; each event keeps its own `event_id`. A later operation carries its own id — a re-dispatched record is not given an earlier run's id.
 - **Transport.** The generic dispatcher sends the operation's id to `orqentra-ingest` as the `X-Request-Id` HTTP header — never in the event body, so the event bytes and their idempotency are unchanged — and never sends the provenance address. A non-HTTP (`System`) operation sends no header.
 - **Ingest canonicalizes before Kafka.** `orqentra-ingest` keeps a canonical `X-Request-Id` verbatim and otherwise (absent, empty, two headers joined as `"A, B"`, overlong, …) mints one UUID; that value is the raw event's `request_id` header. Validate, resolve, classify and enrich forward the value they received unchanged.
-- **Not delivered here:** consumer rejection of a missing `request_id` (see above), OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
+- **Not delivered here:** consumer rejection of a missing `request_id` beyond validate (see above), OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
 
 ## Optional Headers
 

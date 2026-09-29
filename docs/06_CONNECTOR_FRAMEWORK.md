@@ -6429,7 +6429,8 @@ disabled. Removing the role is a manual, recorded operator decision (`docs/08_SE
 | Global `event_type_definitions` enforcement in validate/classify | Moved to **Platform Pipeline Hardening** |
 | Replacing the validate/classify permissive contract placeholders | Moved to **Platform Pipeline Hardening** |
 | Classify comparing declared types against `source_raw` instead of the event type | Moved to **Platform Pipeline Hardening** — **carrier DELIVERED** (see "Platform Pipeline Hardening — classify event-type carrier"); the lookups themselves stay permissive |
-| DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** |
+| DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** — still OPEN (topic naming, the DLQ record's own five-header envelope, `raw_event` payload policy) |
+| Consumer structural / header verification | Platform Pipeline Hardening — **DELIVERED for `orqentra-validate`** (five raw-ingress headers, header/body organization equality, null-value and malformed-JSON refusal to the DLQ, proved against real Kafka); resolve, classify and enrich remain OPEN |
 | Generic `ues_mapping` interpretation | Moved to **Platform Pipeline Hardening** |
 | Runtime `retry_policy` / `rate_limit_policy` policy engine | Moved to **Platform Pipeline Hardening** |
 | `GlobalExceptionFilter` message pass-through | Platform debt (unchanged) |

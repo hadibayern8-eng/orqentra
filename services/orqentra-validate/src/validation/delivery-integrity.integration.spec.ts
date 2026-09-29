@@ -106,7 +106,14 @@ describeReal('validate delivery integrity against REAL Kafka and Redis (disposab
       messages: [{
         key: `${ev.organization_id}:${ev.connector_id}`,
         value: JSON.stringify(ev),
-        headers: { request_id: randomUUID(), organization_id: ev.organization_id, schema_version: '1' },
+        // The approved five-header raw envelope: validate now verifies it before any body work.
+        headers: {
+          schema_version: '1',
+          organization_id: ev.organization_id,
+          request_id: randomUUID(),
+          service_name: 'orqentra-ingest',
+          produced_at: new Date().toISOString(),
+        },
       }],
     });
   };

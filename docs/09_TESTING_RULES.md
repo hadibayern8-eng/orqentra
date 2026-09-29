@@ -269,6 +269,7 @@ and provider before anything wires them.
   record is published with the SAME `event_id`, the key written and the offset committed; then that a
   same-key record is skipped, and that with Redis stopped nothing is published or committed until it
   returns. It removes only its own labelled resources, on success and failure.
+- **A consumer's structural refusal is proved against a REAL broker too.** `scripts/test-validate-structural-harness.ps1` follows the same disposable pattern and proves validate's raw-ingress header verification: it produces the defects as the broker really encodes them (a genuinely NULL header value is produced with Kafka's console producer, because KafkaJS's producer cannot encode one), asserts each is DLQ'd with its closed reason and never validated, and places a valid sentinel behind every poison record. With the DLQ topic ABSENT it asserts a malformed-JSON record is NOT committed, IS redelivered, blocks its sentinel and leaves no DLQ record; once the DLQ exists it asserts the record reaches it and only then do the offset and the sentinel move. This proves validate only; resolve, classify and enrich consumer header validation is not yet delivered, and the requirement above still applies to each of them.
 - **Warm the consumer up before asserting on offsets.** A consumer subscribed with
   `fromBeginning: false` never sees a record produced before its group join completes; produce a
   harmless record until the group commits past it, then assert relative to that baseline.

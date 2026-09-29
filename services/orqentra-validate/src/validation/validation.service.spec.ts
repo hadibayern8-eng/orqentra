@@ -1,6 +1,8 @@
 import 'reflect-metadata';
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { ValidationService } from './validation.service';
+import type { IHeaders } from 'kafkajs';
+import { RawKafkaRecord, ValidationService } from './validation.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
 import {
@@ -8,6 +10,7 @@ import {
   ConnectorContract,
 } from '../connector/connector-contract.service';
 import { RawEvent } from './interfaces/raw-event.interface';
+import { RawEnvelope } from './raw-envelope';
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -26,6 +29,17 @@ function buildRawEvent(overrides: Partial<RawEvent> = {}): RawEvent {
     payload: { order_id: 'ORD-001', amount: 9500 },
     ...overrides,
   };
+}
+
+/** Captures everything the service logs, so a test can prove what never reaches a log line. */
+function captureLogs() {
+  const lines: string[] = [];
+  const spies = (['log', 'warn', 'error', 'debug', 'verbose'] as const).map((m) =>
+    jest.spyOn(Logger.prototype, m).mockImplementation((...args: unknown[]) => {
+      lines.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    }),
+  );
+  return { text: () => lines.join('\n'), restore: () => spies.forEach((s) => s.mockRestore()) };
 }
 
 const DEFAULT_CONTRACT: ConnectorContract = {
@@ -63,11 +77,26 @@ describe('ValidationService', () => {
 
   afterEach(() => jest.clearAllMocks());
 
+  // The body stage runs on an ALREADY-VERIFIED envelope (see raw-envelope.spec.ts and the structural tests
+  // below). Its header organization is the body's own, so these tests exercise body behaviour unchanged.
+  const SOURCE = { topic: 'orqentra.raw.events.erp', partition: 0, offset: '42' };
+  const envelopeFor = (raw: unknown, requestId: string): RawEnvelope => {
+    const org = (raw as { organization_id?: unknown } | null)?.organization_id;
+    return {
+      schemaVersion: '1',
+      organizationId: typeof org === 'string' ? org : 'org-test-001',
+      requestId,
+      serviceName: 'orqentra-ingest',
+      producedAt: '2026-06-07T10:00:00.000Z',
+    };
+  };
+  const validateBody = (raw: unknown, requestId: string) => service.validate(raw, envelopeFor(raw, requestId), SOURCE);
+
   // ── Schema validation ─────────────────────────────────────────────────────
 
   describe('schema validation', () => {
     it('rejects a null value to the DLQ with SCHEMA_VALIDATION_FAILED', async () => {
-      await service.validate(null, 'req-1');
+      await validateBody(null, 'req-1');
       expect(publishMock).toHaveBeenCalledTimes(1);
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.dlq.pipeline');
@@ -76,7 +105,7 @@ describe('ValidationService', () => {
 
     it('rejects an event missing organization_id to the DLQ', async () => {
       const { organization_id: _omit, ...rest } = buildRawEvent() as any;
-      await service.validate(rest, 'req-1');
+      await validateBody(rest, 'req-1');
       expect(publishMock).toHaveBeenCalledTimes(1);
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.dlq.pipeline');
@@ -86,7 +115,7 @@ describe('ValidationService', () => {
 
     it('rejects an event missing connector_id to the DLQ', async () => {
       const { connector_id: _omit, ...rest } = buildRawEvent() as any;
-      await service.validate(rest, 'req-1');
+      await validateBody(rest, 'req-1');
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
       expect((opts.value as any).failure_details).toContain('connector_id');
@@ -94,13 +123,13 @@ describe('ValidationService', () => {
 
     it('rejects an event missing source_idempotency_key to the DLQ', async () => {
       const { source_idempotency_key: _omit, ...rest } = buildRawEvent() as any;
-      await service.validate(rest, 'req-1');
+      await validateBody(rest, 'req-1');
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
     });
 
     it('does not attempt Redis dedup when schema check fails', async () => {
-      await service.validate({ not: 'valid' }, 'req-1');
+      await validateBody({ not: 'valid' }, 'req-1');
       expect(existsMock).not.toHaveBeenCalled();
       expect(markProcessedMock).not.toHaveBeenCalled();
     });
@@ -112,7 +141,7 @@ describe('ValidationService', () => {
     it('skips a duplicate event without publishing to Kafka or DLQ', async () => {
       existsMock.mockResolvedValue(true); // already handed off
 
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(publishMock).not.toHaveBeenCalled();
       expect(markProcessedMock).not.toHaveBeenCalled();
@@ -120,7 +149,7 @@ describe('ValidationService', () => {
 
     it('checks and marks the same dedup key, with the 3600-second default TTL', async () => {
       const event = buildRawEvent({ source_idempotency_key: 'b'.repeat(64) });
-      await service.validate(event, 'req-1');
+      await validateBody(event, 'req-1');
 
       expect(existsMock).toHaveBeenCalledWith(`dedup:${'b'.repeat(64)}`);
       expect(markProcessedMock).toHaveBeenCalledWith(`dedup:${'b'.repeat(64)}`, 3600);
@@ -129,7 +158,7 @@ describe('ValidationService', () => {
     it('does not call connector contract lookup for a duplicate', async () => {
       existsMock.mockResolvedValue(true);
 
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(contractLookupMock).not.toHaveBeenCalled();
     });
@@ -143,7 +172,7 @@ describe('ValidationService', () => {
     });
 
     it('publishes to the DLQ with CONNECTOR_UNKNOWN_EVENT_TYPE', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(publishMock).toHaveBeenCalledTimes(1);
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
@@ -152,14 +181,14 @@ describe('ValidationService', () => {
     });
 
     it('includes connector_id in the DLQ message', async () => {
-      await service.validate(buildRawEvent({ connector_id: 'conn-unknown-99' }), 'req-1');
+      await validateBody(buildRawEvent({ connector_id: 'conn-unknown-99' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).connector_id).toBe('conn-unknown-99');
     });
 
     it('does not publish to the validated topic', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       const calls = publishMock.mock.calls as KafkaPublishOptions[][];
       const validatedCalls = calls.filter(
@@ -169,7 +198,7 @@ describe('ValidationService', () => {
     });
 
     it('includes organization_id in DLQ headers', async () => {
-      await service.validate(buildRawEvent({ organization_id: 'org-xyz' }), 'req-1');
+      await validateBody(buildRawEvent({ organization_id: 'org-xyz' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.headers.organization_id).toBe('org-xyz');
@@ -183,7 +212,7 @@ describe('ValidationService', () => {
         allowed_source_systems: ['sap', 'oracle'],
       });
 
-      await service.validate(buildRawEvent({ source_system: 'unknown-system' }), 'req-1');
+      await validateBody(buildRawEvent({ source_system: 'unknown-system' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.dlq.pipeline');
@@ -196,7 +225,7 @@ describe('ValidationService', () => {
         allowed_source_systems: ['sap', 'oracle'],
       });
 
-      await service.validate(buildRawEvent({ source_system: 'sap' }), 'req-1');
+      await validateBody(buildRawEvent({ source_system: 'sap' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.pipeline.validated');
@@ -208,7 +237,7 @@ describe('ValidationService', () => {
         allowed_source_systems: [],
       });
 
-      await service.validate(buildRawEvent({ source_system: 'any-system' }), 'req-1');
+      await validateBody(buildRawEvent({ source_system: 'any-system' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.pipeline.validated');
@@ -219,7 +248,7 @@ describe('ValidationService', () => {
 
   describe('valid event', () => {
     it('publishes to orqentra.pipeline.validated', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(publishMock).toHaveBeenCalledTimes(1);
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
@@ -227,14 +256,14 @@ describe('ValidationService', () => {
     });
 
     it('sets is_late_arrival to false for a non-late event (60s lag, threshold 300s)', async () => {
-      await service.validate(buildRawEvent({ arrival_lag_sec: 60 }), 'req-1');
+      await validateBody(buildRawEvent({ arrival_lag_sec: 60 }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).is_late_arrival).toBe(false);
     });
 
     it('preserves organization_id in the validated event', async () => {
-      await service.validate(buildRawEvent({ organization_id: 'org-abc' }), 'req-1');
+      await validateBody(buildRawEvent({ organization_id: 'org-abc' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).organization_id).toBe('org-abc');
@@ -242,14 +271,14 @@ describe('ValidationService', () => {
 
     it('preserves payload without modification', async () => {
       const payload = { order_id: 'ORD-999', amount: 12500, currency: 'USD' };
-      await service.validate(buildRawEvent({ payload }), 'req-1');
+      await validateBody(buildRawEvent({ payload }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).payload).toEqual(payload);
     });
 
     it('adds validation_time as a valid ISO timestamp', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       const ts: string = (opts.value as any).validation_time;
@@ -257,7 +286,7 @@ describe('ValidationService', () => {
     });
 
     it('uses org_id:connector_id as the Kafka partition key', async () => {
-      await service.validate(
+      await validateBody(
         buildRawEvent({ organization_id: 'org-A', connector_id: 'conn-B' }),
         'req-1',
       );
@@ -266,7 +295,7 @@ describe('ValidationService', () => {
     });
 
     it('forwards event_id in Kafka headers', async () => {
-      await service.validate(
+      await validateBody(
         buildRawEvent({ event_id: 'evt-abc-123' }),
         'req-1',
       );
@@ -275,14 +304,14 @@ describe('ValidationService', () => {
     });
 
     it('forwards request_id in Kafka headers', async () => {
-      await service.validate(buildRawEvent(), 'my-trace-xyz');
+      await validateBody(buildRawEvent(), 'my-trace-xyz');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.headers.request_id).toBe('my-trace-xyz');
     });
 
     it('sets schema_version header to "1"', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.headers.schema_version).toBe('1');
@@ -293,28 +322,28 @@ describe('ValidationService', () => {
 
   describe('late arrival detection', () => {
     it('sets is_late_arrival to true when arrival_lag_sec exceeds threshold (300s)', async () => {
-      await service.validate(buildRawEvent({ arrival_lag_sec: 400 }), 'req-1');
+      await validateBody(buildRawEvent({ arrival_lag_sec: 400 }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).is_late_arrival).toBe(true);
     });
 
     it('sets is_late_arrival to false exactly at the threshold', async () => {
-      await service.validate(buildRawEvent({ arrival_lag_sec: 300 }), 'req-1');
+      await validateBody(buildRawEvent({ arrival_lag_sec: 300 }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).is_late_arrival).toBe(false);
     });
 
     it('still publishes a late event to the validated topic (not DLQ)', async () => {
-      await service.validate(buildRawEvent({ arrival_lag_sec: 86400 }), 'req-1');
+      await validateBody(buildRawEvent({ arrival_lag_sec: 86400 }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.pipeline.validated');
     });
 
     it('preserves arrival_lag_sec in the validated event value', async () => {
-      await service.validate(buildRawEvent({ arrival_lag_sec: 7200 }), 'req-1');
+      await validateBody(buildRawEvent({ arrival_lag_sec: 7200 }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).arrival_lag_sec).toBe(7200);
@@ -354,12 +383,12 @@ describe('ValidationService', () => {
         throw new Error('broker unavailable');
       });
 
-      await expect(service.validate(event, 'req-1')).rejects.toThrow('broker unavailable');
+      await expect(validateBody(event, 'req-1')).rejects.toThrow('broker unavailable');
       expect(markProcessedMock).not.toHaveBeenCalled();
       expect(store.size).toBe(0);
 
       // Kafka redelivers the SAME uncommitted record.
-      await service.validate(event, 'req-1');
+      await validateBody(event, 'req-1');
 
       const validated = publishMock.mock.calls
         .map((c) => c[0] as KafkaPublishOptions)
@@ -370,12 +399,12 @@ describe('ValidationService', () => {
 
     it('2. a successful publish marks the key AFTER publishing, and a later true duplicate is skipped', async () => {
       const first = buildRawEvent();
-      await service.validate(first, 'req-1');
+      await validateBody(first, 'req-1');
       expect(calls).toEqual(['exists', 'publish:orqentra.pipeline.validated', 'markProcessed']);
 
       // A re-dispatch: a DIFFERENT raw record (new event_id) with the same idempotency key.
       const redispatch = buildRawEvent({ event_id: 'evt-00000000-0000-4000-8000-000000000002' });
-      await service.validate(redispatch, 'req-2');
+      await validateBody(redispatch, 'req-2');
 
       expect(publishMock).toHaveBeenCalledTimes(1);
       expect(markProcessedMock).toHaveBeenCalledTimes(1);
@@ -388,8 +417,8 @@ describe('ValidationService', () => {
         throw new Error('redis write failed');
       });
 
-      await expect(service.validate(event, 'req-1')).rejects.toThrow('redis write failed');
-      await service.validate(event, 'req-1');
+      await expect(validateBody(event, 'req-1')).rejects.toThrow('redis write failed');
+      await validateBody(event, 'req-1');
 
       const published = publishMock.mock.calls.map((c) => (c[0] as KafkaPublishOptions).value as any);
       expect(published).toHaveLength(2);
@@ -407,7 +436,7 @@ describe('ValidationService', () => {
         throw new Error('redis unavailable');
       });
 
-      await expect(service.validate(buildRawEvent(), 'req-1')).rejects.toThrow('redis unavailable');
+      await expect(validateBody(buildRawEvent(), 'req-1')).rejects.toThrow('redis unavailable');
       expect(publishMock).not.toHaveBeenCalled();
       expect(markProcessedMock).not.toHaveBeenCalled();
       expect(contractLookupMock).not.toHaveBeenCalled();
@@ -419,14 +448,14 @@ describe('ValidationService', () => {
         throw new Error('dlq unavailable');
       });
 
-      await expect(service.validate(buildRawEvent(), 'req-1')).rejects.toThrow('dlq unavailable');
+      await expect(validateBody(buildRawEvent(), 'req-1')).rejects.toThrow('dlq unavailable');
       expect(markProcessedMock).not.toHaveBeenCalled();
     });
 
     it('6. a successful DLQ publish (contract rejection) marks the key after the DLQ publish', async () => {
       contractLookupMock.mockResolvedValue(null);
 
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(calls).toEqual(['exists', 'publish:orqentra.dlq.pipeline', 'markProcessed']);
     });
@@ -434,13 +463,13 @@ describe('ValidationService', () => {
     it('6b. a rejected source_system is likewise marked only after its DLQ publish', async () => {
       contractLookupMock.mockResolvedValue({ ...DEFAULT_CONTRACT, allowed_source_systems: ['oracle'] });
 
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(calls).toEqual(['exists', 'publish:orqentra.dlq.pipeline', 'markProcessed']);
     });
 
     it('7. the order is exactly exists -> publish -> markProcessed; there is no claim before the publish', async () => {
-      await service.validate(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent(), 'req-1');
 
       expect(calls).toEqual(['exists', 'publish:orqentra.pipeline.validated', 'markProcessed']);
       expect(existsMock.mock.invocationCallOrder[0]).toBeLessThan(publishMock.mock.invocationCallOrder[0]);
@@ -460,7 +489,7 @@ describe('ValidationService', () => {
         return seen;
       });
 
-      const both = Promise.all([service.validate(event, 'req-a'), service.validate(event, 'req-b')]);
+      const both = Promise.all([validateBody(event, 'req-a'), validateBody(event, 'req-b')]);
       release();
       await both;
 
@@ -471,7 +500,7 @@ describe('ValidationService', () => {
 
       // Once marked, a later delivery is a true duplicate and is skipped.
       existsMock.mockImplementation(async (key: string) => store.has(key));
-      await service.validate(event, 'req-c');
+      await validateBody(event, 'req-c');
       expect(publishMock).toHaveBeenCalledTimes(2);
     });
   });
@@ -484,7 +513,7 @@ describe('ValidationService', () => {
         source_raw: 'Customer: Acme', // a display label - NOT the event type
         payload: { _source_event_type: 'customer_snapshot', _source_record_model: 'res.partner' },
       });
-      await service.validate(event, 'req-1');
+      await validateBody(event, 'req-1');
 
       const published = publishMock.mock.calls[0][0].value as { source_raw: string; payload: Record<string, unknown> };
       expect(published.payload._source_event_type).toBe('customer_snapshot');
@@ -493,7 +522,7 @@ describe('ValidationService', () => {
     });
 
     it('preserves the carrier verbatim, casing included', async () => {
-      await service.validate(buildRawEvent({ source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70', payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
+      await validateBody(buildRawEvent({ source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70', payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
       const published = publishMock.mock.calls[0][0].value as { payload: Record<string, unknown> };
       expect(published.payload._source_event_type).toBe('Sales_Order_Upserted');
     });
@@ -506,7 +535,7 @@ describe('ValidationService', () => {
 
     it('emits exactly the mandatory five plus this hop’s optional headers, with exact values', async () => {
       const before = Date.now();
-      await service.validate(buildRawEvent(), 'req-envelope-1');
+      await validateBody(buildRawEvent(), 'req-envelope-1');
       const after = Date.now();
       const opts = publishMock.mock.calls[0][0] as { key: string; value: Record<string, unknown>; headers: Record<string, string> };
       const h = opts.headers;
@@ -527,11 +556,202 @@ describe('ValidationService', () => {
     });
 
     it('keeps the envelope out of the message body', async () => {
-      await service.validate(buildRawEvent(), 'req-envelope-1');
+      await validateBody(buildRawEvent(), 'req-envelope-1');
       const value = publishMock.mock.calls[0][0].value as Record<string, unknown>;
       expect(value).not.toHaveProperty('service_name');
       expect(value).not.toHaveProperty('produced_at');
       expect(value).not.toHaveProperty('schema_version');
+    });
+  });
+
+  // ── The raw-ingress boundary: structural verification BEFORE any body work ───────────────────────
+
+  describe('handleRecord — structural refusal at the raw-ingress boundary', () => {
+    const ORG_A = '0b1c0000-0000-4000-8000-0000000000a1';
+    const ORG_B = '0b1c0000-0000-4000-8000-0000000000b2';
+    const DLQ = 'orqentra.dlq.pipeline';
+    const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const COORDS = { topic: 'orqentra.raw.events.erp', partition: 3, offset: '1234' };
+
+    const body = (overrides: Record<string, unknown> = {}) => ({ ...buildRawEvent({ organization_id: ORG_A }), ...overrides });
+    const envelopeHeaders = (overrides: Record<string, unknown> = {}): IHeaders => ({
+      schema_version: Buffer.from('1'),
+      organization_id: Buffer.from(ORG_A),
+      request_id: Buffer.from('req-inbound-1'),
+      service_name: Buffer.from('orqentra-ingest'),
+      produced_at: Buffer.from('2026-09-29T10:00:00.123Z'),
+      event_id: Buffer.from('evt-00000000-0000-4000-8000-000000000001'),
+      ...overrides,
+    }) as IHeaders;
+    const record = (
+      value: Buffer | null = Buffer.from(JSON.stringify(body())),
+      headers: IHeaders | undefined = envelopeHeaders(),
+    ): RawKafkaRecord => ({ ...COORDS, value, headers });
+
+    const onlyDlq = () => {
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      const opts = publishMock.mock.calls[0][0] as KafkaPublishOptions;
+      expect(opts.topic).toBe(DLQ);
+      return opts;
+    };
+    const expectNoBodyWork = () => {
+      expect(existsMock).not.toHaveBeenCalled();
+      expect(contractLookupMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
+    };
+
+    it('a valid record is validated exactly as before: same body, same key, the inbound request_id verbatim', async () => {
+      const event = body();
+      await service.handleRecord(record(Buffer.from(JSON.stringify(event))));
+
+      const opts = publishMock.mock.calls[0][0] as KafkaPublishOptions;
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      expect(opts.topic).toBe('orqentra.pipeline.validated');
+      expect(opts.key).toBe(`${ORG_A}:${event.connector_id}`);
+      const { is_late_arrival, validation_time, ...rest } = opts.value as Record<string, unknown>;
+      expect(rest).toEqual(event);
+      expect(typeof is_late_arrival).toBe('boolean');
+      expect(typeof validation_time).toBe('string');
+      expect(opts.headers.request_id).toBe('req-inbound-1');
+      expect(opts.headers.organization_id).toBe(ORG_A);
+      expect(existsMock).toHaveBeenCalledTimes(1);
+      expect(markProcessedMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('a NULL Kafka value → MESSAGE_VALUE_MISSING, never read as an empty object', async () => {
+      await service.handleRecord(record(null));
+
+      const opts = onlyDlq();
+      expect((opts.value as any).failure_reason).toBe('MESSAGE_VALUE_MISSING');
+      expect((opts.value as any).raw_event).toBeNull();
+      expect((opts.value as any).failure_details).toBe('message value is null (source orqentra.raw.events.erp/3/1234)');
+      expectNoBodyWork();
+    });
+
+    it.each<[string, Buffer]>([
+      ['not JSON', Buffer.from('{"organization_id": CANARY-JSON-TEXT')],
+      ['empty', Buffer.alloc(0)],
+      ['invalid UTF-8', Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d])],
+    ])('a value that is %s → MESSAGE_NOT_JSON, text neither copied nor logged', async (_label, value) => {
+      const logs = captureLogs();
+      await service.handleRecord(record(value));
+
+      const opts = onlyDlq();
+      expect((opts.value as any).failure_reason).toBe('MESSAGE_NOT_JSON');
+      expect((opts.value as any).raw_event).toBeNull();
+      expect(JSON.stringify(opts)).not.toContain('CANARY');
+      expect(logs.text()).not.toContain('CANARY');
+      expectNoBodyWork();
+      logs.restore();
+    });
+
+    it('a JSON null literal with a valid envelope is a BODY failure (SCHEMA_VALIDATION_FAILED), not a missing value', async () => {
+      await service.handleRecord(record(Buffer.from('null')));
+      expect((onlyDlq().value as any).failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
+    });
+
+    it.each<[string, Record<string, unknown>, string, string]>([
+      ['a missing header', { request_id: undefined }, 'ENVELOPE_HEADER_MISSING', 'missing header: request_id'],
+      ['a null header', { produced_at: null }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: produced_at'],
+      ['an empty header', { organization_id: Buffer.alloc(0) }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: organization_id'],
+      ['a repeated header', { service_name: [Buffer.from('orqentra-ingest'), Buffer.from('orqentra-ingest')] }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: service_name'],
+      ['schema_version "1.0"', { schema_version: Buffer.from('1.0') }, 'ENVELOPE_VERSION_UNSUPPORTED', 'unsupported envelope version: schema_version'],
+      ['another producer', { service_name: Buffer.from('orqentra-validate') }, 'ENVELOPE_PRODUCER_UNEXPECTED', 'unexpected producer: service_name'],
+      ['a malformed produced_at', { produced_at: Buffer.from('2026-09-29T10:00:00Z') }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: produced_at'],
+      ['an uppercase organization_id', { organization_id: Buffer.from(ORG_A.toUpperCase()) }, 'ENVELOPE_HEADER_MALFORMED', 'malformed header: organization_id'],
+    ])('%s → DLQ %s before dedup, lookup, publication or mark', async (_label, override, reason, detail) => {
+      await service.handleRecord(record(undefined, envelopeHeaders(override)));
+
+      const opts = onlyDlq();
+      expect((opts.value as any).failure_reason).toBe(reason);
+      expect((opts.value as any).failure_details).toBe(`${detail} (source orqentra.raw.events.erp/3/1234)`);
+      expect((opts.value as any).organization_id).toBeNull();
+      expectNoBodyWork();
+    });
+
+    it.each(['request_id', 'organization_id', 'schema_version', 'service_name', 'produced_at'])(
+      'a header whose KEY is absent (as KafkaJS delivers a missing header) — %s — is never filled in from the body',
+      async (name) => {
+        const headers = envelopeHeaders() as Record<string, unknown>;
+        delete headers[name];
+        await service.handleRecord(record(undefined, headers as IHeaders));
+
+        const dlq = onlyDlq().value as any;
+        expect(dlq.failure_reason).toBe('ENVELOPE_HEADER_MISSING');
+        expect(dlq.failure_details).toBe(`missing header: ${name} (source orqentra.raw.events.erp/3/1234)`);
+        expectNoBodyWork();
+      },
+    );
+
+    it('header Org A / body Org B → ENVELOPE_ORGANIZATION_MISMATCH, asserting NEITHER organization', async () => {
+      await service.handleRecord(record(Buffer.from(JSON.stringify(body({ organization_id: ORG_B })))));
+
+      const opts = onlyDlq();
+      const dlq = opts.value as any;
+      expect(dlq.failure_reason).toBe('ENVELOPE_ORGANIZATION_MISMATCH');
+      expect(dlq.organization_id).toBeNull();
+      expect(opts.key).toBe('unknown');
+      expect(opts.headers.organization_id).toBe('unknown');
+      expect(dlq.failure_details).not.toContain(ORG_A);
+      expect(dlq.failure_details).not.toContain(ORG_B);
+      expect(opts.headers.request_id).toBe('req-inbound-1');
+      expectNoBodyWork();
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['missing', { organization_id: undefined }],
+      ['null', { organization_id: null }],
+      ['a number', { organization_id: 42 }],
+      ['an object', { organization_id: { id: ORG_A } }],
+    ])('a body organization_id that is %s is SCHEMA_VALIDATION_FAILED — never called a mismatch', async (_label, override) => {
+      await service.handleRecord(record(Buffer.from(JSON.stringify(body(override)))));
+
+      const dlq = onlyDlq().value as any;
+      expect(dlq.failure_reason).toBe('SCHEMA_VALIDATION_FAILED');
+      expectNoBodyWork();
+    });
+
+    it('a structural refusal reuses the inbound request_id when that header alone is canonical', async () => {
+      await service.handleRecord(record(undefined, envelopeHeaders({ schema_version: Buffer.from('2') })));
+      expect(onlyDlq().headers.request_id).toBe('req-inbound-1');
+    });
+
+    it.each<[string, unknown]>([
+      ['missing', undefined],
+      ['malformed', Buffer.from('bad id, with spaces')],
+    ])('with a %s inbound request_id the DLQ record gets its OWN minted id; the event is not repaired', async (_label, value) => {
+      await service.handleRecord(record(undefined, envelopeHeaders({ request_id: value })));
+
+      const opts = onlyDlq();
+      expect(opts.headers.request_id).toMatch(UUID_V4);
+      expect((opts.value as any).failure_reason).toBe(value === undefined ? 'ENVELOPE_HEADER_MISSING' : 'ENVELOPE_HEADER_MALFORMED');
+      expect((opts.value as any).raw_event).toEqual(body()); // the body is carried as received, not rewritten
+      expectNoBodyWork();
+    });
+
+    it('a DLQ publish failure on a structural refusal PROPAGATES — the record is redelivered, never skipped', async () => {
+      publishMock.mockRejectedValueOnce(new Error('dlq unavailable'));
+
+      await expect(service.handleRecord(record(null))).rejects.toThrow('dlq unavailable');
+      await expect(
+        service.handleRecord(record(undefined, envelopeHeaders({ schema_version: Buffer.from('1.0') }))),
+      ).resolves.toBeUndefined();
+      expectNoBodyWork();
+    });
+
+    it('never logs or copies a malformed header value', async () => {
+      const logs = captureLogs();
+      await service.handleRecord(record(undefined, envelopeHeaders({ service_name: Buffer.from('CANARY-SERVICE value') })));
+      await service.handleRecord(record(undefined, envelopeHeaders({ organization_id: Buffer.from('CANARY-ORG') })));
+      await service.handleRecord(record(undefined, envelopeHeaders({ request_id: Buffer.from('CANARY request') })));
+
+      for (const call of publishMock.mock.calls) {
+        const opts = call[0] as KafkaPublishOptions;
+        expect(JSON.stringify(opts.headers)).not.toContain('CANARY');
+        expect((opts.value as any).failure_details).not.toContain('CANARY');
+      }
+      expect(logs.text()).not.toContain('CANARY');
+      logs.restore();
     });
   });
 });

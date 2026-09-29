@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { IHeaders } from 'kafkajs';
 import { v4 as uuidv4 } from 'uuid';
 import { KafkaProducerService } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
@@ -9,6 +10,49 @@ import {
 } from './interfaces/raw-event.interface';
 import { ValidatedEvent } from './interfaces/validated-event.interface';
 import { DlqEvent, DlqFailureReason } from './interfaces/dlq-event.interface';
+import {
+  canonicalInboundRequestId,
+  MandatoryHeader,
+  RawEnvelope,
+  verifyRawEnvelope,
+} from './raw-envelope';
+
+/** Where a raw record came from. It is how a refused record is found again, since its bytes are not copied. */
+export interface SourceCoordinates {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: string;
+}
+
+/** One raw Kafka record exactly as the consumer received it — nothing parsed, nothing defaulted. */
+export interface RawKafkaRecord extends SourceCoordinates {
+  readonly value: Buffer | null;
+  readonly headers: IHeaders | undefined;
+}
+
+type StructuralReason = Extract<
+  DlqFailureReason,
+  | 'MESSAGE_VALUE_MISSING'
+  | 'MESSAGE_NOT_JSON'
+  | 'ENVELOPE_HEADER_MISSING'
+  | 'ENVELOPE_HEADER_MALFORMED'
+  | 'ENVELOPE_VERSION_UNSUPPORTED'
+  | 'ENVELOPE_PRODUCER_UNEXPECTED'
+  | 'ENVELOPE_ORGANIZATION_MISMATCH'
+>;
+
+/** Closed text for every structural refusal. No submitted value — header, body or bytes — is ever included. */
+const STRUCTURAL_DETAIL: Record<StructuralReason, string> = {
+  MESSAGE_VALUE_MISSING: 'message value is null',
+  MESSAGE_NOT_JSON: 'message value is not UTF-8 JSON',
+  ENVELOPE_HEADER_MISSING: 'missing header',
+  ENVELOPE_HEADER_MALFORMED: 'malformed header',
+  ENVELOPE_VERSION_UNSUPPORTED: 'unsupported envelope version',
+  ENVELOPE_PRODUCER_UNEXPECTED: 'unexpected producer',
+  ENVELOPE_ORGANIZATION_MISMATCH: 'header organization_id differs from body organization_id',
+};
+
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
 @Injectable()
 export class ValidationService {
@@ -34,7 +78,48 @@ export class ValidationService {
     this.dlqTopic = process.env.KAFKA_DLQ_TOPIC ?? 'orqentra.dlq.pipeline';
   }
 
-  async validate(raw: unknown, requestId: string): Promise<void> {
+  /**
+   * THE RAW-INGRESS BOUNDARY: one Kafka record, verified STRUCTURALLY before anything reads its body.
+   *
+   * A null value, a value that is not UTF-8 JSON, or an envelope that fails the five-header contract is REFUSED:
+   * published to the DLQ with a closed reason, awaited, and only then does this return — so the offset commits
+   * only once the refusal is durable. If that DLQ publish fails it THROWS, the offset stays uncommitted and
+   * Kafka redelivers: a refusal is never a silent loss. A refused record reaches no dedup check, no contract
+   * lookup, no validated publication and no dedup mark.
+   */
+  async handleRecord(record: RawKafkaRecord): Promise<void> {
+    const source: SourceCoordinates = { topic: record.topic, partition: record.partition, offset: record.offset };
+
+    if (record.value === null) {
+      await this.refuseStructurally('MESSAGE_VALUE_MISSING', null, null, this.dlqRequestId(record.headers), source);
+      return;
+    }
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(STRICT_UTF8.decode(record.value));
+    } catch {
+      // The text is neither logged nor copied: the source coordinates are how it is found again.
+      await this.refuseStructurally('MESSAGE_NOT_JSON', null, null, this.dlqRequestId(record.headers), source);
+      return;
+    }
+
+    const verdict = verifyRawEnvelope(record.headers);
+    if (!verdict.ok) {
+      await this.refuseStructurally(verdict.reason, verdict.header, raw, this.dlqRequestId(record.headers), source);
+      return;
+    }
+
+    await this.validate(raw, verdict.envelope, source);
+  }
+
+  /**
+   * The body stage, for a record whose envelope is already verified. The request id is the envelope's — this
+   * service never mints one for an event.
+   */
+  async validate(raw: unknown, envelope: RawEnvelope, source: SourceCoordinates): Promise<void> {
+    const requestId = envelope.requestId;
+
     // ── 1. Schema validation ────────────────────────────────────────────────
     const schemaResult = this.checkSchema(raw);
     if (!schemaResult.valid) {
@@ -52,6 +137,14 @@ export class ValidationService {
     }
 
     const event = raw as RawEvent;
+
+    // ── 1b. Header and body name the SAME organization ───────────────────────
+    // Two real identities that disagree: neither is chosen. Refused before dedup, before the contract lookup
+    // and before any tenant-scoped work, and the DLQ record asserts neither organization.
+    if (event.organization_id !== envelope.organizationId) {
+      await this.refuseStructurally('ENVELOPE_ORGANIZATION_MISMATCH', 'organization_id', raw, requestId, source);
+      return;
+    }
 
     // ── 2. Deduplication: has this idempotency key already been HANDED OFF? ──
     // The key means "successfully published to the next durable Kafka destination", never
@@ -189,7 +282,38 @@ export class ValidationService {
       return { valid: false, reason: 'arrival_lag_sec must be a number' };
     }
 
+    // Compared with the header organization next; a present non-string is a body defect, not a "mismatch".
+    if (typeof obj['organization_id'] !== 'string') {
+      return { valid: false, reason: 'organization_id must be a string' };
+    }
+
     return { valid: true };
+  }
+
+  /**
+   * The request id for a structural refusal's OWN DLQ publication: the inbound one when its header alone is
+   * canonical, otherwise a fresh id minted for the DLQ record only. It never repairs the refused event.
+   */
+  private dlqRequestId(headers: IHeaders | undefined): string {
+    return canonicalInboundRequestId(headers) ?? uuidv4();
+  }
+
+  /**
+   * A structural refusal: an awaited DLQ publication with a closed reason, the closed header name when there is
+   * one, and the source coordinates. No organization is asserted — not even a header or body one that looks
+   * valid — and nothing is marked handed off. A publish failure propagates.
+   */
+  private async refuseStructurally(
+    reason: StructuralReason,
+    header: MandatoryHeader | null,
+    rawEvent: unknown,
+    requestId: string,
+    source: SourceCoordinates,
+  ): Promise<void> {
+    const details =
+      `${STRUCTURAL_DETAIL[reason]}${header === null ? '' : `: ${header}`}` +
+      ` (source ${source.topic}/${source.partition}/${source.offset})`;
+    await this.publishToDlq(rawEvent, requestId, reason, details, null, null, null, null);
   }
 
   private async publishToDlq(

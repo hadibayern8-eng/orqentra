@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Kafka, Consumer, KafkaMessage } from 'kafkajs';
+import { Kafka, Consumer } from 'kafkajs';
 import { ValidationService } from '../validation/validation.service';
 
 @Injectable()
@@ -44,8 +44,16 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
     this.logger.log('Kafka consumer subscribed to orqentra.raw.events.*');
 
     await this.consumer.run({
-      eachMessage: async ({ topic, message }) => {
-        await this.handleMessage(topic, message);
+      eachMessage: async ({ topic, partition, message }) => {
+        // The record goes in exactly as received. A refusal returns only once its DLQ publication is durable;
+        // any failure throws, so KafkaJS leaves the offset uncommitted and redelivers — never a silent skip.
+        await this.validationService.handleRecord({
+          topic,
+          partition,
+          offset: message.offset,
+          value: message.value,
+          headers: message.headers,
+        });
         this.lastProcessedAt = new Date();
       },
     });
@@ -56,26 +64,5 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     this.connected = false;
     await this.consumer.disconnect();
-  }
-
-  private async handleMessage(topic: string, message: KafkaMessage): Promise<void> {
-    const requestId =
-      message.headers?.request_id?.toString() ?? crypto.randomUUID();
-
-    let raw: unknown;
-    try {
-      raw = JSON.parse(message.value?.toString() ?? '{}');
-    } catch {
-      this.logger.error(
-        JSON.stringify({
-          msg: 'Failed to parse Kafka message — skipping',
-          topic,
-          request_id: requestId,
-        }),
-      );
-      return;
-    }
-
-    await this.validationService.validate(raw, requestId);
   }
 }
