@@ -6,15 +6,15 @@
     No Kafka and no services: it reads sources and contracts and pins what the canonical pipeline DLQ record
     promises (contracts/pipeline-dlq-record.schema.json, "The pipeline DLQ" in contracts/kafka-message-headers.md).
 
-    Section 1 requires:
-      * the ONE pipeline DLQ topic is orqentra.dlq.pipeline - validate's default, compose and init-topics agree -
+    Section 1 requires, for EACH service that publishes the canonical record (orqentra-validate, orqentra-resolve):
+      * the ONE pipeline DLQ topic is orqentra.dlq.pipeline - the service's default, compose and init-topics agree -
         and the stale names orqentra.validate.dlq / orqentra.pipeline.dlq are gone from the ACTIVE contract docs;
-      * validate's DLQ builder emits schema_version, request_id, service_name (orqentra-validate) and produced_at,
+      * the service's DLQ builder emits schema_version, request_id, service_name (itself) and produced_at,
         adds organization_id ONLY when verified, never writes "unknown", keys by source coordinates and never
         converts the offset to a number;
       * the schema forbids raw_event and free-form failure_details (additionalProperties false), types the offset
-        as a string, and pins validate's closed reason and detail-code vocabularies to the TypeScript lists;
-      * validate publishes DLQ records only through the builder.
+        as a string, and pins EACH service's closed reason and detail-code vocabularies to its TypeScript lists;
+      * the service publishes DLQ records only through its builder.
     It deliberately makes NO claim that classify or enrich conform: they still publish the legacy record, and the
     contract doc must say so.
 
@@ -33,6 +33,9 @@ $Paths = [ordered]@{
     Builder   = 'services/orqentra-validate/src/validation/dlq-record.ts'
     Types     = 'services/orqentra-validate/src/validation/interfaces/dlq-event.interface.ts'
     Service   = 'services/orqentra-validate/src/validation/validation.service.ts'
+    RBuilder  = 'services/orqentra-resolve/src/resolution/dlq-record.ts'
+    RTypes    = 'services/orqentra-resolve/src/resolution/interfaces/dlq-event.interface.ts'
+    RService  = 'services/orqentra-resolve/src/resolution/resolution.service.ts'
     Compose   = 'infra/docker/docker-compose.yml'
     Topics    = 'infra/docker/kafka/init-topics.sh'
 }
@@ -54,16 +57,18 @@ function Get-TsConstArray {
     return , @([regex]::Matches($m.Groups[1].Value, "'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
 }
 
-<# PURE: every reason validate's DLQ builder/service violates the contract; empty = conformant. #>
+<# PURE: every reason a service's DLQ builder/service violates the contract; empty = conformant. #>
 function Get-BuilderRefusals {
-    param([string]$Builder, [string]$Service)
+    param([string]$Builder, [string]$Service, [string]$Producer = 'orqentra-validate')
     $r = [System.Collections.Generic.List[string]]::new()
-    if ($Builder -cnotmatch "DLQ_PRODUCER = 'orqentra-validate'") { $r.Add('DLQ service_name is not orqentra-validate') }
+    if ($Builder -cnotmatch "DLQ_PRODUCER = '$Producer'") { $r.Add("DLQ service_name is not $Producer") }
     foreach ($h in 'schema_version: ENVELOPE_VERSION', 'request_id: sourceRequestId \?\? mintId\(\)', 'service_name: DLQ_PRODUCER', 'produced_at: refusedAt') {
         if ($Builder -cnotmatch $h) { $r.Add("DLQ header missing or changed: $h") }
     }
     if ($Builder -cnotmatch 'if \(organizationId !== null\) headers\.organization_id = organizationId;') { $r.Add('organization_id header is not conditional on verification') }
-    if ($Builder -cmatch "'unknown'" -or $Service -cmatch "'unknown'") { $r.Add("the magic 'unknown' organization/key is back") }
+    # 'unknown' as an ORGANIZATION, a KEY or a ?? fallback - not unrelated business values (resolve's entity type).
+    $magic = '(organization_id|key)[^\r\n]*''unknown''|\?\? ''unknown'''
+    if ($Builder -cmatch "'unknown'" -or $Service -cmatch $magic) { $r.Add("the magic 'unknown' organization/key is back") }
     if ($Builder -cnotmatch 'return `\$\{source\.topic\}:\$\{source\.partition\}:\$\{source\.offset\}`;') { $r.Add('the DLQ key is not the source coordinates') }
     if ($Builder -cnotmatch 'key: dlqKey\(refusal\.source\)') { $r.Add('the publication key is not dlqKey(source)') }
     if ($Builder -cmatch 'Number\(|parseInt\(|parseFloat\(|\+refusal\.source\.offset') { $r.Add('the builder converts something to a number') }
@@ -77,7 +82,8 @@ function Get-BuilderRefusals {
 
 <# PURE: every reason the schema or the topic docs violate the contract; empty = conformant. #>
 function Get-SchemaRefusals {
-    param([string]$SchemaText, [string]$Types)
+    param([string]$SchemaText, [string]$Types, [string]$Producer = 'orqentra-validate',
+          [string]$ReasonsName = 'VALIDATE_FAILURE_REASONS', [string]$CodesName = 'VALIDATE_FAILURE_DETAIL_CODES')
     $r = [System.Collections.Generic.List[string]]::new()
     try { $s = $SchemaText | ConvertFrom-Json } catch { $r.Add('schema is not JSON'); return , $r }
     if ($s.additionalProperties -ne $false) { $r.Add('additionalProperties is not false') }
@@ -90,13 +96,13 @@ function Get-SchemaRefusals {
     foreach ($req in 'source_topic', 'source_partition', 'source_offset', 'organization_verified', 'refused_by') {
         if (@($s.required) -notcontains $req) { $r.Add("$req is not required") }
     }
-    $branch = @($s.allOf | Where-Object { $_.if.properties.refused_by.const -eq 'orqentra-validate' })
-    if ($branch.Count -ne 1) { $r.Add('no single orqentra-validate vocabulary branch'); return , $r }
-    $reasons = Get-TsConstArray $Types 'VALIDATE_FAILURE_REASONS'
-    $codes = Get-TsConstArray $Types 'VALIDATE_FAILURE_DETAIL_CODES'
-    if ((@($branch[0].then.properties.failure_reason.enum) -join ',') -cne ($reasons -join ',')) { $r.Add('schema reason enum != VALIDATE_FAILURE_REASONS') }
+    $branch = @($s.allOf | Where-Object { $_.if.properties.refused_by.const -eq $Producer })
+    if ($branch.Count -ne 1) { $r.Add("no single $Producer vocabulary branch"); return , $r }
+    $reasons = Get-TsConstArray $Types $ReasonsName
+    $codes = Get-TsConstArray $Types $CodesName
+    if ((@($branch[0].then.properties.failure_reason.enum) -join ',') -cne ($reasons -join ',')) { $r.Add("schema reason enum != $ReasonsName") }
     $schemaCodes = @($branch[0].then.properties.failure_detail_code.enum | Where-Object { $null -ne $_ })
-    if (($schemaCodes -join ',') -cne ($codes -join ',')) { $r.Add('schema detail-code enum != VALIDATE_FAILURE_DETAIL_CODES') }
+    if (($schemaCodes -join ',') -cne ($codes -join ',')) { $r.Add("schema detail-code enum != $CodesName") }
     if (@($branch[0].then.properties.failure_detail_code.enum) -notcontains $null) { $r.Add('detail code cannot be null') }
     return , $r
 }
@@ -114,6 +120,11 @@ Check '1e. validate builds and publishes the canonical record (headers, conditio
 $schema = Get-SchemaRefusals $src.Schema $src.Types
 Check '1f. the schema forbids raw_event and free-form detail, types the offset as a string, and pins the closed vocabularies' ($schema.Count -eq 0) ($schema -join '; ')
 Check '1g. the contract doc does NOT claim classify/enrich conform - it names them as legacy' ($src.Headers -cmatch 'orqentra-classify` and `orqentra-enrich` still publish their legacy DLQ record')
+Check "1h. resolve's DLQ default is $Canonical" ($src.RService -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
+$rbuilder = Get-BuilderRefusals $src.RBuilder $src.RService 'orqentra-resolve'
+Check '1i. resolve builds and publishes the canonical record (service_name orqentra-resolve, conditional org, coordinate key, string offset)' ($rbuilder.Count -eq 0) ($rbuilder -join '; ')
+$rschema = Get-SchemaRefusals $src.Schema $src.RTypes 'orqentra-resolve' 'RESOLVE_FAILURE_REASONS' 'RESOLVE_FAILURE_DETAIL_CODES'
+Check "1j. the schema's resolve branch pins resolve's closed vocabularies" ($rschema.Count -eq 0) ($rschema -join '; ')
 
 Write-Host '=== 2: the guard refuses each drift (non-vacuity) ===' -ForegroundColor Cyan
 $b = $src.Builder; $v = $src.Service; $sc = $src.Schema; $ty = $src.Types
@@ -129,6 +140,11 @@ Check '2i. a numeric source_offset type is refused' ((Get-SchemaRefusals ($sc -r
 Check '2j. additionalProperties true is refused' ((Get-SchemaRefusals $sc.Replace('"additionalProperties": false', '"additionalProperties": true') $ty).Count -gt 0)
 Check '2k. a reason added to the code but not the schema is refused' ((Get-SchemaRefusals $sc $ty.Replace("'ENVELOPE_ORGANIZATION_MISMATCH',", "'ENVELOPE_ORGANIZATION_MISMATCH',`n  'SOMETHING_NEW',")).Count -gt 0)
 Check '2l. the stale topic in a contract doc is refused' (@($Stale | Where-Object { ($src.Headers + ' orqentra.validate.dlq').Contains($_) }).Count -gt 0)
+$rb = $src.RBuilder; $rv = $src.RService; $rt = $src.RTypes
+Check '2m. resolve aligned sources are accepted' ((Get-BuilderRefusals $rb $rv 'orqentra-resolve').Count -eq 0 -and (Get-SchemaRefusals $sc $rt 'orqentra-resolve' 'RESOLVE_FAILURE_REASONS' 'RESOLVE_FAILURE_DETAIL_CODES').Count -eq 0)
+Check "2n. resolve's DLQ builder claiming orqentra-validate is refused" ((Get-BuilderRefusals $rb.Replace("DLQ_PRODUCER = 'orqentra-resolve'", "DLQ_PRODUCER = 'orqentra-validate'") $rv 'orqentra-resolve').Count -gt 0)
+Check '2o. a weakened resolve branch (a reason dropped) is refused' ((Get-SchemaRefusals $sc.Replace('"ENVELOPE_ORGANIZATION_MISMATCH",' + [char]10 + '              "SCHEMA_VALIDATION_FAILED"', '"ENVELOPE_ORGANIZATION_MISMATCH"') $rt 'orqentra-resolve' 'RESOLVE_FAILURE_REASONS' 'RESOLVE_FAILURE_DETAIL_CODES').Count -gt 0)
+Check "2p. a broken validate branch (connector_contract dropped) is still refused with resolve's branch present" ((Get-SchemaRefusals $sc.Replace(',' + [char]10 + '              "connector_contract"', '') $ty).Count -gt 0)
 
 Write-Host ''
 Write-Host "pipeline-dlq-contract: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail -eq 0) { 'Green' } else { 'Red' })

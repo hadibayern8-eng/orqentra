@@ -612,6 +612,9 @@ importers:
       '@types/uuid':
         specifier: ^9.0.7
         version: 9.0.8
+      ajv:
+        specifier: ^8.12.0
+        version: 8.20.0
       jest:
         specifier: ^29.7.0
         version: 29.7.0(@types/node@20.19.42)(ts-node@10.9.2(@types/node@20.19.42)(typescript@5.9.3))

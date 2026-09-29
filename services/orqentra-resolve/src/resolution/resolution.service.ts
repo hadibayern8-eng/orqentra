@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { IHeaders } from 'kafkajs';
 import { v4 as uuidv4 } from 'uuid';
 import { KafkaProducerService } from '../kafka/kafka.producer';
 import { EntityRegistryService, EntityLookupResult } from '../entity/entity-registry.service';
@@ -12,12 +13,30 @@ import {
   EntityResolutionStatus,
 } from './interfaces/resolved-event.interface';
 import { ResolvedEntity } from './interfaces/resolved-entity.interface';
+import { DlqFailureDetailCode, DlqFailureReason } from './interfaces/dlq-event.interface';
+import {
+  canonicalInboundRequestId,
+  ValidatedEnvelope,
+  verifyValidatedEnvelope,
+} from './validated-envelope';
+import { buildDlqPublication, DlqRefusal, SourceCoordinates } from './dlq-record';
+
+export type { SourceCoordinates } from './dlq-record';
+
+/** One validated Kafka record exactly as the consumer received it — nothing parsed, nothing defaulted. */
+export interface ValidatedKafkaRecord extends SourceCoordinates {
+  readonly value: Buffer | null;
+  readonly headers: IHeaders | undefined;
+}
+
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
 @Injectable()
 export class ResolutionService {
   private readonly logger = new Logger(ResolutionService.name);
 
   private readonly resolvedTopic: string;
+  private readonly dlqTopic: string;
   private readonly autoLinkThreshold: number;
   private readonly mergeProposalThreshold: number;
 
@@ -28,6 +47,7 @@ export class ResolutionService {
   ) {
     this.resolvedTopic =
       process.env.KAFKA_RESOLVED_TOPIC ?? 'orqentra.pipeline.resolved';
+    this.dlqTopic = process.env.KAFKA_DLQ_TOPIC ?? 'orqentra.dlq.pipeline';
     this.autoLinkThreshold = parseFloat(
       process.env.FUZZY_AUTO_LINK_THRESHOLD ?? '0.92',
     );
@@ -36,21 +56,93 @@ export class ResolutionService {
     );
   }
 
-  async resolve(raw: unknown, requestId: string): Promise<void> {
+  /**
+   * THE VALIDATED-TOPIC BOUNDARY: one Kafka record, verified STRUCTURALLY before anything reads its body and before
+   * ANY Redis call.
+   *
+   * A TERMINAL defect — a null value, a value that is not UTF-8 JSON, a broken five-header envelope, a body that
+   * fails its schema, or a header/body organization mismatch — is REFUSED: the canonical pipeline DLQ record is
+   * published and awaited, and only then does this return, so the offset commits only once the refusal is durable.
+   * A failed DLQ publish THROWS and Kafka redelivers. A TRANSIENT failure (Redis, the registry, the routing cache,
+   * the resolved publish) is never DLQ'd: it throws, the offset stays uncommitted and Kafka redelivers.
+   */
+  async handleRecord(record: ValidatedKafkaRecord): Promise<void> {
+    const source: SourceCoordinates = { topic: record.topic, partition: record.partition, offset: record.offset };
+
+    // A structural refusal asserts no organization and no body metadata: nothing about the record is verified.
+    const refuse = (reason: DlqFailureReason, detailCode: DlqFailureDetailCode | null) =>
+      this.publishToDlq({
+        reason,
+        detailCode,
+        source,
+        sourceRequestId: canonicalInboundRequestId(record.headers),
+        verifiedOrganizationId: null,
+        verifiedEventMetadata: null,
+      });
+
+    if (record.value === null) {
+      await refuse('MESSAGE_VALUE_MISSING', null);
+      return;
+    }
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(STRICT_UTF8.decode(record.value));
+    } catch {
+      // The text is neither logged nor copied: the source coordinates are how it is found again.
+      await refuse('MESSAGE_NOT_JSON', null);
+      return;
+    }
+
+    const verdict = verifyValidatedEnvelope(record.headers);
+    if (!verdict.ok) {
+      await refuse(verdict.reason, verdict.header);
+      return;
+    }
+
+    await this.resolve(raw, verdict.envelope, source);
+  }
+
+  /**
+   * The body stage, for a record whose envelope is already verified. The request id is the envelope's — resolve
+   * never mints one for an event.
+   */
+  async resolve(raw: unknown, envelope: ValidatedEnvelope, source: SourceCoordinates): Promise<void> {
+    const requestId = envelope.requestId;
+
     // ── 1. Schema check ─────────────────────────────────────────────────────
     const schemaResult = this.checkSchema(raw);
     if (!schemaResult.valid) {
-      this.logger.warn(
-        JSON.stringify({
-          msg: 'Validated event failed schema check in resolve stage — skipping',
-          reason: schemaResult.reason,
-          request_id: requestId,
-        }),
-      );
+      // The organization is VERIFIED only when the body names exactly the verified header organization; the body
+      // failed its schema, so none of its other values are carried.
+      const bodyOrganization = (raw as { organization_id?: unknown } | null)?.organization_id;
+      await this.publishToDlq({
+        reason: 'SCHEMA_VALIDATION_FAILED',
+        detailCode: schemaResult.code,
+        source,
+        sourceRequestId: requestId,
+        verifiedOrganizationId: bodyOrganization === envelope.organizationId ? envelope.organizationId : null,
+        verifiedEventMetadata: null,
+      });
       return;
     }
 
     const event = raw as ValidatedEvent;
+
+    // ── 1b. Header and body name the SAME organization ───────────────────────
+    // Two real identities that disagree: neither is chosen. Refused BEFORE the entity-registry and routing lookups,
+    // so no tenant-scoped Redis read or write ever runs under an unverified organization.
+    if (event.organization_id !== envelope.organizationId) {
+      await this.publishToDlq({
+        reason: 'ENVELOPE_ORGANIZATION_MISMATCH',
+        detailCode: 'organization_id',
+        source,
+        sourceRequestId: requestId,
+        verifiedOrganizationId: null,
+        verifiedEventMetadata: null,
+      });
+      return;
+    }
 
     // ── 2. Entity resolution ─────────────────────────────────────────────────
     const lookupResult = await this.entityRegistry.lookup(
@@ -160,27 +252,60 @@ export class ResolutionService {
     };
   }
 
-  private checkSchema(raw: unknown): { valid: true } | { valid: false; reason: string } {
+  /** The body schema. A failure names the FIRST offending field as a closed code — never a value. */
+  private checkSchema(raw: unknown): { valid: true } | { valid: false; code: DlqFailureDetailCode } {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-      return { valid: false, reason: 'Event is not an object' };
+      return { valid: false, code: 'body' };
     }
 
     const obj = raw as Record<string, unknown>;
-    const missing = VALIDATED_EVENT_REQUIRED_FIELDS.filter(
+    const missing = VALIDATED_EVENT_REQUIRED_FIELDS.find(
       (field) => obj[field] === undefined || obj[field] === null,
     );
-
-    if (missing.length > 0) {
-      return {
-        valid: false,
-        reason: `Missing required fields: ${missing.join(', ')}`,
-      };
+    if (missing !== undefined) {
+      // Every required field has a closed code (pinned by dlq-record.spec.ts).
+      return { valid: false, code: `body.${missing}` as DlqFailureDetailCode };
     }
 
     if (typeof obj['arrival_lag_sec'] !== 'number') {
-      return { valid: false, reason: 'arrival_lag_sec must be a number' };
+      return { valid: false, code: 'body.arrival_lag_sec' };
+    }
+
+    // These three form the tenant and entity cache keys; a present non-string is a body defect, not a "mismatch".
+    for (const field of ['organization_id', 'source_system', 'source_raw'] as const) {
+      if (typeof obj[field] !== 'string') {
+        return { valid: false, code: `body.${field}` };
+      }
     }
 
     return { valid: true };
+  }
+
+  /**
+   * THE ONE DLQ PUBLICATION PATH: the canonical record (contracts/pipeline-dlq-record.schema.json), awaited. Only
+   * when it resolves may the caller return — and only then does the source offset commit. A publish failure
+   * PROPAGATES, so the source record is redelivered: a refusal is never a silent loss. A bounded duplicate DLQ record
+   * (published, then a crash before the commit) carries the same source coordinates and therefore the same key.
+   */
+  private async publishToDlq(refusal: DlqRefusal): Promise<void> {
+    const dlq = buildDlqPublication(refusal);
+
+    await this.kafka.publish({ topic: this.dlqTopic, key: dlq.key, value: dlq.value, headers: dlq.headers });
+
+    // Closed metadata only: no payload, no source_raw, no submitted value, no organization unless verified.
+    this.logger.warn(
+      JSON.stringify({
+        msg: 'Event rejected to DLQ',
+        dlq_event_id: dlq.value.dlq_event_id,
+        failure_reason: dlq.value.failure_reason,
+        failure_detail_code: dlq.value.failure_detail_code,
+        source_topic: dlq.value.source_topic,
+        source_partition: dlq.value.source_partition,
+        source_offset: dlq.value.source_offset,
+        organization_id: dlq.value.organization_id,
+        request_id: dlq.headers.request_id,
+        topic: this.dlqTopic,
+      }),
+    );
   }
 }
