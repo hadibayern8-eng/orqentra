@@ -53,12 +53,18 @@ export class ValidationService {
 
     const event = raw as RawEvent;
 
-    // ── 2. Deduplication via Redis SETNX ────────────────────────────────────
-    const isNew = await this.redis.setNxEx(
-      `dedup:${event.source_idempotency_key}`,
-      this.dedupTtlSec,
-    );
-    if (!isNew) {
+    // ── 2. Deduplication: has this idempotency key already been HANDED OFF? ──
+    // The key means "successfully published to the next durable Kafka destination", never
+    // "validation started". It is written only after that publish succeeds (markHandedOff
+    // below). Every failure before then propagates, the source offset stays uncommitted, and
+    // Kafka redelivers the SAME record - which must not be mistaken for a duplicate.
+    //
+    // Consequence, accepted on purpose: if a publish is ambiguous (a producer timeout that
+    // may have written) or the mark itself fails, the redelivery publishes again. That copy
+    // carries the SAME event_id, because validate never mints one. A bounded same-event_id
+    // duplicate is preferred over silent loss; this is at-least-once, not exactly-once.
+    const dedupKey = `dedup:${event.source_idempotency_key}`;
+    if (await this.redis.exists(dedupKey)) {
       this.logger.log(
         JSON.stringify({
           msg: 'Duplicate event skipped',
@@ -88,6 +94,7 @@ export class ValidationService {
         event.event_id,
         event.source_idempotency_key,
       );
+      await this.markHandedOff(dedupKey);
       return;
     }
 
@@ -106,6 +113,7 @@ export class ValidationService {
         event.event_id,
         event.source_idempotency_key,
       );
+      await this.markHandedOff(dedupKey);
       return;
     }
 
@@ -131,6 +139,9 @@ export class ValidationService {
       },
     });
 
+    // ── 7. Only now is the handoff complete ─────────────────────────────────
+    await this.markHandedOff(dedupKey);
+
     this.logger.log(
       JSON.stringify({
         msg: 'Event validated and published',
@@ -143,6 +154,15 @@ export class ValidationService {
         topic: this.validatedTopic,
       }),
     );
+  }
+
+  /**
+   * Marks the dedup key AFTER a successful publish (validated topic or DLQ), with the
+   * dedup TTL starting now. A failure here propagates so the record is redelivered and
+   * republished - a bounded same-event_id duplicate, never a loss.
+   */
+  private async markHandedOff(dedupKey: string): Promise<void> {
+    await this.redis.markProcessed(dedupKey, this.dedupTtlSec);
   }
 
   private checkSchema(raw: unknown): { valid: true } | { valid: false; reason: string } {

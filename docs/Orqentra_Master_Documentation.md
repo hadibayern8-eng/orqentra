@@ -386,7 +386,8 @@ Kafka: raw.events
          ▼
 orqentra-validate
   1. Schema validation against connector contract
-  2. Deduplication check → Redis SETNX on source_idempotency_key (TTL 3600s)
+  2. Deduplication check → Redis EXISTS on source_idempotency_key; the key (TTL 3600s) is written
+     only AFTER the event is published to its next Kafka destination (validated topic or DLQ)
   3. Late arrival detection → compute arrival_lag_sec, set is_late_arrival
          │
          ▼ Kafka: validated.events
@@ -916,7 +917,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 
 **orqentra-ingest** — Accepts raw events from all data source connectors and the Native Agent. Authenticates the IAM service token and binds the connector to the token's organization (Item 12). Validates quotas (via Redis throttle flag), determines Kafka topic routing, publishes events. Receives events via: HTTP POST (polling connectors), HMAC-signed webhooks (Slack, Jira), bidirectional gRPC stream (Native Agent, mTLS).
 
-**orqentra-validate** — First normalization stage. Schema validation against the connector's registered event type contract. Deduplication via Redis `SETNX` on `source_idempotency_key` (TTL 3600s) with ClickHouse `ReplacingMergeTree` as a secondary safety net. Late arrival detection — computes `arrival_lag_sec` and sets `is_late_arrival`. Events failing validation are rejected with `CONNECTOR_UNKNOWN_EVENT_TYPE` and logged to the connector's sync log. Scales on `raw.events` consumer lag.
+**orqentra-validate** — First normalization stage. Schema validation against the connector's registered event type contract. Deduplication on `source_idempotency_key` in Redis (TTL 3600s): the key suppresses an idempotency key ONLY AFTER the event has been successfully handed to its next durable Kafka destination, so a failed publish, a Redis failure or a crash leaves the source offset uncommitted and the record is redelivered and republished — never skipped as a "duplicate". This is at-least-once, not exactly-once: after an ambiguous publish or a failed mark, a redelivery may add a bounded duplicate carrying the SAME `event_id`, which is accepted in preference to silent loss. Late arrival detection — computes `arrival_lag_sec` and sets `is_late_arrival`. Events failing validation are rejected with `CONNECTOR_UNKNOWN_EVENT_TYPE` and logged to the connector's sync log. Scales on `raw.events` consumer lag.
 
 **orqentra-resolve** — Second normalization stage. Entity resolution using exact match on `(org_id, source_system, source_id)` against the canonical entity registry (Redis-cached, PostgreSQL fallback). On cache miss, runs Jaro-Winkler fuzzy matching against existing aliases — auto-links at similarity >0.92, creates merge proposals at 0.75–0.92, creates new canonical entities below 0.75. Also resolves org routing config (graph engine, Kafka topic mode). Scales on `validated.events` lag.
 

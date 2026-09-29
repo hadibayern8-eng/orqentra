@@ -32,10 +32,21 @@ Services discover each other via Kubernetes DNS. URLs are never hardcoded.
 ## Kafka Rules
 
 - Every Kafka message must include: `schema_version`, `organization_id`, `request_id`, `service_name`, `produced_at`. See `/contracts/kafka-message-headers.md`.
-- All producers use idempotent mode.
+- **Do not assume idempotent or transactional producers.** `orqentra-validate` uses the default
+  kafkajs producer (non-idempotent, non-transactional, `acks=-1`). An acknowledgement is not
+  exactly-once, and a failed send is ambiguous: the record may have been written anyway, so a retry or
+  a redelivery can publish the SAME `event_id` again. The pipeline therefore accepts a bounded
+  at-least-once duplicate in preference to silent loss (see the dedup rule below).
 - Kafka offsets are committed **only after** successful downstream processing — never pre-commit.
 - Dead-letter queue (DLQ) used for messages that fail after max retries.
 - Consumers scale on Kafka consumer lag via HPA.
+- **A dedup key records a COMPLETED handoff, never a started attempt.** A stage that suppresses
+  duplicates (today `orqentra-validate`, keyed on `source_idempotency_key`) checks the key first and
+  writes it only after the publish to its next Kafka destination has succeeded. Claiming it before the
+  publish turns a failed publish into a redelivery that is skipped as a "duplicate" — silent loss.
+  Every failure before the mark propagates, so the source offset is not committed. The guarantee is
+  at-least-once: an ambiguous publish or a failed mark may yield one extra copy with the SAME
+  `event_id`; that bounded duplicate is accepted, silent loss is not, and nothing here is exactly-once.
 
 ---
 

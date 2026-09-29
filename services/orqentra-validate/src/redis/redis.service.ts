@@ -33,12 +33,22 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Attempt to set key with NX (only if not exists) and EX ttlSec.
-   * Returns true  → key was newly set (event is new, proceed).
-   * Returns false → key already existed (event is a duplicate, skip).
+   * True when the dedup key is present, i.e. an event with this idempotency key has
+   * ALREADY been handed off downstream. A Redis failure rejects; it is never read as
+   * "absent", so an outage stalls the partition instead of publishing blind.
    */
-  async setNxEx(key: string, ttlSec: number): Promise<boolean> {
-    const result = await this.client.set(key, '1', 'EX', ttlSec, 'NX');
-    return result === 'OK';
+  async exists(key: string): Promise<boolean> {
+    return (await this.client.exists(key)) === 1;
+  }
+
+  /**
+   * Records a COMPLETED downstream handoff: a plain `SET key 1 EX ttl`, deliberately
+   * without NX. It is called only after the Kafka publish has succeeded, so the key never
+   * exists for an event that did not reach its next durable destination - claiming it
+   * before the publish is what used to turn a failed publish into a silently skipped
+   * "duplicate" on redelivery.
+   */
+  async markProcessed(key: string, ttlSec: number): Promise<void> {
+    await this.client.set(key, '1', 'EX', ttlSec);
   }
 }

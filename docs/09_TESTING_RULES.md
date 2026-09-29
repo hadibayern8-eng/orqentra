@@ -259,6 +259,23 @@ and provider before anything wires them.
 - Use `kafkajs` test helpers or in-memory Kafka for unit tests
 - Use a real Kafka broker (Docker) for integration tests
 - Test: message deserialization, header validation (`organization_id`, `schema_version`), DLQ routing on failure, offset commit only after confirmed processing
+- **Consumer-offset and redelivery behaviour is proved against a REAL broker, never a mock.** Whether a
+  failed downstream publish leaves the source offset uncommitted and the SAME record comes back is
+  broker and client behaviour. `scripts/test-validate-delivery-harness.ps1` is the pattern: a
+  DISPOSABLE KRaft broker with a per-run `CLUSTER_ID` and auto topic creation OFF, a disposable Redis,
+  its own network, label and ports, and a spec that refuses to run unless the broker reports that
+  cluster id. It makes the downstream send fail for real (the destination topic is absent), asserts the
+  offset is uncommitted and the dedup key unwritten, creates the topic, and asserts the redelivered
+  record is published with the SAME `event_id`, the key written and the offset committed; then that a
+  same-key record is skipped, and that with Redis stopped nothing is published or committed until it
+  returns. It removes only its own labelled resources, on success and failure.
+- **Warm the consumer up before asserting on offsets.** A consumer subscribed with
+  `fromBeginning: false` never sees a record produced before its group join completes; produce a
+  harmless record until the group commits past it, then assert relative to that baseline.
+- **Unit tests for a dedup stage use a STATEFUL stand-in**, so a "redelivery" is a real second call
+  against whatever the first left behind — not a scripted return value — and they assert the exact
+  order `exists` → publish → mark, the failure of each step, and the bounded concurrent duplicate
+  explicitly rather than implying exactly-once.
 
 ---
 

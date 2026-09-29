@@ -6489,3 +6489,45 @@ reproduced on the clean S5a baseline and is unrelated to S5b/S6. S6 did not run,
 
 Item 12 is closed. No next numbered phase is opened by this closeout: **Platform Pipeline Hardening** and
 Connector Scheduler Identity are separate frontiers, and S6 does not start either.
+
+---
+
+## Platform Pipeline Hardening — validate delivery integrity
+
+*Platform Pipeline Hardening is a descriptive owner, not a numbered phase. This is its first delivered
+correction; it closes an ACTIVE loss defect found by the pipeline audit, ahead of the six debts it owns.*
+
+**The defect (confirmed from source).** `orqentra-validate` claimed its Redis dedup key with `SET NX`
+BEFORE publishing. When the publish to `orqentra.pipeline.validated` (or a contract-rejection DLQ
+publish) failed, the handler threw and Kafka redelivered the uncommitted record — which then found the
+key and was skipped as a "duplicate". The event never reached the pipeline. A crash between the claim
+and the publish lost it the same way.
+
+**The invariant now.** The dedup key means "successfully handed off to the next durable Kafka
+destination", never "validation started": `EXISTS` → contract checks → publish (validated topic or DLQ)
+→ `SET key 1 EX 3600` (no NX), with the TTL starting at the handoff. Every failure before the mark
+propagates and leaves the source offset uncommitted. The guarantee is at-least-once, NOT exactly-once:
+an ambiguous producer failure (the default kafkajs producer cannot say whether a failed send was
+written) or a failed mark may add one copy with the SAME `event_id`, because validate never mints one.
+That bounded duplicate is the frozen decision in preference to silent loss. A rebalance overlap may
+also let two members publish one record; no lock is added for it.
+
+**Scope.** Production change: `services/orqentra-validate/src/validation/validation.service.ts` and
+`src/redis/redis.service.ts` only. No migration (V040 frozen, V041 absent), no Kafka or Redis
+configuration, no topic, and no other service changed.
+
+**Evidence.** validate Jest **53 total / 49 passed / 0 failed / 4 skipped**; the 4 are the
+environment-gated real-Kafka spec, which `scripts/test-validate-delivery-harness.ps1` runs against a
+disposable broker and Redis: **4 / 4**, harness **8 / 8**, nothing skipped. It proves, against real
+Kafka and Redis, that a genuinely failed send leaves the offset uncommitted and the key unwritten; that
+the SAME record is redelivered and published with the SAME `event_id` once the destination exists, then
+marked and committed; that a same-key record is skipped; and that with Redis stopped nothing is
+published or committed until it returns. Non-vacuity: restoring claim-before-publish failed **7** unit
+tests and **2** of the 4 real-Kafka tests; removing the post-publish mark failed **6** unit tests. Both
+were restored byte-identically (SHA-256).
+
+**Still open (recorded, not changed here).** Validate still commits and drops unparseable records.
+Store delivery integrity is **CONFIRMED BY SOURCE TRACE / NOT YET RUNTIME-REPRODUCED**: a batch leaves
+the buffer before its ClickHouse write, a failed write is only logged, and a later batch's offset commit
+can pass the lost rows. That is the next focused reliability slice. The six Platform Pipeline Hardening
+debts are unchanged.

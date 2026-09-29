@@ -39,19 +39,21 @@ const DEFAULT_CONTRACT: ConnectorContract = {
 describe('ValidationService', () => {
   let service: ValidationService;
   let publishMock: jest.Mock;
-  let setNxExMock: jest.Mock;
+  let existsMock: jest.Mock;
+  let markProcessedMock: jest.Mock;
   let contractLookupMock: jest.Mock;
 
   beforeEach(async () => {
     publishMock = jest.fn().mockResolvedValue(undefined);
-    setNxExMock = jest.fn().mockResolvedValue(true); // default: new event
+    existsMock = jest.fn().mockResolvedValue(false); // default: not yet handed off
+    markProcessedMock = jest.fn().mockResolvedValue(undefined);
     contractLookupMock = jest.fn().mockResolvedValue(DEFAULT_CONTRACT);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ValidationService,
         { provide: KafkaProducerService, useValue: { publish: publishMock } },
-        { provide: RedisService, useValue: { setNxEx: setNxExMock } },
+        { provide: RedisService, useValue: { exists: existsMock, markProcessed: markProcessedMock } },
         { provide: ConnectorContractService, useValue: { lookup: contractLookupMock } },
       ],
     }).compile();
@@ -99,7 +101,8 @@ describe('ValidationService', () => {
 
     it('does not attempt Redis dedup when schema check fails', async () => {
       await service.validate({ not: 'valid' }, 'req-1');
-      expect(setNxExMock).not.toHaveBeenCalled();
+      expect(existsMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
     });
   });
 
@@ -107,22 +110,24 @@ describe('ValidationService', () => {
 
   describe('duplicate event handling', () => {
     it('skips a duplicate event without publishing to Kafka or DLQ', async () => {
-      setNxExMock.mockResolvedValue(false); // Redis key already exists
+      existsMock.mockResolvedValue(true); // already handed off
 
       await service.validate(buildRawEvent(), 'req-1');
 
       expect(publishMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
     });
 
-    it('calls Redis SETNX with the correct dedup key', async () => {
+    it('checks and marks the same dedup key, with the 3600-second default TTL', async () => {
       const event = buildRawEvent({ source_idempotency_key: 'b'.repeat(64) });
       await service.validate(event, 'req-1');
 
-      expect(setNxExMock).toHaveBeenCalledWith(`dedup:${'b'.repeat(64)}`, expect.any(Number));
+      expect(existsMock).toHaveBeenCalledWith(`dedup:${'b'.repeat(64)}`);
+      expect(markProcessedMock).toHaveBeenCalledWith(`dedup:${'b'.repeat(64)}`, 3600);
     });
 
     it('does not call connector contract lookup for a duplicate', async () => {
-      setNxExMock.mockResolvedValue(false);
+      existsMock.mockResolvedValue(true);
 
       await service.validate(buildRawEvent(), 'req-1');
 
@@ -313,6 +318,161 @@ describe('ValidationService', () => {
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect((opts.value as any).arrival_lag_sec).toBe(7200);
+    });
+  });
+
+  // ── Delivery integrity: the key means "handed off", never "attempt started" ──
+  //
+  // A stateful stand-in for Redis, so "redelivery" is a real second validate() call against
+  // whatever the first call left behind - not a scripted return value. Kafka redelivery of an
+  // uncommitted record is proved against a real broker in delivery-integrity.integration.spec.ts.
+
+  describe('delivery integrity (dedup marks only a completed handoff)', () => {
+    let store: Set<string>;
+    let calls: string[];
+
+    beforeEach(() => {
+      store = new Set<string>();
+      calls = [];
+      existsMock.mockImplementation(async (key: string) => {
+        calls.push('exists');
+        return store.has(key);
+      });
+      markProcessedMock.mockImplementation(async (key: string) => {
+        calls.push('markProcessed');
+        store.add(key);
+      });
+      publishMock.mockImplementation(async (opts: KafkaPublishOptions) => {
+        calls.push(`publish:${opts.topic}`);
+      });
+    });
+
+    it('1. a failed publish marks nothing, propagates, and the redelivery PUBLISHES instead of skipping', async () => {
+      const event = buildRawEvent();
+      publishMock.mockImplementationOnce(async () => {
+        calls.push('publish:failed');
+        throw new Error('broker unavailable');
+      });
+
+      await expect(service.validate(event, 'req-1')).rejects.toThrow('broker unavailable');
+      expect(markProcessedMock).not.toHaveBeenCalled();
+      expect(store.size).toBe(0);
+
+      // Kafka redelivers the SAME uncommitted record.
+      await service.validate(event, 'req-1');
+
+      const validated = publishMock.mock.calls
+        .map((c) => c[0] as KafkaPublishOptions)
+        .filter((o) => o.topic === 'orqentra.pipeline.validated');
+      expect(validated).toHaveLength(2); // the failed attempt + the successful redelivery
+      expect(store.has(`dedup:${event.source_idempotency_key}`)).toBe(true);
+    });
+
+    it('2. a successful publish marks the key AFTER publishing, and a later true duplicate is skipped', async () => {
+      const first = buildRawEvent();
+      await service.validate(first, 'req-1');
+      expect(calls).toEqual(['exists', 'publish:orqentra.pipeline.validated', 'markProcessed']);
+
+      // A re-dispatch: a DIFFERENT raw record (new event_id) with the same idempotency key.
+      const redispatch = buildRawEvent({ event_id: 'evt-00000000-0000-4000-8000-000000000002' });
+      await service.validate(redispatch, 'req-2');
+
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      expect(markProcessedMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('3. a failed mark after a successful publish propagates; the redelivery republishes the SAME event_id (accepted bounded duplicate)', async () => {
+      const event = buildRawEvent();
+      markProcessedMock.mockImplementationOnce(async () => {
+        calls.push('markProcessed:failed');
+        throw new Error('redis write failed');
+      });
+
+      await expect(service.validate(event, 'req-1')).rejects.toThrow('redis write failed');
+      await service.validate(event, 'req-1');
+
+      const published = publishMock.mock.calls.map((c) => (c[0] as KafkaPublishOptions).value as any);
+      expect(published).toHaveLength(2);
+      // The accepted duplicate is bounded by identity: validate never mints an event_id.
+      expect(published[0].event_id).toBe(event.event_id);
+      expect(published[1].event_id).toBe(event.event_id);
+      expect(published[1].organization_id).toBe(event.organization_id);
+      expect(published[1].connector_id).toBe(event.connector_id);
+      expect(published[1].source_idempotency_key).toBe(event.source_idempotency_key);
+      expect(published[1].payload).toEqual(event.payload);
+    });
+
+    it('4. a Redis failure on the pre-check publishes nothing, marks nothing, and propagates', async () => {
+      existsMock.mockImplementation(async () => {
+        throw new Error('redis unavailable');
+      });
+
+      await expect(service.validate(buildRawEvent(), 'req-1')).rejects.toThrow('redis unavailable');
+      expect(publishMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
+      expect(contractLookupMock).not.toHaveBeenCalled();
+    });
+
+    it('5. a failed DLQ publish (contract rejection) marks nothing and propagates', async () => {
+      contractLookupMock.mockResolvedValue(null);
+      publishMock.mockImplementationOnce(async () => {
+        throw new Error('dlq unavailable');
+      });
+
+      await expect(service.validate(buildRawEvent(), 'req-1')).rejects.toThrow('dlq unavailable');
+      expect(markProcessedMock).not.toHaveBeenCalled();
+    });
+
+    it('6. a successful DLQ publish (contract rejection) marks the key after the DLQ publish', async () => {
+      contractLookupMock.mockResolvedValue(null);
+
+      await service.validate(buildRawEvent(), 'req-1');
+
+      expect(calls).toEqual(['exists', 'publish:orqentra.dlq.pipeline', 'markProcessed']);
+    });
+
+    it('6b. a rejected source_system is likewise marked only after its DLQ publish', async () => {
+      contractLookupMock.mockResolvedValue({ ...DEFAULT_CONTRACT, allowed_source_systems: ['oracle'] });
+
+      await service.validate(buildRawEvent(), 'req-1');
+
+      expect(calls).toEqual(['exists', 'publish:orqentra.dlq.pipeline', 'markProcessed']);
+    });
+
+    it('7. the order is exactly exists -> publish -> markProcessed; there is no claim before the publish', async () => {
+      await service.validate(buildRawEvent(), 'req-1');
+
+      expect(calls).toEqual(['exists', 'publish:orqentra.pipeline.validated', 'markProcessed']);
+      expect(existsMock.mock.invocationCallOrder[0]).toBeLessThan(publishMock.mock.invocationCallOrder[0]);
+      expect(publishMock.mock.invocationCallOrder[0]).toBeLessThan(markProcessedMock.mock.invocationCallOrder[0]);
+    });
+
+    it('8. two CONCURRENT deliveries of one key (rebalance overlap) lose nothing; both may publish - a bounded duplicate, NOT exactly-once', async () => {
+      // Both executions pass the pre-check before either marks: the rebalance-overlap case this
+      // slice deliberately does not lock against. Under normal operation one partition is processed
+      // serially (the raw key is organization:connector), so this race needs two group members.
+      const event = buildRawEvent();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      existsMock.mockImplementation(async (key: string) => {
+        const seen = store.has(key);
+        await gate;
+        return seen;
+      });
+
+      const both = Promise.all([service.validate(event, 'req-a'), service.validate(event, 'req-b')]);
+      release();
+      await both;
+
+      expect(publishMock).toHaveBeenCalledTimes(2); // bounded: one copy per concurrent execution
+      const ids = publishMock.mock.calls.map((c) => ((c[0] as KafkaPublishOptions).value as any).event_id);
+      expect(new Set(ids)).toEqual(new Set([event.event_id])); // same event_id: converges downstream
+      expect(store.has(`dedup:${event.source_idempotency_key}`)).toBe(true);
+
+      // Once marked, a later delivery is a true duplicate and is skipped.
+      existsMock.mockImplementation(async (key: string) => store.has(key));
+      await service.validate(event, 'req-c');
+      expect(publishMock).toHaveBeenCalledTimes(2);
     });
   });
 });
