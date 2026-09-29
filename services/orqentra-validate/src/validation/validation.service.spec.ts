@@ -498,4 +498,40 @@ describe('ValidationService', () => {
       expect(published.payload._source_event_type).toBe('Sales_Order_Upserted');
     });
   });
+
+  // ── The five-header pipeline envelope (contracts/kafka-message-headers.md) ──
+
+  describe('five-header Kafka envelope', () => {
+    const ISO_UTC_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+    it('emits exactly the mandatory five plus this hop’s optional headers, with exact values', async () => {
+      const before = Date.now();
+      await service.validate(buildRawEvent(), 'req-envelope-1');
+      const after = Date.now();
+      const opts = publishMock.mock.calls[0][0] as { key: string; value: Record<string, unknown>; headers: Record<string, string> };
+      const h = opts.headers;
+
+      expect(Object.keys(h).sort()).toEqual(['schema_version', 'organization_id', 'request_id', 'service_name', 'produced_at', 'event_id'].sort());
+      // The Kafka ENVELOPE version "1" - never "1.0", never the UES body version "1.0.0".
+      expect(h.schema_version).toBe('1');
+      expect(h.schema_version).not.toBe('1.0');
+      expect(h.schema_version).not.toBe('1.0.0');
+      expect(h.organization_id).toBe('org-test-001');
+      expect(h.request_id).toBe('req-envelope-1');
+      expect(h.service_name).toBe('orqentra-validate'); // this service, never the previous hop's
+      expect(h.produced_at).toMatch(ISO_UTC_MS);
+      const produced = Date.parse(h.produced_at);
+      expect(produced).toBeGreaterThanOrEqual(before); // minted for THIS publication ...
+      expect(produced).toBeLessThanOrEqual(after);     // ... not copied from event, processing or source time
+      expect(opts.key).toBe('org-test-001:conn-erp-001');
+    });
+
+    it('keeps the envelope out of the message body', async () => {
+      await service.validate(buildRawEvent(), 'req-envelope-1');
+      const value = publishMock.mock.calls[0][0].value as Record<string, unknown>;
+      expect(value).not.toHaveProperty('service_name');
+      expect(value).not.toHaveProperty('produced_at');
+      expect(value).not.toHaveProperty('schema_version');
+    });
+  });
 });

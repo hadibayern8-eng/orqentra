@@ -78,10 +78,13 @@ export class ResolutionService {
       topic: this.resolvedTopic,
       key: `${event.organization_id}:${event.connector_id}`,
       value: resolvedEvent,
+      // The five-header pipeline envelope (contracts/kafka-message-headers.md): this service, this record.
       headers: {
         schema_version: '1',
         organization_id: event.organization_id,
         request_id: requestId,
+        service_name: 'orqentra-resolve',
+        produced_at: new Date().toISOString(),
         event_id: event.event_id,
         entity_resolution_status: status,
       },

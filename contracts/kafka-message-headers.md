@@ -8,13 +8,35 @@ Every Kafka message produced by any Orqentra service must include the following 
 
 | Header | Type | Description | Example |
 |--------|------|-------------|---------|
-| `schema_version` | string | Version of the message schema | `"1.0"` |
-| `organization_id` | string | Tenant identifier — enforced for isolation | `"org_abc123"` |
+| `schema_version` | string | Version of the Kafka **envelope** (this header set) — exactly `"1"`. Not the UES body version: the final Universal Event body carries its own `schema_version` `"1.0.0"`. Never `"1.0"`. | `"1"` |
+| `organization_id` | string | Tenant identifier — enforced for isolation. The header is `organization_id`, never `org_id`. | `"org_abc123"` |
 | `request_id` | UUID string | Injected at the gateway; traces through all services | `"req_550e8400-e29b-41d4-a716-446655440000"` |
-| `service_name` | string | Name of the producing service | `"orqentra-ingest"` |
-| `produced_at` | ISO 8601 UTC | Timestamp when this message was produced | `"2026-05-13T14:32:00.100Z"` |
+| `service_name` | string | The service that published **this record** — never a previous hop's name | `"orqentra-ingest"` |
+| `produced_at` | ISO 8601 UTC | The time **this publication** was produced, minted by the publisher — never copied from event, source, processing or an earlier hop's time | `"2026-05-13T14:32:00.100Z"` |
 
 ---
+
+### Pipeline producers (delivered)
+
+The five normalization-pipeline producers emit all five required headers on their pipeline publication:
+
+| Hop | Producer (`service_name`) | Service-specific optional headers |
+|-----|---------------------------|-----------------------------------|
+| raw | `orqentra-ingest` | `event_id` |
+| validated | `orqentra-validate` | `event_id` |
+| resolved | `orqentra-resolve` | `event_id`, `entity_resolution_status` |
+| classified | `orqentra-classify` | `event_id`, `preliminary_severity`, `classified_route` |
+| normalized | `orqentra-enrich` | `event_id`, `preliminary_severity`, `classified_route` |
+
+This is pinned per producer by each service's producer spec and across all five by `scripts/test-pipeline-producer-headers.ps1`.
+
+**Not yet delivered** (tracked debt — do not assume it):
+
+- **Consumer verification.** No pipeline consumer yet verifies these headers: consumers read only `request_id` (with a generated fallback) and do not reject a missing or incompatible `schema_version` (Rule 3 below is the target, not current behaviour).
+- **Header/body authority.** Downstream stages take `organization_id` from the message body; a header/body `organization_id` mismatch is not yet detected or rejected.
+- **Request-ID hygiene.** `request_id` is not yet validated or normalized at the HTTP boundary, and its propagation from the API connector dispatcher is not yet guaranteed (Rule 2 below is the target, not current behaviour).
+- **DLQ publications** do not yet carry `service_name`/`produced_at`.
+- **Topics.** The pipeline still publishes one classified topic; the `priority`/`bulk` split below is not yet implemented.
 
 ## Optional Headers
 

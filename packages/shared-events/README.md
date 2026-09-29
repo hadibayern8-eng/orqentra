@@ -17,7 +17,7 @@ Every Kafka message produced by any Orqentra service must include:
 
 ```typescript
 {
-  schema_version: string;    // e.g., "1.0"
+  schema_version: string;    // Kafka envelope version: "1" (the UES body uses "1.0.0" separately)
   organization_id: string;   // org_xxx — tenant isolation
   request_id: string;        // UUID — traces through all services
   service_name: string;      // producing service name

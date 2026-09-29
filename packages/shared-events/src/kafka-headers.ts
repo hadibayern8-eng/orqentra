@@ -1,6 +1,7 @@
 import type { KafkaHeaders, KafkaHeadersWire, OptionalKafkaHeaders } from '@orqentra/shared-types';
 
-const SCHEMA_VERSION = '1.0';
+// The Kafka ENVELOPE version (contracts/kafka-message-headers.md) — distinct from the UES body version "1.0.0".
+const SCHEMA_VERSION = '1';
 
 /**
  * Builds the required Kafka headers that every Orqentra message must include.

@@ -91,10 +91,14 @@ export class EventsService {
       // land on the same partition (ordering guarantee per connector).
       key: `${binding.organizationId}:${binding.connectorId}`,
       value: rawEvent,
+      // The five-header pipeline envelope (contracts/kafka-message-headers.md). schema_version is the
+      // Kafka ENVELOPE version "1", distinct from the final UES body version "1.0.0".
       headers: {
         schema_version: '1',
         organization_id: binding.organizationId,
         request_id: requestId,
+        service_name: 'orqentra-ingest',
+        produced_at: new Date().toISOString(),
         event_id: eventId,
       },
     });

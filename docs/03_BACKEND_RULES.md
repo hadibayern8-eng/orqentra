@@ -32,6 +32,10 @@ Services discover each other via Kubernetes DNS. URLs are never hardcoded.
 ## Kafka Rules
 
 - Every Kafka message must include: `schema_version`, `organization_id`, `request_id`, `service_name`, `produced_at`. See `/contracts/kafka-message-headers.md`.
+  - `schema_version` header = the Kafka **envelope** version `"1"`. It is not the UES body `schema_version` `"1.0.0"` set by `orqentra-enrich`; never write `"1.0"`.
+  - The tenant header is `organization_id`, never `org_id`.
+  - `service_name` = the service that published **this record** (never the previous hop's); `produced_at` = ISO-8601 UTC minted at **this publication** (`new Date().toISOString()`), never copied from the event.
+  - Delivered for the five pipeline producers (ingest, validate, resolve, classify, enrich), pinned by their producer specs and `scripts/test-pipeline-producer-headers.ps1`. **Not yet delivered:** consumer verification of these headers (consumers read only `request_id`), rejection of incompatible `schema_version`, header/body `organization_id` authority, and the envelope on DLQ publications.
 - **Do not assume idempotent or transactional producers.** `orqentra-validate` uses the default
   kafkajs producer (non-idempotent, non-transactional, `acks=-1`). An acknowledgement is not
   exactly-once, and a failed send is ambiguous: the record may have been written anyway, so a retry or

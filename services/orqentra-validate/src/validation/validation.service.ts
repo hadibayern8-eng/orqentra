@@ -131,10 +131,13 @@ export class ValidationService {
       topic: this.validatedTopic,
       key: `${event.organization_id}:${event.connector_id}`,
       value: validatedEvent,
+      // The five-header pipeline envelope (contracts/kafka-message-headers.md): this service, this record.
       headers: {
         schema_version: '1',
         organization_id: event.organization_id,
         request_id: requestId,
+        service_name: 'orqentra-validate',
+        produced_at: new Date().toISOString(),
         event_id: event.event_id,
       },
     });

@@ -12,7 +12,7 @@ const REQUEST_ID = 'req_550e8400-e29b-41d4-a716-446655440000';
 describe('buildKafkaHeaders', () => {
   it('includes all required header fields', () => {
     const headers = buildKafkaHeaders(SERVICE, ORG_ID, REQUEST_ID);
-    expect(headers.schema_version).toBe('1.0');
+    expect(headers.schema_version).toBe('1'); // the Kafka envelope version, not the UES body version '1.0.0'
     expect(headers.organization_id).toBe(ORG_ID);
     expect(headers.request_id).toBe(REQUEST_ID);
     expect(headers.service_name).toBe(SERVICE);

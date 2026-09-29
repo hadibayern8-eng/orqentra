@@ -883,7 +883,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 | Stateless Services | All service state lives in databases. Pods can be replaced or scaled horizontally without data loss. |
 | Fail Fast, Recover Gracefully | Services crash on unrecoverable errors. Kubernetes restarts them. Kafka retains messages — no events lost during restarts. |
 | Independent Deployability | Each service has its own Docker image, deployment spec, and release cycle. |
-| Tenant Isolation at Every Layer | Every service receives `org_id` in message headers and enforces isolation on every database query. |
+| Tenant Isolation at Every Layer | Every service receives `organization_id` in message headers (the header is `organization_id`, never `org_id`) and enforces isolation on every database query. Consumer verification of the header and header/body authority are not yet delivered — see `/contracts/kafka-message-headers.md`. |
 | Observable by Default | Every service emits structured logs (JSON), metrics (Prometheus), and traces (OpenTelemetry). |
 
 ### Service Inventory
@@ -956,7 +956,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 | Redis Pub/Sub | orqentra-realtime pushing to WebSocket clients |
 | gRPC (sync, mTLS) | Native Agent → orqentra-ingest for high-throughput streaming |
 
-All Kafka messages include `schema_version` in headers. Services discover each other via Kubernetes DNS — URLs are never hardcoded.
+All Kafka messages must include the five envelope headers `schema_version`, `organization_id`, `request_id`, `service_name` and `produced_at` (see `/contracts/kafka-message-headers.md`). The `schema_version` header is the Kafka envelope version `"1"`, distinct from the UES body version `"1.0.0"`; `service_name` names the service that published the record and `produced_at` is that publication's time. The five pipeline producers emit them; DLQ publications and consumer verification of these headers are not yet delivered. Services discover each other via Kubernetes DNS — URLs are never hardcoded.
 
 ### Observability
 
