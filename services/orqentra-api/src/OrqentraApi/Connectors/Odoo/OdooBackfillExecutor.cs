@@ -106,7 +106,7 @@ public sealed class OdooBackfillExecutor(
 
             ConnectorBackfillMode.RebuildMissing or ConnectorBackfillMode.ForceRepublish =>
                 await RebuildEventsAsync(
-                    organizationId, connectorId, configuration, request, startedAt, ct),
+                    organizationId, connectorId, configuration, request, startedAt, context.Provenance, ct),
 
             _ => throw new ArgumentOutOfRangeException(
                 nameof(request), request.Mode,
@@ -182,7 +182,9 @@ public sealed class OdooBackfillExecutor(
         string organizationId, Guid connectorId,
         OdooRuntimeConfiguration runtime,
         OdooBackfillExecution request,
-        DateTimeOffset startedAt, CancellationToken ct)
+        DateTimeOffset startedAt,
+        ConnectorRequestProvenance provenance,
+        CancellationToken ct)
     {
         var mode      = OdooBackfillModes.ToWire(request.Mode);
         var reference = runtime.CredentialReference;
@@ -276,7 +278,7 @@ public sealed class OdooBackfillExecutor(
                 connTz, connFmt,
                 fromDate, toDate,
                 mode, request.DryRun,
-                detectedFrom, ct);
+                detectedFrom, provenance, ct);
 
             modelResults.Add(modelResult);
             warnings.AddRange(modelWarnings);
@@ -340,6 +342,7 @@ public sealed class OdooBackfillExecutor(
         DateTimeOffset? fromDate, DateTimeOffset? toDate,
         string mode, bool dryRun,
         DateTimeOffset? detectedFrom,
+        ConnectorRequestProvenance provenance,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -500,7 +503,8 @@ public sealed class OdooBackfillExecutor(
                         // classification and the zero-body-read discipline all live in the shared dispatcher
                         // now. The model budget still bounds this call, so the effective bound is unchanged:
                         // whichever of the two ends first ends the dispatch.
-                        var dispatch = await dispatcher.DispatchAsync(rawEvent, sourceCt);
+                        // The ONE backfill operation's provenance: every row it re-emits carries the same request id.
+                        var dispatch = await dispatcher.DispatchAsync(rawEvent, provenance, sourceCt);
 
                         // THE SUCCESS AUTHORITY IS THE CLOSED PAIR, NEVER THE OUTCOME ALONE. Accepted is the
                         // PRE-EXISTING ZERO value of its enum, so default(ConnectorDispatchResult) reads as an

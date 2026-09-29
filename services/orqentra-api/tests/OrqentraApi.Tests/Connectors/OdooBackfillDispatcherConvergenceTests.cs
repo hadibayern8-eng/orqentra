@@ -503,7 +503,8 @@ public sealed class OdooBackfillDispatcherConvergenceTests
 
         public int Calls { get; private set; }
 
-        public Task<ConnectorDispatchResult> DispatchAsync(ConnectorRawEvent rawEvent, CancellationToken ct = default)
+        public Task<ConnectorDispatchResult> DispatchAsync(
+            ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
         {
             Calls++;
             return Task.FromResult(_answer(rawEvent));

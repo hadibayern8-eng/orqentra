@@ -4,6 +4,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Tests.Connectors;
@@ -323,7 +324,7 @@ public sealed class OdooPagedSyncRlsTests
                 history, new FixedDiscovery(null),
                 OdooSyncDispatchHarness.Real(ingest ?? new RecordingIngest()),
                 NullLogger<OdooModelSyncOrchestrator>.Instance, new ManualClock())
-            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null,
+            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System,
                 CancellationToken.None);
     }
 

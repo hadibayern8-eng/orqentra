@@ -6436,7 +6436,8 @@ disabled. Removing the role is a manual, recorded operator decision (`docs/08_SE
 | `default(ConnectorDispatchResult)` | Generic hardening candidate — not Item 12 closure work |
 | Connector Scheduler Identity | Separate security frontier — NOT STARTED |
 | IAM mixed-case `organizationId` input (minted verbatim; ingest refuses it — fails closed) | Recorded fail-closed IAM hardening debt |
-| Unvalidated caller `X-Request-Id` forwarded to Kafka and logs | Pre-existing, non-Item-12 debt |
+| Unvalidated caller `X-Request-Id` forwarded to Kafka and logs | Pre-existing, non-Item-12 debt — **DELIVERED** by Platform Pipeline Hardening (request-ID hygiene): one canonical id per connector operation, propagated as `X-Request-Id` and canonicalized by ingest; see `contracts/kafka-message-headers.md` → "Request id" |
+| `HttpContext.TraceIdentifier` used as a request id at three `orqentra-api` sites (one log line, two configuration-audit actor ids) | Carried debt — alters persisted configuration-audit semantics, needs its own review |
 
 **Platform Pipeline Hardening** is a descriptive owner, **not** a numbered roadmap phase. None of the moved
 items was implemented by Item 12, and none was pulled into S6.

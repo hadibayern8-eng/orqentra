@@ -92,7 +92,7 @@ public sealed class BusinessCentralSyncExecutor(
         var runId = await syncState.BeginRunAsync(
             organizationId, connectorId, request.Trigger, configuration.ConfigurationRevision, ct);
 
-        var run = new RunState(organizationId, connectorId, runId, configuration, startedAt);
+        var run = new RunState(organizationId, connectorId, runId, configuration, startedAt, context.Provenance);
 
         try
         {
@@ -392,7 +392,7 @@ public sealed class BusinessCentralSyncExecutor(
             }
 
             var dispatch = await dispatcher.DispatchAsync(
-                BusinessCentralEventMapper.ToRawEvent(run.OrganizationId, run.ConnectorId, row), ct);
+                BusinessCentralEventMapper.ToRawEvent(run.OrganizationId, run.ConnectorId, row), run.Provenance, ct);
 
             switch (dispatch.Outcome)
             {
@@ -554,12 +554,17 @@ public sealed class BusinessCentralSyncExecutor(
         Message = message,
     };
 
+    /// <summary>
+    /// One run's fixed facts. <see cref="Provenance"/> is the provenance of the operation that started the run;
+    /// every row the run dispatches carries it unchanged, so one operation keeps one request id.
+    /// </summary>
     private sealed record RunState(
         string OrganizationId,
         Guid ConnectorId,
         Guid RunId,
         BusinessCentralRuntimeConfiguration Configuration,
-        DateTimeOffset StartedAt);
+        DateTimeOffset StartedAt,
+        ConnectorRequestProvenance Provenance);
 
     private readonly record struct StreamRun(
         BusinessCentralStreamOutcome Outcome, bool ContactedSource, bool GlobalAbort);

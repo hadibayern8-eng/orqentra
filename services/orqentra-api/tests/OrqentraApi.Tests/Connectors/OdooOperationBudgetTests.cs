@@ -695,7 +695,7 @@ public sealed class OdooOperationBudgetTests
                     NullLogger<OdooModelSyncOrchestrator>.Instance, TimeProvider.System,
                     OdooScanLimits.Default with { ModelTimeBudget = ModelBudget })
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, ct);
+                    null, null, ConnectorRequestProvenance.System, ct);
         }
 
         public string KeyFor(int id) => OdooBudgetKeys.For(OrgId, ConnectorId, Source, id);

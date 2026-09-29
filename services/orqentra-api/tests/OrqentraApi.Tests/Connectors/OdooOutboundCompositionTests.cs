@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo;
@@ -146,7 +147,7 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
                 OdooSyncDispatchHarness.Real(names),
                 NullLogger<OdooModelSyncOrchestrator>.Instance)
             .RunAsync(Guid.NewGuid(), Guid.NewGuid(), "0f2c0000-0000-4000-8000-00000000000c",
-                source, 7, "fixture-key", "db", null, null,
+                source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System,
                 CancellationToken.None);
 
         names.Names.Should().Equal([ConnectorRawEventDispatcher.ClientName],

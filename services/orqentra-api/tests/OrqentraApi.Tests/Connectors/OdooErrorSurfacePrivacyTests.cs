@@ -764,7 +764,7 @@ public sealed class OdooErrorSurfacePrivacyTests
             syncRunId: Guid.NewGuid(), connectorId: ConnectorId, organizationId: OrgId,
             apiClient: faulting.Create(UrlSentinel, OdooApiMode.XmlRpc),
             uid: 1, apiKey: ApiKeySentinel, db: DbSentinel,
-            connectorTimezone: null, dateFormat: null, ct: default);
+            connectorTimezone: null, dateFormat: null, provenance: ConnectorRequestProvenance.System, ct: default);
 
         outcome.Models.Should().ContainSingle()
             .Which.Status.Should().Be("failed", "the source refused, so the model made no progress");

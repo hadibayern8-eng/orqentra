@@ -18,8 +18,16 @@ namespace OrqentraApi.Connectors.Framework.Dispatch;
 /// record dispatched that may never have been published.
 ///
 /// THE RESPONSE BODY IS NEVER RETURNED OR LOGGED. A caller receives a closed outcome and fixed text.
+///
+/// THE OPERATION'S REQUEST ID TRAVELS AS <c>X-Request-Id</c>, NEVER IN THE EVENT. <paramref name="provenance"/>
+/// is the provenance of the connector OPERATION this event belongs to — required, with no default, so every
+/// caller states it: an HTTP-originated operation passes its own (one request id, shared by every event it
+/// dispatches), and a genuinely non-HTTP caller passes <see cref="ConnectorRequestProvenance.System"/>. Only
+/// <see cref="ConnectorRequestProvenance.RequestId"/> is read, and only when it is canonical; the address is
+/// never sent. The id is tracing metadata — it is not part of the body, the event identity or idempotency.
 /// </summary>
 public interface IConnectorRawEventDispatcher
 {
-    Task<ConnectorDispatchResult> DispatchAsync(ConnectorRawEvent rawEvent, CancellationToken ct = default);
+    Task<ConnectorDispatchResult> DispatchAsync(
+        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default);
 }

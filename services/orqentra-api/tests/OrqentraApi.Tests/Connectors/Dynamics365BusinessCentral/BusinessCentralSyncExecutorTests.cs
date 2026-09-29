@@ -805,5 +805,61 @@ public sealed class BusinessCentralSyncExecutorTests
             "record identifiers are payload facts, never log lines");
     }
 
+    // ── The operation's request id reaches every dispatch of the run ──────────
+
+    private static ConnectorExecutionContext Operation(string requestId)
+        => ConnectorExecutionContext.ForOrganization(
+            Org, connectorId: Connector, provenance: new ConnectorRequestProvenance(requestId, "203.0.113.7"));
+
+    [Fact]
+    public async Task EveryRowOfOneRun_IsDispatchedUnderTheOperationsProvenance_Unchanged()
+    {
+        var rig = Build();
+        Token(rig.Http);
+        rig.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
+        var operation = Operation("req-bc-R");
+
+        await rig.Executor.ExecuteAsync(operation, Configuration(), new ConnectorSyncRequest());
+
+        rig.Ingest.Events.Should().HaveCount(2);
+        rig.Ingest.Provenances.Should().HaveCount(2).And.AllSatisfy(p => p.Should().Be(operation.Provenance,
+            "the run state carries the operation's provenance to every row; nothing mints or substitutes one"));
+        rig.Ingest.Events.Select(e => e.SourceRaw).Distinct().Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task ALaterRun_DispatchesUnderItsOwnRequestId()
+    {
+        var first = Build();
+        Token(first.Http);
+        first.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        first.Http.Respond(HttpStatusCode.OK, LedgerBody());
+        await first.Executor.ExecuteAsync(Operation("req-run-1"), Configuration(), new ConnectorSyncRequest());
+
+        var second = Build();
+        Token(second.Http);
+        second.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        second.Http.Respond(HttpStatusCode.OK, LedgerBody());
+        await second.Executor.ExecuteAsync(Operation("req-run-2"), Configuration(), new ConnectorSyncRequest());
+
+        first.Ingest.Provenances.Select(p => p.RequestId).Should().Equal("req-run-1", "req-run-1");
+        second.Ingest.Provenances.Select(p => p.RequestId).Should().Equal("req-run-2", "req-run-2");
+    }
+
+    [Fact]
+    public async Task ANonHttpRun_DispatchesWithSystemProvenance()
+    {
+        var rig = Build();
+        Token(rig.Http);
+        rig.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
+
+        await RunAsync(rig);
+
+        rig.Ingest.Provenances.Should().HaveCount(2)
+            .And.AllSatisfy(p => p.Should().Be(ConnectorRequestProvenance.System));
+    }
+
     private static string ErrorBodyText() => """{"error":{"code":"X","message":"CANARY-VENDOR-MESSAGE"}}""";
 }

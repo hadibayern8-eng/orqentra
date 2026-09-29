@@ -16,6 +16,7 @@ import { ConnectorBinder } from '../auth/connector-binding';
 import { bindingRefusal } from '../auth/binding-refusal';
 import { CONNECTOR_BINDER } from '../auth/ingest-auth.module';
 import { ServiceTokenGuard, VerifiedPrincipal } from '../auth/service-token.guard';
+import { canonicalRequestId } from './request-id';
 import type { VerifiedServicePrincipal } from '../auth/service-token-verifier';
 
 @Controller('v1/events')
@@ -38,8 +39,10 @@ export class EventsController {
    *   4. only then the existing ingestion and Kafka publish, using the BINDING's values.
    * Nothing reaches Kafka unless 1–3 succeeded. Returns 202 only after the publish resolves.
    *
-   * X-Request-Id header (set by orqentra-gateway) is forwarded to Kafka headers
-   * for end-to-end trace correlation.
+   * X-Request-Id — the connector OPERATION's request id, sent by orqentra-api's dispatcher — becomes the Kafka
+   * `request_id` header after canonicalization (./request-id.ts): a canonical value is kept verbatim, anything
+   * else (absent, empty, duplicated, overlong, ...) is replaced by one minted UUID. It is tracing metadata only:
+   * it is read after the guard and never influences authentication, binding or validation.
    */
   @Post()
   @HttpCode(HttpStatus.ACCEPTED)
@@ -49,8 +52,7 @@ export class EventsController {
     @Req() req: Request,
     @VerifiedPrincipal() principal: VerifiedServicePrincipal,
   ) {
-    const requestId =
-      (req.headers['x-request-id'] as string) ?? crypto.randomUUID();
+    const requestId = canonicalRequestId(req.headers['x-request-id']);
 
     const bound = await this.binder.bind(principal, {
       organizationId: dto.organization_id,

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 
@@ -49,7 +50,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(HttpStatusCode.Accepted, """{"event_id":"x","source_idempotency_key":"y"}""");
 
-        var result = await dispatcher.DispatchAsync(Event());
+        var result = await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.Accepted);
         var request = http.Requests.Single();
@@ -70,7 +71,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(status, "{}");
 
-        (await dispatcher.DispatchAsync(Event())).Outcome
+        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.ProtocolFailed,
                 "only 202 evidences the durable accept-and-publish contract");
     }
@@ -83,7 +84,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(status, """{"statusCode":400,"message":["bad"]}""");
 
-        (await dispatcher.DispatchAsync(Event())).Outcome
+        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.PermanentRejected);
     }
 
@@ -96,7 +97,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(status, "{}");
 
-        (await dispatcher.DispatchAsync(Event())).Outcome
+        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.ProtocolFailed,
                 "the claim ledger has no delete, so an endpoint fault must never poison records permanently");
     }
@@ -112,7 +113,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(status, "{}");
 
-        (await dispatcher.DispatchAsync(Event())).Outcome
+        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.TransientFailed);
     }
 
@@ -122,7 +123,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.RespondTransportFailure();
 
-        (await dispatcher.DispatchAsync(Event())).Outcome
+        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.TransientFailed);
     }
 
@@ -134,7 +135,7 @@ public sealed class ConnectorRawEventDispatcherTests
         using var cts = new CancellationTokenSource();
         await cts.CancelAsync();
 
-        var act = () => dispatcher.DispatchAsync(Event(), cts.Token);
+        var act = () => dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System, cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
@@ -145,7 +146,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event());
+        await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
 
         var body = JsonDocument.Parse(http.Bodies.Single()).RootElement;
         body.EnumerateObject().Select(p => p.Name).Should().Equal(
@@ -163,8 +164,8 @@ public sealed class ConnectorRawEventDispatcherTests
         http.Respond(HttpStatusCode.Accepted, "{}");
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event());
-        await dispatcher.DispatchAsync(Event());
+        await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
 
         http.Bodies[0].Should().Be(http.Bodies[1],
             "a retry of the same version must let the boundary's own idempotency key absorb it");
@@ -180,7 +181,7 @@ public sealed class ConnectorRawEventDispatcherTests
         // refuse rather than post to nowhere.
         var (dispatcher, http) = Build(baseUrl);
 
-        var act = () => dispatcher.DispatchAsync(Event());
+        var act = () => dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
 
         await act.Should().ThrowAsync<InvalidOperationException>();
         http.CallCount.Should().Be(0);
@@ -196,7 +197,7 @@ public sealed class ConnectorRawEventDispatcherTests
         var (dispatcher, http) = Build(baseUrl);
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event());
+        await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
 
         http.Requests.Single().RequestUri!.ToString().Should().Be(expected);
     }

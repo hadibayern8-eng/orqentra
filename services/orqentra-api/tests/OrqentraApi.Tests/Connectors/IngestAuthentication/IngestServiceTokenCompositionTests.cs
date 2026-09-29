@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
 
@@ -163,7 +164,7 @@ public sealed class IngestServiceTokenCompositionTests(ApiWebApplicationFactory 
             SourceSystem = "odoo",
             SourceRaw = "sale.order",
             Payload = new JsonObject(),
-        });
+        }, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.Accepted());
         tokens.Organizations.Should().Equal(S4.OrgA);

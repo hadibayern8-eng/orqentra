@@ -125,7 +125,7 @@ public sealed class OdooSyncExecutor(
 
         try
         {
-            return await RunAsync(organizationId, connectorId, configuration, request, ct);
+            return await RunAsync(organizationId, connectorId, configuration, request, context.Provenance, ct);
         }
         finally
         {
@@ -140,6 +140,7 @@ public sealed class OdooSyncExecutor(
         Guid connectorId,
         OdooRuntimeConfiguration runtime,
         ConnectorSyncRequest request,
+        ConnectorRequestProvenance provenance,
         CancellationToken ct)
     {
         var config    = RuntimeAsLegacyMap(runtime);
@@ -234,10 +235,11 @@ public sealed class OdooSyncExecutor(
             // ITEM 11, O3c. No ingest address is resolved here any more: the destination belongs to the
             // generic dispatcher, which reads the platform's own validated Connectors:IngestBaseUrl. This
             // executor holds no IConfiguration at all, so it cannot resolve one even by accident.
+            // THE OPERATION'S PROVENANCE, UNCHANGED: every row this run dispatches carries this one request id.
             var outcome = await modelSync.RunAsync(
                 syncRunId, connectorId, organizationId,
                 client!, uid, apiKey, db,
-                connTz, connDtFmt, ct);
+                connTz, connDtFmt, provenance, ct);
 
             // Stale dispatch detection: if every record was skipped as a duplicate and nothing
             // was dispatched, check whether ClickHouse actually has any events. If not, the

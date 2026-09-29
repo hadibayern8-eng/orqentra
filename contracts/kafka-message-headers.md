@@ -10,7 +10,7 @@ Every Kafka message produced by any Orqentra service must include the following 
 |--------|------|-------------|---------|
 | `schema_version` | string | Version of the Kafka **envelope** (this header set) — exactly `"1"`. Not the UES body version: the final Universal Event body carries its own `schema_version` `"1.0.0"`. Never `"1.0"`. | `"1"` |
 | `organization_id` | string | Tenant identifier — enforced for isolation. The header is `organization_id`, never `org_id`. | `"org_abc123"` |
-| `request_id` | UUID string | Injected at the gateway; traces through all services | `"req_550e8400-e29b-41d4-a716-446655440000"` |
+| `request_id` | string, `^[A-Za-z0-9._:-]{1,128}$` | The request id of the OPERATION that produced this event — tracing metadata only (see "Request id" below). A bounded opaque ASCII token; a UUID when minted. | `"req_550e8400-e29b-41d4-a716-446655440000"` |
 | `service_name` | string | The service that published **this record** — never a previous hop's name | `"orqentra-ingest"` |
 | `produced_at` | ISO 8601 UTC | The time **this publication** was produced, minted by the publisher — never copied from event, source, processing or an earlier hop's time | `"2026-05-13T14:32:00.100Z"` |
 
@@ -32,11 +32,21 @@ This is pinned per producer by each service's producer spec and across all five 
 
 **Not yet delivered** (tracked debt — do not assume it):
 
-- **Consumer verification.** No pipeline consumer yet verifies these headers: consumers read only `request_id` (with a generated fallback) and do not reject a missing or incompatible `schema_version` (Rule 3 below is the target, not current behaviour).
+- **Consumer verification.** No pipeline consumer yet verifies these headers: consumers read only `request_id` (minting a UUID when the header is missing) and do not reject a missing or incompatible `schema_version` (Rule 3 below is the target, not current behaviour).
 - **Header/body authority.** Downstream stages take `organization_id` from the message body; a header/body `organization_id` mismatch is not yet detected or rejected.
-- **Request-ID hygiene.** `request_id` is not yet validated or normalized at the HTTP boundary, and its propagation from the API connector dispatcher is not yet guaranteed (Rule 2 below is the target, not current behaviour).
 - **DLQ publications** do not yet carry `service_name`/`produced_at`.
 - **Topics.** The pipeline still publishes one classified topic; the `priority`/`bulk` split below is not yet implemented.
+
+### Request id (delivered)
+
+`request_id` is **tracing metadata only**. It never authenticates, authorizes, names a tenant or connector, identifies an event (that is `event_id`) or takes part in idempotency (that is `source_idempotency_key`).
+
+- **Format.** `^[A-Za-z0-9._:-]{1,128}$` — ASCII, 1–128 characters, no whitespace, commas or tabs. UUIDs, `req_<uuid>` and opaque ids such as `my-trace-id-123` are valid. A valid value is never trimmed, case-folded or rewritten. The same rule is enforced in `orqentra-api` (`RequestIdFormat`) and `orqentra-ingest` (`request-id.ts`), pinned together by `scripts/test-request-id-format.ps1`.
+- **Invalid is replaced, never rejected.** A tracing defect must not fail a request or permanently fail a source event, so an absent, duplicated or non-canonical value is replaced by a newly minted UUID and processing continues unchanged.
+- **One operation, one id.** `orqentra-api`'s `RequestIdMiddleware` is the authority for an HTTP request: a caller's `X-Request-ID` is honoured only when exactly one value arrived and it is canonical. A connector operation started by that request carries the id in its `ConnectorRequestProvenance`, and **every event the operation dispatches carries the same id**; each event keeps its own `event_id`. A later operation carries its own id — a re-dispatched record is not given an earlier run's id.
+- **Transport.** The generic dispatcher sends the operation's id to `orqentra-ingest` as the `X-Request-Id` HTTP header — never in the event body, so the event bytes and their idempotency are unchanged — and never sends the provenance address. A non-HTTP (`System`) operation sends no header.
+- **Ingest canonicalizes before Kafka.** `orqentra-ingest` keeps a canonical `X-Request-Id` verbatim and otherwise (absent, empty, two headers joined as `"A, B"`, overlong, …) mints one UUID; that value is the raw event's `request_id` header. Validate, resolve, classify and enrich forward the value they received unchanged.
+- **Not delivered here:** consumer rejection of a missing `request_id` (see above), OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
 
 ## Optional Headers
 
@@ -52,7 +62,7 @@ This is pinned per producer by each service's producer spec and across all five 
 ## Rules
 
 1. `organization_id` must be present in every message. Services must enforce isolation on every database query using this header.
-2. `request_id` is injected by the API gateway on inbound requests and propagated through all services in the same request path.
+2. `request_id` is the operation's canonical request id, carried from `orqentra-api` to `orqentra-ingest` as `X-Request-Id` and forwarded unchanged through the pipeline (see "Request id" above).
 3. `schema_version` allows consumers to handle schema evolution — services should check and reject messages with incompatible versions.
 4. Services discover each other via Kubernetes DNS — URLs are never hardcoded in message headers.
 5. Kafka offset commits happen only after confirmed downstream processing — never pre-commit.

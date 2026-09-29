@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Adapters;
@@ -981,7 +982,7 @@ public sealed class OdooSyncDispatcherConvergenceTests
         public int Calls { get; private set; }
 
         public Task<ConnectorDispatchResult> DispatchAsync(
-            ConnectorRawEvent rawEvent, CancellationToken ct = default)
+            ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
         {
             Calls++;
             return Task.FromResult(result);
@@ -1093,7 +1094,7 @@ public sealed class OdooSyncDispatcherConvergenceTests
                     Dispatcher ?? OdooSyncDispatchHarness.Real(Ingest),
                     Logger, new ManualClock())
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, cts?.Token ?? CancellationToken.None);
+                    null, null, ConnectorRequestProvenance.System, cts?.Token ?? CancellationToken.None);
     }
 
     /// <summary>Captures the exact bytes that reached ingest, which is the only place identity is visible.</summary>

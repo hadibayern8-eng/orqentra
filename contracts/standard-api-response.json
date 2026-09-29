@@ -16,8 +16,10 @@
       "properties": {
         "request_id": {
           "type": "string",
-          "format": "uuid",
-          "description": "UUID injected by the API gateway. Traceable through all services via OpenTelemetry."
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+          "description": "The request's canonical id: a bounded opaque ASCII token (a UUID when minted). A caller's single valid X-Request-ID is honoured verbatim; an absent, duplicated or invalid one is replaced, never rejected. Also returned as the X-Request-ID response header. Tracing metadata only."
         },
         "timestamp": {
           "type": "string",

@@ -854,7 +854,7 @@ public sealed class OdooPagedSyncTests
                     History, new FixedDiscovery(Snapshot), OdooSyncDispatchHarness.Real(Ingest),
                     NullLogger<OdooModelSyncOrchestrator>.Instance, Clock, Limits)
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, ct);
+                    null, null, ConnectorRequestProvenance.System, ct);
 
         public OdooModelSyncState? State(string model = Model)
             => History.GetModelSyncStateAsync(OrgId, ConnectorId, model).GetAwaiter().GetResult();

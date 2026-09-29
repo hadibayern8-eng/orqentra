@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
+using OrqentraApi.Common;
 using OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
 
 namespace OrqentraApi.Connectors.Framework.Dispatch;
@@ -68,15 +69,24 @@ public sealed class ConnectorRawEventDispatcher(
     /// <summary>The ingest endpoint a connector posts one raw event to.</summary>
     public const string EventsPath = ConnectorIngestOptionsValidator.EventsPath;
 
+    /// <summary>The header that carries the operation's request id to orqentra-ingest.</summary>
+    public const string RequestIdHeader = "X-Request-Id";
+
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
 
     public async Task<ConnectorDispatchResult> DispatchAsync(
-        ConnectorRawEvent rawEvent, CancellationToken ct = default)
+        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(rawEvent);
 
         var endpoint = ResolveEndpoint();
         var body = Serialize(rawEvent);
+
+        // THE OPERATION'S REQUEST ID, OR NONE. Only a canonical id is forwarded, verbatim; a null (System) or
+        // non-canonical one is simply not sent, and orqentra-ingest mints its own. It is never minted here —
+        // a per-event id would fork the one trace an operation is supposed to have — and the provenance
+        // address is never read at all.
+        var requestId = RequestIdFormat.IsValid(provenance.RequestId) ? provenance.RequestId : null;
 
         // ONE deadline for the whole dispatch — token acquisition AND the exchange — linked to the caller's
         // token so whichever ends first ends this dispatch. The client carries no timeout of its own (Item 11,
@@ -103,7 +113,7 @@ public sealed class ConnectorRawEventDispatcher(
             // also the body's organization_id and one side of ingest's S3b equality check.
             var acquisition = await serviceTokens.GetAsync(rawEvent.OrganizationId, exchange.Token);
             if (acquisition.Token is not { } token)
-                return AcquisitionFailed(acquisition.Failure);
+                return AcquisitionFailed(acquisition.Failure, requestId);
 
             // The request — and the bearer credential on it — is built only once a token exists.
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -111,6 +121,8 @@ public sealed class ConnectorRawEventDispatcher(
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
             };
             token.ApplyTo(request.Headers);
+            if (requestId is not null)
+                request.Headers.Add(RequestIdHeader, requestId);
 
             var client = httpClientFactory.CreateClient(ClientName);
 
@@ -120,7 +132,7 @@ public sealed class ConnectorRawEventDispatcher(
             using var response = await client.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, exchange.Token);
 
-            return Classify((int)response.StatusCode);
+            return Classify((int)response.StatusCode, requestId);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -144,7 +156,8 @@ public sealed class ConnectorRawEventDispatcher(
                 : ConnectorDeliveryCertainty.DefinitelyNotSent;
 
             logger.LogWarning(
-                "Raw event dispatch exceeded the dispatch deadline certainty={Certainty}", certainty);
+                "Raw event dispatch exceeded the dispatch deadline certainty={Certainty} request_id={RequestId}",
+                certainty, requestId);
 
             return ConnectorDispatchResult.TransientFailed(certainty);
         }
@@ -157,7 +170,8 @@ public sealed class ConnectorRawEventDispatcher(
             var certainty = ConnectorDispatchTransport.CertaintyOf(ex);
 
             logger.LogWarning(
-                "Raw event dispatch failed at the transport layer certainty={Certainty}", certainty);
+                "Raw event dispatch failed at the transport layer certainty={Certainty} request_id={RequestId}",
+                certainty, requestId);
 
             return ConnectorDispatchResult.TransientFailed(certainty);
         }
@@ -172,10 +186,12 @@ public sealed class ConnectorRawEventDispatcher(
     /// contract, a non-canonical organization, the credential back-off — blames the DEPLOYMENT and uses the
     /// narrow <see cref="ConnectorDispatchResult.ProtocolFailedBeforeSend"/>. Only the closed kind is logged.
     /// </summary>
-    private ConnectorDispatchResult AcquisitionFailed(IngestServiceTokenFailure? failure)
+    private ConnectorDispatchResult AcquisitionFailed(IngestServiceTokenFailure? failure, string? requestId)
     {
         var kind = failure ?? IngestServiceTokenFailure.MalformedResponse;
-        logger.LogWarning("Ingest service token unavailable; nothing was sent kind={Kind}", kind);
+        logger.LogWarning(
+            "Ingest service token unavailable; nothing was sent kind={Kind} request_id={RequestId}",
+            kind, requestId);
 
         return IngestServiceTokenFailures.IsTransient(kind)
             ? ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent)
@@ -187,8 +203,11 @@ public sealed class ConnectorRawEventDispatcher(
     /// and any unexpected 2xx blame the DEPLOYMENT — they must never mark a source record permanently
     /// failed, because the ledger has no delete and a misconfigured endpoint would poison every record
     /// it touched. Everything else is a transient service condition.
+    ///
+    /// <paramref name="requestId"/> is already canonical or null; it is logged so a failed dispatch can be tied to
+    /// the operation that made it, and it never influences the verdict.
     /// </summary>
-    private ConnectorDispatchResult Classify(int status)
+    private ConnectorDispatchResult Classify(int status, string? requestId)
     {
         if (status == (int)HttpStatusCode.Accepted)
             return ConnectorDispatchResult.Accepted();
@@ -196,14 +215,15 @@ public sealed class ConnectorRawEventDispatcher(
         if (status is >= 200 and < 300)
         {
             logger.LogWarning(
-                "Ingest answered an unexpected success status {Status}; only 202 means durably queued",
-                status);
+                "Ingest answered an unexpected success status {Status}; only 202 means durably queued request_id={RequestId}",
+                status, requestId);
             return ConnectorDispatchResult.ProtocolFailed();
         }
 
         if (status is (int)HttpStatusCode.BadRequest or (int)HttpStatusCode.RequestEntityTooLarge)
         {
-            logger.LogWarning("Ingest rejected an event's content status={Status}", status);
+            logger.LogWarning(
+                "Ingest rejected an event's content status={Status} request_id={RequestId}", status, requestId);
             return ConnectorDispatchResult.PermanentRejected();
         }
 
@@ -211,11 +231,12 @@ public sealed class ConnectorRawEventDispatcher(
                    or (int)HttpStatusCode.Forbidden
                    or (int)HttpStatusCode.NotFound)
         {
-            logger.LogWarning("Ingest refused the dispatch deployment-wide status={Status}", status);
+            logger.LogWarning(
+                "Ingest refused the dispatch deployment-wide status={Status} request_id={RequestId}", status, requestId);
             return ConnectorDispatchResult.ProtocolFailed();
         }
 
-        logger.LogWarning("Ingest dispatch failed status={Status}", status);
+        logger.LogWarning("Ingest dispatch failed status={Status} request_id={RequestId}", status, requestId);
         return ConnectorDispatchResult.TransientFailed();
     }
 

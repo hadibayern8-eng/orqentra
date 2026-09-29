@@ -323,6 +323,9 @@ public sealed class RecordingRawEventDispatcher : IConnectorRawEventDispatcher
 
     public List<ConnectorRawEvent> Events { get; } = [];
     public List<string> Bodies { get; } = [];
+
+    /// <summary>The provenance each dispatch was made under, index-aligned with <see cref="Events"/>.</summary>
+    public List<ConnectorRequestProvenance> Provenances { get; } = [];
     public ConnectorDispatchResult Default { get; set; } = ConnectorDispatchResult.Accepted();
     public Exception? ThrowWith { get; set; }
 
@@ -332,12 +335,14 @@ public sealed class RecordingRawEventDispatcher : IConnectorRawEventDispatcher
         return this;
     }
 
-    public Task<ConnectorDispatchResult> DispatchAsync(ConnectorRawEvent rawEvent, CancellationToken ct = default)
+    public Task<ConnectorDispatchResult> DispatchAsync(
+        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
     {
         if (ThrowWith is not null) throw ThrowWith;
 
         ct.ThrowIfCancellationRequested();
         Events.Add(rawEvent);
+        Provenances.Add(provenance);
 
         // The serialized payload is what the ingest boundary hashes, so tests compare THESE bytes.
         Bodies.Add(rawEvent.Payload.ToJsonString(new JsonSerializerOptions(JsonSerializerDefaults.Web)));

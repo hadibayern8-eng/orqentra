@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { connect } from 'node:net';
 import { join, relative, sep } from 'node:path';
 import { createHmac, generateKeyPairSync, KeyObject, randomUUID, sign as cryptoSign } from 'node:crypto';
 import { INestApplication, Logger } from '@nestjs/common';
@@ -347,5 +348,108 @@ describe('S5a — the mounted application', () => {
     for (const canary of [token, CANARY_ORG, CONN_MISSING, CANARY_SOURCE, 'CANARYdb72']) {
       expect(everything).not.toContain(canary);
     }
+  });
+
+  // ── Request id: canonicalized through REAL Node/Express header parsing ──────────────────────────
+  //
+  // The raw request is written byte-for-byte on a socket so that header lines reach Node's parser exactly as
+  // sent — fetch() would itself join two header values before they ever left the client.
+
+  const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  function rawPost(requestIdLines: string[], authorization?: string, body: Record<string, unknown> = eventBody()) {
+    const { port } = new URL(baseUrl);
+    const json = JSON.stringify(body);
+    const lines = [
+      'POST /v1/events HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Content-Type: application/json',
+      `Content-Length: ${Buffer.byteLength(json)}`, 'Connection: close',
+      ...(authorization === undefined ? [] : [`Authorization: ${authorization}`]),
+      ...requestIdLines,
+    ];
+    return new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const socket = connect(Number(port), '127.0.0.1', () => socket.end(`${lines.join('\r\n')}\r\n\r\n${json}`));
+      const chunks: Buffer[] = [];
+      socket.on('data', (c: Buffer) => chunks.push(c));
+      socket.on('error', reject);
+      socket.on('close', () => {
+        const response = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: Number(response.split(' ')[1]), text: response.slice(response.indexOf('\r\n\r\n') + 4) });
+      });
+    });
+  }
+
+  const publishedRequestId = () => {
+    expect(publish).toHaveBeenCalledTimes(1);
+    return publish.mock.calls[0][0].headers.request_id;
+  };
+
+  it('no X-Request-Id → 202 and the Kafka request_id is one minted UUID', async () => {
+    const res = await rawPost([], `Bearer ${serviceToken()}`);
+    expect(res.status).toBe(202);
+    expect(publishedRequestId()).toMatch(UUID_V4);
+  });
+
+  it.each(['req_3f1d2c4e-1111-4222-8333-944455556666', 'My-Trace.ID:42'])(
+    'a canonical X-Request-Id %s reaches Kafka VERBATIM — not trimmed, not case-folded',
+    async (id) => {
+      const res = await rawPost([`X-Request-Id: ${id}`], `Bearer ${serviceToken()}`);
+      expect(res.status).toBe(202);
+      expect(publishedRequestId()).toBe(id);
+    },
+  );
+
+  it.each([
+    ['empty', 'X-Request-Id:'],
+    ['whitespace only', 'X-Request-Id:    '],
+    ['129 characters', `X-Request-Id: ${'a'.repeat(129)}`],
+    ['a tab inside', 'X-Request-Id: a\tb'],
+  ])('%s X-Request-Id → 202 with a minted UUID, never the raw value', async (_label, line) => {
+    const res = await rawPost([line], `Bearer ${serviceToken()}`);
+    expect(res.status).toBe(202);
+    const sent = publishedRequestId();
+    expect(sent).toMatch(UUID_V4);
+    expect(sent).not.toBe('');
+  });
+
+  it('TWO X-Request-Id headers (A, then B) → a minted UUID, NEVER the comma-joined "A, B" nor either value', async () => {
+    const res = await rawPost(['X-Request-Id: A', 'X-Request-Id: B'], `Bearer ${serviceToken()}`);
+    expect(res.status).toBe(202);
+    const sent = publishedRequestId();
+    expect(sent).toMatch(UUID_V4);
+    expect(['A, B', 'A,B', 'A', 'B']).not.toContain(sent);
+  });
+
+  it('one operation id on several events stays the same id while each event keeps its own identity', async () => {
+    const ids: unknown[] = [];
+    for (const id of [1, 2, 3]) {
+      publish.mockClear();
+      const res = await rawPost(['X-Request-Id: op-R'], `Bearer ${serviceToken()}`, eventBody({ payload: { id } }));
+      expect(res.status).toBe(202);
+      expect(publishedRequestId()).toBe('op-R');
+      ids.push(publish.mock.calls[0][0].headers.event_id);
+    }
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  // ── Request id is inert: it never changes an authentication, binding or validation outcome ─────────
+
+  it('an invalid or valid request id with NO credential → the same byte-identical 401, no binding, no Kafka', async () => {
+    for (const lines of [[], ['X-Request-Id: A', 'X-Request-Id: B'], ['X-Request-Id:'], ['X-Request-Id: req-valid-1']]) {
+      const res = await rawPost(lines);
+      expect(res.status).toBe(401);
+      expect(res.text).toBe('{"statusCode":401,"message":"Unauthorized"}');
+    }
+    expect(lookup.calls).toEqual([]);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('a request id cannot turn a binding refusal or a validation failure into anything else', async () => {
+    const token = serviceToken();
+    for (const lines of [[], ['X-Request-Id: req-valid-1'], ['X-Request-Id: A', 'X-Request-Id: B']]) {
+      expect((await rawPost(lines, `Bearer ${token}`, eventBody({ connector_id: CONN_FOREIGN }))).status).toBe(403);
+      expect((await rawPost(lines, `Bearer ${token}`, eventBody({ organization_id: ORG_B }))).status).toBe(403);
+      expect((await rawPost(lines, `Bearer ${token}`, { nonsense: true })).status).toBe(400);
+    }
+    expect(publish).not.toHaveBeenCalled();
   });
 });

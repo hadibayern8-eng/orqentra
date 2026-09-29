@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Connectors.Odoo.Outbound;
@@ -58,6 +59,10 @@ public sealed class OdooModelSyncOrchestrator(
     /// Runs discovery-driven multi-model sync for one connector.
     /// Returns per-model results and aggregate counters.
     /// Never throws for a model-level failure — those are captured in results. A caller cancellation propagates.
+    ///
+    /// <paramref name="provenance"/> is the provenance of the ONE sync operation this run serves. Every row this
+    /// run dispatches carries it unchanged, so one operation keeps one request id; it is required so no caller
+    /// can drop it silently, and a genuinely non-HTTP caller passes <see cref="ConnectorRequestProvenance.System"/>.
     /// </summary>
     public async Task<MultiModelSyncOutcome> RunAsync(
         Guid syncRunId,
@@ -69,6 +74,7 @@ public sealed class OdooModelSyncOrchestrator(
         string db,
         string? connectorTimezone,
         string? dateFormat,
+        ConnectorRequestProvenance provenance,
         CancellationToken ct)
     {
         var snapshot = await discoveryRepository.GetLatestSnapshotAsync(
@@ -124,7 +130,7 @@ public sealed class OdooModelSyncOrchestrator(
                 syncRunId, connectorId, organizationId,
                 apiClient, uid, apiKey, db,
                 adapter, availableFields,
-                connectorTimezone, dateFormat, ct);
+                connectorTimezone, dateFormat, provenance, ct);
 
             var modelRun = scan.Run;
             syncRunModels.Add(modelRun with { StartedAt = modelStarted, FinishedAt = DateTimeOffset.UtcNow });
@@ -190,6 +196,7 @@ public sealed class OdooModelSyncOrchestrator(
         IOdooApiClient apiClient, int uid, string apiKey, string db,
         IOdooModelSyncAdapter adapter, IReadOnlySet<string> availableFields,
         string? connectorTimezone, string? dateFormat,
+        ConnectorRequestProvenance provenance,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -345,7 +352,7 @@ public sealed class OdooModelSyncOrchestrator(
 
                 var outcome = await ProcessRowAsync(
                     connectorId, organizationId, adapter, row.Record,
-                    connectorTimezone, dateFormat, ct, sourceCt);
+                    connectorTimezone, dateFormat, provenance, ct, sourceCt);
 
                 switch (outcome)
                 {
@@ -514,6 +521,7 @@ public sealed class OdooModelSyncOrchestrator(
         Guid connectorId, string organizationId,
         IOdooModelSyncAdapter adapter, IReadOnlyDictionary<string, object?> record,
         string? connectorTimezone, string? dateFormat,
+        ConnectorRequestProvenance provenance,
         CancellationToken ct, CancellationToken dispatchCt)
     {
         var modelName = adapter.ModelName;
@@ -603,7 +611,7 @@ public sealed class OdooModelSyncOrchestrator(
         ConnectorDispatchResult dispatch;
         try
         {
-            dispatch = await dispatcher.DispatchAsync(rawEvent, dispatchCt);
+            dispatch = await dispatcher.DispatchAsync(rawEvent, provenance, dispatchCt);
         }
         catch (ConnectorDispatchCanceledException cancel)
         {

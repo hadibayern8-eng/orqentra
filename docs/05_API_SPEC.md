@@ -103,6 +103,8 @@ Authenticates the one service principal (`clientId` + `clientSecret`, verified a
 
 An INTERNAL route: its only caller is `orqentra-api`'s generic connector dispatcher. It is not part of the public API above and is not published in `contracts/openapi.yaml`. The request body is unchanged (`organization_id`, `connector_id`, `event_time`, `source_category`, `source_system`, `source_raw`, `payload`, optional `department`, `location`, `correlation_id`).
 
+**Request id.** An optional `X-Request-Id` header carries the connector operation's request id (sent by the dispatcher; omitted for non-HTTP execution). A canonical value (`^[A-Za-z0-9._:-]{1,128}$`) becomes the Kafka `request_id` verbatim; an absent, empty, duplicated or otherwise invalid one is replaced by a minted UUID. It is never a reason for a 4xx and never influences authentication or binding. It is not echoed in the response.
+
 **Authentication.** `Authorization: Bearer <IAM service token>` — exactly that scheme, one space, one token. The token must be an IAM service token for `orqentra-ingest` (see `docs/08_SECURITY_RULES.md` → "The ingest service-token verifier"). The token's `org` is the ONLY tenant authority; the body's `organization_id` must EQUAL it and is then discarded. `GET /health` and `GET /health/ready` stay unauthenticated.
 
 | Status | Body | When |
