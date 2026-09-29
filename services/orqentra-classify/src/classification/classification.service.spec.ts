@@ -23,8 +23,10 @@ function buildResolvedEvent(overrides: Partial<ResolvedEvent> = {}): ResolvedEve
     event_time: '2026-06-07T09:59:00.000Z',
     source_category: 'erp',
     source_system: 'sap',
-    source_raw: 'order_created',
-    payload: { order_id: 'ORD-001', amount: 9500 },
+    // source_raw is a record reference / display label and deliberately DIFFERS from the event type,
+    // which travels as payload._source_event_type. A fixture where the two look alike masks the bug.
+    source_raw: 'Customer: Acme',
+    payload: { _source_event_type: 'customer_snapshot', order_id: 'ORD-001', amount: 9500 },
     entities: [
       {
         canonical_id: 'ent_machine_003',
@@ -443,6 +445,78 @@ describe('ClassificationService', () => {
       expect(opts.headers.schema_version).toBe('1');
       expect(opts.headers.organization_id).toBe('org-bulk-test');
       expect(opts.headers.request_id).toBe('req-trace-99');
+    });
+  });
+
+  // ── Source event-type carrier: payload._source_event_type, never source_raw ───
+
+  describe('source event-type carrier', () => {
+    const lastLog = (spy: jest.SpyInstance) => spy.mock.calls.map((c) => String(c[0])).join('\n');
+
+    it('passes payload._source_event_type - NOT source_raw - to the contract check', async () => {
+      await service.classify(buildResolvedEvent(), 'req-1');
+      expect(contractMock).toHaveBeenCalledWith('conn-erp-001', 'org-test-001', 'customer_snapshot');
+      expect(contractMock.mock.calls[0][2]).not.toBe('Customer: Acme');
+    });
+
+    it('changing ONLY source_raw does not change the event type the contract sees', async () => {
+      await service.classify(buildResolvedEvent({ source_raw: 'Customer: Acme' }), 'req-1');
+      await service.classify(buildResolvedEvent({ source_raw: 'Vendor: Globex Holdings' }), 'req-2');
+      expect(contractMock.mock.calls.map((c) => c[2])).toEqual(['customer_snapshot', 'customer_snapshot']);
+    });
+
+    it('a replayed/duplicate event keeps the same event type', async () => {
+      const event = buildResolvedEvent();
+      await service.classify(event, 'req-1');
+      await service.classify({ ...event }, 'req-1-replay');
+      expect(contractMock.mock.calls[0][2]).toBe(contractMock.mock.calls[1][2]);
+    });
+
+    it('Odoo-style: a display-label source_raw and a snake_case event type', async () => {
+      await service.classify(buildResolvedEvent({
+        source_system: 'odoo', source_raw: 'Sale Order: S00042',
+        payload: { _source_event_type: 'sale_order_confirmed', _source_record_model: 'sale.order' },
+      }), 'req-1');
+      expect(contractMock.mock.calls[0][2]).toBe('sale_order_confirmed');
+    });
+
+    it('Business-Central-style: a record-reference source_raw and a fixed event family', async () => {
+      await service.classify(buildResolvedEvent({
+        source_system: 'dynamics365_business_central',
+        source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70',
+        payload: { _source_event_type: 'sales_order_upserted' },
+      }), 'req-1');
+      expect(contractMock.mock.calls[0][2]).toBe('sales_order_upserted');
+    });
+
+    it('preserves exact casing (no normalization before the contract check)', async () => {
+      await service.classify(buildResolvedEvent({ payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
+      expect(contractMock.mock.calls[0][2]).toBe('Sales_Order_Upserted');
+    });
+
+    it('a missing carrier passes null to the contract layer - never source_raw', async () => {
+      await service.classify(buildResolvedEvent({ payload: { order_id: 'ORD-001' } }), 'req-1');
+      expect(contractMock.mock.calls[0][2]).toBeNull();
+    });
+
+    it('a contract violation names the EVENT TYPE and never echoes source_raw (DLQ details and log)', async () => {
+      contractMock.mockResolvedValue(false);
+      const warn = jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn');
+      await service.classify(buildResolvedEvent({ source_raw: 'Customer: Acme Private Person' }), 'req-1');
+
+      const dlq = publishMock.mock.calls[0][0].value as { failure_details: string };
+      expect(dlq.failure_details).toContain("event type 'customer_snapshot'");
+      expect(dlq.failure_details).not.toContain('Acme');
+      expect(lastLog(warn)).toContain('customer_snapshot');
+      expect(lastLog(warn)).not.toContain('Acme');
+    });
+
+    it('a contract violation with NO carrier uses structural wording, not source_raw', async () => {
+      contractMock.mockResolvedValue(false);
+      await service.classify(buildResolvedEvent({ source_raw: 'Customer: Acme', payload: {} }), 'req-1');
+      const dlq = publishMock.mock.calls[0][0].value as { failure_details: string };
+      expect(dlq.failure_details).toContain('no source event type');
+      expect(dlq.failure_details).not.toContain('Acme');
     });
   });
 });

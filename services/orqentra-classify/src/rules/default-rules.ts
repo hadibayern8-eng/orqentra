@@ -1,4 +1,5 @@
 import { ClassificationRule } from './classification-rule.interface';
+import { readSourceEventType } from '../classification/event-type-carrier';
 
 // Safely reads _source_record_model from an Odoo event payload
 function erpModel(payload: unknown): string | null {
@@ -7,12 +8,8 @@ function erpModel(payload: unknown): string | null {
   return typeof v === 'string' ? v : null;
 }
 
-// Safely reads _source_event_type from an Odoo event payload
-function erpEventType(payload: unknown): string | null {
-  if (typeof payload !== 'object' || payload === null) return null;
-  const v = (payload as Record<string, unknown>)['_source_event_type'];
-  return typeof v === 'string' ? v : null;
-}
+// The source event type, through classify's ONE canonical carrier reader (payload._source_event_type)
+const erpEventType = readSourceEventType;
 
 /**
  * Default rule set loaded at startup.

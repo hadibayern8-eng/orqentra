@@ -8,6 +8,7 @@ import {
   RESOLVED_EVENT_REQUIRED_FIELDS,
 } from './interfaces/resolved-event.interface';
 import { ClassifiedEvent } from './interfaces/classified-event.interface';
+import { readSourceEventType } from './event-type-carrier';
 import { PreliminarySeverity } from '../rules/classification-rule.interface';
 
 const PRIORITY_SEVERITIES = new Set<PreliminarySeverity>(['critical', 'high', 'warning']);
@@ -46,14 +47,17 @@ export class ClassificationService {
     const event = raw as ResolvedEvent;
 
     // ── 2. Connector event type contract enforcement ─────────────────────────
+    // The source event type is the canonical carrier payload._source_event_type - never source_raw,
+    // which is a record reference/display label. The lookup is still a permissive placeholder.
+    const eventType = readSourceEventType(event.payload);
     const isDeclared = await this.contractService.isEventTypeDeclared(
       event.connector_id,
       event.organization_id,
-      event.source_raw,
+      eventType,
     );
 
     if (!isDeclared) {
-      await this.publishContractViolationToDlq(event, requestId);
+      await this.publishContractViolationToDlq(event, eventType, requestId);
       return;
     }
 
@@ -130,12 +134,16 @@ export class ClassificationService {
 
   private async publishContractViolationToDlq(
     event: ResolvedEvent,
+    eventType: string | null,
     requestId: string,
   ): Promise<void> {
+    // Names the event TYPE (an adapter-defined identifier), never source_raw, which can carry
+    // customer- or vendor-facing text.
+    const typeText = eventType === null ? 'no source event type' : `event type '${eventType}'`;
     const dlqPayload = {
       dlq_event_id: uuidv4(),
       failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE',
-      failure_details: `source_raw '${event.source_raw}' is not in the declared event types for connector '${event.connector_id}'`,
+      failure_details: `${typeText} is not in the declared event types for connector '${event.connector_id}'`,
       organization_id: event.organization_id,
       connector_id: event.connector_id,
       source_event_id: event.event_id,
@@ -162,7 +170,7 @@ export class ClassificationService {
         event_id: event.event_id,
         organization_id: event.organization_id,
         connector_id: event.connector_id,
-        source_raw: event.source_raw,
+        event_type: eventType,
         request_id: requestId,
       }),
     );

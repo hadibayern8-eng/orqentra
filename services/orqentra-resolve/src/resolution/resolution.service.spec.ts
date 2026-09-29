@@ -330,4 +330,26 @@ describe('ResolutionService', () => {
       expect(entityLookupMock).not.toHaveBeenCalled();
     });
   });
+
+  // ── Source event-type carrier preservation (resolve never reads or rewrites it) ──
+
+  describe('source event-type carrier preservation', () => {
+    it('carries payload._source_event_type through resolution unchanged, independent of source_raw', async () => {
+      const event = buildValidatedEvent({
+        source_raw: 'Customer: Acme', // a display label - NOT the event type
+        payload: { _source_event_type: 'customer_snapshot', _source_record_model: 'res.partner' },
+      });
+      await service.resolve(event, 'req-1');
+
+      const published = publishMock.mock.calls[0][0].value as { payload: Record<string, unknown> };
+      expect(published.payload._source_event_type).toBe('customer_snapshot');
+      expect(published.payload).toEqual(event.payload);
+    });
+
+    it('preserves the carrier verbatim, casing included', async () => {
+      await service.resolve(buildValidatedEvent({ source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70', payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
+      const published = publishMock.mock.calls[0][0].value as { payload: Record<string, unknown> };
+      expect(published.payload._source_event_type).toBe('Sales_Order_Upserted');
+    });
+  });
 });

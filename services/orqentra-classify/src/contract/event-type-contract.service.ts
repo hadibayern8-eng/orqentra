@@ -3,7 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 export interface EventTypeContract {
   connector_id: string;
   organization_id: string;
-  declared_event_types: string[]; // empty = accept all source_raw values
+  declared_event_types: string[]; // empty = accept all event types (current permissive behaviour)
 }
 
 @Injectable()
@@ -11,20 +11,25 @@ export class EventTypeContractService {
   private readonly logger = new Logger(EventTypeContractService.name);
 
   /**
-   * Check whether source_raw is declared in the connector's event type contract.
+   * Check whether an event's SOURCE EVENT TYPE is declared in the connector's event type contract.
+   *
+   * `eventType` is the canonical carrier `payload._source_event_type` (see readSourceEventType), or null
+   * when the event carries none. It is never `source_raw`, which is a record reference, not a type.
+   * Matching is exact and ordinal: no trimming, no case folding, no normalization.
    *
    * Returns true  → event type is declared (proceed to classification).
    * Returns false → event type is undeclared (reject at this stage).
    *
-   * Placeholder: always returns true until PostgreSQL connector_event_types
-   * table is wired. Production query:
+   * Placeholder: the lookup always returns null, so this always returns true until PostgreSQL
+   * connector declarations are wired. Global rejection of undeclared types is separate, later work.
+   * Production query:
    *   SELECT declared_event_types FROM connector_contracts
    *   WHERE connector_id = $1 AND organization_id = $2
    */
   async isEventTypeDeclared(
     connectorId: string,
     organizationId: string,
-    sourceRaw: string,
+    eventType: string | null,
   ): Promise<boolean> {
     const contract = await this.lookupContract(connectorId, organizationId);
 
@@ -35,7 +40,7 @@ export class EventTypeContractService {
           msg: 'No event type contract found — permissive fallback applied',
           connector_id: connectorId,
           organization_id: organizationId,
-          source_raw: sourceRaw,
+          event_type: eventType,
         }),
       );
       return true;
@@ -46,7 +51,12 @@ export class EventTypeContractService {
       return true;
     }
 
-    return contract.declared_event_types.includes(sourceRaw);
+    // An event that carries no type cannot match a declaration.
+    if (eventType === null) {
+      return false;
+    }
+
+    return contract.declared_event_types.includes(eventType);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars

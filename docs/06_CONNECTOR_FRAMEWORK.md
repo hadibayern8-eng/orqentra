@@ -6428,7 +6428,7 @@ disabled. Removing the role is a manual, recorded operator decision (`docs/08_SE
 | **`orqentra-ingest` authentication** | **DELIVERED** by Item 12 |
 | Global `event_type_definitions` enforcement in validate/classify | Moved to **Platform Pipeline Hardening** |
 | Replacing the validate/classify permissive contract placeholders | Moved to **Platform Pipeline Hardening** |
-| Classify comparing declared types against `source_raw` instead of the event type | Moved to **Platform Pipeline Hardening** |
+| Classify comparing declared types against `source_raw` instead of the event type | Moved to **Platform Pipeline Hardening** — **carrier DELIVERED** (see "Platform Pipeline Hardening — classify event-type carrier"); the lookups themselves stay permissive |
 | DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** |
 | Generic `ues_mapping` interpretation | Moved to **Platform Pipeline Hardening** |
 | Runtime `retry_policy` / `rate_limit_policy` policy engine | Moved to **Platform Pipeline Hardening** |
@@ -6624,3 +6624,70 @@ executable SQL hashes identically before and after.
 - consumers that still commit parse failures past themselves elsewhere in the pipeline.
 
 The six original Platform Pipeline Hardening debts are unchanged.
+
+---
+
+## Platform Pipeline Hardening — classify event-type carrier
+
+*The third Platform Pipeline Hardening correction (a descriptive owner, not a numbered phase). It closes
+only the classify carrier defect. Global event-type enforcement is NOT delivered.*
+
+**The defect.** `orqentra-classify` checked a connector's declared event types against `source_raw`.
+`source_raw` is a raw-source record reference or display label, not an event type:
+- Odoo sends `"Customer: <name>"`, which is customer-facing text;
+- Business Central sends `"<entity>/<guid>"`.
+
+Neither can ever equal a declared type. The contract-violation DLQ detail and log also echoed that text.
+
+**The canonical carrier is `payload._source_event_type`.**
+- Emitted by the Odoo adapters (`OdooModelAdapters.BuildBaseEvent`) and Business Central
+  (`BusinessCentralEventMapper`).
+- Passed through untouched by the dispatcher and ingest, and preserved by validate, resolve and enrich
+  (object spreads).
+- Present in the final UES `payload`. The UES has no top-level event-type field, and none is added.
+- Read back by the API as `JSONExtractString(payload, '_source_event_type')`.
+
+No schema, UES, topic, connector or migration change was needed.
+
+**The correction.** One source-neutral reader, `readSourceEventType` in
+`services/orqentra-classify/src/classification/event-type-carrier.ts`:
+- It returns the value verbatim, with no trim and no case folding.
+- It returns null for a non-object payload, a missing key, a non-string or an empty string.
+- It never falls back to `source_raw`.
+
+Classify passes that value to `isEventTypeDeclared`. Its semantics:
+- a null contract stays permissive;
+- empty declarations stay permissive;
+- a null event type with declarations is NOT declared;
+- otherwise an exact, ordinal membership check.
+
+The default classification rules reuse the same reader, and their outputs are unchanged. A contract
+violation now names the event type, or "no source event type", and never `source_raw`.
+
+**Enforcement is NOT activated.** The classify contract lookup is still the permissive placeholder, and
+so is validate's, so no undeclared type is refused. Still open:
+- the real validate contract lookup;
+- the real classify contract lookup;
+- global undeclared-type rejection;
+- DLQ alignment.
+
+**Evidence.**
+- classify **65 / 65**, including the carrier spec (9) and the contract spec (10), which pins ordinal
+  matching, null handling, the permissive placeholder and source neutrality;
+- validate **51 passed / 4 environment-gated skipped**;
+- resolve **32 / 32**;
+- enrich **126 / 126**.
+
+The new validate, resolve and enrich tests prove the carrier survives each stage verbatim, with
+`source_raw` visibly different from the event type. The enrich test also proves there is no top-level
+`event_type`.
+
+Non-vacuity: eight semantic mutations were all DETECTED and restored byte-identically (SHA-256):
+- classify passing `source_raw`;
+- validate overwriting the carrier;
+- resolve dropping the payload;
+- case-insensitive matching;
+- a hardcoded Business Central family;
+- the extractor falling back to `source_raw`;
+- classify falling back to `source_raw`;
+- the identical-fixture mask combined with the `source_raw` revert.

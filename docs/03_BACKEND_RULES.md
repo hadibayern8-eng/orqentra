@@ -441,6 +441,17 @@ Enforcing at registration means a connector that reaches execution has already b
 what it will emit. This does not claim global event-contract enforcement is complete; the permissive
 downstream stubs remain recorded platform debt.
 
+**Event-contract logic consumes the canonical event-type carrier, never `source_raw`.** An event's
+source event type travels as `payload._source_event_type`: every adapter emits it there, the ingest
+boundary passes the payload through untouched, and every pipeline stage preserves it. `source_raw` is a
+raw-source record reference or display label (it can hold customer- or vendor-facing text) and must
+never be read as an event type, logged to report a type mismatch, or used as a fallback when the carrier
+is missing. Read the carrier through ONE source-neutral reader (`readSourceEventType` in
+`orqentra-classify`): verbatim, no trimming or case folding, and null when absent, non-string or empty.
+Match it ORDINALLY, as registration does. That reader names no connector and no connector's event
+family. CURRENT truth: classify now consumes the carrier correctly, but both the validate and the
+classify contract lookups are still permissive placeholders, so no undeclared type is refused yet.
+
 ### Connector raw-event dispatch
 
 | Rule | Detail |

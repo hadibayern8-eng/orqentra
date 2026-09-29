@@ -533,6 +533,39 @@ describe('EnrichService', () => {
       expect(call.topic).not.toBe('orqentra.dlq.pipeline');
     });
   });
+
+  // ── Source event-type carrier in the final UES (inside payload; no top-level event_type) ──
+
+  describe('source event-type carrier in the final UES', () => {
+    it('keeps payload._source_event_type exactly, and adds no top-level event_type', async () => {
+      validatorMock.mockReturnValue({ valid: true });
+      const event = buildClassifiedEvent({
+        classified_route: 'bulk',
+        source_raw: 'Customer: Acme', // a display label - NOT the event type
+        payload: { _source_event_type: 'customer_snapshot', order_id: 'ORD-001' },
+      });
+      await service.enrich(event, 'req-carrier-1');
+
+      const published = publishMock.mock.calls[0][0].value as Record<string, unknown>;
+      expect((published.payload as Record<string, unknown>)._source_event_type).toBe('customer_snapshot');
+      expect(published).not.toHaveProperty('event_type');
+    });
+
+    it('keeps the carrier when event-time normalization diagnostics are merged into the payload', async () => {
+      validatorMock.mockReturnValue({ valid: true });
+      const event = buildClassifiedEvent({
+        classified_route: 'bulk',
+        event_time: '2026-01-15 10:00:00', // non-RFC-3339: the payload is rebuilt with diagnostics
+        source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70',
+        payload: { _source_event_type: 'Sales_Order_Upserted' },
+      });
+      await service.enrich(event, 'req-carrier-2');
+
+      const payload = (publishMock.mock.calls[0][0].value as { payload: Record<string, unknown> }).payload;
+      expect(payload._event_time_normalization).toBeDefined(); // the merge branch really ran
+      expect(payload._source_event_type).toBe('Sales_Order_Upserted');
+    });
+  });
 });
 
 // ── UesValidatorService integration ───────────────────────────────────────────
