@@ -234,6 +234,11 @@ Each event type must declare:
 
 Events of types not in this list are rejected by `orqentra-validate` with `CONNECTOR_UNKNOWN_EVENT_TYPE` and written to the connector sync log.
 
+> **Current state:** the sentence above is the TARGET. Validate/classify event-type enforcement is **not live**;
+> today declarations are enforced at registration only. Before enforcement can be switched on, stored
+> declarations must pass the read-only preflight — see **Event-type declaration preflight — read-only operator
+> tool** at the end of this document.
+
 ---
 
 ## Generic Execution Contract (Phase A — implemented)
@@ -6840,3 +6845,71 @@ design.
 **Not in this slice:** existing-row and SQL-fixture repair (`[]`, `{}`, the V018 seed row), the read-only
 preflight, validate/classify lookups (validate's read-only RLS-scoped PostgreSQL access is approved for a later
 slice), and downstream enforcement itself.
+
+## Event-type declaration preflight — read-only operator tool
+
+*Tool and permanent tests ONLY: no pipeline service, migration, grant, compose, dependency or data change. V041
+is still absent, and validate/classify event-type enforcement is still NOT live.*
+
+**Purpose.** `tools/OrqentraEventTypeDeclarationPreflight` answers one question before runtime enforcement can
+be switched on: *are the stored `connectors.event_type_definitions` safe to enforce?* It classifies every row it
+can see and prints counts and a status per row. It performs **no repair** — it has no write statement, no fix
+mode and no migration step.
+
+**Authority.** The tool holds no event-type vocabulary. It resolves each row's `source_system` through the real
+`ConnectorAdapterResolver` over the adapters the API assembly defines, and judges the declaration with that
+adapter's own descriptor (`CountUndeclarableEventTypes`, `MissingRequiredEventTypes`) — the same methods
+registration enforces with. A permanent test pins the tool's adapter identities to the ones the API host
+registers, and a source guard proves no catalog identifier is written into the tool.
+
+**Modes.**
+
+| Mode | Invocation | Identity | Scope |
+|---|---|---|---|
+| Tenant | `--org <organization-uuid>` | the restricted API role from `ConnectionStrings__Postgres` (must be NOSUPERUSER, NOBYPASSRLS — a privileged identity is refused) | one tenant, through the transaction-local `app.current_organization_id` context under forced Row-Level Security; a row from any other tenant fails the scan |
+| Fleet | `fleet` | a separately supplied operator identity from `ORQENTRA_PREFLIGHT_DB_CONNSTRING` (must bypass RLS — a restricted identity is refused, because it would see zero rows and report a false all-VALID) | every tenant |
+
+No role is created, `orqentra_api` gains nothing, and no connection string is ever printed.
+
+> **A fleet run against real data requires separate, explicit authorization for that run.** The tool's
+> permanent tests run fleet mode only against the disposable `orqentra_rls_test` database.
+
+**READ ONLY, enforced by PostgreSQL.** Both modes read inside a transaction that issues `SET TRANSACTION READ
+ONLY` before any query and then confirms `transaction_read_only = on`; a write reaching that transaction is
+refused by the server (`25006`). The reader selects exactly `id, organization_id, source_system, enabled,
+event_type_definitions` — never `credential_ref`, `configuration`, `ues_mapping` or any other column.
+
+**Safe output.** One row per connector: `connector_id`, `organization_id`, `source_system`, `enabled`,
+`json_type`, `entries`, `invalid_entries`, `unknown_types`, `missing_required`, `status` — then a per-status
+summary. The stored declaration, any event-type text from it (including unknown types) and every other column
+are never printed. `n/a` marks a count that does not apply; it is never shown as `0`.
+
+**Statuses**, in frozen precedence order (the first that applies wins):
+
+| Status | Meaning |
+|---|---|
+| `UNKNOWN_ADAPTER` | `source_system` resolves to no registered adapter (ordinal: `Odoo` and `odoo ` are not `odoo`). There is no catalog, so `unknown_types` and `missing_required` are `n/a`; the structural counts are still reported. The repository's `d4test` and `rehearsal_fixture` rows are this case. |
+| `MALFORMED` | not a JSON array, or an entry that is not an object with a non-blank string `event_type` (the `{}` column default is this case) |
+| `LEGACY_EMPTY` | `[]` — there is no valid zero-type contract |
+| `LEGACY_UNKNOWN` | a declared type is not an exact ordinal catalog member (no trim, case folding or Unicode normalization) — wins over a missing required type; both counts stay visible |
+| `LEGACY_MISSING_REQUIRED` | every type is known, but a type the adapter requires is absent (Business Central requires both of its families; Odoo requires none) |
+| `VALID` | structurally usable, every type a catalog member, required minimum met. Duplicates are permitted, as at registration. |
+
+**Exit codes.** `0` — the scan completed and every row is `VALID` (a completed scan with zero rows is `0`);
+`1` — the scan completed and at least one row is not `VALID`; `2` — usage, configuration, database or execution
+failure: no trustworthy scan exists.
+
+**Rollout criterion.** Runtime event-type enforcement may not be enabled until an authorized fleet run over the
+real data exits `0` — zero non-`VALID` rows, including zero `UNKNOWN_ADAPTER` rows. Rows found non-`VALID` are
+repaired through a separately approved path; this tool never repairs them.
+
+**Repository fixtures are gated permanently.** `EventTypeDeclarationPreflightTests` classifies every connector
+row the repository's test and harness fixtures seed with the tool's classifier and requires `VALID`; a fixture
+that seeds a connector must be gated there, be one of the two adapterless fixtures, or spell its malformed
+declaration deliberately through the test-only `ContractFixtures` helper. The four fixture regressions that
+previously only a scratch check caught (`[]`, the `{}` default, a Business Central row missing a required type, a
+wrong-case Odoo type) now fail that gate.
+
+**Still open:** the V018 development seed row (`'[]'`) and any other stored non-`VALID` row are recorded debt for
+the later V041 / repair decision; the two adapterless fixtures remain `UNKNOWN_ADAPTER` until that decision; and
+validate/classify enforcement is not live.

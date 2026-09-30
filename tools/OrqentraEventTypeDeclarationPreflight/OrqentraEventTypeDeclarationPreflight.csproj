@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Event-type declaration preflight: a READ-ONLY operator utility that answers one question before
+    runtime event-type enforcement can be switched on - are the stored connectors.event_type_definitions
+    safe to enforce? It classifies every row it can see and prints counts and a status per row, never the
+    stored declaration itself.
+
+    STANDALONE executable, like the other operator tools: NOT referenced by the running API host and
+    NEVER registered in the API DI graph. It references the API assembly for exactly one reason - the
+    event-type authority. Membership and the required minimum come from the real adapter descriptors
+    through the real ConnectorAdapterResolver, so the tool can never hold a second vocabulary that
+    drifts from the one registration enforces.
+
+    It performs no repair. Both modes run inside an explicitly READ ONLY PostgreSQL transaction.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OrqentraTools.EventTypeDeclarationPreflight</RootNamespace>
+    <AssemblyName>orqentra-event-type-declaration-preflight</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\services\orqentra-api\src\OrqentraApi\OrqentraApi.csproj" />
+  </ItemGroup>
+
+</Project>
