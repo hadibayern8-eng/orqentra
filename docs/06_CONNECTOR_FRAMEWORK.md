@@ -232,7 +232,7 @@ Each event type must declare:
 }
 ```
 
-Events of types not in this list are rejected by `orqentra-validate` with `CONNECTOR_UNKNOWN_EVENT_TYPE` and written to the connector sync log.
+Events of types not in this list are rejected by `orqentra-validate` with `CONNECTOR_UNKNOWN_EVENT_TYPE`, recorded on the canonical pipeline DLQ (`orqentra.dlq.pipeline`) with closed operational logging — no connector sync-log write (approved D2). *(Earlier wording said "and written to the connector sync log"; superseded by D2.)*
 
 > **Current state:** the sentence above is the TARGET. Validate/classify event-type enforcement is **not live**;
 > today declarations are enforced at registration only. Before enforcement can be switched on, stored
@@ -6960,7 +6960,8 @@ contract lookups remain permissive placeholders.
 5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
    classify lookup, and global undeclared-type rejection. *(Current: the data gate is satisfied and the design is
    DONE — "Runtime event-type enforcement — design and implementation plan" below: ONE validate lookup, the
-   classify lookup is retired rather than wired (pending approval D1). Implementation NOT STARTED; NEXT is E1.)*
+   classify lookup is retired rather than wired (D1, now APPROVED). E1's database authority is DONE; runtime
+   enforcement is NOT IMPLEMENTED; NEXT is E2.)*
 
 **Still open (unchanged by this reconciliation):** no DLQ consumer / review / replay tooling; generic
 `ues_mapping` interpretation; the runtime `retry_policy` / `rate_limit_policy` engine; the store residuals
@@ -7063,8 +7064,9 @@ must not be re-run against a changed repository.
 migration, SQL, grant, role, credential, compose or configuration change was made, and nothing was activated.
 Runtime event-type enforcement is **NOT IMPLEMENTED**; the validate and classify lookups are still the permissive
 placeholders. Declaration data gate: **SATISFIED** (post-repair fleet preflight, 2026-09-30). Enforcement design:
-**DONE** (this section). Enforcement implementation: **NOT STARTED**. Next: **E1** (below), under separate
-authorization.*
+**DONE** (this section). *(Update: D1–D4 were APPROVED with E1, and D4 was amended — see "E1 — validate
+contract-read database authority" below. E1 is DONE; runtime enforcement is still NOT IMPLEMENTED; NEXT is
+E2.)*
 
 ### Source facts the design rests on
 
@@ -7405,7 +7407,7 @@ grant script):
 | **E3** | mount enforcement in validate | `validation.service.ts` (replace the placeholder); remove `ConnectorContractService`; env loader + pool + startup posture check; validate DLQ detail `event_type_contract` (the schema's validate branch + `dlq-event.interface.ts`); `test-pipeline-dlq-contract.ps1` update | Kafka / delivery / privacy tests in disposable Kafka + Redis + PostgreSQL; the mutation probes; existing validate suites | code-complete; not deployed | E2 |
 | **E4** | retire classify's placeholder | remove `EventTypeContractService` and its permissive fallback and event-type log; the classify DLQ vocabulary decision; Master Documentation classify TARGET amendment | classify suites + `test-pipeline-dlq-contract.ps1`; proof that classify has no lookup | no behaviour change (already permissive) | E3 + approval **D1** |
 | **E5** | credential + runtime tooling | `scripts/validate-db-credential.ps1` (DPAPI, provision-role runs the committed E1 script unmodified); compose overlay for validate; runtime tool (render / activate / rollback / status) | tool tests modelled on `test-ingest-db-credential.ps1` / `test-ingest-runtime.ps1` | none | E3 |
-| **E6** | real-development cutover (runtime-only, separately authorized) | none in Git | pre-checks: fleet preflight exit 0, latest discovery snapshot == audited, V041 head, posture; then provision, grant, deploy; before/after fingerprints | **ACTIVATES** enforcement | E5 (+ E4 if approved first) |
+| **E6** | real-development cutover (runtime-only, separately authorized) | none in Git | pre-checks: fleet preflight exit 0, latest discovery snapshot == audited, V041 head, posture; then provision, grant, deploy; before/after fingerprints | **ACTIVATES** enforcement | E5 (+ E4 if approved first) **+ H1 (mandatory — approved D4 amendment)** |
 | **E7** | closeout | docs | — | — | E6 |
 
 **Later hardening:** H1, the discovery / declaration coverage guard; H2, the contract cache; the existing
@@ -7415,7 +7417,7 @@ DLQ-consumer / replay debt.
 depends on. It proves the least-privilege, RLS-scoped read before any service code relies on it, and it changes
 no runtime behaviour.
 
-### 12. Open decisions requiring approval
+### 12. Open decisions requiring approval — *ALL APPROVED with E1 (D4 amended); see the E1 section*
 
 - **D1.** Enforce once, at validate, and retire classify's lookup placeholder together with its synonym
   `CONNECTOR_UNDECLARED_EVENT_TYPE`. This amends the Master Documentation's classify TARGET, and is therefore an
@@ -7426,3 +7428,182 @@ no runtime behaviour.
 - **D3.** Approve the new runtime role `orqentra_validate` and its column-level grant.
 - **D4.** Ship enforcement before the discovery-coverage guard H1, with the E6 pre-check that discovery is
   unchanged. The alternative is to require H1 first.
+
+## E1 — validate contract-read database authority (DONE; NON-ACTIVATING)
+
+*Infrastructure / security slice ONLY. It adds the operator grant script, its permanent guard tests and the
+disposable real-PostgreSQL harness.*
+
+*Nothing else changed:*
+- *nothing was provisioned or applied in real development: no `orqentra_validate` role, grant or credential exists
+  there;*
+- *no `orqentra-validate` code, configuration or dependency changed;*
+- *the placeholder lookup is still wired;*
+- *no migration was added: V041 stays the head, and V042 is absent and unreserved.*
+
+*Runtime event-type enforcement is **NOT IMPLEMENTED**.*
+
+**Approved decisions (recorded with this slice).**
+
+- **D1.** Declaration enforcement happens **once, in `orqentra-validate`**. Classify will not become a second
+  declaration authority. Its permissive placeholder and the `CONNECTOR_UNDECLARED_EVENT_TYPE` synonym are
+  retired in a later approved slice (E4).
+- **D2.** The enforcement record is the canonical pipeline DLQ plus closed operational logging. There is **no
+  sync-log write** and no pipeline database write grant.
+- **D3.** A dedicated runtime identity, `orqentra_validate`, with the surface below.
+- **D4 (amended).** Implementation may proceed before discovery-coverage hardening, but **real-development
+  enforcement activation / cutover (E6) is BLOCKED until a discovery-coverage guard, or an equivalent enforced
+  declaration-update gate, exists (H1)**. A one-time cutover check that the Odoo discovery snapshot still equals
+  `b7b42c92…` is not sufficient, because discovery may change afterwards.
+
+**The authority.** `infra/docker/postgres/operator/orqentra_validate_grants.sql` is an operator script, never
+Flyway. It is:
+
+- password-free;
+- idempotent;
+- **one transaction**: every GRANT, REVOKE and assertion commits together, and any failed assertion rolls the
+  whole run back.
+
+Target role: the literal `orqentra_validate`, which must already exist. The script never creates or alters a
+role; E5 owns creation and the credential.
+
+1. **Pre-grant fail-closed guard.** The script refuses a missing role and each of:
+   - NOLOGIN;
+   - SUPERUSER, BYPASSRLS or REPLICATION;
+   - CREATEDB or CREATEROLE;
+   - INHERIT;
+   - any role membership;
+   - ownership of the database, or of any schema, table / view / matview / foreign table / sequence, or
+     function in it.
+
+   The refusal names only the violated attribute.
+2. **Normalization.**
+   - `REVOKE ALL PRIVILEGES ON ALL TABLES` and `ON ALL SEQUENCES IN SCHEMA public`: a table-level revoke also
+     removes column grants;
+   - `REVOKE CREATE ON SCHEMA public`.
+3. **Grant.**
+   - `CONNECT` on `current_database()`;
+   - `USAGE` on `public`;
+   - **`SELECT (id, organization_id, source_system, event_type_definitions) ON public.connectors`**, and nothing
+     else: no table-level SELECT, no write verb, no sequence, no function.
+   - `credential_ref`, `configuration`, `ues_mapping` and every other column, including future ones, stay
+     unreadable.
+   - PUBLIC and DEFAULT PRIVILEGES are untouched.
+4. **Effective-privilege verification.** It checks by any route — direct, PUBLIC or membership — and raises and
+   rolls back on any deviation:
+   - posture and memberships;
+   - CONNECT, USAGE, and no CREATE;
+   - no table-level privilege on `connectors`;
+   - exactly the four readable columns, with no column INSERT, UPDATE or REFERENCES;
+   - no table- or column-level privilege on any other relation in `public`;
+   - no sequence privilege.
+
+**Executed proof.** `scripts/test-validate-contract-rls-harness.ps1` runs in a **throwaway PostgreSQL cluster**.
+Roles are cluster-wide, so the literal role cannot be created in the shared development cluster. The cluster:
+
+- is `postgres:16-alpine` on its own labelled network, with **no published port**;
+- has a per-run random owner password;
+- is provably fresh: it holds no `orqentra` database;
+- is never real development, and needs **no real-development credential**.
+
+The harness runs the Flyway chain V001 → V041 and seeds two tenants. It runs the committed script
+**byte-for-byte**, and every refusal and drift case re-creates the literal role. Every claim is **executed as a
+direct password login** of `orqentra_validate`. It connects over the container's network address: the image
+trusts loopback, and a wrong-password refusal proves the path is really `scram-sha-256`.
+
+**100 checks, all passing:**
+
+- **Refusals and posture:**
+  - the missing role is refused, and the script creates none;
+  - the compliant role is accepted;
+  - posture, zero memberships, owns nothing;
+  - catalog: exactly four column SELECTs and no table grant;
+  - no EXECUTE on any callable SECURITY DEFINER function. The V033 resolver is refused when executed; the V033
+    trigger function has PUBLIC EXECUTE, but it cannot be called outside a trigger.
+- **Login and escalation:** `session_user = current_user = orqentra_validate`; a wrong password is refused;
+  `SET ROLE` to the owner is refused.
+- **Tenant isolation:**
+  - own-tenant reads (both tenants) with `BEGIN READ ONLY`, a transaction-local `set_config(…, true)` and an
+    explicit `organization_id` predicate;
+  - RLS alone lists exactly the tenant's own connectors;
+  - no, empty or malformed context → zero rows, or 22P02;
+  - a foreign connector is invisible even when the predicate names its organization;
+  - **missing and foreign produce byte-identical results.**
+- **Context lifetime:**
+  - after COMMIT and after ROLLBACK the context is unset and zero rows are visible on the same session;
+  - a control proves a session-level context *does* leak, so the lifetime check can fail.
+- **Columns:**
+  - the four columns are readable;
+  - `credential_ref`, `configuration`, `ues_mapping`, `SELECT *`, a whole-row reference and each of the other
+    29 connector columns are refused (42501).
+- **Other relations:** all 28 other relations in `public` are refused.
+- **Writes:** INSERT, UPDATE, DELETE and TRUNCATE are refused, and the fixture is byte-identical afterwards.
+- **Replay:** the privilege snapshot is identical after a second run.
+- **Drift normalization.** A re-run removes all of the following and restores the exact approved snapshot, and
+  `credential_ref` is refused again when executed:
+  - table SELECT;
+  - UPDATE;
+  - SELECT on the forbidden columns;
+  - column INSERT and REFERENCES;
+  - SELECT on `users` and `organizations`;
+  - CREATE on `public`;
+  - sequence USAGE.
+- **Refusal matrix, with nothing left behind.** Each case is refused by name, and nothing lands:
+  - SUPERUSER, BYPASSRLS, REPLICATION, CREATEDB, CREATEROLE, INHERIT, NOLOGIN;
+  - membership;
+  - owning a table;
+  - owning a schema;
+  - PUBLIC widened (SELECT on `users` to PUBLIC). This case is caught by the post-grant verification, and the
+    single-transaction rollback proves none of the already-issued grants survived.
+
+**Permanent guards.** `OrqentraApi.Tests/Migration/ValidateGrantScriptGuardTests` has 15 tests that read the real
+committed file, with comments and literals stripped. They pin:
+
+- the role name;
+- ON_ERROR_STOP and a single transaction, with verification before COMMIT;
+- no CREATE or ALTER ROLE, no password or connection secret, no DEFAULT PRIVILEGES, no OWNER TO, no GRANT OPTION;
+- only `orqentra_validate` as grantee and revokee: never PUBLIC, never another role;
+- **exactly one table grant, column-level, whose column set equals the approved four**, with no forbidden column;
+- no write verb, no ALL, no sequence, no function;
+- only schema USAGE and a `current_database()` CONNECT;
+- normalization before the grant;
+- every posture, membership and ownership guard before the first privilege change;
+- a verification that uses `has_column_privilege` / `has_any_column_privilege` over an approved array equal to
+  the grant's columns;
+- no migration naming the role;
+- the harness existing, running the committed file, using no real-development credential or port, publishing no
+  port, and keeping its disposability guard.
+
+**Fixture gate.** The harness seeds connector rows, so it is registered in `EventTypeDeclarationPreflightTests`'s
+permanent fixture gate (3 rows). Each seeded declaration is spelled inline and is `VALID` for its adapter: Odoo
+`sale_order_created`, and Business Central's two required types. The existing gate refused the first draft,
+which shared one Odoo declaration across an Odoo and a Business Central row.
+
+**Non-vacuity.** Each mutation was applied to the committed script, or each probe to the disposable cluster, then
+reverted. Every one was caught, and the script was restored byte-identically (SHA-256
+`456f9c98…9f72c65`). The mutation-by-mutation record is in the table below.
+
+| mutation / probe | caught by | result |
+|---|---|---|
+| M1 table-level `SELECT` on `connectors` | guards `GrantsExactlyTheFourApprovedConnectorColumns_NeverTableLevel`, `NormalizesBeforeGranting`; harness (the script's own verification raised and rolled back → 19 checks) | CAUGHT |
+| M2 `SELECT credential_ref` | guards `NeverGrantsAForbiddenColumn`, `GrantsExactlyTheFour…`; harness (19) | CAUGHT |
+| M3 `SELECT configuration` | same two guards; harness (19) | CAUGHT |
+| M4 `SELECT ues_mapping` | same two guards; harness (19) | CAUGHT |
+| M5 column `UPDATE` granted | guards `GrantsNoWriteVerb…`, `GrantsExactlyTheFour…`; harness (19) | CAUGHT |
+| M6 BYPASSRLS allowed (pre- and post-check removed) | guard `RefusesEveryForbiddenPosture…BeforeAnyChange`; harness `defect 'bypassrls'` refusal + nothing-landed (2) | CAUGHT |
+| M7 role membership allowed (both checks removed) | same guard; harness `defect 'membership'` refusal + nothing-landed (found 5) (2) | CAUGHT |
+| M8 coordinated widening: grant AND verification array gain `credential_ref` | guards `NeverGrantsAForbiddenColumn`, `VerifiesTheEffectiveColumnSurface…`, `GrantsExactlyTheFour…`; harness catalog + executed `credential_ref` denial + column sweep (4) — independent of the script's self-check | CAUGHT |
+| probe `disable-rls` | harness: RLS catalog, no-context / empty-context rows, foreign visibility, lifetime (9) | CAUGHT |
+| probe `no-force-rls` | harness: RLS catalog assertion (1) — FORCE is not behavioural for a non-owner role | CAUGHT |
+| probe `permissive-policy` (foreign-tenant isolation removed) | harness: policy set, foreign visibility, no-context rows, lifetime (9) | CAUGHT |
+| probe `bypassrls-after-grant` | harness: posture, login identity, isolation (14) | CAUGHT |
+| probe `session-context` | harness: COMMIT lifetime check (1); ROLLBACK correctly reverts even a session-level `set_config` | CAUGHT |
+| probe `no-tenant-context` | harness: own-tenant reads, RLS listing, lifetime, column read (6) | CAUGHT |
+
+**What E1 does NOT do:**
+
+- no `pg` dependency, configuration or lookup in `orqentra-validate`;
+- no change to `ConnectorContractService`, `validation.service.ts`, Kafka handling, the DLQ or classify;
+- no real-development role, grant or credential.
+
+**Next: E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE (NOT MOUNTED)**, under separate authorization.

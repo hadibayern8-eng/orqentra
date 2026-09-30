@@ -89,6 +89,7 @@ Neither application service connects as the schema owner.
 | `orqentra-api` | `orqentra_api` | false | false | Resource API. Grants in `infra/docker/postgres/operator/orqentra_api_grants.sql` |
 | `orqentra-iam` | `orqentra_iam` | false | false | Identity. Grants in `infra/docker/postgres/operator/orqentra_iam_grants.sql` |
 | `orqentra-ingest` | `orqentra_ingest` | false | false | Connector-binding read only. Grants in `infra/docker/postgres/operator/orqentra_ingest_grants.sql`. **Provisioned in real development by the Item 12 S5 cutover (2026-09-29)**; the S2 script is the only grant authority and no migration owns the role |
+| `orqentra-validate` (future, E1) | `orqentra_validate` | false | false | Connector-**contract** read only: `SELECT (id, organization_id, source_system, event_type_definitions)` on `connectors`. Grants in `infra/docker/postgres/operator/orqentra_validate_grants.sql`. **NOT PROVISIONED in real development**, and no service connects as it yet (runtime enforcement is NOT IMPLEMENTED); no migration owns the role |
 | (function owner) | `orqentra_bootstrap_resolver` | false | false | NOLOGIN. Owns the two routing functions only |
 | Flyway / operator | `orqentra_dev` | true | true | Schema owner and migration identity **only** — never an application runtime identity |
 

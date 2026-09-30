@@ -355,6 +355,37 @@ The common shape: **the application code read correctly, and the database disagr
 - Where the generated SQL matters, **capture and assert the SQL** rather than trusting an API name. `insert()` is not guaranteed to omit `RETURNING` merely because it is called `insert()`.
 - Where privilege posture is the point, assert both halves: the permitted operation **succeeds** and the withheld operation **is refused**.
 
+### Proving a column-scoped runtime role (runtime event-type enforcement, E1)
+
+`scripts/test-validate-contract-rls-harness.ps1` proves `orqentra_validate` in a throwaway cluster. It is paired
+with the structural `ValidateGrantScriptGuardTests`. What it adds to the rules above:
+
+- **Loopback is not a password login.** The `postgres` image trusts `127.0.0.1` and applies `scram-sha-256` only
+  to other host addresses. A "direct login" over loopback proves the identity but not the credential. Connect to
+  the container's network address, and assert that a wrong password is refused.
+- **Column grants are proved by execution, one column at a time.**
+  - The approved columns are read.
+  - Every other column is refused individually, as is `SELECT *` and a whole-row reference.
+  - Every other relation is swept.
+  - Catalog views confirm the result; they do not replace it.
+- **Normalization is proved by planting drift.** Grant table SELECT, UPDATE, forbidden columns, column
+  INSERT/REFERENCES, other tables, CREATE and a sequence. Re-run the script and require the exact approved
+  snapshot. This is also the executed proof that a table-level `REVOKE ALL` removes column grants.
+- **A single-transaction script can prove "nothing landed".** Widen PUBLIC so that only the post-grant
+  verification can catch it. Require the refusal, and zero ACL entries afterwards, including grants the script
+  had already issued.
+- **Probe the harness itself.** `-Probe` injects one defect into the disposable cluster, or into the harness's
+  own lookup pattern, and the run must FAIL. The probes are: `disable-rls`, `no-force-rls` (a catalog assertion
+  only — see above), `permissive-policy`, `bypassrls-after-grant`, `session-context` and `no-tenant-context`.
+- **Be precise, not permissive, about definer functions.** PUBLIC holds EXECUTE on the V033 SECURITY DEFINER
+  trigger function, but PostgreSQL refuses to call it outside a trigger. The check therefore covers *callable*
+  definer functions, and executes both the refused resolver and the uncallable trigger.
+- **Windows PowerShell pitfalls in harnesses:**
+  - Variable names are case-insensitive: `$missing` overwrote `$Missing`.
+  - Native stderr captured with `2>&1` becomes ErrorRecords whose rendering truncates the text a check matches.
+    Stringify each item with `ForEach-Object { "$_" }`.
+  - Embedded double quotes in native arguments are stripped. Use `{{json …}}` templates instead of `index`.
+
 ### Tenant context on a pooled connection (Item 12, S3b)
 
 `connector-binding.integration.spec.ts` drives the production binder and lookup as the direct

@@ -667,6 +667,40 @@ Three of those deserve their reasons stated, because they are the ones an ordina
 
 **Grants are not Flyway.** Role creation is a privileged operator action out-of-band; the grant script is applied by hand to an already-migrated database. S2 adds no migration.
 
+### `orqentra_validate` — the column-scoped connector-contract read identity (runtime event-type enforcement, E1)
+
+**Defined, proved, NOT PROVISIONED.** E1 delivered `infra/docker/postgres/operator/orqentra_validate_grants.sql` and its
+proofs only. No `orqentra_validate` role, grant or credential exists in real development, and no service connects
+as it: runtime event-type enforcement is NOT IMPLEMENTED. Creating the role and its credential is E5, and the
+real-development cutover (E6) is BLOCKED until a discovery-coverage guard exists (approved D4).
+
+**Posture.** Refused before anything is granted, as for `orqentra_ingest`:
+
+- `LOGIN` · `NOSUPERUSER` · `NOCREATEDB` · `NOCREATEROLE` · `NOREPLICATION` · `NOBYPASSRLS` · `NOINHERIT`;
+- **zero role memberships**;
+- **owns nothing** in the target database: no database, schema, relation, sequence or function.
+
+**Surface — COLUMN-level, deliberately narrower than `orqentra_ingest`:**
+
+- `CONNECT`;
+- `USAGE` on `public`;
+- `SELECT (id, organization_id, source_system, event_type_definitions)` on `connectors`, and nothing else.
+
+That means no table-level `SELECT`. `credential_ref`, `configuration`, `ues_mapping` and every other column,
+including columns added later, are unreadable. There is no write verb, no other table, no sequence, no function,
+no `CREATE`, and PUBLIC is untouched.
+
+`orqentra_ingest` chose table-level SELECT because a column list must include the `organization_id` the policy
+reads. The validate list includes it on purpose, and the harness proves the column grant works under the
+`tenant_isolation` policy (`ENABLE` + `FORCE`).
+
+**The script is one transaction.** It checks the posture guard, normalizes, grants, and then verifies the
+effective privilege by any route (direct, PUBLIC or membership). A failed assertion rolls back every grant it had
+already issued; the harness proves this with a PUBLIC-widening case.
+
+**No enforcement record is written to the database** (approved D2). A refusal is recorded on the canonical
+pipeline DLQ plus closed logs, so this role never needs a write grant.
+
 | Role | Type | Purpose |
 |------|------|---------|
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |

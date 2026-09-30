@@ -5,7 +5,8 @@
 **Project:** Orqentra\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** `0523356 fix: repair event type declaration seed state`
+**Current functional implementation baseline:** the E1 commit `feat: add validate contract read authority` (on
+`6663ca5`), preceded by `0523356 fix: repair event type declaration seed state`
 (repair tool + V041, pushed), on `5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration
 preflight). Later documentation-only commits do not move it; the 2026-09-30 live repair and V041 application
 were runtime operations with no commit.\
@@ -32,9 +33,9 @@ stale textual status silently overrides an explicitly approved phase decision.
 
 ## CURRENT ROADMAP POSITION
 
-**Current functional implementation baseline: `052335620a0f88ac0912c8acb03d6921d4b640fd`**
-(`fix: repair event type declaration seed state`, parent `5cd03bf`). Previous functional baseline:
-`ec07849f968374de71c91a361314ce4773cd9943`. Documentation baseline before the post-repair preflight result:
+**Current functional implementation baseline: the E1 commit** (`feat: add validate contract read authority`,
+parent `6663ca5`; a commit cannot name its own SHA — read it from `git log`). Previous functional baseline:
+`052335620a0f88ac0912c8acb03d6921d4b640fd` (`fix: repair event type declaration seed state`). Documentation baseline before the post-repair preflight result:
 `22ee9edbcd9b6de20ffcc615b4e5f66963faef58` (`docs: record event type repair and v041 rollout`); later
 documentation-only commits do not move the functional baseline.
 
@@ -58,12 +59,18 @@ documentation-only commits do not move the functional baseline.
 > - **DONE / PASS (runtime-only, read-only, 2026-09-30, separately authorized):** the post-repair real-data
 >   `fleet` run of `tools/OrqentraEventTypeDeclarationPreflight` — exit `0`, rows `1`, `VALID=1`, every
 >   other status `0`. **The runtime event-type data gate is SATISFIED.**
-> - **DONE (documentation-only):** the runtime event-type enforcement **design / implementation plan** —
->   enforce once at `orqentra-validate`; slices E1–E7; open decisions D1–D4 (docs/06 → "Runtime event-type
->   enforcement — design and implementation plan").
-> - **NOT STARTED:** runtime event-type enforcement **implementation** — the validate and classify lookups are
->   still permissive placeholders.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY**.
+> - **DONE (documentation-only, `6663ca5`):** the runtime event-type enforcement **design / implementation
+>   plan**. **D1–D4 are APPROVED**: enforce once in validate; DLQ plus closed logs are the record, with no
+>   sync-log write; the `orqentra_validate` role. D4 is amended so that E6 needs H1.
+> - **DONE + PUSHED (NON-ACTIVATING):** **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY**: the operator grant
+>   script, its guard tests and the disposable-cluster harness. **The real-development `orqentra_validate` role
+>   is NOT PROVISIONED.** V041 head; V042 absent.
+> - **NOT IMPLEMENTED:** runtime event-type enforcement — the validate and classify lookups are still permissive
+>   placeholders.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE
+>   (NOT MOUNTED)**.
+> - **BLOCKED:** E6, the real-development enforcement cutover. It waits for a discovery-coverage guard or an
+>   equivalent enforced declaration-update gate (H1, D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -189,10 +196,14 @@ Event-type workstream
            post-repair fleet preflight        DONE — 2026-09-30, read-only, runtime-only (no commit): PASS,
                                                      exit 0, rows=1, VALID=1, every other status 0
            runtime event-type data gate       SATISFIED — by that PASS (does not authorize implementation)
-           enforcement design / impl. plan    DONE — documentation-only: enforce ONCE at validate (docs/06 →
-                                                     "Runtime event-type enforcement — design"); slices E1–E7
-           runtime declaration enforcement    NOT STARTED — validate/classify lookups still placeholders
-           E1 validate contract-read DB auth. NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           enforcement design / impl. plan    DONE — documentation-only (6663ca5): enforce ONCE at validate;
+                                                     D1–D4 APPROVED (D4 amended: E6 needs H1)
+           E1 validate contract-read DB auth. DONE + PUSHED — orqentra_validate grant script (4-column SELECT),
+                                                     guard tests, disposable-cluster harness; NON-ACTIVATING
+           real-dev orqentra_validate role    NOT PROVISIONED — no role, grant or credential there
+           runtime declaration enforcement    NOT IMPLEMENTED — validate/classify lookups still placeholders
+           E2 lookup + pure decision core     NEXT — NOT MOUNTED — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 exists (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -4754,10 +4765,26 @@ permissive placeholders.
     role `orqentra_validate` with column-level `SELECT` on `connectors` via an operator grant script — **no V042**;
     no runtime flag, no cache; classify's placeholder to be retired. Full design, decision matrix, test plan and
     slices E1–E7 in docs/06 → "Runtime event-type enforcement — design and implementation plan". Open decisions
-    D1–D4 recorded there.
-11. **Enforcement implementation — NOT STARTED.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:**
-    **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY** (operator grant script for `orqentra_validate` + disposable
-    RLS / privilege harness + grant-script guard tests; nothing applied to real development).
+    D1–D4 recorded there (all APPROVED with E1 — item 11).
+11. **Decisions D1–D4 — APPROVED** with E1: enforce once in validate (classify's placeholder and synonym
+    retired later, E4); the enforcement record is the canonical DLQ plus closed logs, with no sync-log write
+    grant; the dedicated `orqentra_validate` role with a four-column `SELECT`. **D4 is amended:** implementation
+    may proceed, but **E6 (real-development enforcement cutover) is BLOCKED until a discovery-coverage guard, or
+    an equivalent enforced declaration-update gate (H1), exists.** A one-time snapshot check is not sufficient.
+12. **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY — DONE + PUSHED** (`feat: add validate contract read
+    authority`, NON-ACTIVATING):
+    - the operator script `infra/docker/postgres/operator/orqentra_validate_grants.sql` (fail-closed posture
+      guard, normalization, `SELECT (id, organization_id, source_system, event_type_definitions)` on
+      `connectors` only, effective-privilege verification, one transaction);
+    - 15 permanent guards in `ValidateGrantScriptGuardTests`;
+    - `scripts/test-validate-contract-rls-harness.ps1`: a throwaway cluster with 100 executed checks as a direct
+      login, plus mutation / probe non-vacuity.
+
+    **The real-development `orqentra_validate` role is NOT PROVISIONED**; no grant, credential, migration or
+    service change. V041 stays the head; V042 is absent. See docs/06 → "E1 — validate contract-read database
+    authority".
+13. **Runtime enforcement — NOT IMPLEMENTED.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E2 —
+    VALIDATE CONTRACT LOOKUP + PURE DECISION CORE (NOT MOUNTED)**.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream
