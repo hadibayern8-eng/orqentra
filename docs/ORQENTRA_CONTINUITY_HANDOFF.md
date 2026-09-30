@@ -4,7 +4,9 @@
 (`fix: repair event type declaration seed state`, on `5cd03bf`) — ITEM 10 DONE; ITEM 11 DONE + CLOSED;
 **ITEM 12 DONE + CLOSED** (`9fa1b80`); **Platform Pipeline Hardening** delivered through `948d2bf`;
 **event-type workstream** delivered through the repair tool and V041 (`0523356`), then — runtime-only,
-2026-09-30 — the live declaration repair and V041's real-development application (head **V041**).\
+2026-09-30 — the live declaration repair, V041's real-development application (head **V041**) and the
+post-repair fleet preflight (**PASS**; runtime event-type data gate SATISFIED). Documentation baseline before
+that result: `22ee9ed`.\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
 **Current functional implementation baseline:** `052335620a0f88ac0912c8acb03d6921d4b640fd fix: repair event type declaration seed state`, on `5cd03bf docs: reconcile project status through event type preflight`, on `ec07849 feat: add event type declaration preflight` (all PUSHED)\
@@ -30,15 +32,18 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `b6e74a7a66cc69565d71d2b325ab3124ca840fd0d9cf4a1ed474008a3651f126`, one row changed, one audit row
 > `connector.event_type_definitions.repaired`; and **V041's real-development application** (V040 -> V041,
 > checksum `2139402412`, already-repaired no-op path, connector row and every schema / grant / role / RLS
-> fingerprint unchanged).
+> fingerprint unchanged). Then the **post-repair real-data fleet preflight — DONE / PASS** (read-only,
+> runtime-only, 2026-09-30): exit `0`, rows `1`, `VALID=1`, every other status `0`. **The runtime event-type
+> data gate is SATISFIED.** The repair and V041 were recorded at documentation commit `22ee9ed`, this result in the next one; the
+> functional baseline stays `0523356`.
 >
-> **WHAT IS NEXT?** The **post-repair, READ-ONLY, real-data `fleet` run** of
-> `tools/OrqentraEventTypeDeclarationPreflight` — **it requires separate, explicit authorization**, which
-> nothing here grants.
+> **WHAT IS NEXT?** **RUNTIME EVENT-TYPE ENFORCEMENT DESIGN / IMPLEMENTATION PLAN** — a plan, not
+> implementation. **It requires separate, explicit authorization**, which nothing here grants.
 >
-> **WHAT IS BLOCKED?** Runtime event-type declaration enforcement (validate/classify connector-declaration
-> lookup and rejection of an undeclared `_source_event_type`) — until that fleet preflight exits `0` with
-> every row `VALID`. The live repair and V041 do not by themselves approve enforcement.
+> **WHAT IS NOT IMPLEMENTED?** Runtime event-type declaration enforcement (validate/classify
+> connector-declaration lookup and rejection of an undeclared `_source_event_type`) — the lookups are still
+> permissive placeholders. The data gate is satisfied, but implementation needs its own separate
+> authorization after the plan.
 >
 > **WHAT IS NOT STARTED?** Connector Scheduler Identity; the Add Connector frontend workflow (not
 > approved); connector suites beyond Odoo and Business Central; the downstream platform services.
@@ -166,8 +171,11 @@ Event-type workstream
                                                      VALID, audited (connector.event_type_definitions.repaired)
            V041 real-development application  DONE — 2026-09-30, runtime-only (no commit): V040 -> V041,
                                                      Flyway checksum 2139402412; already-repaired no-op path
-           post-repair fleet preflight        NEXT — READ ONLY — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           runtime declaration enforcement    BLOCKED — until that fleet preflight exits 0 (every row VALID)
+           post-repair fleet preflight        DONE — 2026-09-30, read-only, runtime-only (no commit): PASS,
+                                                     exit 0, rows=1, VALID=1, every other status 0
+           runtime event-type data gate       SATISFIED — by that PASS (does not authorize implementation)
+           runtime declaration enforcement    NOT IMPLEMENTED — validate/classify lookups still placeholders
+           enforcement design / impl. plan    NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8009,11 +8017,21 @@ permissive placeholders.
    rank 19. V041 took its already-repaired no-op path: the live row's full fingerprint
    (`6200847e20fc4dfc36a0fb6c1bb81d24`) and every schema / grant / role / RLS fingerprint were identical before
    and after. **Real development's migration head is V041.**
-8. **NEXT — READ ONLY — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** the post-repair real-data `fleet` run of
-   `tools/OrqentraEventTypeDeclarationPreflight`.
-9. **Gate:** runtime declaration enforcement stays **BLOCKED** until that fleet preflight exits `0` with every
-   row `VALID`. Then, as separate slices: the validate read-only RLS-scoped PostgreSQL lookup (approved,
-   deferred), the classify lookup, and runtime enforcement.
+8. **Post-repair real-data fleet preflight** — DONE / **PASS** (separately authorized, 2026-09-30; read-only,
+   runtime-only, no commit): the committed Release `tools/OrqentraEventTypeDeclarationPreflight` ran `fleet`
+   exactly once as the operator identity (session default read only + the tool's own `READ ONLY`
+   transaction). **Exit `0`; rows `1`; `VALID=1`, `LEGACY_EMPTY=0`, `LEGACY_UNKNOWN=0`,
+   `LEGACY_MISSING_REQUIRED=0`, `MALFORMED=0`, `UNKNOWN_ADAPTER=0`.** The only row is the live Odoo connector
+   (24 entries, `VALID`, declaration SHA-256 unchanged `b6e74a7a…f126`). Flyway head V041 and `validate`
+   clean before; every connector / history / schema / grant / role / RLS fingerprint identical before and
+   after. Recorded at documentation baseline `22ee9ed` → this documentation checkpoint.
+9. **Gate:** the runtime event-type **data gate is SATISFIED** by that PASS. Runtime event-type enforcement
+   itself is **NOT IMPLEMENTED** (the validate and classify lookups are still permissive placeholders), and
+   the PASS does not authorize implementing it.
+10. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **RUNTIME EVENT-TYPE ENFORCEMENT DESIGN /
+    IMPLEMENTATION PLAN** — a plan, not implementation: the validate read-only RLS-scoped PostgreSQL lookup
+    (approved, deferred), the classify lookup, and undeclared-type rejection, each implemented only in a
+    later, separately authorized slice.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

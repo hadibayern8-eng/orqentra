@@ -6901,7 +6901,9 @@ failure: no trustworthy scan exists.
 
 **Rollout criterion.** Runtime event-type enforcement may not be enabled until an authorized fleet run over the
 real data exits `0` — zero non-`VALID` rows, including zero `UNKNOWN_ADAPTER` rows. Rows found non-`VALID` are
-repaired through a separately approved path; this tool never repairs them.
+repaired through a separately approved path; this tool never repairs them. *(Met on 2026-09-30 by the
+post-repair fleet run — exit `0`, one row, `VALID`. Meeting it does not itself enable or authorize
+enforcement.)*
 
 **Repository fixtures are gated permanently.** `EventTypeDeclarationPreflightTests` classifies every connector
 row the repository's test and harness fixtures seed with the tool's classifier and requires `VALID`; a fixture
@@ -6946,15 +6948,18 @@ contract lookups remain permissive placeholders.
 **The event-type enforcement gate (frozen):**
 1. **NEXT — requires separate, explicit authorization:** a REAL-DATA, READ-ONLY `fleet` run of
    `tools/OrqentraEventTypeDeclarationPreflight`. *(SUPERSEDED — that run happened on 2026-09-30 and found one
-   `LEGACY_EMPTY` row; after the repair and V041 below, the NEXT step is the **post-repair** fleet run.)*
+   `LEGACY_EMPTY` row; after the repair and V041 below, the post-repair fleet run on 2026-09-30 **PASSED** —
+   see the operational record at the end of the repair section.)*
 2. Runtime declaration enforcement stays **BLOCKED** until an authorized fleet run exits `0` with every row
    `VALID` (including zero `UNKNOWN_ADAPTER` rows). The V018 development seed row (`'[]'`) is known in
-   advance to be non-`VALID`.
+   advance to be non-`VALID`. *(SATISFIED 2026-09-30 by the post-repair fleet run: exit `0`, every row
+   `VALID`. Enforcement itself is still NOT IMPLEMENTED.)*
 3. A non-zero result leads to review and an approved repair plan — **never** to automatic mutation. The
    tool itself performs no repair.
 4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved. *(SUPERSEDED — the real-data fleet run found one `LEGACY_EMPTY` row, and the repair was then designed and implemented: see "Event-type declaration repair — operator tool and V041" below. V041 has since been applied to real development — see the operational record at the end of that section.)*
 5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
-   classify lookup, and global undeclared-type rejection.
+   classify lookup, and global undeclared-type rejection. *(Current: the data gate is satisfied; the NEXT step
+   is the design / implementation PLAN for these, under separate authorization — not the implementation.)*
 
 **Still open (unchanged by this reconciliation):** no DLQ consumer / review / replay tooling; generic
 `ues_mapping` interpretation; the runtime `retry_policy` / `rate_limit_policy` engine; the store residuals
@@ -6966,8 +6971,9 @@ Identity is NOT STARTED, and the Add Connector frontend workflow is NOT STARTED 
 ## Event-type declaration repair — operator tool and V041
 
 *Implemented in `0523356`, then executed in real development on 2026-09-30 (see "Operational record"
-below): the live connector is repaired (`VALID`, 24 types) and real development is at V041. Runtime event-type
-enforcement is still BLOCKED. No production connector code, grant, role, compose or dependency changed.*
+below): the live connector is repaired (`VALID`, 24 types), real development is at V041, and the post-repair
+fleet preflight PASSED (data gate satisfied). Runtime event-type enforcement is still NOT IMPLEMENTED. No
+production connector code, grant, role, compose or dependency changed.*
 *(When first written this section read "The tool has NOT been run against real development, V041 has NOT been
 applied there, and the live Odoo connector's declaration is still `LEGACY_EMPTY`" — true until 2026-09-30.)*
 
@@ -7038,6 +7044,15 @@ must not be re-run against a changed repository.
    ignore flags. V041 emitted its already-repaired **no-op** path; the connector row's full fingerprint
    (`6200847e20fc4dfc36a0fb6c1bb81d24`) and every schema / index / constraint / grant / role / RLS fingerprint
    were identical before and after. **Real development's migration head is V041.**
-7. **NEXT — READ ONLY — requires separate, explicit authorization:** the post-repair real-data `fleet` run of
-   `tools/OrqentraEventTypeDeclarationPreflight`. Runtime event-type enforcement stays **BLOCKED** until that
-   run exits `0` with every row `VALID`; the repair and V041 do not by themselves approve enforcement.
+7. **Post-repair real-data fleet preflight — PASS.** Separately authorized, run exactly once, read-only: the
+   committed Release tool in `fleet` mode as the operator identity, with the session default read only and
+   the tool's own `SET TRANSACTION READ ONLY`. Preconditions checked first: Flyway head V041, no failed history
+   row, `validate` clean, the known row `VALID`-shaped with 24 definitions and SHA-256 `b6e74a7a…f126`, full row
+   fingerprint `6200847e20fc4dfc36a0fb6c1bb81d24`. Result: **exit `0`**, `summary rows=1 VALID=1
+   LEGACY_EMPTY=0 LEGACY_UNKNOWN=0 LEGACY_MISSING_REQUIRED=0 MALFORMED=0 UNKNOWN_ADAPTER=0`, `result:
+   COMPATIBLE`. Every connector, Flyway-history, column, policy, RLS-flag, grant and role fingerprint and the
+   `connectors` write counters were identical before and after. **The runtime event-type data gate is
+   SATISFIED.**
+8. **NEXT — requires separate, explicit authorization:** the **runtime event-type enforcement design /
+   implementation plan** — a plan, not implementation. Runtime enforcement is **NOT IMPLEMENTED**; the PASS
+   does not authorize implementing it.
