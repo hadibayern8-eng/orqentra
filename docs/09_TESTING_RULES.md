@@ -790,3 +790,29 @@ query them, so renaming one silently re-identifies data already written under th
   routing therefore needs its own per-branch behavioural assertions, one case per branch, covering every
   branch rather than a representative subset. Prove that second test is load-bearing with a transposition
   probe: the set assertion must PASS and only the branch assertion fail.
+
+### Guarded operator repairs and data-only migrations (event-type declaration repair)
+
+- **Prove a one-row operator write against real PostgreSQL as the real restricted role.**
+  `EventTypeDeclarationRepairRlsTests` runs `tools/OrqentraEventTypeDeclarationRepair` as `orqentra_api`
+  on `orqentra_rls_test`: a dry run writes nothing; a repair changes exactly one column of exactly one row
+  (every other column compared before/after); another tenant's connector is indistinguishable from an
+  absent one; the owner identity and a SET ROLE from it are refused.
+- **Prove an expected-state fence by moving the state after the dry run**, not by feeding a wrong value
+  alone: a discovery snapshot inserted after the dry run must refuse the repair.
+- **Prove audit atomicity with both failure shapes.** A temporary `BEFORE INSERT` trigger on `audit_log`
+  that RAISES, and one that RETURNS NULL (zero rows, no exception), must each leave the declaration
+  unchanged. The second is the only thing that exercises the row-count check.
+- **A data-only migration is tested by running its own file.** `V041MigrationTests` executes the V041
+  text inside a transaction that is always rolled back, for every owned and non-owned state (untouched,
+  configured, re-homed, re-sourced, already repaired, absent, look-alike rows), plus the fresh V001 -> head
+  chain proof in `scripts/test-connector-config-migration.ps1`. Its SQL literal is pinned against the
+  production catalog, and its bytes by SHA-256.
+- **Adding a migration re-aims every head pin deliberately.** V041 re-aimed the V039 successor-sequence
+  guard to `[V040, V041]` (V040's frozen hash kept), and the disposable-cluster head pins of the ingest
+  RLS, binding and activation harnesses to `041`, with the binding harness's "nothing beyond the head"
+  check moved to V042.
+- **A write predicate that cannot fail under the row lock is an equivalent mutation.** Removing the
+  declaration compare-and-set predicate from the repair's UPDATE survives every test, because the row is
+  read `FOR UPDATE`; the operator-facing fence (the expected declaration hash) is the tested control, and
+  the predicate stays as defense in depth, as in `LegacySnapshotCleaner`.

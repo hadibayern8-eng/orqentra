@@ -190,6 +190,16 @@ foreach ($v in (@("035", "036", "037", $TargetVer) | Select-Object -Unique)) {
 $allOk = (Invoke-Psql -Database $HarnessDb -Statement "SELECT count(*) FROM flyway_schema_history WHERE success = false;").Trim()
 Check 'every migration in history succeeded' ($allOk -eq '0')
 
+# V041: the fresh chain must not end with the V018 seed's legacy '[]' declaration. Identifiers only
+# (catalog values); the sale.order set is the untouched seed's no-snapshot fallback.
+$seedTypes = (Invoke-Psql -Database $HarnessDb -Statement @"
+SELECT string_agg(e->>'event_type', ',' ORDER BY e->>'event_type')
+  FROM connectors c, jsonb_array_elements(c.event_type_definitions) e
+ WHERE c.id = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
+"@).Trim()
+Check "V041 repaired the V018 seed declaration on the fresh chain (found '$seedTypes')" `
+    ($seedTypes -eq 'sale_order_cancelled,sale_order_confirmed,sale_order_created')
+
 $validateArgs = @('run','--rm','-e','FLYWAY_PASSWORD','--network','host','-v',"${MigrationsDir}:/flyway/sql",
                   'flyway/flyway:10',"-url=jdbc:postgresql://localhost:5433/$HarnessDb",
                   "-user=$Owner",'-connectRetries=10','validate')

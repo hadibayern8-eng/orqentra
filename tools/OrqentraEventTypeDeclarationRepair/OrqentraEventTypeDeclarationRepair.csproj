@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Event-type declaration repair: a guarded operator utility that replaces ONE connector's legacy
+    (non-VALID) connectors.event_type_definitions with an operator-approved, catalog-validated
+    declaration. It is the write-side counterpart of OrqentraEventTypeDeclarationPreflight, which stays
+    permanently read-only.
+
+    STANDALONE executable, like the other operator tools: NOT referenced by the running API host and
+    NEVER registered in the API DI graph.
+    - OrqentraApi supplies the authority: the real ConnectorAdapterResolver / descriptors (catalog and
+      required minimum, DeclarableEventType metadata), the configuration providers (schema version) and
+      the ownership model (ConnectorOwnershipRow).
+    - OrqentraEventTypeDeclarationPreflight supplies the ONE declaration classifier, so "is the current
+      declaration legacy?" and "is the repaired declaration VALID?" are answered exactly as the preflight
+      answers them.
+
+    DRY-RUN by default. The `repair` mode with its explicit yes flag writes one column of one row, under a row lock,
+    a compare-and-set on the observed declaration and an operator-supplied expected-state fence, with a
+    mandatory audit row in the same transaction. It runs only as the restricted orqentra_api identity.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OrqentraTools.EventTypeDeclarationRepair</RootNamespace>
+    <AssemblyName>orqentra-event-type-declaration-repair</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\services\orqentra-api\src\OrqentraApi\OrqentraApi.csproj" />
+    <ProjectReference Include="..\OrqentraEventTypeDeclarationPreflight\OrqentraEventTypeDeclarationPreflight.csproj" />
+  </ItemGroup>
+
+</Project>

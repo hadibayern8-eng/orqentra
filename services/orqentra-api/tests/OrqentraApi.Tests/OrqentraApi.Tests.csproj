@@ -27,6 +27,7 @@
     <ProjectReference Include="..\..\..\..\tools\OrqentraConnectorSecretMigration\OrqentraConnectorSecretMigration.csproj" />
     <ProjectReference Include="..\..\..\..\tools\OrqentraLegacySnapshotCleanup\OrqentraLegacySnapshotCleanup.csproj" />
     <ProjectReference Include="..\..\..\..\tools\OrqentraEventTypeDeclarationPreflight\OrqentraEventTypeDeclarationPreflight.csproj" />
+    <ProjectReference Include="..\..\..\..\tools\OrqentraEventTypeDeclarationRepair\OrqentraEventTypeDeclarationRepair.csproj" />
   </ItemGroup>
 
 </Project>

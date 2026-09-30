@@ -16,7 +16,7 @@
     the run - this harness never changes real-development role or grant state.
 
     WHAT RUNS, AND WHAT IS REAL:
-      * the repository's Flyway chain, V001 -> V040, into the disposable cluster;
+      * the repository's Flyway chain, V001 -> V041, into the disposable cluster;
       * `CREATE ROLE orqentra_ingest ...` — the out-of-band operator step, with the posture the S2
         grant script's guard demands;
       * the committed infra/docker/postgres/operator/orqentra_ingest_grants.sql, UNMODIFIED — not
@@ -59,7 +59,7 @@ $DevPg      = 'orqentra-postgres'      # real development: READ-ONLY checks, not
 $GrantFile  = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_ingest_grants.sql'
 $InitDir    = Join-Path $RepoRoot 'infra\docker\postgres\init'
 $IngestDir  = Join-Path $RepoRoot 'services\orqentra-ingest'
-$TargetVer  = '040'
+$TargetVer  = '041'
 
 if ($Container -eq $DevPg -or $HostPort -eq 5433 -or $Db -notmatch '_test$') {
     throw 'Refusing to run: the target is not unmistakably disposable.'
@@ -174,8 +174,8 @@ try {
 
     $head = DisposableSql 'SELECT max(version) FROM flyway_schema_history WHERE success'
     Check "disposable head is V$TargetVer (found $head)" ($head -eq $TargetVer)
-    $v041 = DisposableSql "SELECT count(*) FROM flyway_schema_history WHERE version = '041'"
-    Check 'no V041 exists' ($v041 -eq '0')
+    $v042 = DisposableSql "SELECT count(*) FROM flyway_schema_history WHERE version = '042'"
+    Check 'no V042 exists (nothing beyond the expected head)' ($v042 -eq '0')
     $rls = DisposableSql "SELECT relrowsecurity::text||'|'||relforcerowsecurity::text FROM pg_class WHERE relname='connectors'"
     Check "connectors RLS ENABLED and FORCED (found $rls)" ($rls -eq 'true|true')
 

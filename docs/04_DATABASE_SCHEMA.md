@@ -298,7 +298,9 @@ UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `T
 > `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`).
 >
 > **Item 11's functional work is complete.** O5 added **V040** (Odoo RLS policy normalisation), which is
-> **APPLIED and FROZEN** — real development's migration head is now **V040**, and **no V041 exists**. V039 is
+> **APPLIED and FROZEN** — real development's migration head is now **V040**. *("No V041 exists" was true
+> until the event-type declaration repair slice: the repository now holds **V041**, data-only, created and
+> tested but **NOT applied to real development**, whose head therefore remains V040.)* V039 is
 > no longer the head; it is frozen applied history beneath V040. See `docs/06_CONNECTOR_FRAMEWORK.md`,
 > "Item 11 — FINAL CLOSEOUT", for the full slice inventory.
 >

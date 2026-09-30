@@ -6916,7 +6916,7 @@ validate/classify enforcement is not live.
 
 ## Current status — Platform Pipeline Hardening and the event-type enforcement gate
 
-*Reconciled through the current functional implementation baseline `ec07849` (documentation-only; no
+*Reconciled at functional baseline `ec07849` — the repair slice that followed is recorded in the next section (documentation-only; no
 executable change). Live execution sequencing is the tracked `docs/ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md`.*
 
 **Delivered after the Item 12 closeout (`9fa1b80`):**
@@ -6951,7 +6951,7 @@ contract lookups remain permissive placeholders.
    advance to be non-`VALID`.
 3. A non-zero result leads to review and an approved repair plan — **never** to automatic mutation. The
    tool itself performs no repair.
-4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved.
+4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved. *(SUPERSEDED — the real-data fleet run found one `LEGACY_EMPTY` row, and the repair was then designed and implemented: see "Event-type declaration repair — operator tool and V041" below. V041 now exists but is NOT applied to real development.)*
 5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
    classify lookup, and global undeclared-type rejection.
 
@@ -6961,3 +6961,56 @@ recorded in the store section; the classify residuals recorded in the classify s
 `GlobalExceptionFilter` pass-through; `default(ConnectorDispatchResult)`; `HttpContext.TraceIdentifier`
 request ids at three API sites; IAM mixed-case `organizationId` (fails closed). Connector Scheduler
 Identity is NOT STARTED, and the Add Connector frontend workflow is NOT STARTED (not approved).
+
+## Event-type declaration repair — operator tool and V041
+
+*Implementation + tests ONLY. The tool has NOT been run against real development, V041 has NOT been applied
+there, and the live Odoo connector's declaration is still `LEGACY_EMPTY`. Runtime event-type enforcement is
+still BLOCKED. No production connector code, grant, role, compose or dependency changed.*
+
+**Why.** The authorized real-data fleet preflight (exit `1`, one row) found the real-development Odoo connector
+`a1b2c3d4-e5f6-7890-abcd-ef1234567890` declaring `[]` — the V018 seed value. The design audit then showed two
+different truthful values: the live connector's current discovery snapshot selects 14 adapter-backed models
+whose complete branch vocabulary is 24 event types, while an untouched seed on a freshly built database has no
+snapshot and falls back to `sale.order` only (3 types). One static value cannot serve both, so the repair has
+two coordinated pieces.
+
+**`tools/OrqentraEventTypeDeclarationRepair` — the live row (and any other legacy row, one at a time).**
+- **Dry run by default**, inside a verified READ ONLY transaction; `repair --yes` writes. Exact `--org` and
+  `--connector`; `--event-types` are operator-approved identifiers only — no metadata is ever accepted.
+- **Identity:** only a direct login of `orqentra_api` (`ConnectionStrings__Postgres`): SUPERUSER, BYPASSRLS, a
+  different role, or a SET ROLE from a privileged `session_user` are refused. Tenant context is set
+  transaction-locally; another tenant's connector is indistinguishable from an absent one.
+- **Authority:** the adapter from the real `ConnectorAdapterResolver`; membership, required minimum and every
+  definition's metadata from that adapter's descriptor / `DeclarableEventType`; the schema version from the
+  real configuration provider; ownership from `ConnectorOwnershipRow`; current and written status from the
+  preflight's classifier. Identifiers are ordinal (no trim, case folding or normalization); duplicates are
+  refused (a repair declares a set); the stored value is built in catalog order.
+- **Gates:** the current declaration must be non-`VALID` (replacing a valid contract is registration's job);
+  the connector must be `GenericActive` and operationally eligible.
+- **Expected-state fence (mandatory for `repair --yes`), taken from a fresh dry run:** the latest discovery
+  snapshot id (Odoo or generic, or `none`), `configuration_revision`, and the SHA-256 of the stored
+  declaration. Any mismatch refuses — the approved list was derived from that state and must be re-audited.
+- **The write:** row read `FOR UPDATE`; `UPDATE connectors SET event_type_definitions` ONLY, repeating every
+  gate as a predicate (source, observed declaration, revision = verified revision, no pending mutation, schema
+  version, latest snapshot); exactly one row; the written value must classify `VALID`; exactly one `audit_log`
+  row (`connector.event_type_definitions.repaired`, safe facts only) in the same transaction, or everything
+  rolls back. No new grant: `orqentra_api` already holds `UPDATE` on `connectors` and `INSERT` on `audit_log`.
+- **Exit codes:** `0` eligible / repaired; `1` refused or not found; `2` usage, configuration, identity or
+  execution failure.
+
+**`V041__event_type_declaration_seed_repair.sql` — deterministic rebuilds.** Data-only. It owns exactly the
+UNTOUCHED V018 seed (seed id and organization, `odoo`, `credential_ref = ''`, `'[]'`) and writes the three
+`sale.order` definitions with production catalog metadata (pinned by `V041MigrationTests`). Seed absent or
+already non-empty: no-op. Seed still `'[]'` but configured, re-homed or re-sourced: **RAISE** — which is what
+protects real development if V041 is applied before the live repair. A fresh V001 -> V041 chain now ends with
+the seed `VALID`.
+
+**Ordering for real development (each step separately authorized):** tool dry run → `repair --yes` with the
+approved 24-type list and the dry run's fence → apply V041 (a no-op on the repaired row) → one read-only fleet
+preflight, which must exit `0` before runtime-enforcement design may begin.
+
+**Recorded, not changed here:** the historical `{}` column default and a non-empty-array CHECK; the two
+adapterless fixtures (`UNKNOWN_ADAPTER`); discovery re-deriving declarations when accessible models change;
+`scripts/lib/ingest-cutover-checks.ps1` still requires "no V041" — correct for the completed S5 cutover, which
+must not be re-run against a changed repository.

@@ -53,7 +53,16 @@ public sealed class V039MigrationFreezeTests
     }
 
     /// <summary>
-    /// V040 IS APPLIED HISTORY NOW, AND NOTHING IS RESERVED BEYOND IT.
+    /// V040 IS APPLIED HISTORY, AND V041 IS ITS ONE APPROVED SUCCESSOR — NOTHING IS RESERVED BEYOND IT.
+    ///
+    /// <para>
+    /// Re-aimed a THIRD time, deliberately: the event-type declaration repair slice added
+    /// <c>V041__event_type_declaration_seed_repair.sql</c> (data-only, owns the untouched V018 seed). The
+    /// ordered successor sequence is now exactly V040 then V041; V040 keeps its frozen pin here, and V041
+    /// is pinned by its own <c>V041MigrationTests</c>. The original reason for asserting the whole sequence
+    /// still holds: a V042 or higher, a placeholder, or a renamed V040/V041 all fail this test.
+    /// </para>
+    ///
     ///
     /// <para>
     /// This assertion has been re-aimed twice, and the reason is worth keeping. It began as "V039 is the
@@ -79,9 +88,10 @@ public sealed class V039MigrationFreezeTests
     /// </para>
     /// </summary>
     [Fact]
-    public void V039_IsFollowedOnlyByTheFrozenV040Migration()
+    public void V039_IsFollowedOnlyByTheFrozenV040AndTheApprovedV041()
     {
         const string v040 = "V040__odoo_rls_policy_normalisation.sql";
+        const string v041 = "V041__event_type_declaration_seed_repair.sql";
 
         var successors = Directory
             .GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
@@ -90,9 +100,9 @@ public sealed class V039MigrationFreezeTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
 
-        successors.Should().Equal([v040],
-            "exactly one migration may follow V039 (Item 11, O5) and nothing may be reserved beyond it "
-            + "— no second successor, no V041 or higher, no placeholder between the two");
+        successors.Should().Equal([v040, v041],
+            "exactly V040 (Item 11, O5) and V041 (the event-type declaration seed repair) may follow V039, "
+            + "and nothing may be reserved beyond them — no V042 or higher, no placeholder between them");
 
         // FROZEN pin. V040 was applied to real development on 2026-09-24 and its checksum is recorded
         // in flyway_schema_history, so the file is immutable from that moment. Any correction is V041+.

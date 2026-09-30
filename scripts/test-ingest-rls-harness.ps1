@@ -62,7 +62,7 @@ $RealRole    = 'orqentra_ingest'
 $HappyRole   = 'orqentra_ingest_rls_harness'
 $ParentRole  = 'orqentra_ingest_rls_parent'     # disposable stand-in; NEVER orqentra_api
 $GrantFile   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_ingest_grants.sql'
-$TargetVer   = '040'
+$TargetVer   = '041'
 # This harness's OWN disposable-role namespace, as a PostgreSQL LIKE pattern ('\_' = literal '_').
 # Excluded from the real-development snapshot because the harness creates and drops it on purpose,
 # and fenced separately: empty before the run, empty after cleanup.

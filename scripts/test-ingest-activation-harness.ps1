@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Builds a throwaway PostgreSQL 16 cluster (own container, own network, own label, port 55434),
-    migrates it V001 -> V040 with Flyway, and then drives the REAL operator wrapper against it - no
+    migrates it V001 -> V041 with Flyway, and then drives the REAL operator wrapper against it - no
     stub, no SET ROLE, no privileged session standing in for the runtime role:
 
       A. a pre-existing NON-COMPLIANT orqentra_ingest (INHERIT) is REFUSED and left exactly as found
@@ -163,7 +163,7 @@ try {
     New-Item -ItemType Directory -Path $Work -Force | Out-Null
 
     Write-Host ''
-    Write-Host '=== 1. Disposable cluster, Flyway V001 -> V040 ===' -ForegroundColor Cyan
+    Write-Host '=== 1. Disposable cluster, Flyway V001 -> V041 ===' -ForegroundColor Cyan
     & docker network create --label $Label $Network 2>&1 | Out-Null
     $env:POSTGRES_PASSWORD = $OwnerPw
     & docker run -d --name $Container --label $Label --network $Network -e "POSTGRES_USER=$Owner" -e POSTGRES_PASSWORD -e "POSTGRES_DB=$Db" `
@@ -179,7 +179,7 @@ try {
         "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' 'migrate' 2>&1 | Out-String
     Remove-Item Env:FLYWAY_PASSWORD
     Check 'Flyway applied without error' ($fw -notmatch '(?m)^ERROR')
-    Check 'disposable head is V040' ((DisposableSql 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '040')
+    Check 'disposable head is V041' ((DisposableSql 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '041')
 
     Write-Host ''
     Write-Host '=== A. a pre-existing NON-COMPLIANT role is refused and left untouched ===' -ForegroundColor Cyan
