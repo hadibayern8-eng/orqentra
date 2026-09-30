@@ -266,7 +266,9 @@ INSERT INTO connectors (id,organization_id,connector_type,source_system,credenti
                         auth_method,transport_mode,event_type_definitions,ues_mapping,
                         retry_policy,rate_limit_policy,version,enabled)
 VALUES ('$FixCon','$FixOrg','erp','odoo','vault:secret/orqentra/test/organizations/$FixOrg/connectors/$FixCon',
-        'api_key','polling','[]'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'17.0',true)
+        'api_key','polling',
+        jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info')),
+        '{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'17.0',true)
 ON CONFLICT (id) DO NOTHING;
 "@ | Out-Null
 

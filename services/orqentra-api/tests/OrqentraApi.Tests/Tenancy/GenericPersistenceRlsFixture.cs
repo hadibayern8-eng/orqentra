@@ -137,7 +137,7 @@ internal static class GenericPersistenceRlsFixture
                  verified_configuration_revision, health_status, consecutive_failures)
             VALUES
                 (@id, @org, 'erp', 'dynamics365_business_central', @cref,
-                 'oauth2', 'polling', '[]'::jsonb, '{}'::jsonb,
+                 'oauth2', 'polling', '[{""event_type"":""sales_order_upserted"",""default_category"":""commercial"",""default_subcategory"":""sales_order"",""default_severity"":""info""},{""event_type"":""inventory_ledger_entry_upserted"",""default_category"":""inventory"",""default_subcategory"":""item_ledger_entry"",""default_severity"":""info""}]'::jsonb, '{}'::jsonb,
                  '{}'::jsonb, '{}'::jsonb, '', true,
                  '{}'::jsonb, 1, @revision, @revision, 'healthy', 0)
             ON CONFLICT (id) DO NOTHING";

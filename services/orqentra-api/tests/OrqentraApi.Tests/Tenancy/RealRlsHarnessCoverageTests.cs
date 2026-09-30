@@ -133,8 +133,9 @@ public sealed class RealRlsHarnessCoverageTests
             {
                 ins.CommandText = @"
                     INSERT INTO connectors
-                        (organization_id, connector_type, source_system, credential_ref, transport_mode)
-                    VALUES (@org, 'erp', 'odoo', '', 'polling')";
+                        (organization_id, connector_type, source_system, credential_ref, transport_mode,
+                         event_type_definitions)
+                    VALUES (@org, 'erp', 'odoo', '', 'polling', '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb)";
                 ins.Parameters.AddWithValue("org", Guid.Parse(OrgB));
 
                 Func<Task> write = () => ins.ExecuteNonQueryAsync();
@@ -748,8 +749,9 @@ public sealed class RealRlsHarnessCoverageTests
             await using var connCmd = conn.CreateCommand();
             connCmd.CommandText = @"
                 INSERT INTO connectors
-                    (id, organization_id, connector_type, source_system, credential_ref, transport_mode)
-                VALUES (@id, @org, 'erp', 'odoo', '', 'polling')";
+                    (id, organization_id, connector_type, source_system, credential_ref, transport_mode,
+                     event_type_definitions)
+                VALUES (@id, @org, 'erp', 'odoo', '', 'polling', '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb)";
             connCmd.Parameters.AddWithValue("id", connectorId);
             connCmd.Parameters.AddWithValue("org", Guid.Parse(org));
             await connCmd.ExecuteNonQueryAsync();
@@ -839,9 +841,10 @@ public sealed class RealRlsHarnessCoverageTests
                  'harness-token-hash-b', now() + interval '1 day');
 
             INSERT INTO connectors
-                (id, organization_id, connector_type, source_system, credential_ref, transport_mode) VALUES
-                ('{ConnectorA}', '{OrgA}', 'erp', 'odoo', '', 'polling'),
-                ('{ConnectorB}', '{OrgB}', 'erp', 'odoo', '', 'polling');
+                (id, organization_id, connector_type, source_system, credential_ref, transport_mode,
+                 event_type_definitions) VALUES
+                ('{ConnectorA}', '{OrgA}', 'erp', 'odoo', '', 'polling', '[{{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}}]'::jsonb),
+                ('{ConnectorB}', '{OrgB}', 'erp', 'odoo', '', 'polling', '[{{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}}]'::jsonb);
 
             INSERT INTO odoo_discovery_snapshots (snapshot_id, organization_id, connector_id, status) VALUES
                 ('{SnapshotA}', '{OrgA}', '{ConnectorA}', 'success'),

@@ -191,9 +191,12 @@ SELECT 'f0e10000-0000-4000-8000-0000000000a1','Harness Org A','harness-org-a','e
 INSERT INTO organizations (id, name, slug, region, plan_id)
 SELECT 'f0e20000-0000-4000-8000-0000000000b2','Harness Org B','harness-org-b','eu-west', id
   FROM tenant_plans ORDER BY id LIMIT 1;
-INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode)
-VALUES ('$ConnA','$OrgA','erp','odoo','vault://harness/a','polling'),
-       ('$ConnB','$OrgB','erp','odoo','vault://harness/b','polling');
+INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode,
+                        event_type_definitions)
+VALUES ('$ConnA','$OrgA','erp','odoo','vault://harness/a','polling',
+        jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info'))),
+       ('$ConnB','$OrgB','erp','odoo','vault://harness/b','polling',
+        jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info')));
 "@ | Out-Null
 
     # Counting the fixture's OWN rows: the migration chain seeds a connector of its own, which is

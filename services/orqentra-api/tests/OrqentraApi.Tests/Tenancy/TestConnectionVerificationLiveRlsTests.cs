@@ -537,7 +537,7 @@ public sealed class TestConnectionVerificationLiveRlsTests
                  verified_configuration_revision)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cref,
-                 'api_key', 'polling', 300, '[]'::jsonb,
+                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
                  '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true,
                  @configuration::jsonb, @schema, @revision, @verified)";
 

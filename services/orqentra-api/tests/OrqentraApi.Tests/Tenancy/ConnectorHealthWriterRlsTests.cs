@@ -721,7 +721,7 @@ public sealed class ConnectorHealthWriterRlsTests
                  health_status, consecutive_failures)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cref,
-                 'api_key', 'polling', 300, '[]'::jsonb,
+                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
                  '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true,
                  @configuration::jsonb, @schema, @revision, @revision,
                  'healthy', 0)";

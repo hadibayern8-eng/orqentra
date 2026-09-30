@@ -90,7 +90,7 @@ public sealed class LegacySnapshotCleanupTests : IAsyncLifetime
                  pending_secret_mutation_id, pending_secret_mutation_started_at)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cred,
-                 'polling', '[""order.created""]'::jsonb, @mapping::jsonb, true, 'healthy',
+                 'polling', '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb, @mapping::jsonb, true, 'healthy',
                  'api_key', '{}'::jsonb, @schema,
                  @rev, @verified, @pending, @pendingAt)";
         cmd.Parameters.AddWithValue("@id",   NpgsqlDbType.Uuid, _connector);

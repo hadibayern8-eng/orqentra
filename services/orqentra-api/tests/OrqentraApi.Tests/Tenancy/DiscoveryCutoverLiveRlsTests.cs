@@ -484,7 +484,7 @@ public sealed class DiscoveryCutoverLiveRlsTests
                  pending_secret_mutation_started_at)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cref,
-                 'api_key', 'polling', 300, '[]'::jsonb,
+                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
                  @ues::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true,
                  @configuration::jsonb, @schema, @revision, @verified, @pending, @pending_at)";
 

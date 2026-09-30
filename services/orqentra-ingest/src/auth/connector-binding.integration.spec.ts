@@ -185,8 +185,10 @@ suite('S3b connector binding — real PostgreSQL as the orqentra_ingest role', (
 
     it.each([
       ['UPDATE', `UPDATE connectors SET enabled = false WHERE id = '${A_ODOO}'`],
-      ['INSERT', `INSERT INTO connectors (organization_id, connector_type, source_system, credential_ref, transport_mode)
-                  VALUES ('${ORG_A}', 'erp', 'odoo', 'vault://x', 'polling')`],
+      ['INSERT', `INSERT INTO connectors (organization_id, connector_type, source_system, credential_ref, transport_mode,
+                                       event_type_definitions)
+                  VALUES ('${ORG_A}', 'erp', 'odoo', 'vault://x', 'polling',
+                          '[{"event_type":"sale_order_created","default_category":"commercial","default_subcategory":"sales","default_severity":"info"}]'::jsonb)`],
       ['DELETE', `DELETE FROM connectors WHERE id = '${A_ODOO}'`],
       ['TRUNCATE', 'TRUNCATE connectors'],
       ['a read of users', 'SELECT 1 FROM users LIMIT 1'],

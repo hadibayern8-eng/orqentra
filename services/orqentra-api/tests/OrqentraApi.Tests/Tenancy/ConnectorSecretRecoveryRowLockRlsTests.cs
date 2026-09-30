@@ -587,7 +587,7 @@ public sealed class ConnectorSecretRecoveryRowLockRlsTests
                      ues_mapping, retry_policy, rate_limit_policy, version, enabled)
                 VALUES
                     (@id, @org, 'erp', 'odoo', @cref,
-                     'api_key', 'polling', 300, '[]'::jsonb,
+                     'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
                      '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true)";
             cmd.Parameters.AddWithValue("id", connectorId);
             cmd.Parameters.AddWithValue("org", Guid.Parse(org));

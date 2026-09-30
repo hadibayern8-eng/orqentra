@@ -42,8 +42,9 @@ internal static class MigrationDb
         await conn.OpenAsync();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode, auth_method)
-            VALUES (@id, @org, 'erp', 'odoo', @ref, 'polling', 'api_key')";
+            INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode, auth_method,
+                                    event_type_definitions)
+            VALUES (@id, @org, 'erp', 'odoo', @ref, 'polling', 'api_key', '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb)";
         cmd.Parameters.AddWithValue("id",  connectorId);
         cmd.Parameters.AddWithValue("org", org);
         cmd.Parameters.AddWithValue("ref", credentialRef);

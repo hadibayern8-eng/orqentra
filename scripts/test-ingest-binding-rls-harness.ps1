@@ -199,11 +199,15 @@ INSERT INTO organizations (id, name, slug, region, plan_id)
 SELECT 'f0e10000-0000-4000-8000-0000000000a1','Binding Org A','binding-org-a','eu-west', id FROM tenant_plans ORDER BY id LIMIT 1;
 INSERT INTO organizations (id, name, slug, region, plan_id)
 SELECT 'f0e20000-0000-4000-8000-0000000000b2','Binding Org B','binding-org-b','eu-west', id FROM tenant_plans ORDER BY id LIMIT 1;
-INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode, enabled) VALUES
-  ('f0e1c000-0000-4000-8000-0000000000a1','f0e10000-0000-4000-8000-0000000000a1','erp','odoo','vault://binding/a1','polling', true),
-  ('f0e1c000-0000-4000-8000-0000000000a2','f0e10000-0000-4000-8000-0000000000a1','erp','dynamics365_business_central','vault://binding/a2','polling', true),
-  ('f0e1c000-0000-4000-8000-0000000000a3','f0e10000-0000-4000-8000-0000000000a1','erp','odoo','vault://binding/a3','polling', false),
-  ('f0e2c000-0000-4000-8000-0000000000b1','f0e20000-0000-4000-8000-0000000000b2','erp','odoo','vault://binding/b1','polling', true);
+INSERT INTO connectors (id, organization_id, connector_type, source_system, credential_ref, transport_mode, event_type_definitions, enabled) VALUES
+  ('f0e1c000-0000-4000-8000-0000000000a1','f0e10000-0000-4000-8000-0000000000a1','erp','odoo','vault://binding/a1','polling',
+    jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info')), true),
+  ('f0e1c000-0000-4000-8000-0000000000a2','f0e10000-0000-4000-8000-0000000000a1','erp','dynamics365_business_central','vault://binding/a2','polling',
+    jsonb_build_array(jsonb_build_object('event_type','sales_order_upserted','default_category','commercial','default_subcategory','sales_order','default_severity','info'), jsonb_build_object('event_type','inventory_ledger_entry_upserted','default_category','inventory','default_subcategory','item_ledger_entry','default_severity','info')), true),
+  ('f0e1c000-0000-4000-8000-0000000000a3','f0e10000-0000-4000-8000-0000000000a1','erp','odoo','vault://binding/a3','polling',
+    jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info')), false),
+  ('f0e2c000-0000-4000-8000-0000000000b1','f0e20000-0000-4000-8000-0000000000b2','erp','odoo','vault://binding/b1','polling',
+    jsonb_build_array(jsonb_build_object('event_type','sale_order_created','default_category','commercial','default_subcategory','sales','default_severity','info')), true);
 "@
     Check 'fixture seeded' ($seed.ExitCode -eq 0)
     $count = DisposableSql "SELECT count(*) FROM connectors WHERE id::text LIKE 'f0e_c000-%'"
