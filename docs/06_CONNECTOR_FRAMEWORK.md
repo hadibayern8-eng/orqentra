@@ -6737,3 +6737,42 @@ registered-event enforcement.
 
 **Rollout:** strict resolve (a build containing `185295b` or later) first; drain every resolved-topic record
 produced by an older resolve deployment (the boundary is that cutover, not a commit); strict classify last.
+
+## Platform Pipeline Hardening — enrich structural safe refusal
+
+*A Platform Pipeline Hardening correction (a descriptive owner, not a numbered phase). It makes
+`orqentra-enrich`, the final normalization stage, loss-safe at its input and moves its existing
+final-UES DLQ publication to the canonical record. Global event-type enforcement is NOT delivered.*
+
+**The defects.**
+- A null value (read as `{}`), an empty value, malformed JSON, a primitive/array body and every missing
+  required field were logged and skipped: the offset committed and the record was silently lost.
+- A non-array `entities` (or one containing `null`) made the UES assembly throw on every redelivery — a
+  poison loop that blocked the partition.
+- A string or array `payload` was spread into an object of characters/indexes when `event_time` needed
+  normalization, and that corrupted object passed the UES schema and was published.
+- Only `request_id` was read (minted when missing); the other headers were ignored and the body
+  `organization_id` was trusted — including by the graph step.
+- The `UES_VALIDATION_FAILURE` DLQ publication was the legacy record: a copy of the whole classified event,
+  free-form validator text and the unverified body organization as key and header.
+
+**The correction** (`contracts/kafka-message-headers.md`, "Classified-topic verification in `orqentra-enrich`"):
+- strict UTF-8 value → JSON → the five headers (`service_name` exactly `orqentra-classify`) → the unchanged
+  14 required fields plus four structural checks (`organization_id` string, `classified_route` priority/bulk,
+  `entities` an array of objects, `payload` an object) → header/body organization equality → the graph step
+  (priority only) → a graph-result check → UES assembly → the real UES validation → the one normalized
+  publication;
+- every terminal refusal is the canonical pipeline DLQ record (`refused_by` `orqentra-enrich`), awaited before
+  the offset may commit; `UES_VALIDATION_FAILURE` stays distinct from the ingress `SCHEMA_VALIDATION_FAILED` and
+  carries only a closed `ues` / `ues.<top-level property>` code with the verified organization;
+- the graph step throwing or returning anything but an array of strings is enrich's own failure: it throws and
+  redelivers, and is never turned into a `UES_VALIDATION_FAILURE` against the source record.
+
+**CURRENT vs TARGET.** The graph step is still a placeholder that returns `[]`; enrich has no Redis, no
+Neo4j, no AGE/PostgreSQL and no backfill consumer. Graph traversal, its cache and backfill remain TARGET
+architecture and will need their own evidence when built. One classified input topic, one normalized output
+topic.
+
+**Rollout:** strict classify (a build containing `3ec26eb` or later) first; drain every classified-topic record
+produced by an older classify deployment (the boundary is that cutover, not a commit or the presence of five
+headers); strict enrich last.

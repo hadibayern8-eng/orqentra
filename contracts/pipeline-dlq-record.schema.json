@@ -248,6 +248,88 @@
           }
         }
       }
+    },
+    {
+      "description": "orqentra-enrich's closed reason and detail-code vocabularies (additive: dlq_schema_version unchanged). UES_VALIDATION_FAILURE: the classified input passed its ingress checks but the final assembled Universal Event failed contracts/universal-event-schema.json; ues.<property> names only the first failing top-level UES property, never validator text or a value.",
+      "if": { "properties": { "refused_by": { "const": "orqentra-enrich" } } },
+      "then": {
+        "properties": {
+          "failure_reason": {
+            "enum": [
+              "MESSAGE_VALUE_MISSING",
+              "MESSAGE_NOT_JSON",
+              "ENVELOPE_HEADER_MISSING",
+              "ENVELOPE_HEADER_MALFORMED",
+              "ENVELOPE_VERSION_UNSUPPORTED",
+              "ENVELOPE_PRODUCER_UNEXPECTED",
+              "ENVELOPE_ORGANIZATION_MISMATCH",
+              "SCHEMA_VALIDATION_FAILED",
+              "UES_VALIDATION_FAILURE"
+            ]
+          },
+          "failure_detail_code": {
+            "enum": [
+              null,
+              "schema_version",
+              "organization_id",
+              "request_id",
+              "service_name",
+              "produced_at",
+              "body",
+              "body.event_id",
+              "body.organization_id",
+              "body.connector_id",
+              "body.source_idempotency_key",
+              "body.source_category",
+              "body.source_system",
+              "body.processing_time",
+              "body.event_time",
+              "body.category",
+              "body.subcategory",
+              "body.preliminary_severity",
+              "body.entities",
+              "body.payload",
+              "body.classified_route",
+              "ues",
+              "ues.event_id",
+              "ues.schema_version",
+              "ues.raw_event_id",
+              "ues.correlation_id",
+              "ues.source_idempotency_key",
+              "ues.organization_id",
+              "ues.event_time",
+              "ues.processing_time",
+              "ues.arrival_lag_sec",
+              "ues.is_late_arrival",
+              "ues.source_system",
+              "ues.source_raw",
+              "ues.source_category",
+              "ues.connector_id",
+              "ues.department",
+              "ues.location",
+              "ues.category",
+              "ues.subcategory",
+              "ues.preliminary_severity",
+              "ues.final_severity",
+              "ues.severity_score",
+              "ues.entities",
+              "ues.entity_resolution_status",
+              "ues.payload",
+              "ues.business_impact",
+              "ues.related_event_ids",
+              "ues.parent_event_id",
+              "ues.causal_chain_id",
+              "ues.ai_tags",
+              "ues.anomaly_score",
+              "ues.embedding_stored",
+              "ues.embedding_decided_at",
+              "ues.embedding_score_at_decision",
+              "ues.forecast_model_ids",
+              "ues.resolution"
+            ]
+          }
+        }
+      }
     }
   ]
 }

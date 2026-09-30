@@ -7,7 +7,7 @@
     promises (contracts/pipeline-dlq-record.schema.json, "The pipeline DLQ" in contracts/kafka-message-headers.md).
 
     Section 1 requires, for EACH service that publishes the canonical record (orqentra-validate, orqentra-resolve,
-    orqentra-classify):
+    orqentra-classify, orqentra-enrich):
       * the ONE pipeline DLQ topic is orqentra.dlq.pipeline - the service's default, compose and init-topics agree -
         and the stale names orqentra.validate.dlq / orqentra.pipeline.dlq are gone from the ACTIVE contract docs;
       * the service's DLQ builder emits schema_version, request_id, service_name (itself) and produced_at,
@@ -16,8 +16,8 @@
       * the schema forbids raw_event and free-form failure_details (additionalProperties false), types the offset
         as a string, and pins EACH service's closed reason and detail-code vocabularies to its TypeScript lists;
       * the service publishes DLQ records only through its builder.
-    It deliberately makes NO claim that enrich conforms: it still publishes the legacy record, and the contract doc
-    must say so.
+    All four pipeline DLQ producers now publish the canonical record, so the contract doc must no longer name any of
+    them as a legacy publisher.
 
     For classify it ALSO pins that global event-type enforcement stays OFF: the real EventTypeContractService lookup
     still returns null and its no-contract fallback still returns true, and classify production has no PostgreSQL
@@ -47,6 +47,9 @@ $Paths = [ordered]@{
     CService  = 'services/orqentra-classify/src/classification/classification.service.ts'
     CContract = 'services/orqentra-classify/src/contract/event-type-contract.service.ts'
     CPackage  = 'services/orqentra-classify/package.json'
+    EBuilder  = 'services/orqentra-enrich/src/enrich/dlq-record.ts'
+    ETypes    = 'services/orqentra-enrich/src/enrich/interfaces/dlq-event.interface.ts'
+    EService  = 'services/orqentra-enrich/src/enrich/enrich.service.ts'
     Compose   = 'infra/docker/docker-compose.yml'
     Topics    = 'infra/docker/kafka/init-topics.sh'
 }
@@ -88,7 +91,8 @@ function Get-BuilderRefusals {
     if ($Builder -cnotmatch 'key: dlqKey\(refusal\.source\)') { $r.Add('the publication key is not dlqKey(source)') }
     if ($Builder -cmatch 'Number\(|parseInt\(|parseFloat\(|\+refusal\.source\.offset') { $r.Add('the builder converts something to a number') }
     if ($Builder -cnotmatch 'source_offset: refusal\.source\.offset,') { $r.Add('source_offset is not the broker string verbatim') }
-    if ($Builder -cmatch 'raw_event' -or $Service -cmatch 'raw_event') { $r.Add('raw_event is written') }
+    # A copied `raw_event`, as a whole word: the UES field raw_event_id is not a copy of the refused event.
+    if ($Builder -cmatch '\braw_event\b' -or $Service -cmatch '\braw_event\b') { $r.Add('raw_event is written') }
     if ($Builder -cmatch 'failure_details' -or $Service -cmatch 'failure_details') { $r.Add('free-form failure_details is written') }
     if ($Service -cnotmatch 'const dlq = buildDlqPublication\(refusal\);') { $r.Add('the service does not build DLQ records through the builder') }
     if ($Service -cnotmatch 'key: dlq\.key, value: dlq\.value, headers: dlq\.headers') { $r.Add('the service does not publish the built record verbatim') }
@@ -161,7 +165,7 @@ $builder = Get-BuilderRefusals $src.Builder $src.Service
 Check '1e. validate builds and publishes the canonical record (headers, conditional org, coordinate key, string offset)' ($builder.Count -eq 0) ($builder -join '; ')
 $schema = Get-SchemaRefusals $src.Schema $src.Types
 Check '1f. the schema forbids raw_event and free-form detail, types the offset as a string, and pins the closed vocabularies' ($schema.Count -eq 0) ($schema -join '; ')
-Check '1g. the contract doc does NOT claim enrich conforms - it names it as legacy (and no longer names classify as legacy)' (($src.Headers -cmatch '`orqentra-enrich` still publishes its legacy DLQ record') -and ($src.Headers -cnotmatch 'orqentra-classify` and `orqentra-enrich` still publish their legacy'))
+Check '1g. the contract doc no longer names any pipeline DLQ producer as a legacy publisher' (($src.Headers -cnotmatch 'still publishes its legacy DLQ record') -and ($src.Headers -cnotmatch 'still publish their legacy DLQ record'))
 Check "1h. resolve's DLQ default is $Canonical" ($src.RService -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
 $rbuilder = Get-BuilderRefusals $src.RBuilder $src.RService 'orqentra-resolve'
 Check '1i. resolve builds and publishes the canonical record (service_name orqentra-resolve, conditional org, coordinate key, string offset)' ($rbuilder.Count -eq 0) ($rbuilder -join '; ')
@@ -174,6 +178,11 @@ $cschema = Get-SchemaRefusals $src.Schema $src.CTypes 'orqentra-classify' 'CLASS
 Check "1m. the schema's classify branch pins classify's closed vocabularies" ($cschema.Count -eq 0) ($cschema -join '; ')
 $cplaceholder = Get-PlaceholderRefusals $src.CContract $src.CPackage $ClassifyProd
 Check '1n. global event-type enforcement stays OFF: the real classify contract lookup is the permissive placeholder, and classify production has no PostgreSQL client, import or query' ($cplaceholder.Count -eq 0) ($cplaceholder -join '; ')
+Check "1o. enrich's DLQ default is $Canonical" ($src.EService -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
+$ebuilder = Get-BuilderRefusals $src.EBuilder $src.EService 'orqentra-enrich'
+Check '1p. enrich builds and publishes the canonical record (service_name orqentra-enrich, conditional org, coordinate key, string offset, no raw_event/failure_details)' ($ebuilder.Count -eq 0) ($ebuilder -join '; ')
+$eschema = Get-SchemaRefusals $src.Schema $src.ETypes 'orqentra-enrich' 'ENRICH_FAILURE_REASONS' 'ENRICH_FAILURE_DETAIL_CODES'
+Check "1q. the schema's enrich branch pins enrich's closed vocabularies" ($eschema.Count -eq 0) ($eschema -join '; ')
 
 Write-Host '=== 2: the guard refuses each drift (non-vacuity) ===' -ForegroundColor Cyan
 $b = $src.Builder; $v = $src.Service; $sc = $src.Schema; $ty = $src.Types
@@ -208,6 +217,14 @@ Check '2w. a no-contract fallback flipped to "not declared" is refused' (($stric
 Check '2x. a pg dependency in classify package.json is refused' ((Get-PlaceholderRefusals $cc $cp.Replace('"kafkajs": "^2.2.4",', '"kafkajs": "^2.2.4", "pg": "^8.11.0",') $ClassifyProd).Count -gt 0)
 Check '2y. a pg import in a classify production source is refused' ((Get-PlaceholderRefusals $cc $cp ($ClassifyProd + "`nimport { Pool } from 'pg';")).Count -gt 0)
 Check '2z. a .query( call in a classify production source is refused' ((Get-PlaceholderRefusals $cc $cp ($ClassifyProd + "`nawait this.pool.query('SELECT 1');")).Count -gt 0)
+$eb = $src.EBuilder; $ev = $src.EService; $et = $src.ETypes
+$eargs = @('orqentra-enrich', 'ENRICH_FAILURE_REASONS', 'ENRICH_FAILURE_DETAIL_CODES')
+Check '3a. enrich aligned sources are accepted' ((Get-BuilderRefusals $eb $ev 'orqentra-enrich').Count -eq 0 -and (Get-SchemaRefusals $sc $et @eargs).Count -eq 0)
+Check "3b. enrich's DLQ builder claiming orqentra-classify is refused" ((Get-BuilderRefusals $eb.Replace("DLQ_PRODUCER = 'orqentra-enrich'", "DLQ_PRODUCER = 'orqentra-classify'") $ev 'orqentra-enrich').Count -gt 0)
+Check '3c. a weakened enrich branch (UES_VALIDATION_FAILURE dropped) is refused' ((Get-SchemaRefusals $sc.Replace('"SCHEMA_VALIDATION_FAILED",' + [char]10 + '              "UES_VALIDATION_FAILURE"', '"SCHEMA_VALIDATION_FAILED"') $et @eargs).Count -gt 0)
+Check '3d. a copied raw_event in the enrich service is refused (raw_event_id alone is not)' ((Get-BuilderRefusals $eb ($ev + "`n      raw_event: event,") 'orqentra-enrich').Count -gt 0)
+Check '3e. free-form failure_details in the enrich service is refused' ((Get-BuilderRefusals $eb ($ev + "`n      failure_details: errors.join('; '),") 'orqentra-enrich').Count -gt 0)
+Check '3f. an enrich detail code added to the code but not the schema is refused' ((Get-SchemaRefusals $sc $et.Replace("'ues.resolution',", "'ues.resolution',`n  'ues.event_type',") @eargs).Count -gt 0)
 
 Write-Host ''
 Write-Host "pipeline-dlq-contract: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail -eq 0) { 'Green' } else { 'Red' })
