@@ -4972,7 +4972,7 @@ client neither closes nor alters it. Odoo's missing `RequiredEventTypes` remains
 > `default(ConnectorDispatchResult)` and ingest authentication are unchanged by either slice and remain
 > carried debt; see *Item 11 — FINAL CLOSEOUT* at the end of this document.
 
-### Odoo RLS policy normalisation (Item 11, O5) — V040 APPLIED AND FROZEN
+### Odoo RLS policy normalisation (Item 11, O5) — V040 APPLIED AND FROZEN *(HISTORICAL — real development is now at V041, applied 2026-09-30)*
 
 > **STATUS: `V040` IS APPLIED TO REAL DEVELOPMENT AND IS FROZEN FOREVER.** Cut over 2026-09-24. The
 > real-development migration head is **V040**; `flyway_schema_history` holds exactly one V040 row with
@@ -5320,7 +5320,7 @@ TO REAL DEVELOPMENT and FROZEN (`c84e025f…d565`); no V039. **Next: ITEM 11 —
 CONNECTOR — NOT STARTED.** Connector Scheduler Identity: NOT STARTED.
 *(Superseded by Item 11 O1a: Item 11 is IN PROGRESS and V039 exists — see the next section.)*
 *(Superseded again by the Item 11 FINAL CLOSEOUT at the end of this document: **Item 11 is CLOSED** and the
-real-development head is **V040**, not V039.)*
+real-development head is **V040**, not V039. HISTORICAL — the head is now V041, applied 2026-09-30.)*
 
 ---
 
@@ -5526,7 +5526,7 @@ Connector Scheduler Identity: NOT STARTED. Item 12: NOT STARTED.
 commit; paged extraction, the source watermark and H1 reconciliation are described in the next section.)*
 *(Superseded in full by the Item 11 FINAL CLOSEOUT at the end of this document. The block above is the **O1a
 checkpoint** and was accurate then: **O1 is now DONE AND PUSHED** (`a98c980` + `d09c962`), **O2–O6 are all
-delivered**, and the head is **V040**, not V039.)*
+delivered**, and the head is **V040**, not V039. HISTORICAL — the head is now V041, applied 2026-09-30.)*
 
 ---
 
@@ -6247,7 +6247,7 @@ exists.
 | **RequiredEventTypes** | Odoo's null proven correct; emitted vocabulary behaviour-pinned | `1ab8c88` | **DONE + PUSHED** |
 | **O6** | Final verification and documentation closeout | *this section* | **CLOSEOUT** |
 
-### Current truth
+### Current truth *(HISTORICAL — as of the Item 11 closeout, 2026-09-24; real development is now at V041)*
 
 **Real development runs Flyway head V040.** `V040__odoo_rls_policy_normalisation.sql` is **APPLIED AND FROZEN
 FOREVER** — SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, Flyway checksum
@@ -6411,7 +6411,7 @@ table is in `docs/05_API_SPEC.md`; the security rules are in `docs/08_SECURITY_R
 401; one attempt is one POST. Odoo releases a claim only on the complete `TransientFailed + DefinitelyNotSent`
 pair.
 
-### Current truth
+### Current truth *(HISTORICAL — as of the Item 12 closeout; real development is now at V041)*
 
 - **Real development is S5-active.** `orqentra-ingest` runs the S5 image through
   `docker-compose.ingest-auth.yml`; the service principal (client id `orqentra-api-connector-dispatch`) is
@@ -6515,7 +6515,7 @@ Connector Scheduler Identity are separate frontiers, and S6 does not start eithe
 
 ---
 
-## Platform Pipeline Hardening — validate delivery integrity
+## Platform Pipeline Hardening — validate delivery integrity *(migration statements below are HISTORICAL — real development is now at V041)*
 
 *Platform Pipeline Hardening is a descriptive owner, not a numbered phase. This is its first delivered
 correction; it closes an ACTIVE loss defect found by the pipeline audit, ahead of the six debts it owns.*
@@ -6945,13 +6945,14 @@ contract lookups remain permissive placeholders.
 
 **The event-type enforcement gate (frozen):**
 1. **NEXT — requires separate, explicit authorization:** a REAL-DATA, READ-ONLY `fleet` run of
-   `tools/OrqentraEventTypeDeclarationPreflight`.
+   `tools/OrqentraEventTypeDeclarationPreflight`. *(SUPERSEDED — that run happened on 2026-09-30 and found one
+   `LEGACY_EMPTY` row; after the repair and V041 below, the NEXT step is the **post-repair** fleet run.)*
 2. Runtime declaration enforcement stays **BLOCKED** until an authorized fleet run exits `0` with every row
    `VALID` (including zero `UNKNOWN_ADAPTER` rows). The V018 development seed row (`'[]'`) is known in
    advance to be non-`VALID`.
 3. A non-zero result leads to review and an approved repair plan — **never** to automatic mutation. The
    tool itself performs no repair.
-4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved. *(SUPERSEDED — the real-data fleet run found one `LEGACY_EMPTY` row, and the repair was then designed and implemented: see "Event-type declaration repair — operator tool and V041" below. V041 now exists but is NOT applied to real development.)*
+4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved. *(SUPERSEDED — the real-data fleet run found one `LEGACY_EMPTY` row, and the repair was then designed and implemented: see "Event-type declaration repair — operator tool and V041" below. V041 has since been applied to real development — see the operational record at the end of that section.)*
 5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
    classify lookup, and global undeclared-type rejection.
 
@@ -6964,9 +6965,11 @@ Identity is NOT STARTED, and the Add Connector frontend workflow is NOT STARTED 
 
 ## Event-type declaration repair — operator tool and V041
 
-*Implementation + tests ONLY. The tool has NOT been run against real development, V041 has NOT been applied
-there, and the live Odoo connector's declaration is still `LEGACY_EMPTY`. Runtime event-type enforcement is
-still BLOCKED. No production connector code, grant, role, compose or dependency changed.*
+*Implemented in `0523356`, then executed in real development on 2026-09-30 (see "Operational record"
+below): the live connector is repaired (`VALID`, 24 types) and real development is at V041. Runtime event-type
+enforcement is still BLOCKED. No production connector code, grant, role, compose or dependency changed.*
+*(When first written this section read "The tool has NOT been run against real development, V041 has NOT been
+applied there, and the live Odoo connector's declaration is still `LEGACY_EMPTY`" — true until 2026-09-30.)*
 
 **Why.** The authorized real-data fleet preflight (exit `1`, one row) found the real-development Odoo connector
 `a1b2c3d4-e5f6-7890-abcd-ef1234567890` declaring `[]` — the V018 seed value. The design audit then showed two
@@ -7014,3 +7017,27 @@ preflight, which must exit `0` before runtime-enforcement design may begin.
 adapterless fixtures (`UNKNOWN_ADAPTER`); discovery re-deriving declarations when accessible models change;
 `scripts/lib/ingest-cutover-checks.ps1` still requires "no V041" — correct for the completed S5 cutover, which
 must not be re-run against a changed repository.
+
+### Operational record — completed 2026-09-30 (each step separately authorized; runtime-only, no commits)
+
+1. **Fleet preflight found `LEGACY_EMPTY`** — exit `1`, one row: the live Odoo connector
+   `a1b2c3d4-e5f6-7890-abcd-ef1234567890` (organization `00000000-0000-0000-0000-000000000001`) declaring `'[]'`.
+2. **Repair design audit** — read-only; 14 discovery-selected models → 24 event types for the live row; the
+   untouched seed's no-snapshot fallback → 3 `sale.order` types for rebuilds.
+3. **Repair implementation** — `0523356` (tool + V041, tested, pushed): the current functional baseline.
+4. **Live repair dry run** — read-only, as the restricted `orqentra_api` identity: state unchanged since the
+   audit; fences snapshot `b7b42c92-2ba8-4b48-8ccb-a5f562adee6b`, configuration revision `1`, declaration
+   SHA-256 `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`; `ELIGIBLE`.
+5. **Live declaration repair — SUCCESS.** `repair --yes` once, all fences re-checked under the row lock.
+   Exactly one row changed (`event_type_definitions`; `updated_at` by its trigger), one atomic
+   `connector.event_type_definitions.repaired` audit row. The connector now declares the 24 approved types,
+   `VALID`, SHA-256 `b6e74a7a66cc69565d71d2b325ab3124ca840fd0d9cf4a1ed474008a3651f126`; source, enabled,
+   schema version 1, revision 1 = verified 1, no pending mutation and `GenericActive` all unchanged.
+6. **V041 real-development application — SUCCESS.** Fresh `pg_dump` first, then Flyway `-target=041 migrate`
+   once: V040 → V041, checksum `2139402412`, installed rank 19, 29 ms, post-apply `validate` clean with no
+   ignore flags. V041 emitted its already-repaired **no-op** path; the connector row's full fingerprint
+   (`6200847e20fc4dfc36a0fb6c1bb81d24`) and every schema / index / constraint / grant / role / RLS fingerprint
+   were identical before and after. **Real development's migration head is V041.**
+7. **NEXT — READ ONLY — requires separate, explicit authorization:** the post-repair real-data `fleet` run of
+   `tools/OrqentraEventTypeDeclarationPreflight`. Runtime event-type enforcement stays **BLOCKED** until that
+   run exits `0` with every row `VALID`; the repair and V041 do not by themselves approve enforcement.

@@ -298,10 +298,19 @@ UPDATE`; `connector_discovery_snapshots` — `SELECT, INSERT`. **No `DELETE`, `T
 > `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`).
 >
 > **Item 11's functional work is complete.** O5 added **V040** (Odoo RLS policy normalisation), which is
-> **APPLIED and FROZEN** — real development's migration head is now **V040**. *("No V041 exists" was true
-> until the event-type declaration repair slice: the repository now holds **V041**, data-only, created and
-> tested but **NOT applied to real development**, whose head therefore remains V040.)* V039 is
-> no longer the head; it is frozen applied history beneath V040. See `docs/06_CONNECTOR_FRAMEWORK.md`,
+> **APPLIED and FROZEN** — V040 was real development's migration head from 2026-09-24 until 2026-09-30.
+> V039 is frozen applied history beneath V040.
+>
+> **Current real-development migration head: V041** — `V041__event_type_declaration_seed_repair.sql`,
+> **data-only** (no table, column, default, constraint, index, grant or RLS-policy change), committed in
+> `0523356`, SHA-256 `b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38`, **applied
+> 2026-09-30** through the repository Flyway path, Flyway checksum `2139402412` (installed rank 19). V040
+> remains frozen applied history beneath it. V041 owns only the untouched V018 seed state; in real
+> development the seed-identity connector had already been repaired by
+> `tools/OrqentraEventTypeDeclarationRepair` (24 types, `VALID`), so V041 took its already-repaired **no-op**
+> path — the row and every schema / grant / role / RLS fingerprint were identical before and after. Any
+> future correction is V042 or higher. *(Earlier wording here said V041 was "NOT applied to real development";
+> that was true between `0523356` and the 2026-09-30 application.)* See `docs/06_CONNECTOR_FRAMEWORK.md`,
 > "Item 11 — FINAL CLOSEOUT", for the full slice inventory.
 >
 > *(This block previously read "committed locally and not pushed … Neither O1 nor Item 11 is complete." That

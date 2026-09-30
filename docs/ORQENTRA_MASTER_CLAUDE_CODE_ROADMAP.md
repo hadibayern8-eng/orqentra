@@ -5,9 +5,10 @@
 **Project:** Orqentra\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** the event-type declaration repair implementation commit
-(`fix: repair event type declaration seed state`, on `5cd03bf`): repair tool + V041, pushed. Before it:
-`5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration preflight).\
+**Current functional implementation baseline:** `0523356 fix: repair event type declaration seed state`
+(repair tool + V041, pushed), on `5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration
+preflight). Later documentation-only commits do not move it; the 2026-09-30 live repair and V041 application
+were runtime operations with no commit.\
 **Working methodology:** Audit → Plan → Review → Implement small phase → Test → Review → Commit → Push → Update continuity state
 
 ---
@@ -31,30 +32,31 @@ stale textual status silently overrides an explicitly approved phase decision.
 
 ## CURRENT ROADMAP POSITION
 
-**Current functional implementation baseline: the event-type declaration repair implementation commit**
-(`fix: repair event type declaration seed state`, parent `5cd03bf`). A commit cannot name its own SHA;
-read it from `git log`. Previous functional baseline: `ec07849f968374de71c91a361314ce4773cd9943`.
+**Current functional implementation baseline: `052335620a0f88ac0912c8acb03d6921d4b640fd`**
+(`fix: repair event type declaration seed state`, parent `5cd03bf`). Previous functional baseline:
+`ec07849f968374de71c91a361314ce4773cd9943`.
 
 > **ITEM 12 (AUTHENTICATED INGEST) IS DONE + CLOSED.** S1a → S6 are all pushed and real development was
 > cut over to authenticated ingest on 2026-09-29 (runtime-only, no commit). **Platform Pipeline
 > Hardening** has delivered ten corrections through `948d2bf`, and the **event-type workstream** has
 > delivered the declarable catalog (`fbfdfd8`), fixture alignment (`cecb0e2`), the read-only
 > declaration preflight tool (`ec07849`), and — after an authorized real-data fleet run found one
-> `LEGACY_EMPTY` row — the declaration repair tool and V041 (implemented, NOT executed / applied in real
-> development).
+> `LEGACY_EMPTY` row — the declaration repair tool and V041 (`0523356`), then the live declaration repair
+> and V041's real-development application (both runtime-only, 2026-09-30).
 >
 > **Frontier:**
 > - **DONE:** documentation reconciliation (`5cd03bf`); the authorized real-data fleet preflight (exit `1`,
 >   one `LEGACY_EMPTY` row — the V018-seeded live Odoo connector); the read-only repair design audit; the
 >   repair implementation (`tools/OrqentraEventTypeDeclarationRepair` + data-only
 >   `V041__event_type_declaration_seed_repair.sql`, tested, pushed).
-> - **Real development is unchanged:** migration head still **V040** (V041 NOT applied), the repair tool
->   NOT run, the live Odoo declaration still `LEGACY_EMPTY`.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** real-development repair execution (fresh dry run
->   → `repair --yes` with the approved 24-type list and the dry run's fence → apply V041).
+> - **DONE (runtime-only, 2026-09-30, separately authorized):** the live repair dry run; the live
+>   declaration repair (the live Odoo connector is now `VALID`, 24 types); V041's real-development
+>   application (V040 -> V041, already-repaired no-op path). **Real development's migration head is V041.**
+> - **NEXT — READ ONLY — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** the post-repair real-data `fleet` run of
+>   `tools/OrqentraEventTypeDeclarationPreflight`.
 > - **BLOCKED:** runtime event-type declaration enforcement (validate/classify connector-declaration
->   lookup and rejection of an undeclared `_source_event_type`) — until the repair executes AND a later
->   separately authorized fleet preflight exits `0` with every row `VALID`.
+>   lookup and rejection of an undeclared `_source_event_type`) — until that fleet preflight exits `0` with
+>   every row `VALID`. The live repair and V041 do not by themselves approve enforcement.
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -64,9 +66,11 @@ read it from `git log`. Previous functional baseline: `ec07849f968374de71c91a361
 That was accurate at the S1a/S1b checkpoints of 2026-09-28; it is corrected rather than preserved because
 it is current-navigation text. The S1a/S1b records at the end of this file are kept as dated history.)*
 
-**Current real-development migration head: V040** — `V040__odoo_rls_policy_normalisation.sql`, **APPLIED
-AND FROZEN FOREVER**, SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, Flyway
-checksum `1477635714`. **V041 is ABSENT**; any future SQL correction is V041 or higher, never an edit.
+**Current real-development migration head: V041** — `V041__event_type_declaration_seed_repair.sql`, data-only,
+**APPLIED 2026-09-30** (Flyway checksum `2139402412`, installed rank 19), SHA-256
+`b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38`; now applied history and never edited.
+**V040** (`b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, checksum `1477635714`) remains
+**FROZEN** applied history beneath it. Any future SQL correction is V042 or higher, never an edit.
 
 **Production connector adapters: 2** — `odoo`, and `dynamics365_business_central` (Microsoft Dynamics 365
 Business Central, delivered as the framework proof). The rest of `connectors/` is README placeholders.
@@ -169,13 +173,14 @@ Event-type workstream
                                                      (the V018-seeded live Odoo connector declaring '[]')
            repair design audit                DONE — read-only (live: 24 types from current discovery;
                                                      untouched seed: 3 sale.order types; tool + V041)
-           repair implementation              DONE — repair tool + V041 created and tested, PUSHED
-                                                     (functional baseline); V041 NOT applied to real development
-           real-development repair execution  NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-                                                     (dry run -> repair --yes -> apply V041)
-           post-repair fleet preflight        LATER — separately authorized; must exit 0
-           runtime declaration enforcement    BLOCKED — until the repair executes AND a later authorized
-                                                     fleet preflight exits 0 (every row VALID)
+           repair implementation              DONE — 0523356, PUSHED (functional baseline): repair tool + V041
+           live repair dry run                DONE — 2026-09-30, read-only: every fence matched, ELIGIBLE
+           live declaration repair            DONE — 2026-09-30, runtime-only (no commit): one row, 24 types,
+                                                     VALID, audited (connector.event_type_definitions.repaired)
+           V041 real-development application  DONE — 2026-09-30, runtime-only (no commit): V040 -> V041,
+                                                     Flyway checksum 2139402412; already-repaired no-op path
+           post-repair fleet preflight        NEXT — READ ONLY — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           runtime declaration enforcement    BLOCKED — until that fleet preflight exits 0 (every row VALID)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -190,12 +195,13 @@ Also delivered outside the connector D-series:
 - `7ba0891` security: harden local credential and Vault tooling (post-D5)
 - `c6c05af` feat: add secure company-name tenant login (PRE-D6)
 
-**Migration state: the highest COMMITTED, PUSHED and APPLIED migration is V040**
-(`V040__odoo_rls_policy_normalisation.sql`, Item 11 O5) — applied to real development 2026-09-24, Flyway
-checksum `1477635714`, SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`, exactly
-one successful history row, **FROZEN FOREVER**, pushed in `899a927`. V038 and V039 remain **FROZEN FOREVER**
-as applied history beneath it. **The next migration number is V041 — NOT RESERVED; no V041 exists, on disk
-or in Flyway history.**
+**Migration state: the highest COMMITTED, PUSHED and APPLIED migration is V041**
+(`V041__event_type_declaration_seed_repair.sql`, data-only) — committed in `0523356`, applied to real
+development 2026-09-30, Flyway checksum `2139402412`, SHA-256
+`b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38`. V040 (Item 11 O5; applied 2026-09-24,
+checksum `1477635714`, SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`), V039 and
+V038 remain **FROZEN FOREVER** as applied history beneath it. **The next migration number is V042 — NOT
+RESERVED.** *(Superseded wording: "V040 is the highest … no V041 exists" — true until 2026-09-30.)*
 
 *(This replaced a line describing the O1a checkpoint of 2026-09-14, when V039 was the head and V040 did not
 exist. It was accurate then; it is corrected rather than preserved because it is a CURRENT-state navigation
@@ -4419,7 +4425,7 @@ Transaction-local context only; **no session-scoped tenant context in ingest**. 
 eventually includes the connector id, `enabled = true` and `source_system`, and the RLS organization comes
 from the **authenticated claim, never the request body**. A pool-leak proof remains mandatory.
 
-#### Database, migration and connector truth — unchanged by S1a
+#### Database, migration and connector truth — unchanged by S1a *(HISTORICAL — real development is now at V041, applied 2026-09-30)*
 
 **V040 remains the latest applied and frozen migration**, SHA-256
 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`. **V041 is ABSENT.** S1a added **no
@@ -4644,7 +4650,7 @@ record for everything after the S1b checkpoint above; the S1a/S1b/S2 records abo
 documentation-reconciliation commit that added this section is documentation-only and does not move the
 functional baseline. Detailed evidence lives in the tracked `docs/06_CONNECTOR_FRAMEWORK.md`.*
 
-### Item 12 — authenticated ingest — DONE + CLOSED
+### Item 12 — authenticated ingest — DONE + CLOSED *(migration statements below are HISTORICAL — real development is now at V041)*
 
 | Slice | Commit | Delivered |
 |---|---|---|
@@ -4691,7 +4697,7 @@ permissive placeholders.
 | `fbfdfd8` | adapter declarable event-type catalogs (`OdooEventTypes`, `BusinessCentralEventTypes`) and truthful registration (Slice 1) |
 | `cecb0e2` | repository fixture/harness declaration alignment (18 paths; two adapterless fixtures deliberately excluded as future `UNKNOWN_ADAPTER` cases) |
 | `ec07849` | read-only event-type declaration preflight tool `tools/OrqentraEventTypeDeclarationPreflight/` (`--org` tenant mode under RLS, `fleet` operator mode, explicit READ ONLY transactions, counts-and-status output, exit `0`/`1`/`2`) and a permanent fixture-declaration gate |
-| `fix: repair event type declaration seed state` | event-type declaration repair: `tools/OrqentraEventTypeDeclarationRepair` (dry-run default, `repair --yes`, restricted `orqentra_api` identity only, expected-state fence on discovery snapshot / configuration revision / declaration hash, one-column CAS write, audited) and data-only `V041__event_type_declaration_seed_repair.sql` (owns the untouched V018 seed only) — **current functional implementation baseline**; V041 NOT applied to real development |
+| `fix: repair event type declaration seed state` | event-type declaration repair: `tools/OrqentraEventTypeDeclarationRepair` (dry-run default, `repair --yes`, restricted `orqentra_api` identity only, expected-state fence on discovery snapshot / configuration revision / declaration hash, one-column CAS write, audited) and data-only `V041__event_type_declaration_seed_repair.sql` (owns the untouched V018 seed only) — **current functional implementation baseline** (`0523356`); applied to real development on 2026-09-30 (see Frontier) |
 
 ### Frontier
 
@@ -4702,17 +4708,27 @@ permissive placeholders.
    adapter-backed models, whose complete branch vocabulary is 24 event types; an untouched seed on a fresh
    database falls back to `sale.order` only (3 types). Two coordinated pieces: an operator tool for the live
    row, a data-only V041 for rebuilds.
-4. **Repair implementation** — DONE and PUSHED: `tools/OrqentraEventTypeDeclarationRepair` and
-   `V041__event_type_declaration_seed_repair.sql`, with permanent unit, RLS and migration tests. **V041 is
-   NOT applied to real development (head still V040), the tool has NOT been run there, and the live row is
-   still `LEGACY_EMPTY`.** See docs/06 → "Event-type declaration repair — operator tool and V041".
-5. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** real-development repair execution — a fresh dry run,
-   `repair --yes` with the approved 24-type list and that dry run's fence, then applying V041 (a no-op on the
-   repaired row).
-6. **Gate:** runtime declaration enforcement stays **BLOCKED** until that repair executes AND a later
-   separately authorized fleet preflight exits `0` with every row `VALID`. Then, as separate slices: the
-   validate read-only RLS-scoped PostgreSQL lookup (approved, deferred), the classify lookup, and runtime
-   enforcement.
+4. **Repair implementation** — DONE and PUSHED (`0523356`, the current functional implementation baseline):
+   `tools/OrqentraEventTypeDeclarationRepair` and `V041__event_type_declaration_seed_repair.sql`, with
+   permanent unit, RLS and migration tests. See docs/06 → "Event-type declaration repair — operator tool and V041".
+5. **Live repair dry run** — DONE (separately authorized, 2026-09-30, read-only): state unchanged since the
+   design audit; every fence matched; `ELIGIBLE`.
+6. **Live declaration repair** — DONE (separately authorized, 2026-09-30; runtime-only, no commit): the tool ran
+   `repair --yes` once as the restricted `orqentra_api` identity. Exactly one row changed
+   (`event_type_definitions`, plus the trigger-maintained `updated_at`); one atomic
+   `connector.event_type_definitions.repaired` audit row. The live Odoo connector now declares the 24 approved
+   types — `VALID`, SHA-256 `b6e74a7a66cc69565d71d2b325ab3124ca840fd0d9cf4a1ed474008a3651f126` — with snapshot
+   `b7b42c92-2ba8-4b48-8ccb-a5f562adee6b`, configuration revision 1 = verified revision 1, `GenericActive`.
+7. **V041 real-development application** — DONE (separately authorized, 2026-09-30; runtime-only, no commit):
+   Flyway V040 -> V041 through the repository path (fresh `pg_dump` first), checksum `2139402412`, installed
+   rank 19. V041 took its already-repaired no-op path: the live row's full fingerprint
+   (`6200847e20fc4dfc36a0fb6c1bb81d24`) and every schema / grant / role / RLS fingerprint were identical before
+   and after. **Real development's migration head is V041.**
+8. **NEXT — READ ONLY — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** the post-repair real-data `fleet` run of
+   `tools/OrqentraEventTypeDeclarationPreflight`.
+9. **Gate:** runtime declaration enforcement stays **BLOCKED** until that fleet preflight exits `0` with every
+   row `VALID`. Then, as separate slices: the validate read-only RLS-scoped PostgreSQL lookup (approved,
+   deferred), the classify lookup, and runtime enforcement.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream
