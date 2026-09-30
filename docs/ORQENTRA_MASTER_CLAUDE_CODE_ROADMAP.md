@@ -58,11 +58,12 @@ documentation-only commits do not move the functional baseline.
 > - **DONE / PASS (runtime-only, read-only, 2026-09-30, separately authorized):** the post-repair real-data
 >   `fleet` run of `tools/OrqentraEventTypeDeclarationPreflight` — exit `0`, rows `1`, `VALID=1`, every
 >   other status `0`. **The runtime event-type data gate is SATISFIED.**
-> - **NOT IMPLEMENTED:** runtime event-type declaration enforcement (validate/classify connector-declaration
->   lookup and rejection of an undeclared `_source_event_type`) — the lookups are still permissive
->   placeholders. The PASS satisfies the data gate only; it does not authorize implementation.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **RUNTIME EVENT-TYPE ENFORCEMENT DESIGN /
->   IMPLEMENTATION PLAN** (a plan, not implementation).
+> - **DONE (documentation-only):** the runtime event-type enforcement **design / implementation plan** —
+>   enforce once at `orqentra-validate`; slices E1–E7; open decisions D1–D4 (docs/06 → "Runtime event-type
+>   enforcement — design and implementation plan").
+> - **NOT STARTED:** runtime event-type enforcement **implementation** — the validate and classify lookups are
+>   still permissive placeholders.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY**.
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -188,8 +189,10 @@ Event-type workstream
            post-repair fleet preflight        DONE — 2026-09-30, read-only, runtime-only (no commit): PASS,
                                                      exit 0, rows=1, VALID=1, every other status 0
            runtime event-type data gate       SATISFIED — by that PASS (does not authorize implementation)
-           runtime declaration enforcement    NOT IMPLEMENTED — validate/classify lookups still placeholders
-           enforcement design / impl. plan    NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           enforcement design / impl. plan    DONE — documentation-only: enforce ONCE at validate (docs/06 →
+                                                     "Runtime event-type enforcement — design"); slices E1–E7
+           runtime declaration enforcement    NOT STARTED — validate/classify lookups still placeholders
+           E1 validate contract-read DB auth. NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -4744,10 +4747,17 @@ permissive placeholders.
 9. **Gate:** the runtime event-type **data gate is SATISFIED** by that PASS. Runtime event-type enforcement
    itself is **NOT IMPLEMENTED** (the validate and classify lookups are still permissive placeholders), and
    the PASS does not authorize implementing it.
-10. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **RUNTIME EVENT-TYPE ENFORCEMENT DESIGN /
-    IMPLEMENTATION PLAN** — a plan, not implementation: the validate read-only RLS-scoped PostgreSQL lookup
-    (approved, deferred), the classify lookup, and undeclared-type rejection, each implemented only in a
-    later, separately authorized slice.
+10. **Runtime event-type enforcement design / implementation plan** — DONE (documentation-only, on
+    `46068c0`): enforce **once, at `orqentra-validate`** (connector in the verified organization → stored
+    `source_system` → usable declaration → ordinal membership of `payload._source_event_type`), refusing with the
+    canonical `CONNECTOR_UNKNOWN_EVENT_TYPE`; database failures throw (no DLQ, no commit); new least-privilege
+    role `orqentra_validate` with column-level `SELECT` on `connectors` via an operator grant script — **no V042**;
+    no runtime flag, no cache; classify's placeholder to be retired. Full design, decision matrix, test plan and
+    slices E1–E7 in docs/06 → "Runtime event-type enforcement — design and implementation plan". Open decisions
+    D1–D4 recorded there.
+11. **Enforcement implementation — NOT STARTED.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:**
+    **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY** (operator grant script for `orqentra_validate` + disposable
+    RLS / privilege harness + grant-script guard tests; nothing applied to real development).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

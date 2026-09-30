@@ -6958,8 +6958,9 @@ contract lookups remain permissive placeholders.
    tool itself performs no repair.
 4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved. *(SUPERSEDED — the real-data fleet run found one `LEGACY_EMPTY` row, and the repair was then designed and implemented: see "Event-type declaration repair — operator tool and V041" below. V041 has since been applied to real development — see the operational record at the end of that section.)*
 5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
-   classify lookup, and global undeclared-type rejection. *(Current: the data gate is satisfied; the NEXT step
-   is the design / implementation PLAN for these, under separate authorization — not the implementation.)*
+   classify lookup, and global undeclared-type rejection. *(Current: the data gate is satisfied and the design is
+   DONE — "Runtime event-type enforcement — design and implementation plan" below: ONE validate lookup, the
+   classify lookup is retired rather than wired (pending approval D1). Implementation NOT STARTED; NEXT is E1.)*
 
 **Still open (unchanged by this reconciliation):** no DLQ consumer / review / replay tooling; generic
 `ues_mapping` interpretation; the runtime `retry_policy` / `rate_limit_policy` engine; the store residuals
@@ -7053,6 +7054,375 @@ must not be re-run against a changed repository.
    COMPATIBLE`. Every connector, Flyway-history, column, policy, RLS-flag, grant and role fingerprint and the
    `connectors` write counters were identical before and after. **The runtime event-type data gate is
    SATISFIED.**
-8. **NEXT — requires separate, explicit authorization:** the **runtime event-type enforcement design /
-   implementation plan** — a plan, not implementation. Runtime enforcement is **NOT IMPLEMENTED**; the PASS
-   does not authorize implementing it.
+8. **Runtime event-type enforcement design / implementation plan — DONE** (documentation-only; see the next
+   section). Implementation is **NOT STARTED**; the next slice is **E1**, under separate authorization.
+
+## Runtime event-type enforcement — design and implementation plan (DESIGN ONLY, NOT IMPLEMENTED)
+
+*Design slice ONLY, on documentation baseline `46068c0` (functional baseline `0523356`). No production code, test,
+migration, SQL, grant, role, credential, compose or configuration change was made, and nothing was activated.
+Runtime event-type enforcement is **NOT IMPLEMENTED**; the validate and classify lookups are still the permissive
+placeholders. Declaration data gate: **SATISFIED** (post-repair fleet preflight, 2026-09-30). Enforcement design:
+**DONE** (this section). Enforcement implementation: **NOT STARTED**. Next: **E1** (below), under separate
+authorization.*
+
+### Source facts the design rests on
+
+- **Where the lookup key lives.** Ingest publishes the raw event after the authenticated binding (Item 12): the
+  service token's organization, and `PgConnectorBindingLookup` proving under RLS, as `orqentra_ingest`, that
+  `connector_id` exists in that organization, is enabled, and has exactly the submitted `source_system`. Validate
+  verifies the five headers, the body schema and header/body `organization_id` equality before any tenant work.
+  `payload` is passed through untouched; every adapter stamps `payload._source_event_type`
+  (`OdooModelAdapters`, `BusinessCentralEventMapper`). Resolve and classify spread the event onward, so
+  `organization_id`, `connector_id`, `source_system` and `payload._source_event_type` reach every stage.
+- **No contract version travels.** No envelope header or body field carries a configuration revision, declaration
+  hash or contract version at any stage.
+- **Placeholders.** Validate's `ConnectorContractService.lookup` returns a permissive contract for any non-empty
+  pair (source-system list empty = accept all). Classify's `EventTypeContractService.lookupContract` always returns
+  `null`, which `isEventTypeDeclared` treats as declared (and logs the unverified event type); an empty declared
+  list also means "accept all".
+- **Database access today.** Validate: Redis only, no PostgreSQL. Classify: no Redis, no PostgreSQL. Ingest: the
+  `orqentra_ingest` direct login (NOSUPERUSER, NOBYPASSRLS, NOINHERIT, no memberships, owns nothing, table-level
+  `SELECT` on `connectors`), provisioned by the operator script `infra/docker/postgres/operator/orqentra_ingest_grants.sql`
+  (not Flyway), a DPAPI credential tool and a compose overlay.
+- **RLS.** `connectors` has `ENABLE` + `FORCE ROW LEVEL SECURITY` and the V016 `tenant_isolation` policy on
+  `NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID` — no context, no rows.
+- **Delivery.** Validate and classify consume with KafkaJS `eachMessage` and auto-commit: an offset commits only
+  when the handler resolves; a throw leaves it uncommitted and the record is redelivered. Every terminal refusal
+  awaits its canonical DLQ publication before returning. The contiguous `PartitionCommitTracker` exists only in
+  store.
+- **Declarations.** Registration requires a non-empty list of objects with a non-blank `event_type`, declarable for
+  the adapter and covering its required set; duplicates are not rejected. An update that carries
+  `event_type_definitions` **replaces** the set — so a declaration can be narrowed at any time.
+- **Vocabulary.** The canonical code is **`CONNECTOR_UNKNOWN_EVENT_TYPE`** (`contracts/error-codes.md`, 422 "Event
+  type not declared in connector's event type contract"; `packages/shared-types`; validate's closed DLQ vocabulary;
+  the Master Documentation's validate TARGET). Classify's DLQ vocabulary also holds **`CONNECTOR_UNDECLARED_EVENT_TYPE`**
+  (detail `event_type_contract`) — a synonym that has never been produced in production.
+
+### 1. Enforcement boundary — validate ONLY
+
+**Validate** is the single enforcement point. At that point the organization is verified, the connector binding
+was proven by ingest, and nothing tenant-derived has been produced yet. Validate's checks, in order:
+
+1. the connector exists in the verified organization;
+2. its stored `source_system` equals the event's;
+3. its stored declaration is usable;
+4. `payload._source_event_type` is a member of it.
+
+**Classify does not look anything up.** Its placeholder is retired in a later slice (E4, after approval D1).
+Classify keeps proving what it already proves: resolved-envelope integrity, organization agreement, and rule
+classification over the carrier.
+
+**Resolve, enrich and store** need no declaration lookup.
+
+Why not both stages:
+
+- Resolve runs between the two stages, and has side effects: it writes the entity cache, and in the target
+  architecture canonical entities and merge proposals. A classify refusal would therefore come after work the
+  refusal cannot undo.
+- Without a carried contract version, a second check re-judges an already-accepted event against a possibly
+  narrowed declaration. That makes it a correctness hazard, not defence in depth.
+- It would double the database load, and add a PostgreSQL identity to a service that has none.
+- It does not help against record injection into internal topics either. `service_name` is an integrity
+  assertion, not authentication; Kafka ACLs are that control.
+
+**Ingest was evaluated and rejected as the boundary.** Its role is authentication and binding. Refusing there would
+change its HTTP contract and the dispatch-claim semantics. The Master Documentation places event-contract
+validation in the normalization stages.
+
+### 2. Lookup authority and shape
+
+**Key:**
+
+- the **verified `organization_id`**: the header value, equal to the body's (already checked in validate step 1b);
+- the body **`connector_id`**, which ingest has bound to that organization.
+
+The row is read under that organization's RLS context, with an explicit `organization_id` predicate as defence in
+depth. A forged `connector_id` can therefore only ever match a connector of the same organization.
+
+**Event type:** `payload._source_event_type` only, read verbatim. The lookup never uses `source_raw`, display text
+or an inferred identity.
+
+**SQL:**
+
+```sql
+SELECT source_system, event_type_definitions FROM connectors WHERE id = $1 AND organization_id = $2
+```
+
+It runs inside `BEGIN READ ONLY`, after `set_config('app.current_organization_id', $org, true)`, which makes the
+tenant context transaction-local.
+
+**Returned value:** a narrow `ConnectorEventContract`: `sourceSystem` plus a `ReadonlySet<string>` of declared
+types, or `NotFound`, or `Unusable`. No other column is selected or returned.
+
+**Structural rule:** the same as the preflight classifier.
+
+- The declaration must be a JSON array.
+- Every entry must be an object whose `event_type` is a non-blank string, kept exactly as stored.
+- Any invalid entry makes the whole declaration **unusable**, and an empty array is **unusable**. The old "empty =
+  accept all" behaviour is removed.
+- Duplicate entries are harmless: set membership.
+
+**Matching** is ordinal: exact code-unit equality, with no trim, case folding or Unicode normalization.
+
+**Deliberately excluded from the contract:**
+
+- `enabled`: ingest checks it at submission, and refusing an already-accepted event because the connector was
+  disabled later would turn a declaration check into execution eligibility;
+- configuration revision and verified revision;
+- ownership / eligibility state;
+- pending mutations.
+
+**Missing row:** "does not exist", "belongs to another tenant" and "hidden by RLS" are all zero rows and all the
+same `NotFound` outcome.
+
+### 3. Database / RLS design (E1)
+
+**Role:** a new direct login, **`orqentra_validate`**. Its password is validate's alone.
+
+- **Attributes:** `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`.
+- **Memberships and ownership:** zero memberships; owns nothing.
+- **Privileges:**
+  - `CONNECT` on the database and `USAGE` on schema `public`;
+  - **column-level** `SELECT (id, organization_id, source_system, event_type_definitions) ON public.connectors`
+    and nothing else.
+
+  This is narrower than `orqentra_ingest`'s table-level grant: `credential_ref`, `configuration`, `ues_mapping`
+  and every other column stay unreadable.
+
+**Provisioning:**
+
+- The grants live in a new operator script, `infra/docker/postgres/operator/orqentra_validate_grants.sql`. It
+  follows the ingest pattern: a pre-grant fail-closed posture guard, revoke-then-grant, idempotent, and no
+  password.
+- The role is created out-of-band by a credential tool (E5).
+
+**V042 is NOT required.** There is no schema change and no data change, and in this repository grants and roles
+are operator scripts, never Flyway migrations.
+
+**Pool:**
+
+- a small dedicated `pg` pool: at most 5 connections (validate processes one message per partition assignment at
+  a time);
+- 3 s connection timeout, 3 s `statement_timeout`, and `application_name` `orqentra-validate`;
+- idle errors are swallowed with a fixed message.
+
+**Transaction handling:** one checked-out client and one transaction per lookup. The client is destroyed unless
+COMMIT or ROLLBACK is observed to have ended the transaction. This is the `PgConnectorBindingLookup` discipline.
+
+### 4. Decision matrix (validate)
+
+| condition | validate action | classify action | DLQ? | offset commit? | transient? | reason / detail code |
+|---|---|---|---|---|---|---|
+| declared type | publish validated → mark dedup | normal | no | yes, after publish + mark | — | — |
+| undeclared type | refuse | never sees it | yes | yes, only after DLQ publish + mark | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `event_type_contract` |
+| carrier missing | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `event_type_contract` |
+| carrier empty string | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `event_type_contract` |
+| carrier not a string / payload not an object | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `event_type_contract` |
+| stored declaration empty | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract` |
+| stored declaration malformed | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract` |
+| duplicate stored entries | treated as one set | — | no | normal | — | — |
+| connector not found under RLS (missing / foreign / hidden) | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract` |
+| stored `source_system` ≠ event's | refuse | — | yes | after DLQ | no | `CONNECTOR_UNKNOWN_EVENT_TYPE` / `body.source_system` |
+| database unavailable | throw | — | **no** | **no**, redelivered | yes | none (closed log only) |
+| database timeout | throw | — | **no** | **no** | yes | none |
+| permission / configuration / tenant-context error, row-shape error | throw | — | **no** | **no** | yes (operator fault) | none |
+| DLQ publish fails | throw | — | — | **no** | yes | — |
+
+Notes on the matrix:
+
+- **Precedence:** connector → source system → declaration usable → carrier and membership.
+- **Detail codes:**
+  - `event_type_contract` is the one additive entry in validate's closed detail vocabulary
+    (`dlq_schema_version` unchanged).
+  - `connector_contract` and `body.source_system` already exist in it.
+- **Duplicate events** are still skipped by the existing dedup check, before any lookup.
+- **Why an empty or malformed declaration is terminal, not held:**
+  - Raw partitions are keyed `org:connector` and shared by tenants. Holding the partition would let one tenant's
+    corrupt row stall other tenants.
+  - Registration forbids both states, and the fleet preflight is the operator control that detects them.
+  - Validate additionally logs the closed flag `declaration_unusable` with the connector id, so operators can
+    tell this case apart from "connector not found".
+
+### 5. In-flight contract change
+
+Enforcing once at validate removes the validate→classify race. **A declaration change takes effect at validate
+time**:
+
+- an event already past validate is never re-judged downstream;
+- a raw event not yet validated is judged against the declaration in force when validate reads it. This is the
+  intended meaning of narrowing a declaration.
+
+The design adds no envelope field. Carrying a fingerprint would touch the resolve, classify, enrich and store
+schemas for no benefit once only one stage decides.
+
+### 6. DLQ, delivery and privacy
+
+**DLQ record:**
+
+- **Topic:** `orqentra.dlq.pipeline`.
+- **Envelope:** the canonical record, `dlq_schema_version` 1, `refused_by` `orqentra-validate`.
+- **Organization and identifiers:** the record carries the verified `organization_id` (`organization_verified`
+  true), with `connector_id`, `source_event_id` and `source_idempotency_key` re-checked canonical. This is
+  already the case for `CONNECTOR_UNKNOWN_EVENT_TYPE`.
+- **Never written:** the event type, the payload, `source_raw` and any declaration content. The schema has no
+  field for any of them.
+
+**Ordering:** DLQ publish → dedup mark → return, so the offset is commit-eligible only after both. A database
+failure throws and never produces a DLQ record. This is the existing throw-and-redeliver contract (KafkaJS
+retries, then the consumer restarts from the last committed offset). No retry engine is added.
+
+**Logging:** closed fields only. Never logged: the event type value, the payload, `source_raw`, declaration JSON,
+SQL, parameters, or driver / server error text.
+
+### 7. Discovery / declaration drift
+
+**The risk:** the stored declaration is static, but an Odoo discovery refresh plus a model-selection change can make
+the adapter emit a type that is not declared.
+
+**After enforcement:** such events are refused as `CONNECTOR_UNKNOWN_EVENT_TYPE` / `event_type_contract`. The
+operator sees the DLQ record and validate's warn log, both naming the connector.
+
+**Recovery:**
+
+- The operator updates the declaration through the existing connector update API. That path is validated
+  against the adapter catalog, and replaces the set.
+- Refused events are **not** replayed automatically. Recovering them is the existing DLQ-consumer / replay debt,
+  and while that debt stands, recovery depends on raw-topic retention.
+
+**Scope:** enforcement can ship first, because the live declaration covers the audited discovery selection. The
+E6 cutover re-verifies that the latest discovery snapshot is still the audited one. A discovery-coverage guard,
+which would refuse a model selection whose types are undeclared (or offer an audited declaration expansion), is
+**later hardening H1**. Nothing expands a declaration automatically.
+
+### 8. Performance
+
+- **First implementation: no cache.** One short read-only transaction per non-duplicate event. Correctness comes
+  first, and a stale cache that has missed a widened declaration would wrongly refuse events terminally.
+- **Later H2:** an in-process cache keyed by `(organization_id, connector_id)`, with a short TTL. It must never
+  let a stale refusal become terminal. There is no Redis for this.
+
+### 9. Configuration and activation
+
+**Configuration:**
+
+- **Keys:** `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` (literal `orqentra_validate`) and
+  `POSTGRES_PASSWORD`. They are validated at startup, like ingest's.
+- **Secret delivery:** DPAPI-stored credential → one `docker compose` child environment → `${...:?}` in a compose
+  overlay. There are no secrets in tracked files, and `.env` is not a source.
+
+**Startup:**
+
+- A read-only posture check, like ingest's, must pass: the role name, every attribute, zero memberships, owns
+  nothing, the exact column `SELECT` set, no other column readable, and no write verb.
+- A missing configuration or a failed posture check refuses start. There is **no permissive fallback**.
+
+**Activation:**
+
+- There is **no runtime feature flag**, so there is no permanent bypass. Activation is deploying the enforcing
+  build with its credentials (E6), and rollback is the previous image (a documented runbook step, not a switch).
+- After E3, a validate image rebuilt without database configuration refuses to start, as the ingest S5 image does.
+- There is no observe-only mode. The declaration data gate already played that role over stored data, and E6
+  re-runs it immediately before cutover.
+
+### 10. Permanent test plan
+
+**Unit tests:**
+
+- ordinal match, including case, whitespace and Unicode-variant near-misses;
+- refusal of an undeclared type;
+- missing, empty and non-string carriers, and a non-object payload;
+- empty, non-array and invalid-entry declarations;
+- duplicate declaration entries;
+- a source-system mismatch;
+- precedence;
+- no `source_raw` fallback: a correct type placed only in `source_raw` is refused;
+- closed result and error objects that carry no value.
+
+**Real PostgreSQL / RLS tests** (disposable cluster, as the direct `orqentra_validate` login, running the committed
+grant script):
+
+- reads its own tenant's contract;
+- a foreign tenant is indistinguishable from missing;
+- without context, zero rows;
+- the context is transaction-local: nothing leaks to the next borrower;
+- `credential_ref`, `configuration`, `ues_mapping` and `SELECT *` are denied;
+- other tables are denied;
+- every write verb is denied;
+- `NOSUPERUSER`, `NOBYPASSRLS` and `NOINHERIT` hold, with no memberships;
+- the grant script refuses a role with a non-compliant posture;
+- the startup posture check refuses each deviation.
+
+**Kafka / delivery tests** (disposable Kafka, Redis and PostgreSQL):
+
+- an undeclared event reaches the DLQ, and its offset commits only after the DLQ publish and the dedup mark;
+- a DLQ publish failure prevents the commit;
+- a database outage prevents the commit, produces **no** DLQ record, and the record is redelivered after
+  recovery;
+- a declared event flows to the validated topic.
+
+**Privacy tests:**
+
+- no event type, payload, `source_raw`, declaration or credential in any log or DLQ record;
+- a foreign connector produces the same outcome as a missing one.
+
+**Mutation probes that must fail tests:**
+
+- bypassing the lookup;
+- case-insensitive comparison;
+- reading `source_raw`;
+- committing before the DLQ publish;
+- turning a database failure into a DLQ refusal;
+- removing the tenant context, or making it session-level;
+- a privileged or `BYPASSRLS` role;
+- a table-level or wider grant;
+- ignoring a missing carrier;
+- restoring "empty = accept all";
+- dropping the source-system check.
+
+**Existing suites that must stay green:**
+
+- **validate:** `validation.service.spec`, `dlq-record.spec`, `raw-envelope.spec`,
+  `structural-verification.integration.spec`, `delivery-integrity.integration.spec`, `kafka.module.spec`,
+  `redis.service.spec`, `health.controller.spec`; harnesses `scripts/test-validate-structural-harness.ps1` and
+  `scripts/test-validate-delivery-harness.ps1`;
+- **classify:** `classification.service.spec`, `event-type-contract.service.spec`, `event-type-carrier.spec`,
+  `dlq-record.spec`, `resolved-envelope.spec`, `structural-verification.integration.spec`; harness
+  `scripts/test-classify-structural-harness.ps1`;
+- the resolve and enrich `dlq-record.spec`, which pin cross-service vocabularies;
+- `scripts/test-pipeline-dlq-contract.ps1` and `scripts/test-pipeline-producer-headers.ps1`;
+- the ingest suites plus `scripts/test-ingest-rls-harness.ps1` and `scripts/test-ingest-binding-rls-harness.ps1`
+  (they share the cluster-wide role namespace);
+- `OrqentraApi.Tests` in full (Tenancy, Migration, including `IngestGrantScriptGuardTests` and the migration
+  freezes, and the preflight / repair tests).
+
+### 11. Implementation slices
+
+| slice | purpose | expected files / components | tests / proof | activation | dependency |
+|---|---|---|---|---|---|
+| **E1** | validate contract-read database authority | new `infra/docker/postgres/operator/orqentra_validate_grants.sql`; new disposable-cluster harness `scripts/test-validate-contract-rls-harness.ps1`; a grant-script guard test in `OrqentraApi.Tests/Migration` | real-PostgreSQL privilege / RLS proofs and grant-script guards (section 10); the harness's own mutation probes | none: nothing applied to real development, no role created there | design approval |
+| **E2** | validate contract lookup + pure decision core, NOT mounted | `orqentra-validate`: `pg` dependency; `PgConnectorContractLookup` (the SQL from section 2); `ConnectorEventContract` parsing; the pure decision function; carrier reader | unit tests + real-PostgreSQL integration tests as `orqentra_validate` on the disposable cluster; the placeholder stays wired, so behaviour is unchanged | none | E1 |
+| **E3** | mount enforcement in validate | `validation.service.ts` (replace the placeholder); remove `ConnectorContractService`; env loader + pool + startup posture check; validate DLQ detail `event_type_contract` (the schema's validate branch + `dlq-event.interface.ts`); `test-pipeline-dlq-contract.ps1` update | Kafka / delivery / privacy tests in disposable Kafka + Redis + PostgreSQL; the mutation probes; existing validate suites | code-complete; not deployed | E2 |
+| **E4** | retire classify's placeholder | remove `EventTypeContractService` and its permissive fallback and event-type log; the classify DLQ vocabulary decision; Master Documentation classify TARGET amendment | classify suites + `test-pipeline-dlq-contract.ps1`; proof that classify has no lookup | no behaviour change (already permissive) | E3 + approval **D1** |
+| **E5** | credential + runtime tooling | `scripts/validate-db-credential.ps1` (DPAPI, provision-role runs the committed E1 script unmodified); compose overlay for validate; runtime tool (render / activate / rollback / status) | tool tests modelled on `test-ingest-db-credential.ps1` / `test-ingest-runtime.ps1` | none | E3 |
+| **E6** | real-development cutover (runtime-only, separately authorized) | none in Git | pre-checks: fleet preflight exit 0, latest discovery snapshot == audited, V041 head, posture; then provision, grant, deploy; before/after fingerprints | **ACTIVATES** enforcement | E5 (+ E4 if approved first) |
+| **E7** | closeout | docs | — | — | E6 |
+
+**Later hardening:** H1, the discovery / declaration coverage guard; H2, the contract cache; the existing
+DLQ-consumer / replay debt.
+
+**Exact next slice: E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY.** It is the smallest step that everything else
+depends on. It proves the least-privilege, RLS-scoped read before any service code relies on it, and it changes
+no runtime behaviour.
+
+### 12. Open decisions requiring approval
+
+- **D1.** Enforce once, at validate, and retire classify's lookup placeholder together with its synonym
+  `CONNECTOR_UNDECLARED_EVENT_TYPE`. This amends the Master Documentation's classify TARGET, and is therefore an
+  architecture change.
+- **D2.** The Master Documentation's validate TARGET also says refusals are "logged to the connector's sync log".
+  The recommendation is to defer that. The canonical DLQ record plus validate's closed log are the record, because
+  a sync-log write would give a pipeline role a write grant.
+- **D3.** Approve the new runtime role `orqentra_validate` and its column-level grant.
+- **D4.** Ship enforcement before the discovery-coverage guard H1, with the E6 pre-check that discovery is
+  unchanged. The alternative is to require H1 first.
