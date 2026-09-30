@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace OrqentraApi.Connectors.Framework;
 
 /// <summary>
@@ -80,8 +82,76 @@ public sealed record ConnectorAdapterDescriptor
     ///
     /// Compared ORDINALLY, like every other registration set: <c>Sales_Order_Upserted</c> is a different
     /// identifier, not a spelling of <c>sales_order_upserted</c>.
+    ///
+    /// When <see cref="DeclarableEventTypes"/> is also set, every required type must be one of its members
+    /// — a minimum the adapter does not permit declaring would make every registration impossible.
     /// </summary>
-    public IReadOnlySet<string>? RequiredEventTypes { get; init; }
+    public IReadOnlySet<string>? RequiredEventTypes
+    {
+        get => _requiredEventTypes;
+        init
+        {
+            _requiredEventTypes = value;
+            AssertRequiredWithinDeclarable();
+        }
+    }
+
+    /// <summary>
+    /// The CLOSED catalog of event types this adapter permits a connector registration to DECLARE, or null
+    /// to leave declaration membership unchecked against the adapter.
+    ///
+    /// A PERMITTED VOCABULARY, NOT A MINIMUM. A registration may declare any SUBSET of it; what it may not do
+    /// is declare an identifier outside it. The minimum, where an adapter has one, is
+    /// <see cref="RequiredEventTypes"/> — an independent rule. An adapter whose emitted families depend on
+    /// per-connector discovery (Odoo) publishes a catalog and NO minimum; an adapter whose families are fixed
+    /// for every tenant (Business Central) publishes both.
+    ///
+    /// ONE PRODUCTION SOURCE. The entries are the same instances the adapter's own mapper stamps onto the
+    /// events it emits, so the permitted vocabulary and the emitted vocabulary cannot drift apart. Compared
+    /// ORDINALLY: no trimming, no case folding, no Unicode normalization.
+    ///
+    /// Invariants, enforced at construction: identifiers are unique, and every
+    /// <see cref="RequiredEventTypes"/> entry is a member. A malformed catalog is refused, never repaired.
+    /// </summary>
+    public IReadOnlyList<DeclarableEventType>? DeclarableEventTypes
+    {
+        get => _declarableEventTypes;
+        init
+        {
+            if (value is not null)
+            {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in value)
+                {
+                    if (entry is null)
+                    {
+                        throw new ConnectorAdapterRegistrationException(
+                            $"The declarable event-type catalog for source system '{SourceSystem}' contains a null entry.");
+                    }
+
+                    if (!seen.Add(entry.EventType))
+                    {
+                        throw new ConnectorAdapterRegistrationException(
+                            $"The declarable event-type catalog for source system '{SourceSystem}' declares " +
+                            $"'{entry.EventType}' more than once. Catalog identifiers must be unique.");
+                    }
+                }
+
+                _declarableIdentifiers = seen.ToFrozenSet(StringComparer.Ordinal);
+            }
+            else
+            {
+                _declarableIdentifiers = null;
+            }
+
+            _declarableEventTypes = value;
+            AssertRequiredWithinDeclarable();
+        }
+    }
+
+    private readonly IReadOnlySet<string>? _requiredEventTypes;
+    private readonly IReadOnlyList<DeclarableEventType>? _declarableEventTypes;
+    private readonly FrozenSet<string>? _declarableIdentifiers;
 
     public bool Supports(ConnectorCapabilities capability) => Capabilities.HasFlag(capability);
 
@@ -115,6 +185,48 @@ public sealed record ConnectorAdapterDescriptor
             .Where(required => !declared.Contains(required))
             .Order(StringComparer.Ordinal)
             .ToList();
+    }
+
+    /// <summary>
+    /// How many of <paramref name="declaredEventTypes"/> are NOT members of the declarable catalog, compared
+    /// ordinally with no normalization. Zero when the adapter publishes no catalog (unchecked).
+    ///
+    /// Returns a COUNT, never the offending values: those are unconstrained caller input, and the refusal
+    /// must not echo them.
+    /// </summary>
+    public int CountUndeclarableEventTypes(IEnumerable<string> declaredEventTypes)
+    {
+        ArgumentNullException.ThrowIfNull(declaredEventTypes);
+
+        if (_declarableIdentifiers is null) return 0;
+
+        return declaredEventTypes.Count(declared => declared is null || !_declarableIdentifiers.Contains(declared));
+    }
+
+    /// <summary>
+    /// The declarable identifiers in a stable ordinal order — server-owned values a refusal may name. Empty
+    /// when the adapter publishes no catalog.
+    /// </summary>
+    public IReadOnlyList<string> DeclarableEventTypeIdentifiers()
+        => _declarableIdentifiers is null
+            ? []
+            : _declarableIdentifiers.Order(StringComparer.Ordinal).ToList();
+
+    private void AssertRequiredWithinDeclarable()
+    {
+        if (_declarableIdentifiers is null || _requiredEventTypes is null) return;
+
+        var outside = _requiredEventTypes
+            .Where(required => !_declarableIdentifiers.Contains(required))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+
+        if (outside.Count > 0)
+        {
+            throw new ConnectorAdapterRegistrationException(
+                $"Source system '{SourceSystem}' requires event types its declarable catalog does not permit: " +
+                $"{string.Join(", ", outside)}. Every required event type must be a catalog member.");
+        }
     }
 
     private static bool Accepts(IReadOnlySet<string>? declared, string value)

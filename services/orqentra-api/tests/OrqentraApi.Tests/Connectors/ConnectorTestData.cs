@@ -30,7 +30,7 @@ public static class ConnectorTestData
         [
             new EventTypeDefinition
             {
-                EventType          = "inventory_threshold",
+                EventType          = "delivery_snapshot",
                 DefaultCategory    = "operational",
                 DefaultSubcategory = "inventory",
                 DefaultSeverity    = "warning",
@@ -67,7 +67,7 @@ public static class ConnectorTestData
         [
             new EventTypeDefinition
             {
-                EventType = "inv", DefaultCategory = "ops",
+                EventType = "invoice_posted", DefaultCategory = "ops",
                 DefaultSubcategory = "inv", DefaultSeverity = "info",
             }
         ],
@@ -88,7 +88,7 @@ public static class ConnectorTestData
         [
             new EventTypeDefinition
             {
-                EventType = "inv", DefaultCategory = "ops",
+                EventType = "invoice_posted", DefaultCategory = "ops",
                 DefaultSubcategory = "inv", DefaultSeverity = "info",
             }
         ],

@@ -55,7 +55,7 @@
     },
     "event_type_definitions": {
       "type": "array",
-      "description": "All event types this connector can produce. CURRENT enforcement is at REGISTRATION: an adapter that declares required event types refuses a registration or explicit update omitting them. TARGET enforcement is global rejection of undeclared types at orqentra-validate, which is not yet implemented.",
+      "description": "The event types this connector declares (its future runtime allowlist). CURRENT enforcement is at REGISTRATION: when the adapter publishes a declarable catalog, every declared event_type must be a member (ordinal; a subset is allowed; only event_type is checked, default_* stays caller-configurable), and when the adapter declares required event types, a registration or explicit update omitting them is refused. TARGET enforcement is global rejection of undeclared types at orqentra-validate, which is not yet implemented.",
       "items": {
         "type": "object",
         "required": ["event_type", "default_category", "default_subcategory", "default_severity"],

@@ -67,7 +67,7 @@ public sealed class OdooGenericLifecycleTests
         [
             new EventTypeDefinition
             {
-                EventType = "order_created",
+                EventType = "sale_order_created",
                 DefaultCategory = "financial",
                 DefaultSubcategory = "order_created",
                 DefaultSeverity = "info",

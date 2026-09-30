@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using OrqentraApi.Connectors.Framework;
 
 namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 
@@ -36,4 +37,24 @@ public static class BusinessCentralEventTypes
     /// </summary>
     public static readonly FrozenSet<string> Required =
         new[] { SalesOrderUpserted, InventoryLedgerEntryUpserted }.ToFrozenSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A sales-order version, with the classification hints the mapper stamps onto it. The identifier is
+    /// the constant above; the metadata lives ONLY here — <see cref="BusinessCentralEventMapper"/> reads
+    /// every field it emits for this family from this entry.
+    /// </summary>
+    public static readonly DeclarableEventType SalesOrderUpsertedDefinition =
+        new(SalesOrderUpserted, "commercial", "sales_order", "info", []);
+
+    /// <summary>An item-ledger-entry version, with the classification hints the mapper stamps onto it.</summary>
+    public static readonly DeclarableEventType InventoryLedgerEntryUpsertedDefinition =
+        new(InventoryLedgerEntryUpserted, "inventory", "item_ledger_entry", "info", []);
+
+    /// <summary>
+    /// The DECLARABLE catalog — what a Business Central registration may declare. It equals the
+    /// <see cref="Required"/> minimum because both families are emitted for every tenant, so there is no
+    /// optional extra to declare.
+    /// </summary>
+    public static readonly IReadOnlyList<DeclarableEventType> Declarable =
+        Array.AsReadOnly(new[] { SalesOrderUpsertedDefinition, InventoryLedgerEntryUpsertedDefinition });
 }

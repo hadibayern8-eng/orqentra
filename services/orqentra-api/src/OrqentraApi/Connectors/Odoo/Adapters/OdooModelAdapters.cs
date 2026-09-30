@@ -1,4 +1,5 @@
 // ModelDomain lives in OrqentraApi.Connectors.Odoo (OdooDiscoveryModels.cs)
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
 using static OrqentraApi.Connectors.Odoo.Adapters.OdooRecordReader;
 
@@ -75,8 +76,7 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
     protected static object BuildBaseEvent(
         string connectorId, string organizationId,
         string eventTime, string sourceRaw,
-        string eventType, string recordId, string model,
-        string category, string subcategory, string syncKind,
+        DeclarableEventType eventType, string recordId, string model, string syncKind,
         string writeDate, object rawPayload,
         string? displayTitle = null, string? displaySubtitle = null,
         EventTimeInfo? eti = null)
@@ -90,12 +90,12 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
             source_raw      = sourceRaw,
             payload         = new
             {
-                _source_event_type            = eventType,
+                _source_event_type            = eventType.EventType,
                 _source_record_id             = recordId,
                 _source_record_model          = model,
-                _category                     = category,
-                _subcategory                  = subcategory,
-                _preliminary_severity         = "info",
+                _category                     = eventType.DefaultCategory,
+                _subcategory                  = eventType.DefaultSubcategory,
+                _preliminary_severity         = eventType.DefaultSeverity,
                 _sync_kind                    = syncKind,
                 _display_title                = displayTitle ?? sourceRaw,
                 _display_subtitle             = displaySubtitle,
@@ -152,9 +152,9 @@ public sealed class OdooPartnerAdapter : OdooAdapterBase
         var writeDate = eti.Value;
         var custRank  = GetInt(r, "customer_rank");
         var suppRank  = GetInt(r, "supplier_rank");
-        var eventType = custRank > 0 ? "customer_snapshot"
-                      : suppRank > 0 ? "vendor_snapshot"
-                      : "partner_snapshot";
+        var eventType = custRank > 0 ? OdooEventTypes.CustomerSnapshot
+                      : suppRank > 0 ? OdooEventTypes.VendorSnapshot
+                      : OdooEventTypes.PartnerSnapshot;
 
         var prefix    = custRank > 0 ? "Customer" : suppRank > 0 ? "Vendor" : "Partner";
         var sourceRaw = $"{prefix}: {name}";
@@ -176,9 +176,9 @@ public sealed class OdooPartnerAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            eventType, id.ToString(), ModelName, "master_data", "partner", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -226,9 +226,9 @@ public sealed class OdooProductTemplateAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "product_snapshot", id.ToString(), ModelName, "master_data", "product", SyncKind, writeDate, payload,
+            OdooEventTypes.ProductSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "product_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.ProductSnapshot.EventType);
     }
 }
 
@@ -269,9 +269,9 @@ public sealed class OdooProductVariantAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "product_snapshot", id.ToString(), ModelName, "master_data", "product", SyncKind, writeDate, payload,
+            OdooEventTypes.ProductSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "product_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.ProductSnapshot.EventType);
     }
 }
 
@@ -312,9 +312,9 @@ public sealed class OdooPricelistAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "pricelist_snapshot", id.ToString(), ModelName, "commercial", "pricing", SyncKind, writeDate, payload,
+            OdooEventTypes.PricelistSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "pricelist_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.PricelistSnapshot.EventType);
     }
 }
 
@@ -363,9 +363,9 @@ public sealed class OdooPricelistItemAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "pricelist_item_snapshot", id.ToString(), ModelName, "commercial", "pricing", SyncKind, writeDate, payload,
+            OdooEventTypes.PricelistItemSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "pricelist_item_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.PricelistItemSnapshot.EventType);
     }
 }
 
@@ -395,9 +395,9 @@ public sealed class OdooSaleOrderAdapter : OdooAdapterBase
 
         var eventType = state switch
         {
-            "cancel" => "sale_order_cancelled",
-            "sale"   => "sale_order_confirmed",
-            _        => "sale_order_created",
+            "cancel" => OdooEventTypes.SaleOrderCancelled,
+            "sale"   => OdooEventTypes.SaleOrderConfirmed,
+            _        => OdooEventTypes.SaleOrderCreated,
         };
 
         var partnerName  = GetM2OName(r, "partner_id");
@@ -427,9 +427,9 @@ public sealed class OdooSaleOrderAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eventDate, sourceRaw,
-            eventType, id.ToString(), ModelName, "commercial", "sales", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -482,9 +482,9 @@ public sealed class OdooSaleOrderLineAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "sale_order_line_snapshot", id.ToString(), ModelName, "commercial", "sales_line", SyncKind, writeDate, payload,
+            OdooEventTypes.SaleOrderLineSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "sale_order_line_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.SaleOrderLineSnapshot.EventType);
     }
 }
 
@@ -508,7 +508,7 @@ public sealed class OdooCrmLeadAdapter : OdooAdapterBase
         var eti         = ResolveEventTime(r, "write_date", null, tz, dtFmt);
         var writeDate   = eti.Value;
         var active      = IsMissing(r, "active") || GetBool(r, "active");
-        var eventType   = active ? "opportunity_snapshot" : "opportunity_lost";
+        var eventType   = active ? OdooEventTypes.OpportunitySnapshot : OdooEventTypes.OpportunityLost;
         var partnerName = GetM2OName(r, "partner_id");
         var revenue     = GetDouble(r, "expected_revenue");
         var sourceRaw   = $"Opportunity: {name}";
@@ -532,9 +532,9 @@ public sealed class OdooCrmLeadAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            eventType, id.ToString(), ModelName, "commercial", "crm", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -569,10 +569,10 @@ public sealed class OdooInvoiceAdapter : OdooAdapterBase
             && dueDate < DateTimeOffset.UtcNow
             && paymentState != "paid";
 
-        var eventType = paymentState == "paid" ? "invoice_paid"
-                      : isOverdue              ? "invoice_overdue"
-                      : state == "posted"      ? "invoice_posted"
-                      : "invoice_snapshot";
+        var eventType = paymentState == "paid" ? OdooEventTypes.InvoicePaid
+                      : isOverdue              ? OdooEventTypes.InvoiceOverdue
+                      : state == "posted"      ? OdooEventTypes.InvoicePosted
+                      : OdooEventTypes.InvoiceSnapshot;
 
         var partnerName = GetM2OName(r, "partner_id");
         var amountTotal = GetDouble(r, "amount_total");
@@ -602,9 +602,9 @@ public sealed class OdooInvoiceAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, invoiceDate, sourceRaw,
-            eventType, id.ToString(), ModelName, "finance", "invoice", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -652,9 +652,9 @@ public sealed class OdooPaymentAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, payDate, sourceRaw,
-            "payment_received", id.ToString(), ModelName, "finance", "payment", SyncKind, writeDate, payload,
+            OdooEventTypes.PaymentReceived, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "payment_received");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.PaymentReceived.EventType);
     }
 }
 
@@ -702,9 +702,9 @@ public sealed class OdooMoveLineAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eti.Value, sourceRaw,
-            "journal_line_snapshot", id.ToString(), ModelName, "finance", "journal_line", SyncKind, writeDate, payload,
+            OdooEventTypes.JournalLineSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "journal_line_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.JournalLineSnapshot.EventType);
     }
 }
 
@@ -733,9 +733,9 @@ public sealed class OdooMailActivityAdapter : OdooAdapterBase
             ? writeDate : NormalizeDate(r, "date_deadline", tz, dtFmt);
         var state     = GetStr(r, "state");
 
-        var eventType = state == "overdue" ? "activity_overdue"
-                      : state == "done"    ? "activity_done"
-                      : "activity_created";
+        var eventType = state == "overdue" ? OdooEventTypes.ActivityOverdue
+                      : state == "done"    ? OdooEventTypes.ActivityDone
+                      : OdooEventTypes.ActivityCreated;
 
         var typeName    = GetM2OName(r, "activity_type_id");
         var summary     = GetStr(r, "summary");
@@ -766,9 +766,9 @@ public sealed class OdooMailActivityAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            eventType, id.ToString(), ModelName, "productivity", "activity", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -793,7 +793,7 @@ public sealed class OdooStockPickingAdapter : OdooAdapterBase
         var name        = GetStr(r, "name");
         var state       = GetStr(r, "state");
         var writeDate   = NormalizeDate(r, "write_date", tz, dtFmt);
-        var eventType   = state == "done" ? "delivery_done" : "delivery_snapshot";
+        var eventType   = state == "done" ? OdooEventTypes.DeliveryDone : OdooEventTypes.DeliverySnapshot;
         // Use done timestamp when delivered; otherwise planned date; fallback to write_date.
         var primaryDateField = state == "done" ? "date_done" : "scheduled_date";
         var eti         = ResolveEventTime(r, primaryDateField, "write_date", tz, dtFmt);
@@ -817,9 +817,9 @@ public sealed class OdooStockPickingAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eti.Value, sourceRaw,
-            eventType, id.ToString(), ModelName, "inventory", "picking", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -864,9 +864,9 @@ public sealed class OdooStockMoveAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "stock_move_snapshot", id.ToString(), ModelName, "inventory", "stock_move", SyncKind, writeDate, payload,
+            OdooEventTypes.StockMoveSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "stock_move_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.StockMoveSnapshot.EventType);
     }
 }
 
@@ -892,7 +892,7 @@ public sealed class OdooPurchaseOrderAdapter : OdooAdapterBase
         var state       = GetStr(r, "state");
         var writeDate   = NormalizeDate(r, "write_date", tz, dtFmt);
         var eti         = ResolveEventTime(r, "date_approve", "write_date", tz, dtFmt);
-        var eventType   = state == "purchase" ? "purchase_order_confirmed" : "purchase_order_snapshot";
+        var eventType   = state == "purchase" ? OdooEventTypes.PurchaseOrderConfirmed : OdooEventTypes.PurchaseOrderSnapshot;
         var partnerName = GetM2OName(r, "partner_id");
         var amountTotal = GetDouble(r, "amount_total");
         var currency    = GetM2OName(r, "currency_id");
@@ -917,9 +917,9 @@ public sealed class OdooPurchaseOrderAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eti.Value, sourceRaw,
-            eventType, id.ToString(), ModelName, "procurement", "purchase", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -945,7 +945,7 @@ public sealed class OdooPosOrderAdapter : OdooAdapterBase
         var state       = GetStr(r, "state");
         var writeDate   = NormalizeDate(r, "write_date", tz, dtFmt);
         var eti         = ResolveEventTime(r, "date_order", "write_date", tz, dtFmt);
-        var eventType   = state == "paid" ? "pos_order_paid" : "pos_order_snapshot";
+        var eventType   = state == "paid" ? OdooEventTypes.PosOrderPaid : OdooEventTypes.PosOrderSnapshot;
         var partnerName = GetM2OName(r, "partner_id");
         var amountTotal = GetDouble(r, "amount_total");
         var currency    = GetM2OName(r, "currency_id");
@@ -970,9 +970,9 @@ public sealed class OdooPosOrderAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eti.Value, sourceRaw,
-            eventType, id.ToString(), ModelName, "commercial", "pos", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -1000,7 +1000,7 @@ public sealed class OdooManufacturingOrderAdapter : OdooAdapterBase
         // When done use actual completion time; otherwise use planned start; fallback write_date.
         var moPrimaryField = state == "done" ? "date_finished" : "date_planned_start";
         var eti         = ResolveEventTime(r, moPrimaryField, "write_date", tz, dtFmt);
-        var eventType   = state == "done" ? "manufacturing_order_done" : "manufacturing_order_snapshot";
+        var eventType   = state == "done" ? OdooEventTypes.ManufacturingOrderDone : OdooEventTypes.ManufacturingOrderSnapshot;
         var productName = GetM2OName(r, "product_id");
         var sourceRaw   = $"MO: {name}";
         var subtitle    = string.IsNullOrEmpty(productName) ? null : $"Product: {productName}";
@@ -1020,9 +1020,9 @@ public sealed class OdooManufacturingOrderAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, eti.Value, sourceRaw,
-            eventType, id.ToString(), ModelName, "manufacturing", "production", SyncKind, writeDate, payload,
+            eventType, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, eventType);
+        return new AdapterEvent(evt, id.ToString(), writeDate, eventType.EventType);
     }
 }
 
@@ -1069,9 +1069,9 @@ public sealed class OdooProjectTaskAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "task_snapshot", id.ToString(), ModelName, "projects", "task", SyncKind, writeDate, payload,
+            OdooEventTypes.TaskSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "task_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.TaskSnapshot.EventType);
     }
 }
 
@@ -1115,9 +1115,9 @@ public sealed class OdooHelpdeskTicketAdapter : OdooAdapterBase
         };
 
         var evt = BuildBaseEvent(connectorId, organizationId, writeDate, sourceRaw,
-            "helpdesk_ticket_snapshot", id.ToString(), ModelName, "service", "ticket", SyncKind, writeDate, payload,
+            OdooEventTypes.HelpdeskTicketSnapshot, id.ToString(), ModelName, SyncKind, writeDate, payload,
             sourceRaw, subtitle, eti);
-        return new AdapterEvent(evt, id.ToString(), writeDate, "helpdesk_ticket_snapshot");
+        return new AdapterEvent(evt, id.ToString(), writeDate, OdooEventTypes.HelpdeskTicketSnapshot.EventType);
     }
 }
 

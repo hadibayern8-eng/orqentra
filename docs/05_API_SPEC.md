@@ -170,14 +170,14 @@ envelope when a connector's descriptive metadata disagrees with the adapter regi
 | `auth_method` | Must be a value the adapter declares, when it declares any. Business Central declares `oauth2`. |
 | `transport_mode` | Must be a value the adapter declares, when it declares any. Business Central declares `polling` (its data is pulled; this does not mean a scheduler exists). |
 | `backfill_supported`, `incremental_sync_supported` | `true` only when the adapter implements that capability today. `false` or omitted is always accepted. |
-| `event_type_definitions` | Must still contain at least one entry with a non-empty `event_type`, and must also declare every event type the adapter's own execution emits, when it declares any. Business Central requires `sales_order_upserted` and `inventory_ledger_entry_upserted`. A MINIMUM set: extra declarations are accepted. Matching is ordinal — `Sales_Order_Upserted` is a different identifier. Odoo declares no required set, so its declarations stay unchecked. |
+| `event_type_definitions` | Must still contain at least one entry with a non-empty `event_type`. Two further descriptor-driven rules apply, independently. (1) DECLARABLE CATALOG: when the adapter publishes one, every declared `event_type` must be a member of it — a SUBSET is fine, an identifier outside it is refused (422, naming the count and the permitted values, never the submitted one). Only `event_type` is checked; the entry's `default_*` metadata stays caller-configurable. (2) REQUIRED MINIMUM: when the adapter declares one, every required type must be declared. Odoo publishes a 32-type catalog and NO required minimum, so an Odoo registration may declare any subset of its catalog. Business Central's catalog is exactly its two required types, `sales_order_upserted` and `inventory_ledger_entry_upserted`, so it must declare both and there is no third type it may declare. Matching is ordinal — `Sales_Order_Upserted` is a different identifier; nothing is trimmed or case-folded. |
 
 On `PUT`, only the fields the request supplies are judged, and `auth_method` / `transport_mode` must
 also belong to the shared contract vocabulary — an unknown value is 422, never a server error.
 Messages name the field and the accepted values, never the submitted value. An update that omits
 `event_type_definitions` leaves the stored declarations untouched; one that supplies them REPLACES the
-set, so the replacement must still carry every required type — missing ones are refused, never merged
-in on the caller's behalf.
+set, so the replacement must declare only catalog members and still carry every required type —
+nothing is merged in or repaired on the caller's behalf.
 
 `GET /v1/connectors/{id}/capabilities` reports only LIVE capabilities. A Business Central connector
 reports exactly `["discovery", "incremental_sync", "sync", "test_connection"]`:

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 
 namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
@@ -36,41 +37,31 @@ public static class BusinessCentralEventMapper
     /// <summary>The ingest boundary's category vocabulary. Business Central is an ERP.</summary>
     public const string SourceCategory = "erp";
 
-    /// <summary>
-    /// Classification hints travel INSIDE the payload because the raw ingest contract has no event-type
-    /// field: the downstream rule engine reads these. They must equal the registration's declared
-    /// defaults for each family, which a test pins against the registration fixture.
-    /// </summary>
-    public const string PreliminarySeverity = "info";
-
-    public const string SalesOrderCategory = "commercial";
-    public const string SalesOrderSubcategory = "sales_order";
-    public const string ItemLedgerEntryCategory = "inventory";
-    public const string ItemLedgerEntrySubcategory = "item_ledger_entry";
-
     private static readonly Regex LowercaseSha256Hex =
         new("^[0-9a-f]{64}$", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
-    public static string EventTypeFor(BusinessCentralSyncStream stream) => stream switch
+    /// <summary>
+    /// The ONE place a stream selects its family. The identifier AND the classification hints the payload
+    /// carries (category, subcategory, preliminary severity) are all read from the selected
+    /// <see cref="BusinessCentralEventTypes"/> entry — the same entry the adapter publishes as its declarable
+    /// catalog — so the emitted metadata and the registration catalog cannot drift. Classification hints
+    /// travel INSIDE the payload because the raw ingest contract has no event-type field; the downstream rule
+    /// engine reads them.
+    /// </summary>
+    public static DeclarableEventType DefinitionFor(BusinessCentralSyncStream stream) => stream switch
     {
-        BusinessCentralSyncStream.SalesOrders => BusinessCentralEventTypes.SalesOrderUpserted,
-        BusinessCentralSyncStream.ItemLedgerEntries => BusinessCentralEventTypes.InventoryLedgerEntryUpserted,
+        BusinessCentralSyncStream.SalesOrders => BusinessCentralEventTypes.SalesOrderUpsertedDefinition,
+        BusinessCentralSyncStream.ItemLedgerEntries => BusinessCentralEventTypes.InventoryLedgerEntryUpsertedDefinition,
         _ => throw new InvalidOperationException("The Business Central sync stream has no event type."),
     };
 
-    public static string CategoryFor(BusinessCentralSyncStream stream) => stream switch
-    {
-        BusinessCentralSyncStream.SalesOrders => SalesOrderCategory,
-        BusinessCentralSyncStream.ItemLedgerEntries => ItemLedgerEntryCategory,
-        _ => throw new InvalidOperationException("The Business Central sync stream has no category."),
-    };
+    public static string EventTypeFor(BusinessCentralSyncStream stream) => DefinitionFor(stream).EventType;
 
-    public static string SubcategoryFor(BusinessCentralSyncStream stream) => stream switch
-    {
-        BusinessCentralSyncStream.SalesOrders => SalesOrderSubcategory,
-        BusinessCentralSyncStream.ItemLedgerEntries => ItemLedgerEntrySubcategory,
-        _ => throw new InvalidOperationException("The Business Central sync stream has no subcategory."),
-    };
+    public static string CategoryFor(BusinessCentralSyncStream stream) => DefinitionFor(stream).DefaultCategory;
+
+    public static string SubcategoryFor(BusinessCentralSyncStream stream) => DefinitionFor(stream).DefaultSubcategory;
+
+    public static string PreliminarySeverityFor(BusinessCentralSyncStream stream) => DefinitionFor(stream).DefaultSeverity;
 
     /// <summary>
     /// A stable, non-personal reference to the observed record: entity key and opaque id, never a
@@ -147,7 +138,7 @@ public static class BusinessCentralEventMapper
             ["_source_record_model"] = BusinessCentralSyncQueryPolicy.SourceKeyFor(row.Stream),
             ["_category"] = CategoryFor(row.Stream),
             ["_subcategory"] = SubcategoryFor(row.Stream),
-            ["_preliminary_severity"] = PreliminarySeverity,
+            ["_preliminary_severity"] = PreliminarySeverityFor(row.Stream),
             ["_payload"] = selected,
         };
 

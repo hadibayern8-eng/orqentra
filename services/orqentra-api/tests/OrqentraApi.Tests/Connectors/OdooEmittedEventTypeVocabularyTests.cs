@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using FluentAssertions;
 using OrqentraApi.Connectors.Odoo.Adapters;
 
@@ -31,10 +32,17 @@ namespace OrqentraApi.Tests.Connectors;
 /// </para>
 ///
 /// <para>
-/// THE APPROVED SET LIVES HERE, IN TEST CODE, AND IS NEVER READ BACK FROM PRODUCTION. That is the whole point:
-/// a second PRODUCTION declaration would be a second truth source to drift against, which is exactly what
-/// <c>RequiredEventTypes</c> would have been. A test-owned expectation compared against REAL mapper output
-/// costs production nothing and still fails on addition, removal, rename or case change.
+/// THE APPROVED SET LIVES HERE, IN TEST CODE, AND IS NEVER READ BACK FROM PRODUCTION. A test-owned expectation
+/// compared against REAL mapper output still fails on addition, removal, rename or case change.
+/// </para>
+///
+/// <para>
+/// SUPERSEDED IN PART (event-type catalog, Slice 1): production now HAS one Odoo event-type catalog,
+/// <c>OdooEventTypes</c> — required so a registration's declared types can be checked against what the adapter
+/// can emit. It is not a second truth source: every mapper branch SELECTS an entry from it and
+/// <c>BuildBaseEvent</c> reads the identifier and metadata from the selected entry, so production still declares
+/// the vocabulary exactly once. What this file guards is unchanged — and it deliberately still never reads
+/// that catalog, so it remains an independent oracle over REAL mapper behaviour rather than a tautology.
 /// </para>
 ///
 /// <para>
@@ -250,6 +258,38 @@ public sealed class OdooEmittedEventTypeVocabularyTests
             MakeRecord(("id", 170), ("name", "Label printer offline"), ("write_date", WriteDate))),
     ];
 
+    /// <summary>
+    /// THE METADATA EACH REAL ADAPTER STAMPS ON ITS EVENTS — test-owned, per model, ORDINAL. Every branch of
+    /// one adapter carries the same pair; <c>product_snapshot</c> (two adapters) and <c>opportunity_snapshot</c>
+    /// (two crm.lead paths) carry one pair each wherever they are produced. Never read from production.
+    /// </summary>
+    private static readonly Dictionary<string, (string Category, string Subcategory)> ExpectedMetadataByModel =
+        new(StringComparer.Ordinal)
+        {
+            ["res.partner"]            = ("master_data",   "partner"),
+            ["product.template"]       = ("master_data",   "product"),
+            ["product.product"]        = ("master_data",   "product"),
+            ["product.pricelist"]      = ("commercial",    "pricing"),
+            ["product.pricelist.item"] = ("commercial",    "pricing"),
+            ["sale.order"]             = ("commercial",    "sales"),
+            ["sale.order.line"]        = ("commercial",    "sales_line"),
+            ["crm.lead"]               = ("commercial",    "crm"),
+            ["account.move"]           = ("finance",       "invoice"),
+            ["account.payment"]        = ("finance",       "payment"),
+            ["account.move.line"]      = ("finance",       "journal_line"),
+            ["mail.activity"]          = ("productivity",  "activity"),
+            ["stock.picking"]          = ("inventory",     "picking"),
+            ["stock.move"]             = ("inventory",     "stock_move"),
+            ["purchase.order"]         = ("procurement",   "purchase"),
+            ["pos.order"]              = ("commercial",    "pos"),
+            ["mrp.production"]         = ("manufacturing", "production"),
+            ["project.task"]           = ("projects",      "task"),
+            ["helpdesk.ticket"]        = ("service",       "ticket"),
+        };
+
+    /// <summary>The approved vocabulary, for other test classes that pin production against it.</summary>
+    internal static IReadOnlyList<string> ApprovedOdooVocabulary => ApprovedVocabulary;
+
     private static string MapEventType(MappingCase c)
     {
         OdooAdapterRegistry.All.TryGetValue(c.Model, out var adapter).Should().BeTrue(
@@ -336,6 +376,51 @@ public sealed class OdooEmittedEventTypeVocabularyTests
                 "{0} with {1} must emit {2}; a branch re-pointed at another already-approved identifier "
                 + "leaves the vocabulary set intact and is invisible to anything but this assertion",
                 c.Model, c.Label, c.Expected);
+        }
+    }
+
+    /// <summary>
+    /// EVERY MAPPING CASE STAMPS ITS ADAPTER'S CATEGORY, SUBCATEGORY AND <c>info</c> SEVERITY, AND NO TAGS.
+    ///
+    /// <para>
+    /// WHY THIS EXISTS. The catalog refactor moved these values out of per-call literals into the canonical
+    /// entries; this pins the EMITTED result from real mapper output against test-owned expectations, so a
+    /// catalog entry whose metadata drifts — including the shared <c>product_snapshot</c> entry, which two
+    /// adapters read — fails for every case that produces it. Tags: no Odoo mapper emits any, and the
+    /// catalog's empty AI-tag default must not start emitting one.
+    /// </para>
+    /// </summary>
+    [Fact]
+    public void EveryOdooMappingCase_EmitsItsAdaptersMetadata_AndNoTags()
+    {
+        ExpectedMetadataByModel.Keys.Order(StringComparer.Ordinal).Should().Equal(
+            OdooAdapterRegistry.All.Keys.Order(StringComparer.Ordinal),
+            "every registered adapter needs a pinned metadata expectation");
+
+        // Every case is judged even after one fails, so a drifted SHARED entry (product_snapshot) is reported
+        // for EVERY mapping case that produces it, not only the first.
+        using var scope = new FluentAssertions.Execution.AssertionScope();
+
+        foreach (var c in Cases)
+        {
+            OdooAdapterRegistry.All.TryGetValue(c.Model, out var adapter).Should().BeTrue();
+            var evt = adapter!.MapRecord(c.Record, ConnectorId, OrganizationId, null, null);
+            evt.Should().NotBeNull();
+
+            var root = JsonSerializer.SerializeToElement(evt!.Payload);
+            var payload = root.GetProperty("payload");
+            var (category, subcategory) = ExpectedMetadataByModel[c.Model];
+
+            payload.GetProperty("_source_event_type").GetString().Should().Be(c.Expected, "{0} ({1})", c.Model, c.Label);
+            payload.GetProperty("_category").GetString().Should().Be(category, "{0} ({1}) category", c.Model, c.Label);
+            payload.GetProperty("_subcategory").GetString().Should().Be(subcategory, "{0} ({1}) subcategory", c.Model, c.Label);
+            payload.GetProperty("_preliminary_severity").GetString().Should().Be("info", "{0} ({1}) severity", c.Model, c.Label);
+            evt.EventType.Should().Be(c.Expected, "AdapterEvent.EventType must be the same selected identifier");
+
+            payload.EnumerateObject().Select(p => p.Name)
+                .Concat(root.EnumerateObject().Select(p => p.Name))
+                .Should().NotContain(n => n.Contains("tag", StringComparison.OrdinalIgnoreCase),
+                    "{0} ({1}) must emit no tag field: tags are registration metadata only", c.Model, c.Label);
         }
     }
 }

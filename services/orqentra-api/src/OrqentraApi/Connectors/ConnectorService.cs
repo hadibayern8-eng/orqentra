@@ -55,6 +55,7 @@ public sealed class ConnectorService(
         AssertCredentialRefNotSupplied(req.CredentialRef);
         AssertPollingInterval(req.TransportMode, req.PollingIntervalSec);
         AssertEventTypeDefinitions(req.EventTypeDefinitions);
+        AssertDeclaresOnlyDeclarableEventTypes(req.SourceSystem, descriptor, req.EventTypeDefinitions);
         AssertDeclaresRequiredEventTypes(req.SourceSystem, descriptor, req.EventTypeDefinitions);
 
         var now = DateTimeOffset.UtcNow;
@@ -174,15 +175,19 @@ public sealed class ConnectorService(
 
         // SUPPLIED-FIELDS-ONLY APPLIES HERE TOO. An update that does not carry event_type_definitions
         // leaves the stored declarations untouched and is not re-judged against them. An update that DOES
-        // carry them REPLACES the set, so the replacement must still declare everything the adapter emits
-        // — otherwise an ordinary edit could quietly retire a declaration while execution kept emitting
-        // that family. The missing types are refused, never merged in on the caller's behalf.
+        // carry them REPLACES the set, so the replacement must declare only what the adapter permits and
+        // still declare everything the adapter requires — otherwise an ordinary edit could quietly retire a
+        // declaration while execution kept emitting that family. Nothing is merged or repaired on the
+        // caller's behalf.
         if (req.EventTypeDefinitions is not null)
         {
             AssertEventTypeDefinitions(req.EventTypeDefinitions);
 
             if (descriptor is not null)
+            {
+                AssertDeclaresOnlyDeclarableEventTypes(record.SourceSystem, descriptor, req.EventTypeDefinitions);
                 AssertDeclaresRequiredEventTypes(record.SourceSystem, descriptor, req.EventTypeDefinitions);
+            }
         }
 
         if (req.UesMapping is not null)
@@ -382,6 +387,33 @@ public sealed class ConnectorService(
                 $"incremental_sync_supported cannot be true: the adapter registered for source_system " +
                 $"'{sourceSystem}' does not implement incremental sync.");
         }
+    }
+
+    /// <summary>
+    /// Refuses a declaration naming an event type outside the adapter's declarable catalog.
+    ///
+    /// DESCRIPTOR-DRIVEN. The catalog is read from the descriptor the source system selected; no source is
+    /// named here. An adapter that publishes no catalog is unaffected. A SUBSET of the catalog is accepted —
+    /// the catalog is what may be declared, not what must be (that is the separate required minimum).
+    /// Membership is ORDINAL with no trimming, case folding or normalization, and only event_type is
+    /// constrained: the caller's default_* metadata stays configurable.
+    ///
+    /// The message names the FIELD, a COUNT and the PERMITTED values — all server-owned — and never echoes a
+    /// submitted event type, which on this path is unconstrained caller input.
+    /// </summary>
+    private static void AssertDeclaresOnlyDeclarableEventTypes(
+        string sourceSystem,
+        ConnectorAdapterDescriptor descriptor,
+        IReadOnlyList<EventTypeDefinition> defs)
+    {
+        var undeclarable = descriptor.CountUndeclarableEventTypes(defs.Select(d => d.EventType));
+        if (undeclarable == 0) return;
+
+        throw new ValidationException(
+            $"event_type_definitions contains {undeclarable} event type(s) the adapter registered for " +
+            $"source_system '{sourceSystem}' does not permit. Permitted: " +
+            $"{string.Join(", ", descriptor.DeclarableEventTypeIdentifiers())}. " +
+            "Matching is exact; the value is never normalized.");
     }
 
     /// <summary>

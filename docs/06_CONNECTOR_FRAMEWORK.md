@@ -6204,6 +6204,16 @@ for non-emptiness and non-blank types at registration, and read by **no** execut
 `contracts/connector-contract.schema.json` already states. Ingest authentication remains HIGH-PRIORITY
 **Item 12** debt and is untouched.
 
+> **SUPERSEDED in part (event-type catalog, Slice 1):** the "no `OdooEventTypes` production constants class"
+> IMPLEMENTATION CHOICE is superseded; its INVARIANT is not. Runtime event-type enforcement needs a production
+> catalog a registration can be checked against, so `OdooEventTypes` now exists — as the ONE production source,
+> not a second copy: every Odoo mapper branch selects an entry from it, and `BuildBaseEvent` reads the
+> identifier, category, subcategory and severity from the selected entry. There is still exactly one production
+> declaration of the vocabulary, and the vocabulary test still never reads it. Odoo's `RequiredEventTypes`
+> remains **null**; the catalog is what an Odoo registration MAY declare, never what it must. The guarding test
+> is now `Odoo_DeclaresNoRequiredEventTypes_SoAnySubsetOfItsCatalogIsAccepted`. See **Event-type catalog —
+> adapter declarable catalog and registration truthfulness (Slice 1)** at the end of this document.
+
 **Evidence.** Odoo **997 / 997 / 0 failed / 0 skipped**, Business Central **694 / 694 / 0 / 0**, full API
 **3765 / 3727 / 0 failed / 38 established Vault-gated skipped**; discovered-case delta **+2**. **5 semantic
 probes across 5 valid mutation executions, all DETECTED**, every production mutation restored byte-exact and
@@ -6776,3 +6786,57 @@ topic.
 **Rollout:** strict classify (a build containing `3ec26eb` or later) first; drain every classified-topic record
 produced by an older classify deployment (the boundary is that cutover, not a commit or the presence of five
 headers); strict enrich last.
+
+## Event-type catalog — adapter declarable catalog and registration truthfulness (Slice 1)
+
+*The first slice of global event-type enforcement. Registration and catalog truthfulness ONLY: no pipeline
+service, PostgreSQL, grant, compose, migration or data change. Downstream enforcement is still NOT live.*
+
+**The model.** `connectors.event_type_definitions` is a connector instance's declared event-type contract — its
+future runtime allowlist. Two descriptor rules now judge it at registration, independently:
+
+- **`DeclarableEventTypes` (new)** — the adapter's CLOSED catalog of what a registration MAY declare. Every
+  declared `event_type` must be a member (ordinal; no trimming, case folding or Unicode normalization). A
+  SUBSET is accepted. Only `event_type` is checked: the declaration's `default_*` metadata stays
+  caller-configurable. Null means unchecked.
+- **`RequiredEventTypes` (unchanged)** — the MINIMUM a registration MUST declare. Every required type must be a
+  catalog member (enforced when the descriptor is built, together with catalog-identifier uniqueness).
+
+| Adapter | Declarable catalog | Required minimum |
+|---|---|---|
+| Odoo | the 32 identifiers its mappers can emit (`OdooEventTypes.All`) | none (null) — discovery decides per connector which models run |
+| Business Central | its two families (`BusinessCentralEventTypes.Declarable`) | the same two — so there is no third type it may declare |
+
+CREATE applies both rules. UPDATE applies them only when `event_type_definitions` is SUPPLIED; the supplied
+list replaces the stored one, nothing is merged or repaired, and an omitted field leaves the stored
+declarations untouched and un-rejudged. A refusal is the existing 422 `ValidationException`: it names the
+field, a count and the permitted (server-owned) values, never the submitted one. `ConnectorService` names no
+source system.
+
+**One production source per adapter.** The catalog entries are the instances the mappers stamp from:
+- Odoo: each branch in `OdooModelAdapters.cs` selects an `OdooEventTypes` entry; `BuildBaseEvent` takes that
+  `DeclarableEventType` and emits `_source_event_type`, `_category`, `_subcategory` and `_preliminary_severity`
+  from it. The metadata was moved, not invented — the per-adapter category/subcategory the mappers already
+  passed, and the `info` severity every Odoo event already carried. The two identifiers emitted by more than one
+  mapping case (`product_snapshot` — two adapters; `opportunity_snapshot` — two crm.lead paths) had identical
+  metadata at every site, so each is one entry. The empty AI-tag default emits nothing: no Odoo event gained a
+  tag field.
+- Business Central: `BusinessCentralEventMapper.DefinitionFor(stream)` selects the catalog entry; the identifier,
+  category, subcategory and severity are all read from it, and the entries are built from the existing
+  identifier constants, which also feed the required set and the idempotency preimage.
+
+Emitted bytes are unchanged for every Odoo mapping case and both Business Central families; pinned by
+test-owned oracles over real mapper output (`OdooEmittedEventTypeVocabularyTests`, including a per-case
+metadata Fact, and `BusinessCentralSyncMappingTests`). `ConnectorEventTypeCatalogTests` pins the catalog against
+the same test-owned vocabulary and guards the structure the behaviour tests cannot see: no approved identifier
+is re-typed in `OdooModelAdapters.cs`, `BuildBaseEvent` takes the catalog entry, and the vocabulary oracle never
+reads the production catalog.
+
+**A narrow declaration is intentional.** An Odoo connector may declare fewer types than discovery lets it emit.
+Execution is not blocked (there is no execution-side declaration lookup, and ingest's 202 still makes a dispatch
+claim terminal); once downstream enforcement lands, an emitted-but-undeclared type will be refused there by
+design.
+
+**Not in this slice:** existing-row and SQL-fixture repair (`[]`, `{}`, the V018 seed row), the read-only
+preflight, validate/classify lookups (validate's read-only RLS-scoped PostgreSQL access is approved for a later
+slice), and downstream enforcement itself.

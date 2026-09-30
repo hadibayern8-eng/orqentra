@@ -43,7 +43,7 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
             polling_interval_sec = 60,
             event_type_definitions = new[]
             {
-                new { event_type = "inv", default_category = "ops", default_subcategory = "inv", default_severity = "info" }
+                new { event_type = "invoice_posted", default_category = "ops", default_subcategory = "inv", default_severity = "info" }
             },
             ues_mapping = new { },
             retry_policy = new { max_retries = 3, backoff_strategy = "linear", dlq_topic = "orqentra.dlq.c" },
@@ -111,7 +111,7 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
               "version": "1.0.0",
               "event_type_definitions": [
                 {
-                  "event_type": "inventory_threshold",
+                  "event_type": "delivery_snapshot",
                   "default_category": "operational",
                   "default_subcategory": "inventory",
                   "default_severity": "warning"
@@ -227,7 +227,7 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
             // polling_interval_sec omitted intentionally
             event_type_definitions = new[]
             {
-                new { event_type = "inv", default_category = "ops", default_subcategory = "inv", default_severity = "info" }
+                new { event_type = "invoice_posted", default_category = "ops", default_subcategory = "inv", default_severity = "info" }
             },
             ues_mapping = new { },
             retry_policy = new { max_retries = 3, backoff_strategy = "linear", dlq_topic = "orqentra.dlq.c" },
@@ -271,6 +271,6 @@ public sealed class ConnectorCredentialSafetyTests(ApiWebApplicationFactory fact
             .ToList();
 
         defs.Should().HaveCount(1);
-        defs[0].GetProperty("event_type").GetString().Should().Be("inventory_threshold");
+        defs[0].GetProperty("event_type").GetString().Should().Be("delivery_snapshot");
     }
 }

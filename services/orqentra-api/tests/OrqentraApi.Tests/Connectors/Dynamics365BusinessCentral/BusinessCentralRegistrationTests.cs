@@ -255,18 +255,40 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task ADeclarationCarryingBothRequiredTypesPlusExtras_IsAccepted()
+    public async Task ADeclarationCarryingBothRequiredTypesPlusAnUndeclarableExtra_IsRejected()
     {
         var svc = RegistrationService(out var repo);
 
-        await svc.RegisterAsync(OrgA, Registration(eventTypes:
+        // The required set is still a minimum, but an extra is only acceptable when it is ANOTHER member of
+        // the adapter's declarable catalog - and Business Central's catalog is exactly the two required
+        // families, so there is no third identifier it may declare.
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA, Registration(eventTypes:
         [
             Declaration("sales_order_upserted"),
             Declaration("inventory_ledger_entry_upserted"),
             Declaration("unrelated_event"),
+        ])));
+
+        ex.Message.Should().Contain("event_type_definitions").And.Contain("1 event type(s)");
+        ex.Message.Should().NotContain("unrelated_event", "a refusal never echoes submitted input");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ADeclarationRepeatingARequiredType_KeepsTheExistingDuplicateSemantics()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var record = await svc.RegisterAsync(OrgA, Registration(eventTypes:
+        [
+            Declaration("sales_order_upserted"),
+            Declaration("inventory_ledger_entry_upserted"),
+            Declaration("sales_order_upserted"),
         ]));
 
-        repo.Count.Should().Be(1, "the descriptor declares a MINIMUM set, not an exact whitelist");
+        record.EventTypeDefinitions.Should().HaveCount(3,
+            "duplicates of catalog members are accepted and stored as before; membership is a set test");
+        repo.Count.Should().Be(1);
     }
 
     [Fact]
@@ -342,18 +364,19 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     }
 
     [Fact]
-    public async Task AnUpdateSupplyingBothRequiredTypesPlusExtras_IsAccepted()
+    public async Task AnUpdateSupplyingBothRequiredTypesPlusAnUndeclarableExtra_IsRejected_AndNothingChanges()
     {
         var (svc, repo, bc) = await RegisteredBusinessCentralAsync();
 
         var replacement = RequiredDeclarations();
         replacement.Add(Declaration("unrelated_event"));
 
-        await svc.UpdateAsync(bc.ConnectorId, OrgA,
-            new UpdateConnectorRequest { EventTypeDefinitions = replacement });
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(bc.ConnectorId, OrgA,
+            new UpdateConnectorRequest { EventTypeDefinitions = replacement }));
 
         var stored = await repo.FindAsync(bc.ConnectorId, OrgA);
-        stored!.EventTypeDefinitions.Should().HaveCount(3);
+        stored!.EventTypeDefinitions.Select(d => d.EventType).Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" });
     }
 
     [Theory]
@@ -382,23 +405,23 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
     // ── The same generic rule, applied to Odoo ────────────────────────────────
 
     [Fact]
-    public async Task Odoo_DeclaresNoRequiredEventTypes_SoItsDeclarationsStayUnchecked()
+    public async Task Odoo_DeclaresNoRequiredEventTypes_SoAnySubsetOfItsCatalogIsAccepted()
     {
         var svc = RegistrationService(out var repo);
 
         OdooAdapter().Descriptor.RequiredEventTypes.Should().BeNull(
-            "null means unchecked; inventing Odoo required types would change a shipped connector");
+            "null means no minimum; which Odoo models emit is decided per connector by discovery");
 
-        // Odoo's own fixture declares "inventory_threshold" and neither Business Central type.
+        // Odoo's own fixture declares ONE catalog member and neither Business Central type.
         var odoo = await svc.RegisterAsync(OrgA, ConnectorTestData.ValidPollingRequest("odoo"));
-        repo.Count.Should().Be(1, "Odoo registration behaviour is exactly what it was");
-        odoo.EventTypeDefinitions.Single().EventType.Should().Be("inventory_threshold");
+        repo.Count.Should().Be(1);
+        odoo.EventTypeDefinitions.Single().EventType.Should().Be("delivery_snapshot");
 
         await svc.UpdateAsync(odoo.ConnectorId, OrgA,
-            new UpdateConnectorRequest { EventTypeDefinitions = [Declaration("still_anything")] });
+            new UpdateConnectorRequest { EventTypeDefinitions = [Declaration("invoice_paid")] });
 
         (await repo.FindAsync(odoo.ConnectorId, OrgA))!
-            .EventTypeDefinitions.Single().EventType.Should().Be("still_anything");
+            .EventTypeDefinitions.Single().EventType.Should().Be("invoice_paid");
     }
 
     [Fact]
@@ -417,7 +440,8 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         var svc = RegistrationService(out var repo);
 
         await svc.RegisterAsync(OrgA, Registration(
-            sourceSystem: "odoo", authMethod: "api_key", backfill: true, incremental: true));
+            sourceSystem: "odoo", authMethod: "api_key", backfill: true, incremental: true,
+            eventTypes: [Declaration("sale_order_created")]));
 
         repo.Count.Should().Be(1);
     }
@@ -430,7 +454,8 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         var svc = RegistrationService(out var repo);
 
         await svc.RegisterAsync(OrgA, Registration(
-            sourceSystem: "odoo", authMethod: "basic", transportMode: "webhook"));
+            sourceSystem: "odoo", authMethod: "basic", transportMode: "webhook",
+            eventTypes: [Declaration("sale_order_created")]));
 
         repo.Count.Should().Be(1);
     }
@@ -441,9 +466,204 @@ public sealed class BusinessCentralRegistrationTests(ApiWebApplicationFactory fa
         var svc = RegistrationService(out var repo);
 
         await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA,
-            Registration(sourceSystem: "odoo", connectorType: "collaboration", authMethod: "api_key")));
+            Registration(sourceSystem: "odoo", connectorType: "collaboration", authMethod: "api_key",
+                eventTypes: [Declaration("sale_order_created")])));
 
         repo.Count.Should().Be(0);
+    }
+
+    // ── The declarable catalog — the SAME generic rule, proven against both descriptors ──
+    //
+    // A registration may declare only identifiers the adapter's declarable catalog permits (ordinal, no
+    // normalization), and may declare a SUBSET. The required minimum is a separate rule. Odoo publishes a
+    // 32-type catalog and no minimum; Business Central publishes a two-type catalog equal to its minimum.
+
+    private static RegisterConnectorRequest OdooRegistration(params string[] eventTypes)
+        => Registration(sourceSystem: "odoo", authMethod: "api_key",
+            eventTypes: eventTypes.Select(t => Declaration(t)).ToList());
+
+    [Fact]
+    public async Task Odoo_ACatalogMember_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var record = await svc.RegisterAsync(OrgA, OdooRegistration("sale_order_confirmed"));
+
+        record.EventTypeDefinitions.Single().EventType.Should().Be("sale_order_confirmed");
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_ASubsetOfTheCatalog_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA,
+            OdooRegistration("customer_snapshot", "invoice_overdue", "helpdesk_ticket_snapshot"));
+
+        repo.Count.Should().Be(1, "no Odoo event type is required, so any subset of the catalog is truthful");
+    }
+
+    [Fact]
+    public async Task Odoo_TheWholeCatalog_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+
+        await svc.RegisterAsync(OrgA, OdooRegistration(
+            "activity_created", "activity_done", "activity_overdue", "customer_snapshot", "delivery_done",
+            "delivery_snapshot", "helpdesk_ticket_snapshot", "invoice_overdue", "invoice_paid", "invoice_posted",
+            "invoice_snapshot", "journal_line_snapshot", "manufacturing_order_done", "manufacturing_order_snapshot",
+            "opportunity_lost", "opportunity_snapshot", "partner_snapshot", "payment_received", "pos_order_paid",
+            "pos_order_snapshot", "pricelist_item_snapshot", "pricelist_snapshot", "product_snapshot",
+            "purchase_order_confirmed", "purchase_order_snapshot", "sale_order_cancelled", "sale_order_confirmed",
+            "sale_order_created", "sale_order_line_snapshot", "stock_move_snapshot", "task_snapshot",
+            "vendor_snapshot"));
+
+        repo.Count.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("inventory_threshold")]          // a plausible-looking type Odoo never emits
+    [InlineData("order_created")]
+    [InlineData("sales_order_upserted")]         // another adapter's family is not Odoo's
+    [InlineData("Sale_Order_Created")]           // case is part of the identifier
+    [InlineData("SALE_ORDER_CREATED")]
+    [InlineData(" sale_order_created")]          // never trimmed
+    [InlineData("sale_order_created ")]
+    [InlineData("sale_order_created\t")]
+    [InlineData("sale‐order_created")]      // a Unicode hyphen look-alike is a different identifier
+    public async Task Odoo_ADeclarationOutsideTheCatalog_IsRejected_AndNothingIsPersisted(string declared)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, OdooRegistration("sale_order_created", declared)));
+
+        ex.Message.Should().Contain("event_type_definitions").And.Contain("1 event type(s)")
+            .And.Contain("sale_order_created", "the refusal names the server-owned permitted catalog");
+        repo.Count.Should().Be(0, "a refused declaration is never repaired into a catalog member");
+    }
+
+    [Fact]
+    public async Task Odoo_TheCatalogRefusal_EchoesNothingSubmitted()
+    {
+        var svc = RegistrationService(out _);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, OdooRegistration("attacker_supplied_<script>_value")));
+
+        ex.Message.Should().NotContain("attacker_supplied");
+        ex.Message.Should().NotContain("<script>");
+    }
+
+    [Fact]
+    public async Task Odoo_AnEmptyDeclaration_KeepsTheExistingRule()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() => svc.RegisterAsync(OrgA, OdooRegistration()));
+
+        ex.Message.Should().Contain("at least one event type");
+        repo.Count.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Odoo_ABlankEventType_KeepsTheExistingRule(string blank)
+    {
+        var svc = RegistrationService(out var repo);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(() =>
+            svc.RegisterAsync(OrgA, OdooRegistration("sale_order_created", blank)));
+
+        ex.Message.Should().Contain("non-empty event_type",
+            "the pre-existing shape rule runs before the catalog rule and its message is unchanged");
+        repo.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Odoo_ADuplicatedCatalogMember_KeepsTheExistingDuplicateSemantics()
+    {
+        var svc = RegistrationService(out var repo);
+
+        var record = await svc.RegisterAsync(OrgA, OdooRegistration("invoice_paid", "invoice_paid"));
+
+        record.EventTypeDefinitions.Should().HaveCount(2);
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_CatalogMembership_ConstrainsOnlyTheEventType_NotTheDefaults()
+    {
+        var svc = RegistrationService(out var repo);
+
+        // The caller's default_* metadata stays configurable: nothing requires it to equal the catalog's.
+        await svc.RegisterAsync(OrgA, Registration(sourceSystem: "odoo", authMethod: "api_key",
+            eventTypes: [Declaration("invoice_paid", category: "operational", subcategory: "anything")]));
+
+        repo.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Odoo_AnUpdateOmittingDeclarations_LeavesThemUntouched()
+    {
+        var svc = RegistrationService(out var repo);
+        var odoo = await svc.RegisterAsync(OrgA, OdooRegistration("sale_order_created"));
+
+        await svc.UpdateAsync(odoo.ConnectorId, OrgA, new UpdateConnectorRequest { Version = "2" });
+
+        (await repo.FindAsync(odoo.ConnectorId, OrgA))!
+            .EventTypeDefinitions.Single().EventType.Should().Be("sale_order_created");
+    }
+
+    [Fact]
+    public async Task Odoo_AnUpdateReplacingWithAnotherSubset_IsAccepted()
+    {
+        var svc = RegistrationService(out var repo);
+        var odoo = await svc.RegisterAsync(OrgA, OdooRegistration("sale_order_created"));
+
+        await svc.UpdateAsync(odoo.ConnectorId, OrgA, new UpdateConnectorRequest
+        {
+            EventTypeDefinitions = [Declaration("invoice_paid"), Declaration("payment_received")],
+        });
+
+        (await repo.FindAsync(odoo.ConnectorId, OrgA))!
+            .EventTypeDefinitions.Select(d => d.EventType).Should().Equal("invoice_paid", "payment_received");
+    }
+
+    [Theory]
+    [InlineData("still_anything")]
+    [InlineData("Invoice_Paid")]
+    [InlineData("invoice_paid ")]
+    public async Task Odoo_AnUpdateReplacingWithAnUndeclarableType_IsRejected_AndNothingChanges(string declared)
+    {
+        var svc = RegistrationService(out var repo);
+        var odoo = await svc.RegisterAsync(OrgA, OdooRegistration("sale_order_created"));
+
+        await Assert.ThrowsAsync<ValidationException>(() => svc.UpdateAsync(odoo.ConnectorId, OrgA,
+            new UpdateConnectorRequest
+            {
+                Version = "2",
+                EventTypeDefinitions = [Declaration("invoice_paid"), Declaration(declared)],
+            }));
+
+        var stored = await repo.FindAsync(odoo.ConnectorId, OrgA);
+        stored!.EventTypeDefinitions.Single().EventType.Should().Be("sale_order_created");
+        stored.Version.Should().NotBe("2", "a refused update writes nothing, including its other fields");
+    }
+
+    [Fact]
+    public void TheDescriptors_PublishTheirDeclarableCatalogs()
+    {
+        OdooAdapter().Descriptor.DeclarableEventTypes.Should().HaveCount(32);
+        OdooAdapter().Descriptor.RequiredEventTypes.Should().BeNull();
+
+        Adapter().Descriptor.DeclarableEventTypes!.Select(d => d.EventType).Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" },
+            "literals pinned independently of the production catalog");
+        Adapter().Descriptor.RequiredEventTypes.Should().BeEquivalentTo(
+            new[] { "sales_order_upserted", "inventory_ledger_entry_upserted" });
     }
 
     // ── Update path: supplied fields only ─────────────────────────────────────

@@ -1,5 +1,6 @@
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
+using OrqentraApi.Connectors.Odoo.Adapters;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -64,6 +65,11 @@ public sealed class OdooConnectorAdapter(
             | ConnectorCapabilities.IncrementalSync
             | ConnectorCapabilities.Backfill
             | ConnectorCapabilities.Polling,
+
+        // The 32-type catalog every Odoo mapper branch selects from: what an Odoo registration MAY declare.
+        // RequiredEventTypes stays deliberately UNSET (null, unchecked): which models emit is decided per
+        // connector by discovery, so a registration may declare any subset and no minimum is imposed.
+        DeclarableEventTypes = OdooEventTypes.All,
     };
 
     /// <summary>

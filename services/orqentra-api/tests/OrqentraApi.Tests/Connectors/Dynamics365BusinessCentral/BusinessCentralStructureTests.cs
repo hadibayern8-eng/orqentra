@@ -714,12 +714,16 @@ public sealed class BusinessCentralStructureTests
         source.Should().Contain("DescriptorFor");
         source.Should().Contain("MissingRequiredEventTypes",
             "the required-event-type rule must be present for its absence of source literals to mean anything");
+        source.Should().Contain("CountUndeclarableEventTypes",
+            "the declarable-catalog rule must be present for its absence of source literals to mean anything");
 
         foreach (var forbidden in new[]
                  {
                      "odoo", "Odoo", "dynamics365", "business_central", "BusinessCentral",
                      // The required vocabulary is read from the descriptor, never re-typed here.
                      "sales_order_upserted", "inventory_ledger_entry_upserted",
+                     // ...and so is the declarable catalog: no Odoo identifier is typed here either.
+                     "sale_order_created", "invoice_paid", "customer_snapshot", "OdooEventTypes",
                  })
         {
             source.Should().NotContain(forbidden,
@@ -762,6 +766,11 @@ public sealed class BusinessCentralStructureTests
             | ConnectorCapabilities.Backfill | ConnectorCapabilities.Polling);
         descriptor.SupportedAuthMethods.Should().BeNull("Odoo keeps the unchecked compatibility default in S1");
         descriptor.SupportedTransportModes.Should().BeNull();
+
+        // The ONE deliberate change: Odoo now publishes its 32-type declarable catalog. Its required minimum
+        // stays null — declaring all 32 as REQUIRED would refuse every tenant without every module.
+        descriptor.RequiredEventTypes.Should().BeNull();
+        descriptor.DeclarableEventTypes.Should().HaveCount(32);
     }
 
     [Fact]
