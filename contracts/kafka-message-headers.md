@@ -32,10 +32,10 @@ This is pinned per producer by each service's producer spec and across all five 
 
 **Not yet delivered** (tracked debt — do not assume it):
 
-- **Consumer verification beyond validate and resolve.** `orqentra-classify` and `orqentra-enrich` do not yet verify these headers: they read only `request_id` (minting a UUID when the header is missing) and do not reject a missing or incompatible `schema_version` (Rule 3 below is their target, not current behaviour). Each needs its own offset/failure audit before it may refuse.
-- **Header/body authority beyond validate and resolve.** Classify and enrich take `organization_id` from the message body and do not compare it with the header.
-- **DLQ record alignment beyond validate.** `orqentra-classify` and `orqentra-enrich` still publish their legacy DLQ record (body `organization_id` as key and header, free-form `failure_details`, a copied `raw_event`, no `service_name`/`produced_at`); they do NOT yet conform to the canonical pipeline DLQ record below.
-- **Topics.** The pipeline still publishes one classified topic; the `priority`/`bulk` split below is not yet implemented.
+- **Consumer verification beyond validate, resolve and classify.** `orqentra-enrich` does not yet verify these headers: it reads only `request_id` (minting a UUID when the header is missing) and does not reject a missing or incompatible `schema_version` (Rule 3 below is its target, not current behaviour). It needs its own offset/failure audit before it may refuse.
+- **Header/body authority beyond validate, resolve and classify.** Enrich takes `organization_id` from the message body and does not compare it with the header.
+- **DLQ record alignment beyond validate, resolve and classify.** `orqentra-enrich` still publishes its legacy DLQ record (body `organization_id` as key and header, free-form `failure_details`, a copied `raw_event`, no `service_name`/`produced_at`); it does NOT yet conform to the canonical pipeline DLQ record below.
+- **Topics.** The pipeline still publishes ONE classified topic, `orqentra.pipeline.classified`; priority/bulk is the body's `classified_route` plus the `classified_route` header. The `priority`/`bulk` topic split below is not implemented.
 
 ### Raw-ingress verification in `orqentra-validate` (delivered)
 
@@ -62,7 +62,22 @@ A missing header is `ENVELOPE_HEADER_MISSING`. A null Kafka value is `MESSAGE_VA
 
 **Rollout order (not backward-compatible with un-enveloped records):** deploy an `orqentra-validate` that emits the five-header envelope FIRST and drain the validated topic of older records BEFORE deploying resolve's enforcement — otherwise every older record is refused to the DLQ.
 
-### The pipeline DLQ (canonical record delivered for `orqentra-validate` and `orqentra-resolve`)
+### Resolved-topic verification in `orqentra-classify` (delivered)
+
+`orqentra-classify` verifies every record from `orqentra.pipeline.resolved` with the same five-header rules as validate and resolve, except that `service_name` must be exactly **`orqentra-resolve`** (the topic's only producer — an integrity and misrouting assertion, NOT authentication). Message values and header Buffers are decoded as strict UTF-8; nothing is coerced with `Buffer#toString`, `String()` or `Array#toString`.
+
+- **Order.** Value → strict UTF-8 JSON → five headers → body schema → header/body organization equality → the event-type contract check → the rule engine → the route → the one classified publication. No contract check, rule evaluation or classified publication runs before the two organizations agree.
+- **Body schema.** The existing required fields and `arrival_lag_sec` (a number), plus: `organization_id`, `connector_id`, `event_id`, `source_raw`, `source_system` and `source_category` must be strings, and `routing_config` must be an object whose `kafka_topic_mode` is exactly `priority` or `bulk` (`body.routing_config` names that failure). `payload` stays optional. This is not full UES validation.
+- **TERMINAL, refused to the pipeline DLQ as the canonical record** (`refused_by`/`service_name` `orqentra-classify`), awaited: a null value (`MESSAGE_VALUE_MISSING`, never read as `{}`), invalid UTF-8 or non-JSON (`MESSAGE_NOT_JSON`), a primitive or array body (`SCHEMA_VALIDATION_FAILED` / `body`), a body schema failure, a broken envelope, a header/body mismatch (`ENVELOPE_ORGANIZATION_MISMATCH` — neither organization wins, neither is written), and the EXISTING `CONNECTOR_UNDECLARED_EVENT_TYPE` refusal when the event-type contract check says "not declared".
+- **Organization is verified only after** the body passed its schema AND header and body named the same organization. So every structural and body refusal carries no organization (`null` / `false`, no `organization_id` header); only `CONNECTOR_UNDECLARED_EVENT_TYPE` carries the verified organization and, re-checked canonical, `connector_id` / `source_event_id` / `source_idempotency_key`. Its `failure_detail_code` is the closed `event_type_contract` — the event type itself is never written.
+- **Request id.** Classify never mints one for an event: a canonical inbound `request_id` is forwarded verbatim; a missing or malformed one is a terminal envelope refusal.
+- **TRANSIENT, never DLQ'd:** a top-level rule-engine throw, a classified publish failure (priority- and bulk-routed alike — one topic, one delivery path) or any unexpected failure throws; the offset stays uncommitted and Kafka redelivers. A DLQ publish failure also throws.
+- **Global event-type enforcement is OFF.** The event-type contract lookup is still a permissive placeholder, so `CONNECTOR_UNDECLARED_EVENT_TYPE` is not produced in production; it is proved only with the checker stubbed to "not declared". The carrier it reads is `payload._source_event_type`, never `source_raw`.
+- Proved against a real broker by `scripts/test-classify-structural-harness.ps1` (Kafka only — classify has no Redis and no PostgreSQL).
+
+**Rollout order (not backward-compatible):** a five-header NAME set is not enough — resolve builds before `185295b` could emit all five header names while still accepting, minting or coercing an invalid inbound envelope. So: (1) deploy a resolve build containing `185295b` (or later, with its guarantees); (2) identify and drain EVERY `orqentra.pipeline.resolved` record produced by an OLDER resolve deployment — the boundary is that strict-resolve deployment/cutover, not a commit date, and the topic's retention alone proves nothing unless the cutover time is known; (3) only then deploy strict classify. Otherwise older records are refused to the DLQ.
+
+### The pipeline DLQ (canonical record delivered for `orqentra-validate`, `orqentra-resolve` and `orqentra-classify`)
 
 **Topic: `orqentra.dlq.pipeline`** — the one pipeline dead-letter topic (30-day retention, created by `infra/docker/kafka/init-topics.sh`). It is tenant-mixed. Its producers today are `orqentra-validate`, `orqentra-resolve`, `orqentra-classify` and `orqentra-enrich`; it has NO consumer, and no review or replay tooling exists.
 
@@ -81,9 +96,9 @@ A missing header is `ENVELOPE_HEADER_MISSING`. A null Kafka value is `MESSAGE_VA
 
 **Key:** `${source_topic}:${source_partition}:${source_offset}` — no tenant claim.
 
-**Duplicates:** a DLQ publish can succeed and the process stop before the source offset commits, so a bounded duplicate DLQ record is possible. Its identity is `source_topic` + `source_partition` + `source_offset` (and therefore the same key); bounded duplicate terminal records are preferred to silent loss. There is no exactly-once DLQ production. Tooling must never authorize from a DLQ record whose organization is not verified.
+**Duplicates:** a DLQ publish can succeed and the process stop before the source offset commits, so a bounded duplicate DLQ record is possible. Its identity is `source_topic` + `source_partition` + `source_offset` (and therefore the same key); bounded duplicate terminal records are preferred to silent loss. There is no exactly-once DLQ production. Tooling must never authorize from a DLQ record whose organization is not verified. The same holds for a data publication: a classified publish that succeeds before a crash, ahead of the source commit, is redelivered and republished — the same `event_id` and the same deterministic classification, with a new `classification_time` and `produced_at`.
 
-Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vectors in each service's `dlq-record.spec.ts`, and the real-broker proofs in `scripts/test-validate-structural-harness.ps1` and `scripts/test-resolve-structural-harness.ps1`. The schema carries one closed reason/detail-code branch per refusing service; adding a service's branch is additive and does not change `dlq_schema_version`.
+Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vectors in each service's `dlq-record.spec.ts`, and the real-broker proofs in `scripts/test-validate-structural-harness.ps1`, `scripts/test-resolve-structural-harness.ps1` and `scripts/test-classify-structural-harness.ps1`. The schema carries one closed reason/detail-code branch per refusing service; adding a service's branch is additive and does not change `dlq_schema_version`.
 
 ### Request id (delivered)
 
@@ -94,7 +109,7 @@ Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vector
 - **One operation, one id.** `orqentra-api`'s `RequestIdMiddleware` is the authority for an HTTP request: a caller's `X-Request-ID` is honoured only when exactly one value arrived and it is canonical. A connector operation started by that request carries the id in its `ConnectorRequestProvenance`, and **every event the operation dispatches carries the same id**; each event keeps its own `event_id`. A later operation carries its own id — a re-dispatched record is not given an earlier run's id.
 - **Transport.** The generic dispatcher sends the operation's id to `orqentra-ingest` as the `X-Request-Id` HTTP header — never in the event body, so the event bytes and their idempotency are unchanged — and never sends the provenance address. A non-HTTP (`System`) operation sends no header.
 - **Ingest canonicalizes before Kafka.** `orqentra-ingest` keeps a canonical `X-Request-Id` verbatim and otherwise (absent, empty, two headers joined as `"A, B"`, overlong, …) mints one UUID; that value is the raw event's `request_id` header. Validate, resolve, classify and enrich forward the value they received unchanged.
-- **Not delivered here:** consumer rejection of a missing `request_id` beyond validate (see above), OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
+- **Not delivered here:** consumer rejection of a missing `request_id` beyond validate, resolve and classify (enrich still mints one; see above), OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
 
 ## Optional Headers
 

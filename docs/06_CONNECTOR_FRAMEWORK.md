@@ -4460,6 +4460,11 @@ application path without declaring the event families its future sync will emit.
 > **SUPERSEDED in part (Item 12, 2026-09-29):** `orqentra-ingest` authentication has since been DELIVERED
 > and is enforced in real development. The other three items moved to **Platform Pipeline Hardening**. See
 > **Item 12 — FINAL CLOSEOUT (S6)** at the end of this document.
+>
+> **SUPERSEDED in part (Platform Pipeline Hardening):** classify NO LONGER compares declared types against
+> `source_raw`; it reads the canonical carrier `payload._source_event_type` (see "Platform Pipeline Hardening —
+> classify event-type carrier"). Both downstream contract lookups remain permissive placeholders: global
+> event-type enforcement is still OFF.
 
 ### Evidence
 
@@ -5247,8 +5252,9 @@ tenant stay documented in the S4 and S5 sections, and each one has a fail-closed
 2. **Descriptor-required event types** — **DELIVERED** (`b8f0e34`). `ConnectorService` refuses a
    registration or explicit update that omits a type the adapter's descriptor requires.
 3. **Global downstream enforcement in `orqentra-validate` / `orqentra-classify`** — **NOT YET DELIVERED;
-   MOVED TO ITEM 12.** Both contract checks are permissive placeholders, and classify compares declared types
-   against `source_raw` rather than the event type. The CURRENT/TARGET distinction in the master
+   MOVED TO ITEM 12.** Both contract checks are permissive placeholders (global enforcement is OFF). Classify
+   no longer compares declared types against `source_raw`: it reads `payload._source_event_type` (the carrier
+   correction under Platform Pipeline Hardening). The CURRENT/TARGET distinction in the master
    documentation's connector invariant 4 still stands.
 
 ### Legacy Odoo execution routes
@@ -6693,3 +6699,41 @@ Non-vacuity: eight semantic mutations were all DETECTED and restored byte-identi
 - the extractor falling back to `source_raw`;
 - classify falling back to `source_raw`;
 - the identical-fixture mask combined with the `source_raw` revert.
+
+## Platform Pipeline Hardening — classify structural safe refusal
+
+*A Platform Pipeline Hardening correction (a descriptive owner, not a numbered phase). It makes
+`orqentra-classify` loss-safe at its input and moves its existing DLQ publication to the canonical record.
+Global event-type enforcement is NOT delivered.*
+
+**The defects.**
+- A null value (read as `{}`), malformed JSON and every body-schema failure were logged and skipped: the
+  offset committed and the record was silently lost.
+- Only `request_id` was read (a UUID was minted when it was missing); the other four headers were ignored,
+  and the body `organization_id` was trusted without comparing it with the header.
+- The undeclared-event DLQ publication was the legacy record: a copy of the whole event (payload,
+  `source_raw`), free-form text naming the event type and connector, and the unverified body organization
+  as key and header.
+
+**The correction** (`contracts/kafka-message-headers.md`, "Resolved-topic verification in `orqentra-classify`"):
+- strict UTF-8 value → JSON → the five headers (`service_name` exactly `orqentra-resolve`) → body schema
+  (the unchanged required fields, plus string/shape checks on the fields classify keys, emits, feeds to the
+  rules or routes on) → header/body organization equality → the event-type contract check → rules → route →
+  the one classified publication;
+- every terminal refusal is the canonical pipeline DLQ record (`refused_by` `orqentra-classify`), awaited
+  before the offset may commit; a rule-engine throw or a classified/DLQ publish failure throws and is
+  redelivered, never DLQ'd;
+- the existing `CONNECTOR_UNDECLARED_EVENT_TYPE` refusal keeps its name and now carries only the closed
+  detail code `event_type_contract`, the verified organization and re-checked identifiers.
+
+**Not changed.** The carrier stays `payload._source_event_type`. The contract lookup stays the permissive
+placeholder — `scripts/test-pipeline-dlq-contract.ps1` fails if it is activated or classify gains a
+PostgreSQL client — so global event-type enforcement is still OFF, and the undeclared refusal is proved only
+with the checker stubbed. One classified topic (`orqentra.pipeline.classified`); no priority/bulk topics.
+
+**Carried, not closed:** per-rule `match` exceptions are still swallowed (a broken rule can silently
+misclassify); the rule engine logs `source_raw`; the placeholder logs organization, connector and event type;
+registered-event enforcement.
+
+**Rollout:** strict resolve (a build containing `185295b` or later) first; drain every resolved-topic record
+produced by an older resolve deployment (the boundary is that cutover, not a commit); strict classify last.

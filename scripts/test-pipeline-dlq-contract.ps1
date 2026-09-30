@@ -6,7 +6,8 @@
     No Kafka and no services: it reads sources and contracts and pins what the canonical pipeline DLQ record
     promises (contracts/pipeline-dlq-record.schema.json, "The pipeline DLQ" in contracts/kafka-message-headers.md).
 
-    Section 1 requires, for EACH service that publishes the canonical record (orqentra-validate, orqentra-resolve):
+    Section 1 requires, for EACH service that publishes the canonical record (orqentra-validate, orqentra-resolve,
+    orqentra-classify):
       * the ONE pipeline DLQ topic is orqentra.dlq.pipeline - the service's default, compose and init-topics agree -
         and the stale names orqentra.validate.dlq / orqentra.pipeline.dlq are gone from the ACTIVE contract docs;
       * the service's DLQ builder emits schema_version, request_id, service_name (itself) and produced_at,
@@ -15,8 +16,13 @@
       * the schema forbids raw_event and free-form failure_details (additionalProperties false), types the offset
         as a string, and pins EACH service's closed reason and detail-code vocabularies to its TypeScript lists;
       * the service publishes DLQ records only through its builder.
-    It deliberately makes NO claim that classify or enrich conform: they still publish the legacy record, and the
-    contract doc must say so.
+    It deliberately makes NO claim that enrich conforms: it still publishes the legacy record, and the contract doc
+    must say so.
+
+    For classify it ALSO pins that global event-type enforcement stays OFF: the real EventTypeContractService lookup
+    still returns null and its no-contract fallback still returns true, and classify production has no PostgreSQL
+    client dependency, import or query. Classify's CONNECTOR_UNDECLARED_EVENT_TYPE refusal is reachable only when
+    that checker says "not declared", which the real placeholder never does.
 
     Section 2 feeds the SAME checks mutated text and requires them to refuse, so the guard is non-vacuous.
 #>
@@ -36,11 +42,20 @@ $Paths = [ordered]@{
     RBuilder  = 'services/orqentra-resolve/src/resolution/dlq-record.ts'
     RTypes    = 'services/orqentra-resolve/src/resolution/interfaces/dlq-event.interface.ts'
     RService  = 'services/orqentra-resolve/src/resolution/resolution.service.ts'
+    CBuilder  = 'services/orqentra-classify/src/classification/dlq-record.ts'
+    CTypes    = 'services/orqentra-classify/src/classification/interfaces/dlq-event.interface.ts'
+    CService  = 'services/orqentra-classify/src/classification/classification.service.ts'
+    CContract = 'services/orqentra-classify/src/contract/event-type-contract.service.ts'
+    CPackage  = 'services/orqentra-classify/package.json'
     Compose   = 'infra/docker/docker-compose.yml'
     Topics    = 'infra/docker/kafka/init-topics.sh'
 }
 $src = @{}
 foreach ($k in $Paths.Keys) { $src[$k] = [IO.File]::ReadAllText((Join-Path $RepoRoot $Paths[$k])) }
+# Every classify PRODUCTION source (specs excluded), for the no-PostgreSQL check.
+$ClassifyProd = (Get-ChildItem (Join-Path $RepoRoot 'services/orqentra-classify/src') -Recurse -Filter '*.ts' |
+    Where-Object { $_.Name -notlike '*.spec.ts' } | Sort-Object FullName |
+    ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
 
 $script:Pass = 0; $script:Fail = 0
 function Check {
@@ -107,6 +122,33 @@ function Get-SchemaRefusals {
     return , $r
 }
 
+<# PURE: every reason classify's event-type contract check is no longer the permissive placeholder, or classify
+   production reaches PostgreSQL; empty = global event-type enforcement is still OFF. #>
+function Get-PlaceholderRefusals {
+    param([string]$Contract, [string]$Package, [string]$Production)
+    $r = [System.Collections.Generic.List[string]]::new()
+    $lookup = '(?s)private async lookupContract\([^)]*\): Promise<EventTypeContract \| null> \{\s*(?://[^\n]*\n\s*)*return null;\s*\}'
+    if ($Contract -cnotmatch $lookup) { $r.Add('lookupContract no longer just returns null (a real contract lookup is active)') }
+    # The no-contract block ends at its own 4-space closing brace; its LAST statement must be `return true;`.
+    if ($Contract -cnotmatch '(?s)if \(!contract\) \{(?:(?!\n    \}).)*\n      return true;\n    \}') { $r.Add('the no-contract fallback no longer returns true (permissive)') }
+    $dbPackages = 'pg', 'postgres', 'pg-promise', 'typeorm', '@nestjs/typeorm', 'prisma', '@prisma/client', 'knex',
+                  'sequelize', 'slonik', 'kysely', '@mikro-orm/core'
+    try { $pkg = $Package | ConvertFrom-Json } catch { $r.Add('package.json is not JSON'); return , $r }
+    foreach ($section in 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies') {
+        $deps = $pkg.$section
+        if ($null -eq $deps) { continue }
+        foreach ($name in @($deps.PSObject.Properties.Name)) {
+            if ($dbPackages -contains $name) { $r.Add("a PostgreSQL/ORM client '$name' is a $section entry") }
+        }
+    }
+    $modules = '(pg|postgres|pg-promise|typeorm|@nestjs/typeorm|@prisma/client|knex|sequelize|slonik|kysely|@mikro-orm/[a-z-]+)'
+    if ($Production -cmatch "from ['""]$modules['""]" -or $Production -cmatch "require\(['""]$modules['""]\)") {
+        $r.Add('a classify production source imports a PostgreSQL/ORM client')
+    }
+    if ($Production -cmatch '\.query\(') { $r.Add('a classify production source issues a .query( call') }
+    return , $r
+}
+
 Write-Host '=== 1: the canonical pipeline DLQ contract ===' -ForegroundColor Cyan
 Check "1a. validate's DLQ default is $Canonical" ($src.Service -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
 Check "1b. compose points validate/classify/enrich at $Canonical (3 services)" (([regex]::Matches($src.Compose, "KAFKA_DLQ_TOPIC: $([regex]::Escape($Canonical))")).Count -eq 3)
@@ -119,12 +161,19 @@ $builder = Get-BuilderRefusals $src.Builder $src.Service
 Check '1e. validate builds and publishes the canonical record (headers, conditional org, coordinate key, string offset)' ($builder.Count -eq 0) ($builder -join '; ')
 $schema = Get-SchemaRefusals $src.Schema $src.Types
 Check '1f. the schema forbids raw_event and free-form detail, types the offset as a string, and pins the closed vocabularies' ($schema.Count -eq 0) ($schema -join '; ')
-Check '1g. the contract doc does NOT claim classify/enrich conform - it names them as legacy' ($src.Headers -cmatch 'orqentra-classify` and `orqentra-enrich` still publish their legacy DLQ record')
+Check '1g. the contract doc does NOT claim enrich conforms - it names it as legacy (and no longer names classify as legacy)' (($src.Headers -cmatch '`orqentra-enrich` still publishes its legacy DLQ record') -and ($src.Headers -cnotmatch 'orqentra-classify` and `orqentra-enrich` still publish their legacy'))
 Check "1h. resolve's DLQ default is $Canonical" ($src.RService -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
 $rbuilder = Get-BuilderRefusals $src.RBuilder $src.RService 'orqentra-resolve'
 Check '1i. resolve builds and publishes the canonical record (service_name orqentra-resolve, conditional org, coordinate key, string offset)' ($rbuilder.Count -eq 0) ($rbuilder -join '; ')
 $rschema = Get-SchemaRefusals $src.Schema $src.RTypes 'orqentra-resolve' 'RESOLVE_FAILURE_REASONS' 'RESOLVE_FAILURE_DETAIL_CODES'
 Check "1j. the schema's resolve branch pins resolve's closed vocabularies" ($rschema.Count -eq 0) ($rschema -join '; ')
+Check "1k. classify's DLQ default is $Canonical" ($src.CService -cmatch "process\.env\.KAFKA_DLQ_TOPIC \?\? '$([regex]::Escape($Canonical))'")
+$cbuilder = Get-BuilderRefusals $src.CBuilder $src.CService 'orqentra-classify'
+Check '1l. classify builds and publishes the canonical record (service_name orqentra-classify, conditional org, coordinate key, string offset, no raw_event/failure_details)' ($cbuilder.Count -eq 0) ($cbuilder -join '; ')
+$cschema = Get-SchemaRefusals $src.Schema $src.CTypes 'orqentra-classify' 'CLASSIFY_FAILURE_REASONS' 'CLASSIFY_FAILURE_DETAIL_CODES'
+Check "1m. the schema's classify branch pins classify's closed vocabularies" ($cschema.Count -eq 0) ($cschema -join '; ')
+$cplaceholder = Get-PlaceholderRefusals $src.CContract $src.CPackage $ClassifyProd
+Check '1n. global event-type enforcement stays OFF: the real classify contract lookup is the permissive placeholder, and classify production has no PostgreSQL client, import or query' ($cplaceholder.Count -eq 0) ($cplaceholder -join '; ')
 
 Write-Host '=== 2: the guard refuses each drift (non-vacuity) ===' -ForegroundColor Cyan
 $b = $src.Builder; $v = $src.Service; $sc = $src.Schema; $ty = $src.Types
@@ -145,6 +194,20 @@ Check '2m. resolve aligned sources are accepted' ((Get-BuilderRefusals $rb $rv '
 Check "2n. resolve's DLQ builder claiming orqentra-validate is refused" ((Get-BuilderRefusals $rb.Replace("DLQ_PRODUCER = 'orqentra-resolve'", "DLQ_PRODUCER = 'orqentra-validate'") $rv 'orqentra-resolve').Count -gt 0)
 Check '2o. a weakened resolve branch (a reason dropped) is refused' ((Get-SchemaRefusals $sc.Replace('"ENVELOPE_ORGANIZATION_MISMATCH",' + [char]10 + '              "SCHEMA_VALIDATION_FAILED"', '"ENVELOPE_ORGANIZATION_MISMATCH"') $rt 'orqentra-resolve' 'RESOLVE_FAILURE_REASONS' 'RESOLVE_FAILURE_DETAIL_CODES').Count -gt 0)
 Check "2p. a broken validate branch (connector_contract dropped) is still refused with resolve's branch present" ((Get-SchemaRefusals $sc.Replace(',' + [char]10 + '              "connector_contract"', '') $ty).Count -gt 0)
+$cb = $src.CBuilder; $cv = $src.CService; $ct = $src.CTypes; $cc = $src.CContract; $cp = $src.CPackage
+$cargs = @('orqentra-classify', 'CLASSIFY_FAILURE_REASONS', 'CLASSIFY_FAILURE_DETAIL_CODES')
+Check '2q. classify aligned sources are accepted' ((Get-BuilderRefusals $cb $cv 'orqentra-classify').Count -eq 0 -and (Get-SchemaRefusals $sc $ct @cargs).Count -eq 0 -and (Get-PlaceholderRefusals $cc $cp $ClassifyProd).Count -eq 0)
+Check "2r. classify's DLQ builder claiming orqentra-resolve is refused" ((Get-BuilderRefusals $cb.Replace("DLQ_PRODUCER = 'orqentra-classify'", "DLQ_PRODUCER = 'orqentra-resolve'") $cv 'orqentra-classify').Count -gt 0)
+Check '2s. a weakened classify branch (CONNECTOR_UNDECLARED_EVENT_TYPE dropped) is refused' ((Get-SchemaRefusals $sc.Replace('"SCHEMA_VALIDATION_FAILED",' + [char]10 + '              "CONNECTOR_UNDECLARED_EVENT_TYPE"', '"SCHEMA_VALIDATION_FAILED"') $ct @cargs).Count -gt 0)
+Check '2t. a copied raw_event in the classify service is refused' ((Get-BuilderRefusals $cb ($cv + "`n// raw_event: event") 'orqentra-classify').Count -gt 0)
+Check '2u. free-form failure_details in the classify service is refused' ((Get-BuilderRefusals $cb ($cv + "`nconst failure_details = 'x';") 'orqentra-classify').Count -gt 0)
+$activated = $cc -replace '(?s)(private async lookupContract\([^)]*\): Promise<EventTypeContract \| null> \{).*?\n  \}', '$1 return this.contracts.find(); }'
+Check '2v. an ACTIVATED classify contract lookup (global enforcement on) is refused' (($activated -cne $cc) -and (Get-PlaceholderRefusals $activated $cp $ClassifyProd).Count -gt 0)
+$strictFallback = $cc -replace '(?s)(if \(!contract\) \{.*?)return true;', '$1return false;'
+Check '2w. a no-contract fallback flipped to "not declared" is refused' (($strictFallback -cne $cc) -and (Get-PlaceholderRefusals $strictFallback $cp $ClassifyProd).Count -gt 0)
+Check '2x. a pg dependency in classify package.json is refused' ((Get-PlaceholderRefusals $cc $cp.Replace('"kafkajs": "^2.2.4",', '"kafkajs": "^2.2.4", "pg": "^8.11.0",') $ClassifyProd).Count -gt 0)
+Check '2y. a pg import in a classify production source is refused' ((Get-PlaceholderRefusals $cc $cp ($ClassifyProd + "`nimport { Pool } from 'pg';")).Count -gt 0)
+Check '2z. a .query( call in a classify production source is refused' ((Get-PlaceholderRefusals $cc $cp ($ClassifyProd + "`nawait this.pool.query('SELECT 1');")).Count -gt 0)
 
 Write-Host ''
 Write-Host "pipeline-dlq-contract: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail -eq 0) { 'Green' } else { 'Red' })

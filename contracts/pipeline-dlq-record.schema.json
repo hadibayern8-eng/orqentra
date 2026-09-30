@@ -203,6 +203,51 @@
           }
         }
       }
+    },
+    {
+      "description": "orqentra-classify's closed reason and detail-code vocabularies (additive: dlq_schema_version unchanged). CONNECTOR_UNDECLARED_EVENT_TYPE is produced only when classify's event-type contract check says not declared; that check is still a permissive placeholder, so global event-type enforcement is not active.",
+      "if": { "properties": { "refused_by": { "const": "orqentra-classify" } } },
+      "then": {
+        "properties": {
+          "failure_reason": {
+            "enum": [
+              "MESSAGE_VALUE_MISSING",
+              "MESSAGE_NOT_JSON",
+              "ENVELOPE_HEADER_MISSING",
+              "ENVELOPE_HEADER_MALFORMED",
+              "ENVELOPE_VERSION_UNSUPPORTED",
+              "ENVELOPE_PRODUCER_UNEXPECTED",
+              "ENVELOPE_ORGANIZATION_MISMATCH",
+              "SCHEMA_VALIDATION_FAILED",
+              "CONNECTOR_UNDECLARED_EVENT_TYPE"
+            ]
+          },
+          "failure_detail_code": {
+            "enum": [
+              null,
+              "schema_version",
+              "organization_id",
+              "request_id",
+              "service_name",
+              "produced_at",
+              "body",
+              "body.event_id",
+              "body.organization_id",
+              "body.connector_id",
+              "body.source_idempotency_key",
+              "body.source_category",
+              "body.source_system",
+              "body.source_raw",
+              "body.arrival_lag_sec",
+              "body.is_late_arrival",
+              "body.validation_time",
+              "body.resolution_time",
+              "body.routing_config",
+              "event_type_contract"
+            ]
+          }
+        }
+      }
     }
   ]
 }
