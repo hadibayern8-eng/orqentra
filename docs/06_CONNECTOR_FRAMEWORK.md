@@ -5278,7 +5278,7 @@ database-role and grant model; scheduled-execution provenance; and Polling capab
 `ListAllEnabledBySourceSystemAsync` stays fenced until that design is approved. No migration number is
 reserved for it.
 
-### Item 11 — Harden Odoo as reference connector (NEXT, NOT STARTED)
+### Item 11 — Harden Odoo as reference connector (NEXT, NOT STARTED) *(HISTORICAL heading — Item 11 is DONE + CLOSED, `b1df733`)*
 
 Moved here by this closeout. This is a boundary list, **not** authorization to implement all of it; Item 11
 needs its own audit first.
@@ -6450,8 +6450,8 @@ disabled. Removing the role is a manual, recorded operator decision (`docs/08_SE
 | Global `event_type_definitions` enforcement in validate/classify | Moved to **Platform Pipeline Hardening** |
 | Replacing the validate/classify permissive contract placeholders | Moved to **Platform Pipeline Hardening** |
 | Classify comparing declared types against `source_raw` instead of the event type | Moved to **Platform Pipeline Hardening** — **carrier DELIVERED** (see "Platform Pipeline Hardening — classify event-type carrier"); the lookups themselves stay permissive |
-| DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** — still OPEN (topic naming, the DLQ record's own five-header envelope, `raw_event` payload policy) |
-| Consumer structural / header verification | Platform Pipeline Hardening — **DELIVERED for `orqentra-validate`** (five raw-ingress headers, header/body organization equality, null-value and malformed-JSON refusal to the DLQ, proved against real Kafka); resolve, classify and enrich remain OPEN |
+| DLQ alignment (`orqentra.dlq.pipeline` vs `orqentra.validate.dlq`) | Moved to **Platform Pipeline Hardening** — still OPEN (topic naming, the DLQ record's own five-header envelope, `raw_event` payload policy) *(SUPERSEDED — DELIVERED after S6 by Platform Pipeline Hardening `017b542`–`948d2bf`: one topic `orqentra.dlq.pipeline`, a defined DLQ envelope, metadata-only records with no raw event; no DLQ consumer / review / replay tooling exists yet)* |
+| Consumer structural / header verification | Platform Pipeline Hardening — **DELIVERED for `orqentra-validate`** (five raw-ingress headers, header/body organization equality, null-value and malformed-JSON refusal to the DLQ, proved against real Kafka); resolve, classify and enrich remain OPEN *(SUPERSEDED — resolve `185295b`, classify `3ec26eb` and enrich `948d2bf` are also DELIVERED)* |
 | Generic `ues_mapping` interpretation | Moved to **Platform Pipeline Hardening** |
 | Runtime `retry_policy` / `rate_limit_policy` policy engine | Moved to **Platform Pipeline Hardening** |
 | `GlobalExceptionFilter` message pass-through | Platform debt (unchanged) |
@@ -6549,10 +6549,10 @@ published or committed until it returns. Non-vacuity: restoring claim-before-pub
 tests and **2** of the 4 real-Kafka tests; removing the post-publish mark failed **6** unit tests. Both
 were restored byte-identically (SHA-256).
 
-**Still open (recorded, not changed here).** Validate still commits and drops unparseable records.
+**Still open (recorded, not changed here).** *(SUPERSEDED: validate now refuses unparseable records to the canonical DLQ — `3a7dff4` / `017b542`; store delivery integrity landed as `8b58775`.)* Validate still commits and drops unparseable records.
 Store delivery integrity is **CONFIRMED BY SOURCE TRACE / NOT YET RUNTIME-REPRODUCED**: a batch leaves
 the buffer before its ClickHouse write, a failed write is only logged, and a later batch's offset commit
-can pass the lost rows. That is the next focused reliability slice. The six Platform Pipeline Hardening
+can pass the lost rows. That is the next focused reliability slice *(SUPERSEDED — landed as `8b58775`)*. The six Platform Pipeline Hardening
 debts are unchanged.
 
 ---
@@ -6644,7 +6644,7 @@ executable SQL hashes identically before and after.
 - validation of correlation and forecast records;
 - the missing correlation and forecast tables;
 - the wrong default events-table name;
-- consumers that still commit parse failures past themselves elsewhere in the pipeline.
+- consumers that still commit parse failures past themselves elsewhere in the pipeline. *(SUPERSEDED for validate, resolve, classify and enrich — each now refuses parse failures to the canonical DLQ: `3a7dff4`, `185295b`, `3ec26eb`, `948d2bf`.)*
 
 The six original Platform Pipeline Hardening debts are unchanged.
 
@@ -6692,7 +6692,7 @@ so is validate's, so no undeclared type is refused. Still open:
 - the real validate contract lookup;
 - the real classify contract lookup;
 - global undeclared-type rejection;
-- DLQ alignment.
+- DLQ alignment. *(SUPERSEDED — delivered by `017b542`–`948d2bf`; the three items above remain open.)*
 
 **Evidence.**
 - classify **65 / 65**, including the carrier spec (9) and the contract spec (10), which pins ordinal
@@ -6913,3 +6913,51 @@ wrong-case Odoo type) now fail that gate.
 **Still open:** the V018 development seed row (`'[]'`) and any other stored non-`VALID` row are recorded debt for
 the later V041 / repair decision; the two adapterless fixtures remain `UNKNOWN_ADAPTER` until that decision; and
 validate/classify enforcement is not live.
+
+## Current status — Platform Pipeline Hardening and the event-type enforcement gate
+
+*Reconciled through the current functional implementation baseline `ec07849` (documentation-only; no
+executable change). Live execution sequencing is the tracked `docs/ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md`.*
+
+**Delivered after the Item 12 closeout (`9fa1b80`):**
+
+| Commit | Work | Detailed record |
+|---|---|---|
+| `debfa97` | validate delivery integrity | "Platform Pipeline Hardening — validate delivery integrity" above |
+| `8b58775` | store delivery integrity | "Platform Pipeline Hardening — store delivery integrity" above |
+| `9af2b42` | classify canonical event-type carrier | "Platform Pipeline Hardening — classify event-type carrier" above |
+| `b885824` | five-header producer alignment | `contracts/kafka-message-headers.md` → "Pipeline producers (delivered)" |
+| `166cb55` | request-id hygiene | `contracts/kafka-message-headers.md` → "Request id (delivered)" |
+| `3a7dff4` | validate raw-ingress envelope verification | `contracts/kafka-message-headers.md` → "Raw-ingress verification in `orqentra-validate`" |
+| `017b542` | canonical pipeline DLQ record (validate) | `contracts/kafka-message-headers.md` → "The pipeline DLQ"; `contracts/pipeline-dlq-record.schema.json` |
+| `185295b` | resolve validated-topic verification + DLQ | `contracts/kafka-message-headers.md` → "Validated-topic verification in `orqentra-resolve`" |
+| `3ec26eb` | classify resolved-topic verification + DLQ | "Platform Pipeline Hardening — classify structural safe refusal" above |
+| `948d2bf` | enrich classified-topic verification + DLQ | "Platform Pipeline Hardening — enrich structural safe refusal" above |
+| `fbfdfd8` | adapter declarable catalogs, registration truthfulness | "Event-type catalog … (Slice 1)" above |
+| `cecb0e2` | fixture declaration alignment | folded into the preflight section above |
+| `ec07849` | read-only event-type declaration preflight | "Event-type declaration preflight — read-only operator tool" above |
+
+**What is live and what is not.** Structural/envelope verification — five headers, the exact expected
+producer, header/body `organization_id` authority, strict decoding — and canonical terminal-refusal DLQ
+behaviour are **delivered across validate, resolve, classify and enrich**. The **connector-declaration
+lookup and runtime rejection of an undeclared `_source_event_type` are NOT LIVE**: the validate and classify
+contract lookups remain permissive placeholders.
+
+**The event-type enforcement gate (frozen):**
+1. **NEXT — requires separate, explicit authorization:** a REAL-DATA, READ-ONLY `fleet` run of
+   `tools/OrqentraEventTypeDeclarationPreflight`.
+2. Runtime declaration enforcement stays **BLOCKED** until an authorized fleet run exits `0` with every row
+   `VALID` (including zero `UNKNOWN_ADAPTER` rows). The V018 development seed row (`'[]'`) is known in
+   advance to be non-`VALID`.
+3. A non-zero result leads to review and an approved repair plan — **never** to automatic mutation. The
+   tool itself performs no repair.
+4. Any V041 / data-repair decision is a separate future slice; V041 is absent and unreserved.
+5. Only then: the validate read-only, RLS-scoped PostgreSQL contract lookup (approved, deferred), the
+   classify lookup, and global undeclared-type rejection.
+
+**Still open (unchanged by this reconciliation):** no DLQ consumer / review / replay tooling; generic
+`ues_mapping` interpretation; the runtime `retry_policy` / `rate_limit_policy` engine; the store residuals
+recorded in the store section; the classify residuals recorded in the classify structural section;
+`GlobalExceptionFilter` pass-through; `default(ConnectorDispatchResult)`; `HttpContext.TraceIdentifier`
+request ids at three API sites; IAM mixed-case `organizationId` (fails closed). Connector Scheduler
+Identity is NOT STARTED, and the Add Connector frontend workflow is NOT STARTED (not approved).

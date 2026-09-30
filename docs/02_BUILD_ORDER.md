@@ -14,6 +14,13 @@ Source: Section 19.3 of `/docs/Orqentra_Master_Documentation.md`.
 > expected to run ahead of the row labels here; when the two disagree, the roadmap and the repository
 > win. Connector implementation truth specifically lives in `docs/06_CONNECTOR_FRAMEWORK.md`, and
 > adapter identity in `docs/01_REPO_STRUCTURE.md`.
+>
+> **The live execution authority must be version-controlled.** `docs/ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md`
+> and its companion `docs/ORQENTRA_CONTINUITY_HANDOFF.md` are **tracked files**: a document that serves as
+> the live execution authority must be committed with the repository it describes, and the continuity
+> handoff must be updated in the same change whenever the roadmap's current position moves. An untracked
+> or uncommitted copy is not authoritative. (Both were untracked until the documentation reconciliation at
+> functional baseline `ec07849`.)
 
 ---
 

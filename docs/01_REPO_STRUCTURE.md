@@ -70,12 +70,20 @@ orqentra/
 │   ├── 06_CONNECTOR_FRAMEWORK.md
 │   ├── 07_UI_UX_SPEC.md
 │   ├── 08_SECURITY_RULES.md
-│   └── 09_TESTING_RULES.md
+│   ├── 09_TESTING_RULES.md
+│   ├── ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md  LIVE EXECUTION STATUS AUTHORITY (tracked)
+│   └── ORQENTRA_CONTINUITY_HANDOFF.md          Continuity handoff, kept in step with the roadmap (tracked)
 │
 ├── infra/                  Infrastructure-as-code
 │   ├── docker/             Docker Compose for local development
 │   ├── kubernetes/         Kubernetes manifests (EKS production)
 │   └── terraform/          AWS infrastructure (EKS, RDS, MSK, ElastiCache, Route53)
+│
+├── tools/                  Standalone operator console tools (C# / .NET 8) — never registered in the API host;
+│   │                       each references orqentra-api only for its domain authority; tested in OrqentraApi.Tests
+│   ├── OrqentraConnectorSecretMigration/        Legacy connector-secret → Vault migration / retirement
+│   ├── OrqentraLegacySnapshotCleanup/           Removes the retained legacy Odoo configuration snapshot
+│   └── OrqentraEventTypeDeclarationPreflight/   READ-ONLY event-type declaration preflight (--org / fleet)
 │
 ├── CLAUDE.md               Claude implementation rules (checked into repo)
 └── README.md               Project overview
