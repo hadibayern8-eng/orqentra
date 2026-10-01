@@ -52,8 +52,10 @@ public static class BusinessCentralEventTypes
 
     /// <summary>
     /// The DECLARABLE catalog — what a Business Central registration may declare. It equals the
-    /// <see cref="Required"/> minimum because both families are emitted for every tenant, so there is no
-    /// optional extra to declare.
+    /// <see cref="Required"/> minimum: a connector's two stream toggles decide which of the two families it
+    /// actually emits (see <see cref="BusinessCentralProducibleEventTypes"/>), and requiring both keeps every
+    /// toggle combination covered — a single-stream connector over-declares, which is safe. There is no optional
+    /// extra to declare.
     /// </summary>
     public static readonly IReadOnlyList<DeclarableEventType> Declarable =
         Array.AsReadOnly(new[] { SalesOrderUpsertedDefinition, InventoryLedgerEntryUpsertedDefinition });

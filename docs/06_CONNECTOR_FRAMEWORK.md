@@ -8569,7 +8569,8 @@ fingerprint would add a second truth that adapter deploys silently invalidate. *
 | **H1d** | fleet coverage preflight | `tools/OrqentraEventTypeDeclarationPreflight` coverage mode (`UNDER_COVERED`), read-only | tool tests + RLS tests; E6 runbook precondition | operator tool only | H1a |
 | **H1e** | closeout | docs; E6 precondition list updated | full gates | — | H1a–H1d |
 
-**Exact next slice: H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION.**
+**Exact next slice: H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION.** *(Update: H1a is DONE and NOT
+WIRED — see "Runtime Event-Type H1a" below; NEXT is H1b.)*
 
 - It is pure and non-activating.
 - Every later slice consumes its answer, and its adapter-evolution tests close the code-drift path immediately.
@@ -8594,3 +8595,135 @@ fingerprint would add a second truth that adapter deploys silently invalidate. *
 - `PUT /connectors/{id}`, enable and disable are whole-row last-writer-wins and rewrite health columns from a stale read;
 - the BC "every tenant" comment;
 - a newer `failed` snapshot shadows an older good one.
+
+
+## Runtime Event-Type H1a — coverage authority + producible-set calculation (DONE; NOT WIRED)
+
+*Pure, non-activating slice of the Runtime Event-Type H1 — Discovery / Declaration Coverage Guard. No execution
+admission, sync, backfill, scheduler, Business Central execution, connector update, declaration write, discovery,
+health or audit behaviour changed. No database, migration, role or configuration change. V041 is the head; V042 is
+absent. E6 remains BLOCKED.*
+
+### Approved decisions, as recorded with H1a
+
+| decision | status |
+|---|---|
+| **D-H1-1** | APPROVED — whole-run refusal when coverage is incomplete; no selective model skipping |
+| **D-H1-2** | APPROVED — `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, HTTP 409, for run / configuration coverage refusal. It never overloads the per-event `CONNECTOR_UNKNOWN_EVENT_TYPE`. H1a defines the constant; nothing returns it yet |
+| **D-H1-3** | APPROVED WITH A SAFETY AMENDMENT — see below |
+| **D-H1-4** | APPROVED — explicit backfill entities stay honoured as requested and must be coverage-checked against their frozen plan, never filtered through discovery |
+| **D-H1-5** | APPROVED — an under-coverage refusal is a CONFIGURATION fault, never a source / vendor outage. H1a classifies only and writes no health |
+
+**D-H1-3 safety amendment.** A future declaration narrowing (H1c) must be refused while ANY execution can still
+legitimately emit a type being removed. The 15-minute run / claim lease may serve as that boundary ONLY if H1c proves
+that an expired run is technically fenced from further event publishing. If expired executions can still emit, lease age
+alone is not sufficient. H1a implements no run-state locking; this requirement passes to H1c unchanged.
+
+### What exists
+
+- **`Connectors/Framework/EventTypeCoverage/`** — source-neutral and pure (no database, Kafka, Vault, HTTP, logging,
+  health or audit):
+  - **`StrictEventTypeDeclaration.Parse(storedJson)`** reads the stored column the same way validate's
+    `parseStoredDeclaration` does:
+    - a non-empty JSON array whose every entry is an object with an own non-blank string `event_type`;
+    - blank means `string.IsNullOrWhiteSpace`;
+    - identifiers are kept exactly; only EXACT duplicates collapse, so case variants stay distinct.
+
+    The closed defects (`NotArray`, `Empty`, `EntryNotObject`, `EventTypeMissing`, `EventTypeNotString`,
+    `EventTypeBlank`) match validate's codes and precedence. There is no "empty = allow all".
+  - **`ProducibleEventTypes`** — either determined (identifiers only; an empty set is a legitimate non-emitting plan) or
+    undeterminable (`PlanInvalid` / `AdapterInconsistent` — a deterministic plan or adapter defect, never an
+    infrastructure error).
+  - **`EventTypeCoverageAuthority.Evaluate(declaration, producible)`** checks `Producible ⊆ Declared`, ordinal. Its
+    closed outcomes are `Covered | MissingDeclarationTypes | UnusableDeclaration | UnableToDetermineCoverage`, with
+    frozen precedence (unusable → undeterminable → missing → covered). Missing identifiers are returned ordinal-sorted.
+
+    The result is API-safe by construction: outcome, missing catalog identifiers, closed defect / reason. It carries no
+    model names, configuration, URLs, credentials, field lists or stored JSON.
+  - **`EventTypeCoverageRefusal`** — the D-H1-2 code / 409, the reasons `missing_types | declaration_unusable |
+    coverage_undeterminable`, and the D-H1-5 classification `ConfigurationFault`.
+- **Odoo:**
+  - **`IOdooModelSyncAdapter.EmittableEventTypes`** — each of the 19 production adapters lists exactly the
+    `OdooEventTypes` entries its mapper selects (its complete branch vocabulary, over-approximated).
+  - **`OdooProducibleEventTypes.ForFrozenPlan(models)`** takes the caller-frozen model list exactly as supplied (sync's
+    recommended ∧ accessible set or `sale.order` fallback; backfill's explicit entities) and returns the union of the
+    adapters' sets. It never returns the catalog and never reads discovery.
+    - Models without an adapter contribute nothing, because both emitting paths skip them (`continue`) before mapping;
+      that premise is pinned by a test. They are listed in an INTERNAL diagnostic (`UnsupportedModels`) that is never
+      part of the API-safe result.
+    - A null plan or a blank model is `PlanInvalid`. An adapter whose set is empty or outside the catalog is
+      `AdapterInconsistent`.
+  - **Results:** the audited 17-model snapshot plan (14 with adapters) gives exactly the live 24 types; the fallback
+    gives exactly the 3 `sale.order` types.
+- **Business Central:** **`BusinessCentralProducibleEventTypes.ForConfiguration / ForStreamToggles`** — the enabled
+  streams' identifiers via `BusinessCentralEventMapper.EventTypeFor`.
+  - A test invokes the executor's own private `EnabledStreams` for all four toggle combinations and requires the same
+    answer.
+  - No enabled stream is `PlanInvalid`.
+  - The required minimum (both families) covers every valid combination.
+  - The stale "both families are emitted for every tenant" comments in `BusinessCentralEventTypes`,
+    `BusinessCentralConnectorAdapter` and the vocabulary test were corrected: a single-stream connector over-declares,
+    which is safe.
+
+### The code-evolution invariant (active in CI)
+
+`OdooEmittableEventTypesTests` makes adapter / mapper drift fail CI before any deployment:
+
+- **Behaviour, both directions.** The real `MapRecord` over the vocabulary test's branch case table yields EXACTLY each
+  adapter's `EmittableEventTypes`. A branch whose type is not listed fails, and a listed type no branch produces fails.
+- **Behaviour, exploratory.** 3,000 deterministic generated records per adapter (every branch key; a pool of plausible
+  and implausible values) never produce a type outside the adapter's set. This catches a NEW branch the case table does
+  not know about, provided the generated values reach it.
+- **Source, defence in depth.**
+  - The `OdooEventTypes.*` entries each adapter class's mapper code names (the declaration line excluded) equal its set.
+  - No adapter constructs an entry (`new DeclarableEventType`, `Define(`).
+  - This proves which entries the code NAMES, not what it does at runtime. It backs up, and never replaces, the
+    behavioural proofs.
+- **Catalog relationship.** Every set holds the catalog's own instances. The union over all 19 adapters equals the
+  32-entry catalog (verified against source: today there is no catalog-only entry). Every entry has exactly one owning
+  model, except `product_snapshot` (`product.template` + `product.product`).
+
+**What it cannot prove:**
+
+- that a branch reachable only with values no case and no generated record supplies stays inside the set (the source
+  scan covers that branch if it selects a catalog entry);
+- anything about a declaration stored in a database (H1d).
+
+### Not wired
+
+`EventTypeCoverageNotWiredTests` scans every production C# file of the API and every operator tool (comments
+stripped). It fails if any H1a symbol, the namespace or the error code appears outside its defining files, or if the
+composition root mentions coverage. H1b / H1c / H1d must amend its allowlist in their own reviewed slices.
+
+### Evidence
+
+- Focused H1a suites (`EventTypeCoverageAuthorityTests`, `EventTypeCoverageNotWiredTests`,
+  `OdooEmittableEventTypesTests`, `BusinessCentralProducibleEventTypesTests`, `OdooEmittedEventTypeVocabularyTests`):
+  116 / 116.
+- Full `OrqentraApi.Tests` (16 shards, E3-closeout isolation; includes the Odoo, Business Central, catalog,
+  vocabulary, preflight / repair and fixture-gate suites): 4411 total / 3992 passed / 0 failed / 419 infrastructure-gated skips.
+- **Non-vacuity — 14 mutations, all CAUGHT, every file restored byte-identically:**
+  - a new mapper branch without metadata;
+  - a metadata entry no branch produces;
+  - a removed entry;
+  - case-folded declaration membership (two variants);
+  - the whole catalog returned;
+  - one selected adapter ignored;
+  - an explicit backfill entity filtered;
+  - a blank model treated as safe;
+  - a disabled Business Central stream included;
+  - an enabled stream omitted;
+  - the subset comparison bypassed;
+  - an empty declaration accepted;
+  - the authority referenced from the Odoo sync executor.
+
+  The first pass MISSED case-folded membership (case variants silently collapsed). A test now pins that only
+  exact duplicates collapse.
+- **Pinned lists amended, deliberately.** `BusinessCentralStructureTests` pins the namespace's exact type list and
+  file count. The first full run failed on exactly those two pins (2 failures, the new
+  `BusinessCentralProducibleEventTypes`), which was added to both as a reviewed H1a entry; the re-run is the result above.
+- **Recorded:** the repository `.gitignore` entry `coverage/` matches a `Coverage/` source folder on Windows
+  (case-insensitive), so the H1a folders are named `EventTypeCoverage/`.
+
+**Next: H1b — EXECUTION ADMISSION GUARD**, under separate explicit authorization. H1c and H1d are NOT STARTED. E6
+remains BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified.

@@ -481,7 +481,13 @@ its own proof, separate from the components' correctness:
   catalog entry an adapter references is in its own set — a behaviour table alone misses a branch it never exercises.
   Execution guards are proved with stub Vault / vendor clients that record ZERO calls on refusal, for every entry path
   (generic, legacy, scheduler, backfill with explicit entities). Never compare against the whole catalog: a probe
-  that does so must fail.
+  that does so must fail. *(H1a delivered this: `OdooEmittableEventTypesTests` — per-adapter behavioural equality,
+  3,000 generated records per adapter, and a per-class source scan; `EventTypeCoverageNotWiredTests` — symbol
+  allowlist over the API and tools.)*
+- **A probe that leaves the suite green is a finding, not noise.** H1a's first probe pass MISSED case-folded
+  declaration membership (case variants collapsed silently); the fix was a new test, then a re-run of every probe.
+- **`.gitignore` is case-insensitive on Windows.** The repository's `coverage/` entry ignores a source folder named
+  `Coverage/`; check `git status -uall` / `git check-ignore -v` for every new folder before committing.
 - **Accounting for a sharded run.** Shards must partition the suite (complementary filters; a `root` shard for
   everything outside the named namespaces). Read vstest's own totals per shard; a shard counts only when its run
   completes (`Test Run Successful` / `Failed`). A host crash is retried — the WHOLE shard — only when Windows Error

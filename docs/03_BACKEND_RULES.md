@@ -282,7 +282,9 @@ BLOCKED until H1. See "Validate credential and runtime tooling (E5)" in `docs/08
 source work (Vault, vendor call, run row, dispatch) unless the event types its FROZEN plan can produce are a subset of
 the stored `event_type_definitions`. The check lives at execution admission — every emitting executor behind
 `ConnectorOperationOrchestrator` — never per event; a coverage defect is a deterministic configuration fault, never
-event-DLQ traffic. Declaration replacement will be locked and audited. There is no bypass. See docs/06 →
+event-DLQ traffic. Declaration replacement will be locked and audited. There is no bypass. H1a (DONE, NOT WIRED)
+provides the pure authority in `Connectors/Framework/EventTypeCoverage/` and the per-adapter producible-set
+calculations; a new Odoo mapper branch must update that adapter's `EmittableEventTypes` or CI fails. See docs/06 →
 "Runtime Event-Type H1 — Discovery / Declaration Coverage Guard".
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds

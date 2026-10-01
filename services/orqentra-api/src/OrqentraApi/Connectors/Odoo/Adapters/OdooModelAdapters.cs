@@ -35,6 +35,12 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
     public virtual  IReadOnlyList<string> OptionalFields { get; } = [];
     public virtual  bool SupportsIncrementalSync { get; } = true;
 
+    /// <summary>
+    /// The complete branch vocabulary of <see cref="MapRecord"/> (H1a). Every concrete adapter lists exactly the
+    /// catalog entries its mapper selects — pinned both ways against real mapping by OdooEmittableEventTypesTests.
+    /// </summary>
+    public abstract IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; }
+
     public virtual IReadOnlyList<object[]>? BuildSearchDomain(DateTimeOffset? since)
     {
         if (since is null) return null;
@@ -134,6 +140,7 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
 public sealed class OdooPartnerAdapter : OdooAdapterBase
 {
     public override string ModelName  => "res.partner";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.CustomerSnapshot, OdooEventTypes.VendorSnapshot, OdooEventTypes.PartnerSnapshot];
     public override string DomainName => ModelDomain.CompanyContext;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -187,6 +194,7 @@ public sealed class OdooPartnerAdapter : OdooAdapterBase
 public sealed class OdooProductTemplateAdapter : OdooAdapterBase
 {
     public override string ModelName  => "product.template";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.ProductSnapshot];
     public override string DomainName => ModelDomain.Products;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -235,6 +243,7 @@ public sealed class OdooProductTemplateAdapter : OdooAdapterBase
 public sealed class OdooProductVariantAdapter : OdooAdapterBase
 {
     public override string ModelName  => "product.product";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.ProductSnapshot];
     public override string DomainName => ModelDomain.Products;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -278,6 +287,7 @@ public sealed class OdooProductVariantAdapter : OdooAdapterBase
 public sealed class OdooPricelistAdapter : OdooAdapterBase
 {
     public override string ModelName  => "product.pricelist";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.PricelistSnapshot];
     public override string DomainName => ModelDomain.Products;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -321,6 +331,7 @@ public sealed class OdooPricelistAdapter : OdooAdapterBase
 public sealed class OdooPricelistItemAdapter : OdooAdapterBase
 {
     public override string ModelName  => "product.pricelist.item";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.PricelistItemSnapshot];
     public override string DomainName => ModelDomain.Products;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -374,6 +385,7 @@ public sealed class OdooPricelistItemAdapter : OdooAdapterBase
 public sealed class OdooSaleOrderAdapter : OdooAdapterBase
 {
     public override string ModelName  => "sale.order";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.SaleOrderCancelled, OdooEventTypes.SaleOrderConfirmed, OdooEventTypes.SaleOrderCreated];
     public override string DomainName => ModelDomain.Sales;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -436,6 +448,7 @@ public sealed class OdooSaleOrderAdapter : OdooAdapterBase
 public sealed class OdooSaleOrderLineAdapter : OdooAdapterBase
 {
     public override string ModelName  => "sale.order.line";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.SaleOrderLineSnapshot];
     public override string DomainName => ModelDomain.Sales;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -491,6 +504,7 @@ public sealed class OdooSaleOrderLineAdapter : OdooAdapterBase
 public sealed class OdooCrmLeadAdapter : OdooAdapterBase
 {
     public override string ModelName  => "crm.lead";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.OpportunitySnapshot, OdooEventTypes.OpportunityLost];
     public override string DomainName => ModelDomain.Crm;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -543,6 +557,7 @@ public sealed class OdooCrmLeadAdapter : OdooAdapterBase
 public sealed class OdooInvoiceAdapter : OdooAdapterBase
 {
     public override string ModelName  => "account.move";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.InvoicePaid, OdooEventTypes.InvoiceOverdue, OdooEventTypes.InvoicePosted, OdooEventTypes.InvoiceSnapshot];
     public override string DomainName => ModelDomain.Finance;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -611,6 +626,7 @@ public sealed class OdooInvoiceAdapter : OdooAdapterBase
 public sealed class OdooPaymentAdapter : OdooAdapterBase
 {
     public override string ModelName  => "account.payment";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.PaymentReceived];
     public override string DomainName => ModelDomain.Finance;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -661,6 +677,7 @@ public sealed class OdooPaymentAdapter : OdooAdapterBase
 public sealed class OdooMoveLineAdapter : OdooAdapterBase
 {
     public override string ModelName  => "account.move.line";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.JournalLineSnapshot];
     public override string DomainName => ModelDomain.Finance;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -713,6 +730,7 @@ public sealed class OdooMoveLineAdapter : OdooAdapterBase
 public sealed class OdooMailActivityAdapter : OdooAdapterBase
 {
     public override string ModelName  => "mail.activity";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.ActivityOverdue, OdooEventTypes.ActivityDone, OdooEventTypes.ActivityCreated];
     public override string DomainName => ModelDomain.Sales; // cross-domain, assigned to sales
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -777,6 +795,7 @@ public sealed class OdooMailActivityAdapter : OdooAdapterBase
 public sealed class OdooStockPickingAdapter : OdooAdapterBase
 {
     public override string ModelName  => "stock.picking";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.DeliveryDone, OdooEventTypes.DeliverySnapshot];
     public override string DomainName => ModelDomain.Inventory;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -826,6 +845,7 @@ public sealed class OdooStockPickingAdapter : OdooAdapterBase
 public sealed class OdooStockMoveAdapter : OdooAdapterBase
 {
     public override string ModelName  => "stock.move";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.StockMoveSnapshot];
     public override string DomainName => ModelDomain.Inventory;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
     public override IReadOnlyList<string> RequiredFields =>
@@ -875,6 +895,7 @@ public sealed class OdooStockMoveAdapter : OdooAdapterBase
 public sealed class OdooPurchaseOrderAdapter : OdooAdapterBase
 {
     public override string ModelName  => "purchase.order";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.PurchaseOrderConfirmed, OdooEventTypes.PurchaseOrderSnapshot];
     public override string DomainName => ModelDomain.Purchase;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -928,6 +949,7 @@ public sealed class OdooPurchaseOrderAdapter : OdooAdapterBase
 public sealed class OdooPosOrderAdapter : OdooAdapterBase
 {
     public override string ModelName  => "pos.order";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.PosOrderPaid, OdooEventTypes.PosOrderSnapshot];
     public override string DomainName => ModelDomain.Pos;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -981,6 +1003,7 @@ public sealed class OdooPosOrderAdapter : OdooAdapterBase
 public sealed class OdooManufacturingOrderAdapter : OdooAdapterBase
 {
     public override string ModelName  => "mrp.production";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.ManufacturingOrderDone, OdooEventTypes.ManufacturingOrderSnapshot];
     public override string DomainName => ModelDomain.Manufacturing;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -1031,6 +1054,7 @@ public sealed class OdooManufacturingOrderAdapter : OdooAdapterBase
 public sealed class OdooProjectTaskAdapter : OdooAdapterBase
 {
     public override string ModelName  => "project.task";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.TaskSnapshot];
     public override string DomainName => ModelDomain.Projects;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>
@@ -1078,6 +1102,7 @@ public sealed class OdooProjectTaskAdapter : OdooAdapterBase
 public sealed class OdooHelpdeskTicketAdapter : OdooAdapterBase
 {
     public override string ModelName  => "helpdesk.ticket";
+    public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.HelpdeskTicketSnapshot];
     public override string DomainName => ModelDomain.Projects;
     public override string SyncKind   => Adapters.SyncKind.Event;
     public override IReadOnlyList<string> RequiredFields =>

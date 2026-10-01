@@ -800,6 +800,10 @@ rotate-password | verify-role`):
 - **No bypass:** no force flag, environment switch or override for coverage. Refusals carry catalog identifiers and
   counts only — never model names, field lists, configuration, URLs or credentials — and are tenant-scoped.
 - **Refusal precedes secrets:** an under-covered run is refused before any Vault read or vendor call.
+- **H1a (DONE, NOT WIRED):** the coverage result type is API-safe by construction — outcome, missing catalog
+  identifiers and closed codes only; Odoo model names stay in an internal diagnostic that is never part of it.
+- **D-H1-3 amendment:** a declaration narrowing must be refused while ANY execution can still emit a removed type;
+  the run lease is an acceptable boundary only if H1c proves expired runs are fenced from publishing.
 
 | Role | Type | Purpose |
 |------|------|---------|

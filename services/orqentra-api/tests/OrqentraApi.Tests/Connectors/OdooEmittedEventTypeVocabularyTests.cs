@@ -13,7 +13,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// <para>
 /// WHY THIS FILE EXISTS, AND WHY IT IS NOT A DECLARATION. <c>ConnectorAdapterDescriptor.RequiredEventTypes</c>
 /// is ADAPTER-GLOBAL, COMPILE-TIME metadata: a minimum set every registration of that adapter must declare.
-/// Business Central can use it because its emitted vocabulary is fixed for every tenant — two streams, one
+/// Business Central can use it because its emitted vocabulary is fixed in code — two streams, one
 /// event family each, all from <c>BusinessCentralEventTypes</c>. Odoo cannot, and its descriptor DELIBERATELY
 /// declares none: which Odoo models emit at all is decided per connector by discovery
 /// (<c>SyncEnabledRecommended</c>), so a tenant without the Helpdesk module never emits
@@ -289,6 +289,15 @@ public sealed class OdooEmittedEventTypeVocabularyTests
 
     /// <summary>The approved vocabulary, for other test classes that pin production against it.</summary>
     internal static IReadOnlyList<string> ApprovedOdooVocabulary => ApprovedVocabulary;
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1a — the same behavioural case table, for the per-adapter emittable-set proof
+    /// (OdooEmittableEventTypesTests). Read-only: the cases still live, and are counted, here.
+    /// </summary>
+    internal static IReadOnlyList<(string Model, string Label, string Expected, IReadOnlyDictionary<string, object?> Record)>
+        MappingCasesForCoverage => Cases
+            .Select(c => (c.Model, c.Label, c.Expected, (IReadOnlyDictionary<string, object?>)c.Record))
+            .ToList();
 
     private static string MapEventType(MappingCase c)
     {

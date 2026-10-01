@@ -102,10 +102,13 @@ documentation-only commits do not move the functional baseline.
 >   Vault / vendor work; widen-first expansion; audited, locked declaration replacement; per-adapter
 >   `EmittableEventTypes` + a fleet coverage preflight against adapter-code drift. **V042 not required.**
 >   Implementation **NOT STARTED**.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION**
->   (pure, non-activating).
-> - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until all required H1 protection
->   (H1a–H1d) is DONE and verified (D4).
+> - **DONE + PUSHED (NOT WIRED):** **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION**: the pure coverage
+>   authority, Odoo `EmittableEventTypes` + frozen-plan calculation, Business Central enabled-stream calculation;
+>   code-evolution invariants ACTIVE in tests; no runtime path consults it (permanent guard). D-H1-1…D-H1-5 APPROVED
+>   (D-H1-3 amended).
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1b — EXECUTION ADMISSION GUARD**. H1c, H1d NOT STARTED.
+> - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until H1b, H1c, H1d and the H1
+>   closeout are DONE and verified (D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -248,9 +251,10 @@ Event-type workstream
            real-dev orqentra_validate / E3-E4 NOT PROVISIONED / NOT DEPLOYED — E5 tooling never run against it
            E5 commit                          b3a5eb0 — DONE + PUSHED
            Runtime Event-Type H1 design       DONE — documentation-only (coverage guard; V042 NOT required)
-           H1a coverage authority             NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           H1b-H1e                            NOT STARTED (admission guard, declaration guard, fleet preflight, closeout)
-           E6 real-development cutover        BLOCKED — until H1a-H1d are DONE and verified (D4)
+           H1a coverage authority             DONE + PUSHED — pure; code-evolution invariants ACTIVE in tests; NOT WIRED
+           H1b execution admission guard      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1c / H1d / H1e                    NOT STARTED (declaration guard, fleet preflight, closeout)
+           E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -4906,8 +4910,20 @@ permissive placeholders.
     fleet coverage preflight. Over-declaration allowed; widen-first expansion; no persisted state — **V042 not
     required**. The live Odoo connector is COVERED (14 models → 24 = 24 declared). Open decisions D-H1-1…D-H1-5.
     Implementation NOT STARTED; real-development enforcement NOT ACTIVE; V041 head. See docs/06 → "Runtime Event-Type H1 — Discovery / Declaration Coverage Guard".
-24. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION**.
-    E6 remains BLOCKED until all required H1 protection (H1a–H1d) is DONE and verified.
+24. **H1a** was NEXT at the H1 design. *(Superseded by items 25–26.)*
+25. **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION — DONE + PUSHED, NOT WIRED** (`feat: add event type
+    coverage authority`). The pure `Connectors/Framework/EventTypeCoverage/` authority (strict declaration parsing with
+    validate's semantics; `Producible ⊆ Declared`, ordinal; closed results; the D-H1-2 code / 409 and D-H1-5
+    configuration-fault classification defined, returned by nothing); Odoo `EmittableEventTypes` on all 19 adapters +
+    `OdooProducibleEventTypes.ForFrozenPlan` (audited 14-model plan → exactly the live 24; `sale.order` fallback → 3);
+    Business Central `BusinessCentralProducibleEventTypes` (enabled streams; required minimum covers every valid
+    combination; stale "every tenant" comments corrected). Code-evolution invariants ACTIVE in CI (behavioural both
+    directions, exploratory, source scan). A permanent guard proves nothing in the API or tools uses it yet. D-H1-1…D-H1-5
+    APPROVED; D-H1-3 amended: narrowing is blocked while ANY execution can still emit a removed type — lease age alone
+    is not enough unless H1c proves expired runs are fenced from publishing. 14 / 14 mutations caught; full API
+    4411 total / 3992 passed / 0 failed / 419. No runtime behaviour, database, migration or real-development change; V041 head; V042 absent.
+26. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1b — EXECUTION ADMISSION GUARD**. H1c and H1d NOT
+    STARTED. E6 remains BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -44,6 +44,14 @@ public interface IOdooModelSyncAdapter
     IReadOnlyList<string> BuildFieldList(IReadOnlySet<string> availableFields);
 
     /// <summary>
+    /// RUNTIME EVENT-TYPE H1a — EVERY event type <see cref="MapRecord"/> can emit for this model: the complete
+    /// branch vocabulary, over-approximated (a branch that a given tenant's data never reaches is still listed).
+    /// Each entry is an <see cref="OdooEventTypes"/> catalog entry. Metadata only: nothing on an execution path reads
+    /// it yet. Pinned to real mapper behaviour, both directions, by OdooEmittableEventTypesTests.
+    /// </summary>
+    IReadOnlyList<OrqentraApi.Connectors.Framework.DeclarableEventType> EmittableEventTypes { get; }
+
+    /// <summary>
     /// Map one raw Odoo record to an Orqentra event payload.
     /// Returns null if the record cannot be mapped (counted as failed, not thrown).
     /// </summary>

@@ -111,7 +111,9 @@ covers Microsoft Dynamics 365 and is a Build-Step-7 placeholder holding only a R
 identity is its exact `connectors.source_system` value, which is per PRODUCT and matched ordinally:
 the implemented Microsoft connector is **Business Central**, identity
 `dynamics365_business_central`, and it lives in-process in `orqentra-api`
-(`Connectors/Dynamics365BusinessCentral/`), not under `connectors/`. Directory name and source
+(`Connectors/Dynamics365BusinessCentral/`), not under `connectors/`. (`orqentra-api`'s source-neutral connector
+framework lives in `Connectors/Framework/`; the H1a event-type coverage authority is
+`Connectors/Framework/EventTypeCoverage/` — not `Coverage/`, which `.gitignore` would exclude.) Directory name and source
 identity are therefore allowed to differ; `connectors.source_system` is the authority. See
 `docs/06_CONNECTOR_FRAMEWORK.md`.
 

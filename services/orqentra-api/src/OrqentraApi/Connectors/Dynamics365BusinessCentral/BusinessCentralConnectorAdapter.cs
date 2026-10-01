@@ -53,8 +53,9 @@ public sealed class BusinessCentralConnectorAdapter(
         // instead of hoped for downstream, where both contract checks are currently permissive stubs.
         // It is a REGISTRATION rule, not a capability, and the S5 mapper emits exactly this vocabulary.
         RequiredEventTypes = BusinessCentralEventTypes.Required,
-        // The declarable catalog: what a registration MAY declare. Both families are emitted for every
-        // tenant, so the catalog equals the required minimum — no third identifier is declarable.
+        // The declarable catalog: what a registration MAY declare. It equals the required minimum. Which
+        // families a connector actually emits follows its stream toggles; requiring both covers every
+        // combination (a single-stream connector over-declares, safely) — no third identifier is declarable.
         DeclarableEventTypes = BusinessCentralEventTypes.Declarable,
     };
 

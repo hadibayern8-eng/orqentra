@@ -122,7 +122,9 @@ public sealed class BusinessCentralStructureTests
             "BusinessCentralSyncStream",
             "BusinessCentralValue",
             "BusinessCentralValueKind",
-            "IBusinessCentralDelay");
+            "IBusinessCentralDelay",
+            // Runtime Event-Type H1a — the pure producible-set calculation (enabled streams), NOT WIRED
+            "BusinessCentralProducibleEventTypes");
     }
 
     // ── The runtime path carries no secret ───────────────────────────────────
@@ -371,8 +373,8 @@ public sealed class BusinessCentralStructureTests
     public void NetworkTypes_AppearOnlyInTheFourApprovedS2Files()
     {
         var files = BusinessCentralFiles();
-        files.Should().HaveCount(22,
-            "anti-vacuity: the guard must actually find every S1, S2, S4, S5-prerequisite and S5 file");
+        files.Should().HaveCount(23,
+            "anti-vacuity: the guard must actually find every S1, S2, S4, S5-prerequisite, S5 and H1a file");
 
         var networkTokens = new[]
         {
