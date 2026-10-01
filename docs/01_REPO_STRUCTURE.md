@@ -19,7 +19,7 @@ orqentra/
 │   ├── orqentra-ingest/    Event ingestion gateway (TypeScript / NestJS)
 │   ├── orqentra-validate/  Normalization stage 1: validate + deduplicate + connector event-type contract enforcement (TypeScript / NestJS)
 │   ├── orqentra-resolve/   Normalization stage 2: entity resolution (TypeScript / NestJS)
-│   ├── orqentra-classify/  Normalization stage 3: rule engine + routing (TypeScript / NestJS)
+│   ├── orqentra-classify/  Normalization stage 3: rule engine + routing — no declaration authority (TypeScript / NestJS)
 │   ├── orqentra-enrich/    Normalization stage 4: graph traversal + UES assembly (TypeScript / NestJS)
 │   ├── orqentra-store/     Event persistence to ClickHouse (TypeScript / NestJS)
 │   ├── orqentra-graph/     Entity dependency graph maintenance (TypeScript / NestJS)

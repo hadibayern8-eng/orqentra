@@ -4,8 +4,7 @@
     in a DISPOSABLE Kafka. Real development Kafka is never contacted.
 
 .DESCRIPTION
-    Classify refuses a record whose five-header envelope, value, JSON or body is broken - and the existing
-    undeclared-event refusal - to the canonical pipeline DLQ, and throws (never DLQs) on a rule-engine or
+    Classify refuses a record whose five-header envelope, value, JSON or body is broken to the canonical pipeline DLQ, and throws (never DLQs) on a rule-engine or
     classified-topic failure. Whether that is loss-safe - the offset commits only once the DLQ record is durable; a DLQ
     or classified-topic outage leaves the record uncommitted and redelivered - is consumer-offset behaviour, so it is
     proved against a real broker. Classify has no Redis and no PostgreSQL, so neither is started.
@@ -22,9 +21,9 @@
       * requires the spec to have actually run (nothing skipped);
       * removes only containers and the network carrying its own label, on success AND failure.
 
-    The rule-engine failure and the contract checker's "not declared" answer are INJECTED at those two service
-    boundaries; every other record goes through the real rule engine and the REAL permissive checker. The injected
-    "not declared" proves the existing refusal branch only - it is NOT global event-type enforcement, which is OFF.
+    The rule-engine failure is INJECTED at that service boundary; every other record goes through the real rule
+    engine. Classify is NOT a declaration authority (E4): it has no contract lookup, and an event type that no
+    connector declares is classified and committed, never refused (declaration is enforced once, by validate).
 
     Nothing here reads or writes a secret: the disposable broker runs without authentication.
 #>

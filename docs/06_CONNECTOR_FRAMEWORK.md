@@ -7069,7 +7069,8 @@ contract-read database authority" below. E1 is DONE; runtime enforcement is stil
 E2.)* *(Update: E2 is DONE and NOT MOUNTED — see "E2 — validate contract lookup + pure decision core" below.
 Runtime enforcement is still NOT ACTIVE; NEXT is E3.)* *(Update: E3 is DONE — enforcement is MOUNTED in validate's
 source but NOT DEPLOYED; real-development enforcement is NOT ACTIVE; NEXT is E4 — see "E3 — mount event-type
-enforcement in validate" below.)*
+enforcement in validate" below.)* *(Update: E4 is DONE — classify's placeholder and synonym are retired; validate is the sole
+declaration authority in source — see "E4 — retire classify declaration placeholder / synonym" below. NEXT is E5.)*
 
 ### Source facts the design rests on
 
@@ -8028,3 +8029,89 @@ pre-E2 baseline except two fixture-gate entries) and was re-run in full. **E3 is
 **Next: E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**, under separate explicit authorization. E5
 (credential + runtime tooling) must precede any deployment, and the real-development cutover (E6) remains BLOCKED by
 the D4 discovery / declaration coverage dependency (H1).
+
+## E4 — retire classify declaration placeholder / synonym (DONE)
+
+*Repository-only refactor. Nothing deployed, provisioned or restarted; validate's source is unchanged; no migration
+(V041 head, V042 absent).*
+
+**Audit before the change.**
+
+| what | where | kind |
+|---|---|---|
+| `EventTypeContractService` (`isEventTypeDeclared`, private `lookupContract` returning `null`) and `ContractModule` | `services/orqentra-classify/src/contract/` | **obsolete authority** |
+| provider wiring | `app.module.ts` imported `ContractModule`; `ClassificationService` injected the service | obsolete authority |
+| the one call site | `ClassificationService` step 2: `readSourceEventType` → `isEventTypeDeclared` → refuse | obsolete authority |
+| permissive behaviour | `null` contract → "declared"; empty declaration → "declared" — so the refusal branch was never reachable | obsolete authority |
+| unsafe log | the `null` fallback logged `event_type` (the carrier value) on every event | obsolete authority |
+| synonym | `CONNECTOR_UNDECLARED_EVENT_TYPE` (+ classify detail `event_type_contract`): classify's TS vocabulary, its schema branch, specs, README, `kafka-message-headers.md`, the DLQ contract script | obsolete authority; **no other producer** (no shared type, error-code registry or API) |
+| carrier reader | `src/classification/event-type-carrier.ts` → `readSourceEventType` (verbatim, no fallback) | **legitimate** |
+| carrier use | `src/rules/default-rules.ts`: ERP rules key on it (`invoice_overdue`, `activity_overdue`, `sale_order_cancelled`, …) | **legitimate** |
+
+**After E4.**
+
+- `src/contract/` is deleted; `ClassificationService` goes from the header/body organization check straight to the rule
+  engine. There is no lookup, no membership check, no "null/empty means declared", no database and no declaration
+  refusal in classify. **Validate is the sole declaration authority in committed source** (`CONNECTOR_UNKNOWN_EVENT_TYPE`
+  with `event_type_contract` / `connector_contract` / `body.source_system`).
+- `CONNECTOR_UNDECLARED_EVENT_TYPE` and classify's `event_type_contract` are removed from `CLASSIFY_FAILURE_REASONS`,
+  `CLASSIFY_FAILURE_DETAIL_CODES` and classify's branch of `contracts/pipeline-dlq-record.schema.json`
+  (`dlq_schema_version` unchanged; validate's branch untouched). Neither was aliased or replaced. Mentions that remain
+  are explicitly "retired" notes.
+- The event-type log line is gone with the placeholder; no classify log carries the event type, payload or `source_raw`.
+- Every classify refusal is now structural and carries no organization. The DLQ builder's verified-organization
+  capability stays (generic; covered by a builder test), but no classify reason uses it.
+- Unchanged: the five-header resolved envelope, schema, organization authority, request-id hygiene, DLQ-before-commit,
+  throw-and-redeliver for transient failures, routing and the classified publication.
+
+**Guards.** `src/classification/declaration-authority.guard.spec.ts` (import graph from `main.ts` + code-only scans):
+no `src/contract/`, no contract service / lookup / "declared" helper / membership list; no PostgreSQL or ORM dependency,
+import, reachable package, `.query(` or `POSTGRES_*`; no `event_type_definitions`, `orqentra_validate`, `connectors` or
+tenant-context reference; no `CONNECTOR_UNDECLARED_EVENT_TYPE`, `CONNECTOR_UNKNOWN_EVENT_TYPE` or `event_type_contract`;
+the carrier is referenced only by its reader and the rule set (no direct `_source_event_type` elsewhere; the reader does
+no `source_raw`, case folding, trim or normalization); the rule set still keys on it; and the service goes from the
+organization check directly to `ruleEngine.evaluate`. `scripts/test-pipeline-dlq-contract.ps1`'s classify checks were
+INVERTED (they used to require the placeholder): `Get-ClassifyAuthorityRefusals` refuses all of the above, with new
+non-vacuity cases for a restored lookup, a permissive "is declared" check, the synonym in production or vocabulary, and a
+declarations read — 54 / 54.
+
+**Tests changed, deliberately.** The placeholder's own spec is deleted with it. Classify specs that stubbed the checker
+became: an undeclared type is CLASSIFIED, never refused (unit, and at the real-broker consumer boundary in the structural
+harness, test 7); the carrier is handed to the rule engine unchanged and preserved in the classified record; with the REAL
+rule engine `invoice_overdue` in the carrier selects `erp.invoice.overdue.warning`, the same text only in `source_raw`
+does not, and a case variant does not; no log line carries canaries. Enrich's DLQ spec kept its assertions; two labels
+were corrected ("classify-only" → validate's detail / retired synonym).
+
+**Tests.**
+
+- Classify Jest: 343 total / 333 passed / 0 failed / 10 skipped (the harness-gated structural spec), which ran in
+  `scripts/test-classify-structural-harness.ps1`: 7 / 7 checks, 10 / 10 tests.
+- `test-pipeline-dlq-contract.ps1` 54 / 54; `test-pipeline-producer-headers.ps1` 17 / 17; resolve / enrich / validate
+  `dlq-record.spec` 40 / 114 / 42.
+- Validate (source unchanged): Jest 618 total / 529 passed / 0 failed / 89 harness-gated skips; the E3 harnesses'
+  results stand (no validate byte changed; the schema edit touches only classify's branch, and validate's DLQ spec
+  re-validates its branch).
+- Full `OrqentraApi.Tests` (16 shards, E3-closeout isolation): 4298 total / 3879 passed / 0 failed / 419
+  infrastructure-gated skips; one shard host hit the documented librdkafka crash (WER `librdkafka.DLL @ 0x4bfd1`) and was
+  re-run in full.
+
+**Non-vacuity** — each mutation applied, classify Jest and the DLQ contract script run, every file restored byte-identically
+(SHA-256; the created placeholder file and directory removed):
+
+| mutation | catching test(s) | result |
+|---|---|---|
+| restore the classify declaration placeholder | guard (retired placeholder); script 1n, 2q | CAUGHT |
+| re-add a permissive `null => declared` path | guard (org check → rule engine directly) | CAUGHT |
+| add a declaration lookup that refuses | guard (contract/"declared" helper; carrier only via reader) | CAUGHT |
+| add PostgreSQL connector-declaration access | guard (no DB client; no declarations / validate role); script 1n, 2q | CAUGHT |
+| emit `CONNECTOR_UNDECLARED_EVENT_TYPE` | guard; DLQ vector conformance; script 1m, 1n | CAUGHT |
+| alias the synonym (classify vocabulary gains validate's code) | guard; DLQ vector conformance; script 1m, 1n | CAUGHT |
+| log the actual event type | guard (direct carrier read; service shape); PRIVACY test | CAUGHT |
+| rules fall back to `source_raw` | guard; real-rule-engine "source_raw only does NOT select" | CAUGHT |
+| remove the rule set's carrier use | real-rule-engine "carrier selects the rule" | CAUGHT |
+| carrier reader case-folds | guard (no normalization); carrier spec | CAUGHT |
+| weaken resolved-envelope verification (organization mismatch passes) | guard; organization-authority test | CAUGHT |
+| change canonical DLQ ordering (fire-and-forget) | "DLQ publish failure propagates", "returns only AFTER its DLQ publication" | CAUGHT |
+
+**Next: E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**, under separate explicit authorization. H1 is NOT DONE and the
+real-development cutover (E6) remains BLOCKED by D4.

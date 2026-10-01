@@ -206,7 +206,7 @@
       }
     },
     {
-      "description": "orqentra-classify's closed reason and detail-code vocabularies (additive: dlq_schema_version unchanged). CONNECTOR_UNDECLARED_EVENT_TYPE is produced only when classify's event-type contract check says not declared; that check is still a permissive placeholder, so global event-type enforcement is not active.",
+      "description": "orqentra-classify's closed reason and detail-code vocabularies (additive: dlq_schema_version unchanged). Classify has no declaration refusal (E4): declaration is enforced once by orqentra-validate (CONNECTOR_UNKNOWN_EVENT_TYPE); the former synonym CONNECTOR_UNDECLARED_EVENT_TYPE and the classify detail event_type_contract are retired.",
       "if": { "properties": { "refused_by": { "const": "orqentra-classify" } } },
       "then": {
         "properties": {
@@ -219,8 +219,7 @@
               "ENVELOPE_VERSION_UNSUPPORTED",
               "ENVELOPE_PRODUCER_UNEXPECTED",
               "ENVELOPE_ORGANIZATION_MISMATCH",
-              "SCHEMA_VALIDATION_FAILED",
-              "CONNECTOR_UNDECLARED_EVENT_TYPE"
+              "SCHEMA_VALIDATION_FAILED"
             ]
           },
           "failure_detail_code": {
@@ -243,8 +242,7 @@
               "body.is_late_arrival",
               "body.validation_time",
               "body.resolution_time",
-              "body.routing_config",
-              "event_type_contract"
+              "body.routing_config"
             ]
           }
         }

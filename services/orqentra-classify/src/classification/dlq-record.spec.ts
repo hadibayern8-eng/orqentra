@@ -38,14 +38,14 @@ const refusal = (overrides: Partial<DlqRefusal> = {}): DlqRefusal => ({
 });
 
 const VERIFIED_META = { connectorId: CONNECTOR, eventId: EVENT, idempotencyKey: IDEMPOTENCY };
+const VERIFIED_BUILDER_CASE = refusal({
+  reason: 'SCHEMA_VALIDATION_FAILED', detailCode: 'body.routing_config', sourceRequestId: 'req-op-C',
+  verifiedOrganizationId: ORG, verifiedEventMetadata: VERIFIED_META,
+});
 
 // ── The contract vectors: one per canonical classify refusal shape ─────────────────────────────────
 
 const VECTORS: Record<string, DlqRefusal> = {
-  'undeclared event type (checker said false; verified organization and metadata)': refusal({
-    reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE', detailCode: 'event_type_contract', sourceRequestId: 'req-op-C',
-    verifiedOrganizationId: ORG, verifiedEventMetadata: VERIFIED_META,
-  }),
   'body schema failure (organization NOT verified)': refusal({
     reason: 'SCHEMA_VALIDATION_FAILED', detailCode: 'body.routing_config', sourceRequestId: 'req-op-C',
   }),
@@ -77,8 +77,9 @@ describe('classify pipeline DLQ contract vectors (contracts/pipeline-dlq-record.
   });
 
   const valid = () => ({ ...buildDlqPublication(VECTORS['organization mismatch'], FIXED_NOW, mint).value }) as Record<string, unknown>;
+  // Builder capability only: no current classify reason carries a verified organization (E4 retired the one that did).
   const verifiedValid = () =>
-    ({ ...buildDlqPublication(VECTORS['undeclared event type (checker said false; verified organization and metadata)'], FIXED_NOW, mint).value }) as Record<string, unknown>;
+    ({ ...buildDlqPublication(VERIFIED_BUILDER_CASE, FIXED_NOW, mint).value }) as Record<string, unknown>;
 
   it.each<[string, () => Record<string, unknown>]>([
     ['a raw_event property (even null)', () => ({ ...valid(), raw_event: null })],
@@ -122,8 +123,13 @@ describe('classify pipeline DLQ contract vectors (contracts/pipeline-dlq-record.
     expect(conforms(asResolve).ok).toBe(true);
     // classify-only vocabulary is refused under the other producers.
     expect(conforms({ ...asValidate, failure_detail_code: 'body.routing_config' }).ok).toBe(false);
+    // E4: the retired synonym and classify's former declaration detail are refused under classify AND resolve;
+    // event_type_contract survives only as validate's declaration detail.
     expect(conforms({ ...asResolve, failure_detail_code: 'event_type_contract' }).ok).toBe(false);
     expect(conforms({ ...asResolve, failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE' }).ok).toBe(false);
+    expect(conforms({ ...valid(), failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE' }).ok).toBe(false);
+    expect(conforms({ ...valid(), failure_detail_code: 'event_type_contract' }).ok).toBe(false);
+    expect(conforms({ ...asValidate, failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE', failure_detail_code: 'event_type_contract' }).ok).toBe(true);
   });
 
   it('every required body field has a closed detail code', () => {
@@ -132,9 +138,11 @@ describe('classify pipeline DLQ contract vectors (contracts/pipeline-dlq-record.
     }
   });
 
-  it('keeps the existing classify domain reason and never borrows validate\'s', () => {
-    expect(CLASSIFY_FAILURE_REASONS).toContain('CONNECTOR_UNDECLARED_EVENT_TYPE');
+  it('E4: classify has NO declaration reason — the synonym is retired and validate\'s code is never borrowed', () => {
+    expect(CLASSIFY_FAILURE_REASONS).not.toContain('CONNECTOR_UNDECLARED_EVENT_TYPE');
     expect(CLASSIFY_FAILURE_REASONS).not.toContain('CONNECTOR_UNKNOWN_EVENT_TYPE');
+    expect(CLASSIFY_FAILURE_DETAIL_CODES).not.toContain('event_type_contract');
+    expect(CLASSIFY_FAILURE_REASONS.filter((r) => /EVENT_TYPE/.test(r))).toEqual([]);
   });
 });
 
@@ -152,16 +160,14 @@ describe('buildDlqPublication (classify)', () => {
     expect(value.refused_by).toBe('orqentra-classify');
   });
 
-  it('a VERIFIED organization is in the header and the body, with verified metadata', () => {
-    const { headers, value } = buildDlqPublication(
-      VECTORS['undeclared event type (checker said false; verified organization and metadata)'], FIXED_NOW, mint,
-    );
+  it('builder capability: a VERIFIED organization is in the header and the body, with verified metadata', () => {
+    const { headers, value } = buildDlqPublication(VERIFIED_BUILDER_CASE, FIXED_NOW, mint);
     expect(headers.organization_id).toBe(ORG);
     expect(value).toMatchObject({
       organization_id: ORG, organization_verified: true,
       connector_id: CONNECTOR, source_event_id: EVENT, source_idempotency_key: IDEMPOTENCY,
-      failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE', failure_detail_code: 'event_type_contract',
     });
+    expect(conforms(value).ok).toBe(true);
   });
 
   it.each<[string, unknown]>([

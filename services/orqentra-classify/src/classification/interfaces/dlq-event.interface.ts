@@ -1,9 +1,8 @@
 /**
  * orqentra-classify's CLOSED failure-reason vocabulary on the common pipeline DLQ
  * (contracts/pipeline-dlq-record.schema.json). Shared meanings reuse the same names as orqentra-validate and
- * orqentra-resolve. CONNECTOR_UNDECLARED_EVENT_TYPE is classify's own domain refusal: it is produced only when the
- * event-type contract check says "not declared" — and that check is still a permissive placeholder, so global
- * event-type enforcement is NOT active.
+ * orqentra-resolve. Classify has NO declaration refusal (E4): event-type declaration is enforced once, by
+ * orqentra-validate, with validate's own refusal code. The former classify synonym is retired.
  */
 export const CLASSIFY_FAILURE_REASONS = [
   'MESSAGE_VALUE_MISSING',
@@ -14,7 +13,6 @@ export const CLASSIFY_FAILURE_REASONS = [
   'ENVELOPE_PRODUCER_UNEXPECTED',
   'ENVELOPE_ORGANIZATION_MISMATCH',
   'SCHEMA_VALIDATION_FAILED',
-  'CONNECTOR_UNDECLARED_EVENT_TYPE',
 ] as const;
 
 export type DlqFailureReason = (typeof CLASSIFY_FAILURE_REASONS)[number];
@@ -22,7 +20,7 @@ export type DlqFailureReason = (typeof CLASSIFY_FAILURE_REASONS)[number];
 /**
  * classify's CLOSED `failure_detail_code` vocabulary: the header or body field a refusal concerns, never a
  * submitted value. `body` is a body that is not a JSON object; `body.routing_config` also covers an invalid
- * `routing_config.kafka_topic_mode`; `event_type_contract` is the server-owned event-type contract check.
+ * `routing_config.kafka_topic_mode`.
  */
 export const CLASSIFY_FAILURE_DETAIL_CODES = [
   'schema_version',
@@ -43,7 +41,6 @@ export const CLASSIFY_FAILURE_DETAIL_CODES = [
   'body.validation_time',
   'body.resolution_time',
   'body.routing_config',
-  'event_type_contract',
 ] as const;
 
 export type DlqFailureDetailCode = (typeof CLASSIFY_FAILURE_DETAIL_CODES)[number];

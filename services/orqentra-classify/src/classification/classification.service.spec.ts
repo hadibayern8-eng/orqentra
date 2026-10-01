@@ -6,7 +6,6 @@ import { Test, TestingModule } from '@nestjs/testing';
 import type { IHeaders } from 'kafkajs';
 import { ClassificationService, ResolvedKafkaRecord } from './classification.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
-import { EventTypeContractService } from '../contract/event-type-contract.service';
 import { RuleEngineService } from '../rules/rule-engine.service';
 import { ClassificationResult } from '../rules/classification-rule.interface';
 import { ResolvedEvent, RESOLVED_EVENT_REQUIRED_FIELDS } from './interfaces/resolved-event.interface';
@@ -112,7 +111,6 @@ const UNCLASSIFIED_RULE: ClassificationResult = {
 describe('ClassificationService', () => {
   let service: ClassificationService;
   let publishMock: jest.Mock;
-  let contractMock: jest.Mock;
   let ruleEngineMock: jest.Mock;
 
   /**
@@ -134,14 +132,12 @@ describe('ClassificationService', () => {
 
   beforeEach(async () => {
     publishMock = jest.fn().mockResolvedValue(undefined);
-    contractMock = jest.fn().mockResolvedValue(true); // default: event type declared
     ruleEngineMock = jest.fn().mockReturnValue(WARNING_RULE); // default: warning match
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ClassificationService,
         { provide: KafkaProducerService, useValue: { publish: publishMock } },
-        { provide: EventTypeContractService, useValue: { isEventTypeDeclared: contractMock } },
         { provide: RuleEngineService, useValue: { evaluate: ruleEngineMock } },
       ],
     }).compile();
@@ -262,13 +258,12 @@ describe('ClassificationService', () => {
       expect(opts.headers.preliminary_severity).toBe('high');
     });
 
-    it('a schema failure is REFUSED to the canonical DLQ (never skipped), before the contract check and rules', async () => {
+    it('a schema failure is REFUSED to the canonical DLQ (never skipped), before the rules', async () => {
       await classify({ not: 'a valid event' }, 'req-1');
 
       expect(classifiedCalls()).toHaveLength(0);
       expect(dlqCalls()).toHaveLength(1);
       expect(dlqCalls()[0].value).toMatchObject({ failure_reason: 'SCHEMA_VALIDATION_FAILED', failure_detail_code: 'body.event_id' });
-      expect(contractMock).not.toHaveBeenCalled();
       expect(ruleEngineMock).not.toHaveBeenCalled();
     });
   });
@@ -324,24 +319,12 @@ describe('ClassificationService', () => {
       expect((opts.value as any).classification_rule_id).toBe('system.unclassified');
     });
 
-    it('rejects event to DLQ when event type contract is not declared', async () => {
-      contractMock.mockResolvedValue(false);
+    it('E4: an event type no connector declares is CLASSIFIED, never refused — classify is not a declaration authority', async () => {
+      await classify(buildResolvedEvent({ payload: { _source_event_type: 'never_declared_anywhere' } }), 'req-1');
 
-      await classify(buildResolvedEvent(), 'req-1');
-
-      expect(publishMock).toHaveBeenCalledTimes(1);
-      const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
-      expect(opts.topic).toBe('orqentra.dlq.pipeline');
-      expect((opts.value as any).failure_reason).toBe('CONNECTOR_UNDECLARED_EVENT_TYPE');
-      expect((opts.value as any).failure_detail_code).toBe('event_type_contract');
-    });
-
-    it('does not call rule engine when contract enforcement rejects', async () => {
-      contractMock.mockResolvedValue(false);
-
-      await classify(buildResolvedEvent(), 'req-1');
-
-      expect(ruleEngineMock).not.toHaveBeenCalled();
+      expect(dlqCalls()).toHaveLength(0);
+      expect(classifiedCalls()).toHaveLength(1);
+      expect(ruleEngineMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -512,75 +495,43 @@ describe('ClassificationService', () => {
 
   // ── Source event-type carrier: payload._source_event_type, never source_raw ───
 
-  describe('source event-type carrier', () => {
-    const lastLog = (spy: jest.SpyInstance) => spy.mock.calls.map((c) => String(c[0])).join('\n');
-
-    it('passes payload._source_event_type - NOT source_raw - to the contract check', async () => {
-      await classify(buildResolvedEvent(), 'req-1');
-      expect(contractMock).toHaveBeenCalledWith(CONNECTOR, ORG, 'customer_snapshot');
-      expect(contractMock.mock.calls[0][2]).not.toBe('Customer: Acme');
-    });
-
-    it('changing ONLY source_raw does not change the event type the contract sees', async () => {
-      await classify(buildResolvedEvent({ source_raw: 'Customer: Acme' }), 'req-1');
-      await classify(buildResolvedEvent({ source_raw: 'Vendor: Globex Holdings' }), 'req-2');
-      expect(contractMock.mock.calls.map((c) => c[2])).toEqual(['customer_snapshot', 'customer_snapshot']);
-    });
-
-    it('a replayed/duplicate event keeps the same event type', async () => {
-      const event = buildResolvedEvent();
+  describe('source event-type carrier (legitimate RULE input — no declaration check)', () => {
+    it('hands the rule engine the payload UNCHANGED, carrier included, and never substitutes source_raw', async () => {
+      const event = buildResolvedEvent({ source_raw: 'Customer: Acme' });
       await classify(event, 'req-1');
-      await classify({ ...event }, 'req-1-replay');
-      expect(contractMock.mock.calls[0][2]).toBe(contractMock.mock.calls[1][2]);
+      expect(ruleEngineMock).toHaveBeenCalledWith({
+        source_category: event.source_category,
+        source_system: event.source_system,
+        source_raw: 'Customer: Acme',
+        payload: event.payload,
+      });
+      expect((ruleEngineMock.mock.calls[0][0].payload as Record<string, unknown>)._source_event_type).toBe('customer_snapshot');
     });
 
-    it('Odoo-style: a display-label source_raw and a snake_case event type', async () => {
-      await classify(buildResolvedEvent({
-        source_system: 'odoo', source_raw: 'Sale Order: S00042',
-        payload: { _source_event_type: 'sale_order_confirmed', _source_record_model: 'sale.order' },
-      }), 'req-1');
-      expect(contractMock.mock.calls[0][2]).toBe('sale_order_confirmed');
-    });
-
-    it('Business-Central-style: a record-reference source_raw and a fixed event family', async () => {
-      await classify(buildResolvedEvent({
-        source_system: 'dynamics365_business_central',
-        source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70',
-        payload: { _source_event_type: 'sales_order_upserted' },
-      }), 'req-1');
-      expect(contractMock.mock.calls[0][2]).toBe('sales_order_upserted');
-    });
-
-    it('preserves exact casing (no normalization before the contract check)', async () => {
+    it('preserves the carrier verbatim in the classified record, casing included', async () => {
       await classify(buildResolvedEvent({ payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
-      expect(contractMock.mock.calls[0][2]).toBe('Sales_Order_Upserted');
+      expect((classifiedCalls()[0].value.payload as Record<string, unknown>)._source_event_type).toBe('Sales_Order_Upserted');
     });
 
-    it('a missing carrier passes null to the contract layer - never source_raw', async () => {
+    it('a missing carrier is still classified (rules simply cannot match on it) — never refused, never source_raw', async () => {
       await classify(buildResolvedEvent({ payload: { order_id: 'ORD-001' } }), 'req-1');
-      expect(contractMock.mock.calls[0][2]).toBeNull();
+      expect(classifiedCalls()).toHaveLength(1);
+      expect(dlqCalls()).toHaveLength(0);
     });
 
-    it('a contract violation carries a closed code only: never the event type, the connector in prose, or source_raw (DLQ and log)', async () => {
-      contractMock.mockResolvedValue(false);
-      const warn = jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn');
-      await classify(buildResolvedEvent({ source_raw: 'Customer: Acme Private Person' }), 'req-1');
-
-      const dlq = dlqCalls()[0];
-      expect(dlq.value).toMatchObject({ failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE', failure_detail_code: 'event_type_contract' });
-      for (const text of [JSON.stringify(dlq), lastLog(warn)]) {
-        expect(text).not.toContain('customer_snapshot');
-        expect(text).not.toContain('Acme');
-        expect(text).not.toContain('is not in the declared event types');
-      }
-    });
-
-    it('a contract violation with NO carrier is the same closed record, never source_raw', async () => {
-      contractMock.mockResolvedValue(false);
-      await classify(buildResolvedEvent({ source_raw: 'Customer: Acme', payload: {} }), 'req-1');
-      const dlq = dlqCalls()[0];
-      expect(dlq.value).toMatchObject({ failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE', failure_detail_code: 'event_type_contract' });
-      expect(JSON.stringify(dlq)).not.toContain('Acme');
+    it('PRIVACY: no log line of the classify path carries the event type, payload or source_raw', async () => {
+      const spies = (['log', 'warn', 'error', 'debug', 'verbose'] as const).map((m) =>
+        jest.spyOn((service as unknown as { logger: Record<string, (msg: string) => void> }).logger, m),
+      );
+      await classify(buildResolvedEvent({
+        source_raw: 'CANARY-SOURCE-RAW',
+        payload: { _source_event_type: 'CANARY-EVENT-TYPE', secret: 'CANARY-PAYLOAD' },
+      }), 'req-1');
+      await classify(buildResolvedEvent({ payload: { _source_event_type: 'CANARY-UNDECLARED-TYPE' } }), 'req-2');
+      const logged = spies.flatMap((spy) => spy.mock.calls.map((c) => String(c[0]))).join('\n');
+      expect(logged).not.toContain('CANARY');
+      expect(logged).not.toContain('event_type');
+      spies.forEach((spy) => spy.mockRestore());
     });
   });
 
@@ -640,7 +591,6 @@ describe('ClassificationService', () => {
     expect(dlq.value).not.toHaveProperty('raw_event');
     expect(dlq.value).not.toHaveProperty('failure_details');
     // No tenant-aware work, no classification.
-    expect(contractMock).not.toHaveBeenCalled();
     expect(ruleEngineMock).not.toHaveBeenCalled();
     return dlq;
   };
@@ -769,7 +719,7 @@ describe('ClassificationService', () => {
   });
 
   describe('organization authority: header Org A, body Org B', () => {
-    it('is ENVELOPE_ORGANIZATION_MISMATCH before ANY contract check, rule evaluation or classified publication; neither side leaks', async () => {
+    it('is ENVELOPE_ORGANIZATION_MISMATCH before ANY rule evaluation or classified publication; neither side leaks', async () => {
       const warn = jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn');
       await classify(buildResolvedEvent({ organization_id: ORG_B }), 'req-1', { organization_id: ORG });
 
@@ -786,7 +736,7 @@ describe('ClassificationService', () => {
     it('an agreeing canonical pair is classified under that organization', async () => {
       await classify(buildResolvedEvent({ organization_id: ORG_2 }), 'req-1', { organization_id: ORG_2 });
       expect(classifiedCalls()[0].headers.organization_id).toBe(ORG_2);
-      expect(contractMock).toHaveBeenCalledWith(CONNECTOR, ORG_2, 'customer_snapshot');
+      expect(ruleEngineMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -820,34 +770,16 @@ describe('ClassificationService', () => {
     });
   });
 
-  describe('the EXISTING undeclared-event branch (checker stubbed to false — NOT global enforcement)', () => {
-    it('refuses to the canonical DLQ with a VERIFIED organization and verified identifiers, awaited, before rules', async () => {
-      contractMock.mockResolvedValue(false);
-      const event = buildResolvedEvent();
-      await classify(event, 'req-u1');
-
-      expect(ruleEngineMock).not.toHaveBeenCalled();
-      expect(classifiedCalls()).toHaveLength(0);
-      const dlq = dlqCalls()[0];
-      expect(conformsToContract(dlq.value)).toBe(true);
-      expect(dlq.headers.organization_id).toBe(ORG);
-      expect(dlq.value).toMatchObject({
-        refused_by: 'orqentra-classify',
-        failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE',
-        failure_detail_code: 'event_type_contract',
-        organization_id: ORG, organization_verified: true,
-        connector_id: CONNECTOR, source_event_id: EVENT, source_idempotency_key: 'a'.repeat(64),
-        source_request_id: 'req-u1', source_key: null,
-      });
-      expect(dlq.key).toBe(`${SOURCE_TOPIC}:2:${SOURCE_OFFSET}`);
-    });
-
-    it('non-canonical identifiers are nulled even on the verified branch', async () => {
-      contractMock.mockResolvedValue(false);
-      await classify(buildResolvedEvent({ event_id: 'evt-1', connector_id: 'conn-1', source_idempotency_key: 'k' }));
-      const dlq = dlqCalls()[0];
-      expect(dlq.value).toMatchObject({ organization_verified: true, connector_id: null, source_event_id: null, source_idempotency_key: null });
-      expect(conformsToContract(dlq.value)).toBe(true);
+  describe('E4: classify has no verified-organization refusal (the retired declaration branch is gone)', () => {
+    it('every classify-owned refusal asserts NO organization: structural refusals only', async () => {
+      await classify({ not: 'a valid event' }, 'req-1');
+      await classify(buildResolvedEvent({ organization_id: ORG_B }), 'req-2', { organization_id: ORG });
+      for (const dlq of dlqCalls()) {
+        expect(dlq.value).toMatchObject({ organization_id: null, organization_verified: false });
+        expect(['SCHEMA_VALIDATION_FAILED', 'ENVELOPE_ORGANIZATION_MISMATCH']).toContain(dlq.value.failure_reason);
+        expect(dlq.value.failure_reason).not.toBe('CONNECTOR_UNDECLARED_EVENT_TYPE');
+        expect(dlq.value.failure_detail_code).not.toBe('event_type_contract');
+      }
     });
   });
 
@@ -902,29 +834,49 @@ describe('ClassificationService', () => {
   });
 });
 
-// ── The REAL placeholder: global event-type enforcement stays OFF ─────────────
+// ── The REAL rule engine: the carrier drives CLASSIFICATION, never a refusal (E4) ──
 
-describe('ClassificationService with the REAL EventTypeContractService (permissive placeholder)', () => {
-  it('any event type — declared-looking, unknown or absent — is classified, never refused as undeclared', async () => {
+describe('ClassificationService with the REAL RuleEngineService — no declaration authority', () => {
+  const build = async () => {
     const publish = jest.fn().mockResolvedValue(undefined);
     const module = await Test.createTestingModule({
-      providers: [
-        ClassificationService,
-        EventTypeContractService,
-        RuleEngineService,
-        { provide: KafkaProducerService, useValue: { publish } },
-      ],
+      providers: [ClassificationService, RuleEngineService, { provide: KafkaProducerService, useValue: { publish } }],
     }).compile();
-    const service = module.get(ClassificationService);
+    return { service: module.get(ClassificationService), publish };
+  };
+  const run = async (service: ClassificationService, overrides: Record<string, unknown>) => {
+    const event = { ...buildResolvedEvent(), ...overrides } as unknown as Record<string, unknown>;
+    await service.handleRecord(kafkaRecord(Buffer.from(JSON.stringify(event)), envelopeHeaders(ORG, 'req-real')));
+  };
 
+  it('payload._source_event_type selects the rule (erp invoice_overdue → finance/invoice warning)', async () => {
+    const { service, publish } = await build();
+    await run(service, { source_category: 'erp', source_raw: 'Invoice: INV/2026/0042', payload: { _source_event_type: 'invoice_overdue' } });
+    expect(publish.mock.calls[0][0].topic).toBe('orqentra.pipeline.classified');
+    expect(publish.mock.calls[0][0].value).toMatchObject({
+      classification_rule_id: 'erp.invoice.overdue.warning', category: 'finance', subcategory: 'invoice', preliminary_severity: 'warning',
+    });
+  });
+
+  it('the SAME text in source_raw only does NOT select that rule (no source_raw fallback)', async () => {
+    const { service, publish } = await build();
+    await run(service, { source_category: 'erp', source_raw: 'invoice_overdue', payload: { other: 'x' } });
+    expect(publish.mock.calls[0][0].value.classification_rule_id).not.toBe('erp.invoice.overdue.warning');
+  });
+
+  it('matching is ordinal: a case variant does NOT select the rule', async () => {
+    const { service, publish } = await build();
+    await run(service, { source_category: 'erp', payload: { _source_event_type: 'Invoice_Overdue' } });
+    expect(publish.mock.calls[0][0].value.classification_rule_id).not.toBe('erp.invoice.overdue.warning');
+  });
+
+  it('any event type — declared-looking, unknown or absent — is classified, never refused as undeclared', async () => {
+    const { service, publish } = await build();
     for (const payload of [{ _source_event_type: 'never_declared_anywhere' }, {}, undefined]) {
-      const event = { ...buildResolvedEvent(), payload } as unknown as Record<string, unknown>;
-      await service.handleRecord(kafkaRecord(Buffer.from(JSON.stringify(event)), envelopeHeaders(ORG, 'req-real')));
+      await run(service, { payload });
     }
     expect(publish.mock.calls.map((c) => c[0].topic)).toEqual([
       'orqentra.pipeline.classified', 'orqentra.pipeline.classified', 'orqentra.pipeline.classified',
     ]);
-    expect(await module.get(EventTypeContractService).isEventTypeDeclared(CONNECTOR, ORG, 'x')).toBe(true);
-    expect(await module.get(EventTypeContractService).isEventTypeDeclared(CONNECTOR, ORG, null)).toBe(true);
   });
 });

@@ -1,7 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { IHeaders } from 'kafkajs';
 import { KafkaProducerService } from '../kafka/kafka.producer';
-import { EventTypeContractService } from '../contract/event-type-contract.service';
 import { RuleEngineService } from '../rules/rule-engine.service';
 import {
   ResolvedEvent,
@@ -9,7 +8,6 @@ import {
 } from './interfaces/resolved-event.interface';
 import { ClassifiedEvent } from './interfaces/classified-event.interface';
 import { DlqFailureDetailCode, DlqFailureReason } from './interfaces/dlq-event.interface';
-import { readSourceEventType } from './event-type-carrier';
 import { PreliminarySeverity } from '../rules/classification-rule.interface';
 import {
   canonicalInboundRequestId,
@@ -51,7 +49,6 @@ export class ClassificationService {
 
   constructor(
     private readonly kafka: KafkaProducerService,
-    private readonly contractService: EventTypeContractService,
     private readonly ruleEngine: RuleEngineService,
   ) {
     this.classifiedTopic =
@@ -61,11 +58,14 @@ export class ClassificationService {
 
   /**
    * THE RESOLVED-TOPIC BOUNDARY: one Kafka record, verified STRUCTURALLY before anything reads its body and before
-   * the event-type contract check or the rule engine.
+   * the rule engine.
+   *
+   * Classify is NOT a declaration authority (E4): whether a connector declared an event type is decided ONCE, by
+   * orqentra-validate, before the event is ever resolved. Classify performs no contract lookup and has no database;
+   * it reads the canonical carrier payload._source_event_type only through its rule set, to CLASSIFY.
    *
    * A TERMINAL defect — a null value, a value that is not UTF-8 JSON, a broken five-header envelope, a body that
-   * fails its schema, a header/body organization mismatch, or an event type the contract check says is undeclared —
-   * is REFUSED: the canonical pipeline DLQ record is published and awaited, and only then does this return, so the
+   * fails its schema, or a header/body organization mismatch — is REFUSED: the canonical pipeline DLQ record is published and awaited, and only then does this return, so the
    * offset commits only once the refusal is durable. A failed DLQ publish THROWS and Kafka redelivers. A TRANSIENT
    * failure (the rule engine throwing, the classified publish) is never DLQ'd: it throws, the offset stays
    * uncommitted and Kafka redelivers.
@@ -132,7 +132,7 @@ export class ClassificationService {
     const event = raw as ResolvedEvent;
 
     // ── 1b. Header and body name the SAME organization ───────────────────────
-    // Two real identities that disagree: neither is chosen. Refused BEFORE the contract check and the rule engine,
+    // Two real identities that disagree: neither is chosen. Refused BEFORE the rule engine,
     // so no tenant-aware work ever runs under an unverified organization.
     if (event.organization_id !== envelope.organizationId) {
       await this.publishToDlq({
@@ -146,35 +146,7 @@ export class ClassificationService {
       return;
     }
 
-    // ── 2. Connector event type contract check ──────────────────────────────
-    // The source event type is the canonical carrier payload._source_event_type - never source_raw, which is a
-    // record reference/display label. The lookup is still a permissive placeholder: global enforcement is OFF.
-    const eventType = readSourceEventType(event.payload);
-    const isDeclared = await this.contractService.isEventTypeDeclared(
-      event.connector_id,
-      envelope.organizationId,
-      eventType,
-    );
-
-    if (!isDeclared) {
-      // Schema passed and the organization agreed: the organization and the event identifiers are verified. The
-      // event type itself is never written - the source coordinates locate the record.
-      await this.publishToDlq({
-        reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE',
-        detailCode: 'event_type_contract',
-        source,
-        sourceRequestId: requestId,
-        verifiedOrganizationId: envelope.organizationId,
-        verifiedEventMetadata: {
-          connectorId: event.connector_id,
-          eventId: event.event_id,
-          idempotencyKey: event.source_idempotency_key,
-        },
-      });
-      return;
-    }
-
-    // ── 3. Rule engine ───────────────────────────────────────────────────────
+    // ── 2. Rule engine ───────────────────────────────────────────────────────
     const classification = this.ruleEngine.evaluate({
       source_category: event.source_category,
       source_system: event.source_system,
@@ -182,7 +154,7 @@ export class ClassificationService {
       payload: event.payload,
     });
 
-    // ── 4. Priority routing decision ─────────────────────────────────────────
+    // ── 3. Priority routing decision ─────────────────────────────────────────
     const route = this.resolveRoute(
       classification.preliminary_severity,
       event.routing_config.kafka_topic_mode,
@@ -190,7 +162,7 @@ export class ClassificationService {
 
     const topic = this.classifiedTopic;
 
-    // ── 5. Compose classified event ──────────────────────────────────────────
+    // ── 4. Compose classified event ──────────────────────────────────────────
     const classifiedEvent: ClassifiedEvent = {
       ...event,
       category: classification.category,

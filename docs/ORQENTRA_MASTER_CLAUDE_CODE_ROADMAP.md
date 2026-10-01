@@ -5,8 +5,9 @@
 **Project:** Orqentra\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** the E3 commit `feat: enforce event type contracts in validate` (on
-`4030b56`, the E2 commit `feat: add validate event contract core`, on `a437d03`, the E1 commit), preceded by
+**Current functional implementation baseline:** the E4 commit `refactor: retire classify event type contract
+placeholder` (on `1b8b774`, the E3 closeout docs, on `f699bfd`, the E3 commit `feat: enforce event type contracts in
+validate`, on `4030b56` E2, on `a437d03` E1), preceded by
 `0523356 fix: repair event type declaration seed state`
 (repair tool + V041, pushed), on `5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration
 preflight). Later documentation-only commits do not move it; the 2026-09-30 live repair and V041 application
@@ -34,10 +35,10 @@ stale textual status silently overrides an explicitly approved phase decision.
 
 ## CURRENT ROADMAP POSITION
 
-**Current functional implementation baseline: the E3 commit** (`feat: enforce event type contracts in validate`,
-parent `4030b567ee807c13b5814663c1cf647d6426b174` — the E2 commit `feat: add validate event contract core`, on
-`a437d038e97c0ad5bd12c06eaac9bc75302ccc09`, the E1 commit; a commit cannot name its own SHA — read it from
-`git log`). Earlier functional baseline:
+**Current functional implementation baseline: the E4 commit** (`refactor: retire classify event type contract
+placeholder`, parent `1b8b77497a114ac14614e7d6c0bb07e000045d9b` — the E3 verification closeout docs — on
+`f699bfd789293752501fea494cd4eba6b4f0ad18`, the E3 commit, on `4030b56` E2, on `a437d03` E1; a commit cannot name its
+own SHA — read it from `git log`). Earlier functional baseline:
 `052335620a0f88ac0912c8acb03d6921d4b640fd` (`fix: repair event type declaration seed state`). Documentation baseline before the post-repair preflight result:
 `22ee9edbcd9b6de20ffcc615b4e5f66963faef58` (`docs: record event type repair and v041 rollout`); later
 documentation-only commits do not move the functional baseline.
@@ -82,10 +83,14 @@ documentation-only commits do not move the functional baseline.
 >   placeholder is deleted, and every non-duplicate event passes the E2 lookup → carrier → decision; refusals go to
 >   the canonical DLQ as `CONNECTOR_UNKNOWN_EVENT_TYPE` and database failures throw. Proved end to end by
 >   `scripts/test-validate-enforcement-harness.ps1` on disposable PostgreSQL, Kafka and Redis.
-> - **NOT ACTIVE IN REAL DEVELOPMENT:** the E3 code is NOT DEPLOYED — real development still runs the pre-E3 validate
->   image; `orqentra_validate` is NOT PROVISIONED there (no role, grant or credential); compose is unchanged (E5).
->   Classify's placeholder is still present (E4). H1 is NOT DONE. V041 head; V042 absent.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**.
+> - **DONE + PUSHED:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**: classify's permissive contract
+>   placeholder, its "declared" check (and its event-type log) and the `CONNECTOR_UNDECLARED_EVENT_TYPE` synonym are
+>   gone. **Validate is the sole declaration authority in committed source.** Classify still reads the canonical
+>   carrier, only for rule selection.
+> - **NOT ACTIVE IN REAL DEVELOPMENT:** E3/E4 are NOT DEPLOYED — real development still runs the pre-E3 validate and
+>   pre-E4 classify images; `orqentra_validate` is NOT PROVISIONED there (no role, grant or credential); compose is
+>   unchanged (E5). H1 is NOT DONE. V041 head; V042 absent.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It waits for a discovery-coverage guard or an
 >   equivalent enforced declaration-update gate (H1, D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -223,9 +228,10 @@ Event-type workstream
                                                      config, pool, startup posture check, placeholder removed;
                                                      NOT DEPLOYED; closeout gate PASS (full API 4298/3879/0/419)
            real-dev runtime enforcement       NOT ACTIVE — real-dev validate still runs the pre-E3 image; no role
-           classify placeholder retirement    NOT DONE — E4
+           E4 retire classify placeholder     DONE + PUSHED — classify has no declaration lookup / membership check /
+                                                     synonym; validate is the sole declaration authority in source
            H1 discovery-coverage guard        NOT DONE
-           E4 retire classify placeholder     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           E5 validate credential + tooling   NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
            E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 exists (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -4848,6 +4854,19 @@ permissive placeholders.
     the documented librdkafka crash (WER: `librdkafka.DLL` @ `0x4bfd1`, `0xC0000005`) and was re-run in full. **E3 is
     DONE + PUSHED + VERIFIED** at `f699bfd789293752501fea494cd4eba6b4f0ad18`; it remains NOT DEPLOYED / NOT ACTIVE in
     real development.
+19. **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM — DONE + PUSHED** (`refactor: retire classify event
+    type contract placeholder`). Classify's permissive `EventTypeContractService` / `ContractModule` (`src/contract/`,
+    a lookup that always returned `null` and a "null or empty means declared" check that logged the event type) is
+    deleted, with its injection and the never-reachable refusal branch. The classify-only synonym
+    `CONNECTOR_UNDECLARED_EVENT_TYPE` and classify's `event_type_contract` detail code are retired from classify's
+    vocabulary and its branch of `contracts/pipeline-dlq-record.schema.json` (no other producer existed).
+    **Validate is the sole declaration authority in committed source** (`CONNECTOR_UNKNOWN_EVENT_TYPE`). Classify
+    still reads `payload._source_event_type` through its one reader, ONLY for rule selection. Guards:
+    `declaration-authority.guard.spec.ts` and `test-pipeline-dlq-contract.ps1` (classify checks inverted, 54 / 54).
+    Not deployed; real-development enforcement NOT ACTIVE; `orqentra_validate` NOT PROVISIONED; H1 NOT DONE; V042
+    absent. See docs/06 → "E4 — retire classify declaration placeholder / synonym".
+20. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**. The
+    real-development cutover (E6) remains BLOCKED by the D4 discovery / declaration coverage dependency (H1).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

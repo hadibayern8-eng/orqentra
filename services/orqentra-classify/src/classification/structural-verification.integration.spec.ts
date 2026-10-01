@@ -8,7 +8,6 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Admin, Consumer, IHeaders, Kafka, Producer } from 'kafkajs';
 import { KafkaConsumerService } from '../kafka/kafka.consumer';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
-import { EventTypeContractService } from '../contract/event-type-contract.service';
 import { RuleEngineService } from '../rules/rule-engine.service';
 import { RuleMatchInput } from '../rules/classification-rule.interface';
 import { ClassificationService, ResolvedKafkaRecord } from './classification.service';
@@ -27,13 +26,12 @@ import { ClassificationService, ResolvedKafkaRecord } from './classification.ser
  *   1. with the DLQ ABSENT, a malformed-JSON record is NOT committed, IS redelivered, blocks its sentinel;
  *   2. once the DLQ exists it is DLQ'd as MESSAGE_NOT_JSON, then the offset and the sentinel move;
  *   3. every structural / body defect is DLQ'd with its closed reason, never classified; the Org A / Org B record
- *      reached neither the contract check nor the rule engine;
+ *      never reached the rule engine;
  *   4. headers arrive as real KafkaJS runtime values;
  *   5. every structural DLQ record is the canonical record (schema, key, headers, unverified organization);
  *   6. valid records are classified — opaque request id verbatim, a PRIORITY route and a BULK route, one topic;
- *   7. the EXISTING undeclared-event branch, with the checker STUBBED to false for one marked type: canonical DLQ with
- *      a verified organization. This proves the refusal branch only — NOT global event-type enforcement, which is
- *      OFF: every other record in this suite goes through the REAL permissive checker;
+ *   7. E4: classify is NOT a declaration authority — an event type no connector declares is classified and
+ *      committed, never refused (declaration is enforced once, by orqentra-validate);
  *   8. an INJECTED top-level rule-engine failure: no DLQ, no commit, redelivery; after recovery it is classified;
  *   9. classified topic ABSENT, PRIORITY-routed record: no DLQ, no commit; once the topic exists it is classified;
  *  10. the same for a BULK-routed record — both routes share the one classified topic and delivery path.
@@ -63,7 +61,7 @@ async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, tim
 const ORG_A = '00000000-0000-4000-8000-00000000a0a1';
 const ORG_B = '00000000-0000-4000-8000-00000000b0b2';
 const CONNECTOR = '00000000-0000-4000-8000-00000000c0c1';
-const UNDECLARED_TYPE = 'cstest_stubbed_undeclared';
+const UNDECLARED_TYPE = 'cstest_declared_nowhere';
 
 describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
   jest.setTimeout(900_000);
@@ -86,7 +84,6 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
   const classified: Array<{ key: string | null; value: Record<string, unknown>; headers: Record<string, string> }> = [];
   const dlq: Array<{ key: string | null; headers: Record<string, string>; value: Record<string, unknown> }> = [];
   const seen: Array<{ offset: string; valueIsNull: boolean; shapes: Record<string, string> }> = [];
-  const contractCalls: Array<{ connectorId: string; organizationId: string; eventType: string | null }> = [];
   const ruleCalls: string[] = []; // the source_raw of every evaluate() call
   const ruleThrows: string[] = [];
   let ruleFaultRaw: string | null = null;
@@ -232,7 +229,7 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
     });
 
     app = await Test.createTestingModule({
-      providers: [KafkaProducerService, EventTypeContractService, RuleEngineService, ClassificationService, KafkaConsumerService],
+      providers: [KafkaProducerService, RuleEngineService, ClassificationService, KafkaConsumerService],
     }).compile();
 
     const kafkaProducer = app.get(KafkaProducerService);
@@ -244,16 +241,6 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
         publishFailures.push({ topic: opts.topic, route: opts.headers.classified_route });
         throw e;
       }
-    });
-
-    // The REAL permissive checker, observed. ONE marked type is stubbed to false to exercise the existing refusal
-    // branch; that stub is not, and does not claim to be, registered-event enforcement.
-    const contract = app.get(EventTypeContractService);
-    const realDeclared = contract.isEventTypeDeclared.bind(contract);
-    jest.spyOn(contract, 'isEventTypeDeclared').mockImplementation(async (connectorId, organizationId, eventType) => {
-      contractCalls.push({ connectorId, organizationId, eventType });
-      if (eventType === UNDECLARED_TYPE) return false;
-      return realDeclared(connectorId, organizationId, eventType);
     });
 
     // The REAL rule engine, observed. An INJECTED top-level failure for one marked record proves the transient path.
@@ -376,7 +363,7 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
   const OPAQUE_EVENT = randomUUID();
   const PRIORITY_EVENT = randomUUID();
 
-  it('3. every structural and body defect is DLQ\'d with its closed reason, never classified; the mismatch reached neither the contract check nor the rules', async () => {
+  it('3. every structural and body defect is DLQ\'d with its closed reason, never classified; the mismatch never reached the rules', async () => {
     for (const c of cases) {
       offsets.set(c.name, c.viaConsole ? await produceWithNullProducedAt(c.eventId) : await produce(c.value(c.eventId), c.headers()));
     }
@@ -393,12 +380,10 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
       expect({ name: c.name, reason: records[0].value.failure_reason }).toEqual({ name: c.name, reason: c.reason });
       expect(isClassified(c.eventId)).toBe(false);
     }
-    // Refused BEFORE tenant-aware work: the mismatch never reached the contract check or the rule engine.
+    // Refused BEFORE tenant-aware work: the mismatch never reached the rule engine.
     const mismatch = cases.find((c) => c.name === 'header Org A / body Org B')!;
-    expect(contractCalls.some((c) => c.organizationId === ORG_B || c.eventType === 'cstest_mismatch')).toBe(false);
     expect(ruleCalls).not.toContain(sourceRaw(mismatch.eventId));
-    // Anti-vacuity: valid Org A traffic DID go through the real checker and the real rules.
-    expect(contractCalls.some((c) => c.organizationId === ORG_A && c.eventType === 'cstest_event')).toBe(true);
+    // Anti-vacuity: valid Org A traffic DID go through the real rules.
     expect(ruleCalls).toContain(sourceRaw(SENTINEL_2));
   });
 
@@ -464,33 +449,21 @@ describeReal('classify safe refusal against REAL Kafka (disposable)', () => {
     expect(dlq.some((d) => d.value.source_event_id === OPAQUE_EVENT || d.value.source_event_id === PRIORITY_EVENT)).toBe(false);
   });
 
-  it('7. the EXISTING undeclared-event branch (checker STUBBED false for one type — not global enforcement): canonical DLQ with a verified organization', async () => {
+  it('7. E4 — classify is NOT a declaration authority: an event type no connector declares is CLASSIFIED and committed, never refused', async () => {
     const eventId = randomUUID();
-    const requestId = 'req-undeclared-1';
-    const offset = await produceValid(eventId, envelope({ request_id: requestId }), {
+    const dlqBefore = dlq.length;
+    const offset = await produceValid(eventId, envelope({ request_id: 'req-declared-nowhere-1' }), {
       payload: { _source_event_type: UNDECLARED_TYPE, note: 'CANARY-PAYLOAD' },
     });
-    await waitFor('the undeclared DLQ record', async () => (dlqFor(offset).length > 0 ? true : undefined), 120_000);
+    await waitFor('the event classified', async () => (isClassified(eventId) ? true : undefined), 120_000);
     await waitFor('the offset committed', async () => ((await committedOffset()) === offset + 1 ? true : undefined), 60_000);
 
-    const record = dlqFor(offset)[0];
-    expect(conformsToContract(record.value)).toBe(true);
-    expect(record.key).toBe(`${inputTopic}:0:${offset}`);
-    expect(record.headers.organization_id).toBe(ORG_A);
-    expect(record.headers.request_id).toBe(requestId);
-    expect(record.value).toMatchObject({
-      refused_by: 'orqentra-classify',
-      failure_reason: 'CONNECTOR_UNDECLARED_EVENT_TYPE',
-      failure_detail_code: 'event_type_contract',
-      organization_id: ORG_A, organization_verified: true,
-      connector_id: CONNECTOR, source_event_id: eventId,
-      source_idempotency_key: createHash('sha256').update(eventId).digest('hex'),
-      source_request_id: requestId,
-    });
-    expect(JSON.stringify(record)).not.toContain(UNDECLARED_TYPE);
-    expect(JSON.stringify(record)).not.toContain('CANARY');
-    expect(isClassified(eventId)).toBe(false);
-    expect(ruleCalls).not.toContain(sourceRaw(eventId));
+    expect(dlqFor(offset)).toEqual([]);
+    expect(dlq.slice(dlqBefore).some((d) => d.value.failure_reason === 'CONNECTOR_UNDECLARED_EVENT_TYPE')).toBe(false);
+    expect(ruleCalls).toContain(sourceRaw(eventId));
+    // The carrier travels on, untouched, for downstream classification consumers.
+    const classified = classifiedFor(eventId)[0];
+    expect((classified.value.payload as Record<string, unknown>)._source_event_type).toBe(UNDECLARED_TYPE);
   });
 
   it('8. INJECTED top-level rule-engine failure: no DLQ, no commit, redelivery; after recovery it is classified and committed', async () => {

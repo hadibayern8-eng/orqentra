@@ -456,6 +456,15 @@ its own proof, separate from the components' correctness:
   its address set and names in its host set; `OdooOutboundCompositionTests` asserts each configured host by NAME
   (`Contains(host, [])`). An IP override therefore fails those tests by construction — this caused the E3 report's 2
   "failures", resolved in the E3 verification closeout (control 12 / 12, aggregate 0 failed).
+- **Retiring an authority (E4) means inverting its guards, not deleting them.** A contract script that REQUIRED the
+  placeholder must now REFUSE it, with fresh non-vacuity cases (restored lookup, permissive check, retired code in
+  production or vocabulary, a declarations read). Tests that stubbed the retired checker are rewritten as positive
+  proofs of the new architecture (an undeclared type is classified, never refused) and as proofs that the legitimate
+  input (the carrier) still drives the real rule engine — not simply removed.
+- **Shell-escaping pitfall when editing sources.** Through this environment's shell, `\b` in an inline script became a
+  literal backspace byte and an escaped apostrophe lost its backslash — both produced source that type-checked
+  differently or not at all. Write edit scripts to files, avoid regex escapes where a character class works, and scan
+  edited files for control characters.
 - **Accounting for a sharded run.** Shards must partition the suite (complementary filters; a `root` shard for
   everything outside the named namespaces). Read vstest's own totals per shard; a shard counts only when its run
   completes (`Test Run Successful` / `Failed`). A host crash is retried — the WHOLE shard — only when Windows Error

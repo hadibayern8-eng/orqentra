@@ -41,13 +41,13 @@ There are no separate priority and bulk Kafka topics.
    full UES validation. A primitive or array body is `SCHEMA_VALIDATION_FAILED` / `body`.
 5. **Organization agreement** — header and body must name the same organization; otherwise
    `ENVELOPE_ORGANIZATION_MISMATCH` and neither wins. Nothing below runs before this point.
-6. **Event-type contract check** — the source event type is the canonical carrier `payload._source_event_type`
-   (never `source_raw`). "Not declared" is refused as `CONNECTOR_UNDECLARED_EVENT_TYPE`.
-7. **Rule engine** — assigns `category`, `subcategory`, `preliminary_severity` and `ai_tags` (first match wins;
-   `system.unclassified` when nothing matches).
-8. **Route** — `priority` when the organization's `kafka_topic_mode` is `priority`, or the severity is
+6. **Rule engine** — assigns `category`, `subcategory`, `preliminary_severity` and `ai_tags` (first match wins;
+   `system.unclassified` when nothing matches). ERP rules key on the canonical carrier `payload._source_event_type`,
+   read verbatim through classify's one reader (`event-type-carrier.ts`) — never `source_raw`. This is
+   CLASSIFICATION, not a declaration check: an event type no connector declares is classified like any other.
+7. **Route** — `priority` when the organization's `kafka_topic_mode` is `priority`, or the severity is
    critical/high/warning; `bulk` otherwise.
-9. **Publish** — the classified event (the resolved body plus the seven classification fields) to
+8. **Publish** — the classified event (the resolved body plus the seven classification fields) to
    `orqentra.pipeline.classified`, key `${organization_id}:${connector_id}`, with the five-header envelope
    (`service_name` `orqentra-classify`, the inbound `request_id` verbatim) plus `event_id`, `preliminary_severity`
    and `classified_route`.
@@ -56,7 +56,7 @@ There are no separate priority and bulk Kafka topics.
 
 | Kind | Cases | Behaviour |
 |---|---|---|
-| TERMINAL | steps 1–6 refusals | the canonical DLQ record is published and AWAITED; only then does the handler return and the offset commit |
+| TERMINAL | steps 1–5 refusals | the canonical DLQ record is published and AWAITED; only then does the handler return and the offset commit |
 | TRANSIENT | a top-level rule-engine throw; a classified publish failure (priority- and bulk-routed alike); any unexpected failure | throws; never DLQ'd; the offset stays uncommitted and Kafka redelivers (the partition waits) |
 | DLQ outage | the DLQ publish itself fails | throws; the refused record is redelivered — never a silent loss |
 
@@ -64,23 +64,24 @@ There are no separate priority and bulk Kafka topics.
 event type, no free-form text. Key `${source_topic}:${source_partition}:${source_offset}` (the offset a string);
 `source_key` is null. Its `request_id` header is the inbound canonical id, or one minted for the DLQ record only
 (never a repair of the event). The organization is **verified** only once the body passed its schema AND header
-and body agreed — so every structural and body refusal carries no organization (null / false, no
-`organization_id` header), and only `CONNECTOR_UNDECLARED_EVENT_TYPE` carries the verified organization and the
-re-checked `connector_id` / `source_event_id` / `source_idempotency_key`, with the closed detail code
-`event_type_contract`.
+and body agreed — and every classify refusal is structural, so every one carries no organization (null / false, no
+`organization_id` header). The DLQ builder still supports a verified organization, but no classify reason uses it
+since E4.
 
 **Duplicates, not exactly-once.** A classified publish that succeeds before a crash ahead of the source commit is
 redelivered and republished: the same `event_id` and the same deterministic classification, with a new
 `classification_time` and `produced_at`. A DLQ publish followed by such a crash leaves a bounded duplicate DLQ
 record with the same source coordinates (and key).
 
-## Global event-type enforcement is OFF
+## Classify is NOT a declaration authority (E4)
 
-`EventTypeContractService` is a permissive placeholder: its lookup returns no contract, and no contract means
-"declared". So `CONNECTOR_UNDECLARED_EVENT_TYPE` is not produced in production today. Tests that make the checker
-answer "not declared" prove only that the existing refusal branch is correct — not that registered event contracts
-are enforced. `scripts/test-pipeline-dlq-contract.ps1` fails if the lookup is activated or classify gains a
-PostgreSQL client.
+Event-type declaration is enforced ONCE, by `orqentra-validate` (`CONNECTOR_UNKNOWN_EVENT_TYPE`, before the event is
+resolved). Classify has no contract lookup, no membership check, no database and no declaration refusal: the former
+permissive `EventTypeContractService` placeholder and the classify-only synonym `CONNECTOR_UNDECLARED_EVENT_TYPE`
+(with classify's `event_type_contract` detail code) were retired in E4. A second check here would re-judge an event
+validate already accepted against a possibly narrowed declaration, because no contract version travels with events.
+`src/classification/declaration-authority.guard.spec.ts` and `scripts/test-pipeline-dlq-contract.ps1` fail if any of
+that returns, or if classify gains a PostgreSQL client.
 
 ## Carried debt (NOT closed by this service's hardening)
 

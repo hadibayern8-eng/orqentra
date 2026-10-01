@@ -930,11 +930,11 @@ Its read identity is the column-scoped `orqentra_validate` role (E1: grant scrip
 **orqentra-classify** — Third normalization stage. **TARGET (approved D1):** classify is **not** a declaration authority.
 - It keeps structural / envelope verification and rule execution.
 - Declaration enforcement happens once, in `orqentra-validate`. No declaration version travels with events, so a second lookup could refuse an event validate had already accepted.
-- Its permissive contract-lookup placeholder and the `CONNECTOR_UNDECLARED_EVENT_TYPE` synonym are retired in a later approved slice.
+- Its permissive contract-lookup placeholder and the `CONNECTOR_UNDECLARED_EVENT_TYPE` synonym are retired (E4, done).
 
 **CURRENT:**
-- It reads the canonical carrier `payload._source_event_type` and verifies the resolved-topic envelope (terminal refusals to the canonical pipeline DLQ).
-- That permissive placeholder is still present, so undeclared types are NOT rejected anywhere yet. Runs the rule engine to assign `category`, `subcategory`, `preliminary_severity`, and `ai_tags`. Unmatched events are tagged `unclassified` and routed to the admin review queue rather than dropped. Determines priority vs bulk routing — critical/high events and events on active entities go to `classified.events.priority`; all others go to `classified.events.bulk`. Scales on `resolved.events` lag.
+- It verifies the resolved-topic envelope (terminal refusals to the canonical pipeline DLQ) and has no declaration lookup, membership check, database or declaration refusal (E4). Its rule set reads the canonical carrier `payload._source_event_type` only to classify.
+- Validate is the sole declaration authority in committed source; E3/E4 are not deployed, so undeclared types are NOT yet rejected in real development. Runs the rule engine to assign `category`, `subcategory`, `preliminary_severity`, and `ai_tags`. Unmatched events are tagged `unclassified` and routed to the admin review queue rather than dropped. Determines priority vs bulk routing — critical/high events and events on active entities go to `classified.events.priority`; all others go to `classified.events.bulk`. Scales on `resolved.events` lag.
 
 **orqentra-enrich** — Fourth and final normalization stage. Runs full graph traversal (up to 5 hops, Neo4j or AGE per tier) for priority events only — bulk events skip graph traversal and receive `downstream_entities: []`. Assembles the complete Universal Event and publishes to `normalized.events`. When a bulk event is later promoted into a causal chain by `orqentra-correlate`, a backfill message triggers retroactive enrichment for that specific event. Scales on `classified.events.priority` lag. **CURRENT implementation (target above):** enrich consumes the one `orqentra.pipeline.classified` topic and publishes to `orqentra.normalized.events`; the graph step is a placeholder that returns `downstream_entities: []` for priority events too, and there is no Redis cache, no AGE/Neo4j query and no backfill consumer yet.
 
@@ -1900,7 +1900,7 @@ Current state beyond the gate:
 - The enforcement design is approved.
 - E1 delivered the non-activating `orqentra_validate` database authority, which is not provisioned in real development.
 - E2 delivered validate's contract lookup, strict declaration parser, carrier reader and pure decision core.
-- E3 mounted them in validate's committed source (mandatory database configuration and startup posture check; the permissive placeholder removed). It is NOT DEPLOYED: real-development enforcement is NOT ACTIVE, and classify's placeholder retirement (E4) is not done.
+- E3 mounted them in validate's committed source (mandatory database configuration and startup posture check; the permissive placeholder removed), and E4 retired classify's placeholder and synonym, so validate is the sole declaration authority in source. Neither is DEPLOYED: real-development enforcement is NOT ACTIVE.
 - The real-development cutover stays BLOCKED until a discovery-coverage guard, or an equivalent enforced declaration-update gate, exists (approved D4 amendment).
 5. Every connector must implement a `test_connection` endpoint that validates credentials and returns reachability status without producing events.
 

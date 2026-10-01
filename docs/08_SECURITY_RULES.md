@@ -744,6 +744,9 @@ No role exists in real development and E3 is not deployed, so **no real-developm
   `refusal_cause`, the verified organization, the canonical connector id and the request id — never the event type,
   payload, `source_raw`, declaration, configuration, `credential_ref` or a database message. Proved with seven
   planted canaries across every DLQ record, log line and thrown error of the mounted end-to-end run.
+- **One declaration authority (E4).** Classify holds none: no lookup, no database, no declaration refusal, and the
+  retired placeholder's log line that wrote the event type on every event is gone. A second authority would re-judge
+  an accepted event against a possibly narrowed declaration; guards refuse its return.
 - **Defence in depth, proved.** With RLS deliberately defeated by an always-true policy (harness probe
   `permissive-policy`), the mounted path still never sees a foreign connector: the explicit organization predicate
   holds on its own. With the predicate mutated away under the same probe, the foreign connector becomes visible and
