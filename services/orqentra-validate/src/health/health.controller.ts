@@ -1,12 +1,14 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Inject } from '@nestjs/common';
 import { KafkaConsumerService } from '../kafka/kafka.consumer';
 import { RedisService } from '../redis/redis.service';
+import { CONTRACT_DATABASE_STATUS, ContractDatabaseStatus } from '../database/contract-database.module';
 
 @Controller('health')
 export class HealthController {
   constructor(
     private readonly kafkaConsumer: KafkaConsumerService,
     private readonly redis: RedisService,
+    @Inject(CONTRACT_DATABASE_STATUS) private readonly contractDatabase: ContractDatabaseStatus,
   ) {}
 
   /**
@@ -35,13 +37,19 @@ export class HealthController {
     const kafkaConnected = this.kafkaConsumer.isConnected();
     const redisConnected = this.redis.isConnected();
     const lastProcessedAt = this.kafkaConsumer.getLastProcessedAt();
+    // E3: the contract database was configured, reached and posture-verified at startup (bootstrap.ts). A runtime
+    // that failed that check never starts, so this is false only if something composes the app without it. A single
+    // lookup failure is NOT recorded here: it throws for that record and the record is redelivered.
+    const contractDatabaseVerified = this.contractDatabase?.verified === true;
+    const ready = kafkaConnected && redisConnected && contractDatabaseVerified;
 
     return {
-      status: kafkaConnected && redisConnected ? 'ok' : 'degraded',
+      status: ready ? 'ok' : 'degraded',
       service: 'orqentra-validate',
-      ready: kafkaConnected && redisConnected,
+      ready,
       kafka_connected: kafkaConnected,
       redis_connected: redisConnected,
+      contract_database_verified: contractDatabaseVerified,
       // Null when nothing has been processed yet. An idle service is NOT unhealthy -
       // the aggregator treats a live consumer with no backlog as healthy/idle.
       last_processed_at: lastProcessedAt ? lastProcessedAt.toISOString() : null,

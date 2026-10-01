@@ -7067,7 +7067,9 @@ placeholders. Declaration data gate: **SATISFIED** (post-repair fleet preflight,
 **DONE** (this section). *(Update: D1–D4 were APPROVED with E1, and D4 was amended — see "E1 — validate
 contract-read database authority" below. E1 is DONE; runtime enforcement is still NOT IMPLEMENTED; NEXT is
 E2.)* *(Update: E2 is DONE and NOT MOUNTED — see "E2 — validate contract lookup + pure decision core" below.
-Runtime enforcement is still NOT ACTIVE; NEXT is E3.)*
+Runtime enforcement is still NOT ACTIVE; NEXT is E3.)* *(Update: E3 is DONE — enforcement is MOUNTED in validate's
+source but NOT DEPLOYED; real-development enforcement is NOT ACTIVE; NEXT is E4 — see "E3 — mount event-type
+enforcement in validate" below.)*
 
 ### Source facts the design rests on
 
@@ -7829,3 +7831,190 @@ Re-run against real PostgreSQL (the harness, integration spec only):
 
 **Next: E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**, under separate explicit authorization. The real-development
 cutover (E6) remains BLOCKED by the D4 discovery / declaration coverage dependency (H1).
+
+## E3 — mount event-type enforcement in validate (DONE; MOUNTED IN SOURCE, NOT DEPLOYED)
+
+*Implementation slice that CHANGES validate's committed runtime behaviour. It mounts the E2 lookup, carrier reader and
+pure decision core in `orqentra-validate`, removes the permissive placeholder, adds the mandatory database
+configuration, the pool and the startup posture check, and proves the mounted path end to end against disposable
+PostgreSQL, Kafka and Redis.*
+
+*It deploys and activates NOTHING:*
+- *nothing was provisioned or applied in real development: no `orqentra_validate` role, grant or credential exists
+  there, and no real-development database, broker or service was contacted;*
+- *validate was not rebuilt, redeployed or restarted; the running real-development container is the pre-E3 image;*
+- *`infra/docker/docker-compose.yml` is unchanged (credential delivery and the compose overlay are E5). Consequence,
+  intended by the design: a validate image REBUILT from this source without database configuration refuses to start;*
+- *classify is untouched (E4); H1 is not implemented; no migration (V041 head, V042 absent).*
+
+*Runtime event-type enforcement is **MOUNTED IN SOURCE** but **NOT ACTIVE in real development**. The E6 cutover stays
+BLOCKED by D4 until H1.*
+
+**Startup — fail closed, before the application exists** (`src/bootstrap.ts`, run by `main.ts`):
+
+1. `loadValidateEnv` — `POSTGRES_HOST`, `POSTGRES_PORT` (digits, 1–65535), `POSTGRES_DB`, `POSTGRES_USER` (EXACTLY
+   `orqentra_validate`) and `POSTGRES_PASSWORD` are mandatory; a refusal names the variables, never a value. There is
+   no default and no fallback.
+2. `createContractPool` — one dedicated pool: 5 connections, 3 s connection timeout, 3 s `statement_timeout`, 30 s
+   idle, `application_name` `orqentra-validate`; idle errors are swallowed through a fixed callback.
+3. `assertContractDatabasePosture` — one read-only catalog query, the E1 grant script's own verification as the
+   authority. Required: `session_user = current_user = orqentra_validate`; LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT,
+   NOCREATEDB, NOCREATEROLE, NOREPLICATION; zero memberships; owns no relation, schema, function or the database;
+   CONNECT; USAGE but not CREATE on `public`; no table-level privilege on `connectors`; readable `connectors` columns
+   EXACTLY `event_type_definitions, id, organization_id, source_system`; no column INSERT / UPDATE / REFERENCES; no
+   privilege on any other relation; no sequence privilege; `connectors` RLS enabled AND forced. A failure names the
+   property and ends the pool. Nothing is ever granted or repaired by the service.
+
+`main.ts` creates `AppModule.forRoot(runtime)` only after all three pass; on failure it writes the requirement-only
+message (or a fixed one) and exits 1. `AppModule` has no static composition.
+
+**Wiring.** `ContractDatabaseModule.register(runtime)` provides the ONE `CONNECTOR_CONTRACT_LOOKUP` —
+`new PgConnectorContractLookup(runtime.pool)` — plus the pool's shutdown and the verified status. `src/connector/`
+(`ConnectorContractService`, the "empty allowlist = accept all" placeholder) is deleted.
+
+**ValidationService** keeps every earlier stage and its order: raw value → JSON → five-header envelope → body schema →
+header/body organization equality → dedup check → **contract enforcement** → late arrival → validated publish → mark.
+Enforcement is:
+
+1. `lookupContract` — `this.contracts.lookup(event.organization_id, event.connector_id)`. On failure it writes ONE
+   closed error log (`lookup_failure` = the closed failure code, the verified organization, the canonical connector id,
+   the request id) and RETHROWS the same error.
+2. `decideEventTypeContract({ eventSourceSystem: event.source_system, carrier: readSourceEventTypeCarrier(event),
+   contract })` — the E2 core, unchanged.
+3. Refused → `publishToDlq(verified(decision.detail))` → `markHandedOff` → one closed warn log
+   (`failure_reason`, `failure_detail_code`, `refusal_cause`, organization, canonical connector id, request id) →
+   return. Allowed → the existing validated publication, schema and headers unchanged.
+
+**Enforcement semantics, mounted:**
+
+| condition | action | DLQ | detail | dedup | throw? | commit-eligible? |
+|---|---|---|---|---|---|---|
+| declared | validated publish | no | — | after the publish | no | yes |
+| undeclared (incl. case / whitespace / Unicode variants) | refuse | yes | `event_type_contract` | after the DLQ | no | yes |
+| carrier missing / empty | refuse | yes | `event_type_contract` | after the DLQ | no | yes |
+| carrier non-string / payload not an object / whitespace-only literal | refuse | yes | `event_type_contract` | after the DLQ | no | yes |
+| connector NotFound (missing, foreign, hidden — indistinguishable) | refuse | yes | `connector_contract` | after the DLQ | no | yes |
+| stored declaration empty / malformed | refuse | yes | `connector_contract` | after the DLQ | no | yes |
+| stored ≠ body `source_system` | refuse | yes | `body.source_system` | after the DLQ | no | yes |
+| database unavailable | — | **no** | — | **no** | **yes** | **no** (redelivered) |
+| statement timeout (3 s) | — | **no** | — | **no** | **yes** | **no** |
+| permission fault / server error | — | **no** | — | **no** | **yes** | **no** |
+| configuration or posture failure | startup refused | — | — | — | process exits 1 | consumer never exists |
+| DLQ publish fails | — | attempted, failed | — | **no** | **yes** | **no** |
+
+**DLQ.** Only `orqentra.dlq.pipeline`, the canonical record, `refused_by = orqentra-validate`, reason
+`CONNECTOR_UNKNOWN_EVENT_TYPE`. `event_type_contract` was added to validate's closed detail vocabulary in
+`dlq-event.interface.ts` and in validate's branch of `contracts/pipeline-dlq-record.schema.json` — additive,
+`dlq_schema_version` unchanged; resolve / classify / enrich branches untouched. The record carries no event type,
+payload, `source_raw`, declaration, SQL, parameter or credential: the schema has no field for any of them.
+
+**Readiness.** `/health/ready` adds `contract_database_verified` (the startup posture result) and is ready only when
+Kafka, Redis AND that are true. A per-event lookup failure is not recorded as health state: it throws for that record,
+which is redelivered. Liveness is unchanged.
+
+**Guards.** E2's `contract-not-mounted.spec.ts` was deliberately replaced by `contract-mounted.spec.ts`, which walks the
+import graph from `main.ts` and fails if: the E2 components or `pg` stop being reachable; `src/connector/`,
+`ConnectorContractService` or `allowed_source_systems` return; `main.ts` creates the app before
+`prepareValidateRuntime`; `AppModule` regains a static composition; bootstrap's config → pool → posture order or its
+pool-ending refusal changes; any provider of the lookup token other than `new PgConnectorContractLookup(runtime.pool)`
+appears; ValidationService stops injecting the token, calls the lookup other than once with (verified organization,
+connector id), reimplements the carrier or membership logic, marks dedup before the refusal's DLQ publish, or swallows
+/ converts a lookup failure; an E2 component gains Nest wiring, configuration or logging; `.env.example` stops naming the
+literal role or gains a password.
+
+**Existing suites migrated, deliberately.** `validation.service.spec` binds the lookup token to a double returning the
+closed E2 results; the "allowlist" tests became exact source-mismatch tests, the old "empty allowlist accepts any
+source" test is gone (that behaviour is the removed placeholder), and the default event now carries a declared
+`_source_event_type`. `kafka.module.spec` composes the real `ContractDatabaseModule` over an inert pool. The structural and
+delivery-integrity specs bind the token to an explicit declaring double — they prove Kafka / Redis semantics; the
+real lookup is proved by the enforcement harness.
+
+**Executed proof — mounted, end to end.** `scripts/test-validate-enforcement-harness.ps1` starts a throwaway PostgreSQL
+(Flyway V001 → V041, the literal role created out-of-band, the committed E1 grant script UNMODIFIED, a two-tenant
+fixture with canaries in `credential_ref` and `configuration`), a disposable Kafka (per-run cluster id, auto-create
+off) and a disposable Redis, all loopback-only, and never contacts real development. It runs
+`event-type-enforcement.integration.spec.ts`, which uses the PRODUCTION `prepareValidateRuntime` and
+`AppModule.forRoot` composition — real consumer, ValidationService, lookup, producer and Redis — and observes the
+broker's committed group offset. The disposable owner is used only to inject faults.
+
+- **Startup (A):** no configuration, the owner as `POSTGRES_USER`, and a wrong password are refused with
+  requirement-only or fixed messages; ten drifted postures — a `credential_ref` grant, table-level SELECT, a narrowed
+  grant, a column write, another readable table, BYPASSRLS, INHERIT, a membership, CREATE on `public`, RLS not forced
+  — each refuse startup naming the property; the compliant posture yields a verified runtime.
+- **Mounted (B):** the lookup is the real `PgConnectorContractLookup` and readiness reports the verified database; a
+  declared event runs lookup → validated publish → mark → commit; an undeclared one runs lookup → canonical DLQ
+  (schema-valid) → mark → commit and is never validated; seven carrier defects and a `source_raw`-only type →
+  `event_type_contract`; a foreign and a missing connector give identical `connector_contract` records, while the
+  org-B connector under org B is found; empty and malformed stored declarations → `connector_contract`; a source
+  mismatch → `body.source_system`.
+- **Transient faults hold and recover:** a narrowed grant (42501), a table lock past the 3 s statement timeout, a
+  canary-raising RLS policy and a stopped PostgreSQL each THROW — no validated publish, no DLQ, no mark, the committed
+  offset does not move for the hold window — and the SAME record is processed once the fault is removed. A deleted DLQ
+  topic makes the refusal's publish fail: no mark, no commit; once the topic exists the record is refused, marked and
+  committed.
+- **Privacy:** across every DLQ record, log line and thrown error of the run, none of the seven canaries (event type,
+  payload, `source_raw`, `credential_ref`, configuration, declaration JSON, PostgreSQL error text) appears, nor
+  `vault://`, "password", "permission denied" or "canceling statement"; every DLQ record conforms to the schema.
+
+**Tests.**
+
+- **Validate Jest (full):** 618 total / 529 passed / 0 failed / 89 skipped. The 89 skips are the four
+  harness-gated real-infrastructure suites (structural 7, delivery 4, E2 lookup 42, E3 enforcement 36), each of which
+  ran in its harness.
+- **New / changed unit coverage:** 29 enforcement tests in `validation.service.spec`, `validate-env.spec`,
+  `contract-database.spec` (27 posture refusals), `bootstrap.spec`, readiness, and the 12-test mounted guard.
+- **Harnesses:** `test-validate-enforcement-harness.ps1` 23 / 23 (spec 36 / 36, nothing skipped);
+  `test-validate-structural-harness.ps1` 8 / 8 (7 / 7); `test-validate-delivery-harness.ps1` 8 / 8 (4 / 4);
+  `test-validate-contract-lookup-harness.ps1` (E2) 25 / 25 (42 / 42); `test-validate-contract-rls-harness.ps1` (E1)
+  100 / 100.
+- **Shared contracts:** `test-pipeline-dlq-contract.ps1` 51 / 51; `test-pipeline-producer-headers.ps1` 17 / 17;
+  classify / resolve / enrich `dlq-record.spec` 77 / 40 / 114 (no source change there).
+- **API:** the fixture gate `EventTypeDeclarationPreflightTests` 54 / 54 (the new harness registered, 4 rows). Full
+  `OrqentraApi.Tests` in 16 namespace shards: 4298 total / 3877 passed / 2 failed / 419 skipped with the run isolated
+  from the (running) development stack — Kafka on a disposable broker, ClickHouse / Vault / ingest / stage URLs
+  unroutable. The 2 failures are `OdooOutboundCompositionTests` assertions that protected destinations are DERIVED
+  from the configured URLs, which the isolation itself changed; the class re-run with default URLs and only Kafka
+  redirected passed 12 / 12. One shard host hit the pre-existing librdkafka native crash and passed on retry. The
+  419 skips are infrastructure-gated (real-PostgreSQL / RLS against `orqentra_rls_test` in the shared development
+  cluster, deliberately not contacted, plus the established Vault-gated and end-to-end cases).
+
+**Non-vacuity.** Every mutation was applied to production code, the suites run, and each file restored and verified
+byte-identical (SHA-256). None was "caught" only by a compile failure.
+
+| mutation | permanent catching test(s) | result |
+|---|---|---|
+| bypass the lookup (synthesised permissive contract) | mounted guard (lookup + delegation) plus behavioural unit tests (39 failing in total) | CAUGHT |
+| restore the permissive placeholder (connector_contract accepted) | mounted guard; NotFound / unusable unit tests; real PG B4 + B5 | CAUGHT |
+| DB failure → NotFound | mounted guard (rethrow); 7 infrastructure-failure unit tests; real PG B7, B8, B9, B10 | CAUGHT |
+| DB failure → terminal refusal (DLQ + mark + return) | infrastructure-failure unit tests (7) | CAUGHT |
+| publish DLQ on DB failure, then throw | infrastructure-failure unit tests (7) | CAUGHT |
+| dedup before validated publish | delivery-integrity unit tests (6) | CAUGHT |
+| dedup before DLQ publish | mounted guard; delivery-integrity unit tests (15); real PG B2 | CAUGHT |
+| swallow DLQ failure | mounted guard; "failed DLQ publish marks nothing" tests; real PG B11 | CAUGHT |
+| case-fold event types | ordinal membership tests | CAUGHT |
+| trim event types | carrier normalisation + whitespace pin | CAUGHT |
+| `source_raw` fallback | carrier no-fallback tests (15) | CAUGHT |
+| remove the source-system comparison | outcome + precedence tests (31) | CAUGHT |
+| expose the event type in the DLQ | mounted guard; PRIVACY unit test | CAUGHT |
+| expose the event type in logs | mounted guard; PRIVACY and closed-log unit tests | CAUGHT |
+| widen posture: tolerate table-level SELECT | posture unit test | CAUGHT |
+| widen posture: tolerate extra readable columns | posture unit test; real PG A4 (`credential_ref` grant) | CAUGHT |
+| start with a wrong DB user | config + bootstrap tests (8) | CAUGHT |
+| allow missing DB config (permissive startup) | bootstrap tests | CAUGHT |
+| skip the posture check | bootstrap tests | CAUGHT |
+| foreign-tenant visibility (explicit predicate dropped) | SQL pins; real PG B4 under `-Probe permissive-policy` | CAUGHT |
+| session-level tenant context | SQL pins | CAUGHT |
+| readiness ignores the contract database | readiness test | CAUGHT |
+| a second (permissive) lookup provider | mounted guard; Kafka DI wiring test | CAUGHT |
+
+**Defence in depth, executed.** `-Probe permissive-policy` (an always-true SELECT policy defeating RLS) with the
+committed code: 23 / 23, 36 / 36 — the explicit organization predicate alone keeps the foreign connector invisible.
+The same probe with the predicate dropped: B4 FAILS. (E2's real-PostgreSQL run could not observe this; with the probe
+it is now proved.)
+
+**What E3 does NOT do:** deploy, rebuild or restart validate; provision `orqentra_validate`, apply the E1 grants or
+create a credential in real development; change compose (E5); touch classify (E4); implement H1; add a migration.
+
+**Next: E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**, under separate explicit authorization. E5
+(credential + runtime tooling) must precede any deployment, and the real-development cutover (E6) remains BLOCKED by
+the D4 discovery / declaration coverage dependency (H1).

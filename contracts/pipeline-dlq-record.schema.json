@@ -158,7 +158,8 @@
               "body.payload",
               "body.arrival_lag_sec",
               "body.processing_time",
-              "connector_contract"
+              "connector_contract",
+              "event_type_contract"
             ]
           }
         }

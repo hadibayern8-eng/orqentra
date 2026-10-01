@@ -701,13 +701,13 @@ already issued; the harness proves this with a PUBLIC-widening case.
 **No enforcement record is written to the database** (approved D2). A refusal is recorded on the canonical
 pipeline DLQ plus closed logs, so this role never needs a write grant.
 
-#### The connector-contract lookup that will use it (E2 — built, proved, NOT MOUNTED)
+#### The connector-contract lookup that uses it (E2 built it; E3 MOUNTED it in source — NOT DEPLOYED)
 
 E2 added `services/orqentra-validate/src/contract/`: `PgConnectorContractLookup`, the stored-declaration parser,
-the `payload._source_event_type` carrier reader and the pure decision core. **Nothing in the running validate
-service imports them** (a permanent import-graph guard fails if anything does), there is no pool and no
-`POSTGRES_*` configuration, and no role exists in real development, so **no service connects as
-`orqentra_validate` yet**. The security properties E3 inherits:
+the `payload._source_event_type` carrier reader and the pure decision core. *(At E2 nothing in the running service
+imported them.)* **E3 mounted them in validate's committed source** (see "E3 — the mounted runtime identity" below).
+No role exists in real development and E3 is not deployed, so **no real-development service connects as
+`orqentra_validate` yet**. The security properties of the lookup:
 
 - **Lookup key:** the VERIFIED organization (header = body, canonical) plus the body `connector_id`. The
   organization is applied twice: as the transaction-local RLS context (`set_config(…, true)` inside
@@ -725,6 +725,29 @@ service imports them** (a permanent import-graph guard fails if anything does), 
 - **No sensitive outputs:** results, refusals and errors never carry the event-type value, the payload,
   `source_raw`, the stored declaration, SQL, parameters, connection details or credential fields. Nothing in
   `src/contract/` logs.
+
+#### E3 — the mounted runtime identity (in source; NOT DEPLOYED)
+
+- **Fail-closed startup.** `prepareValidateRuntime` runs before Nest: `POSTGRES_HOST/PORT/DB/USER/PASSWORD` are
+  mandatory and `POSTGRES_USER` must be EXACTLY `orqentra_validate` (refusals name variables, never values); then
+  PostgreSQL itself must report the E1 posture — `session_user = current_user = orqentra_validate`, LOGIN,
+  NOSUPERUSER, NOBYPASSRLS, NOINHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION, zero memberships, owns nothing,
+  CONNECT, USAGE without CREATE on `public`, no table-level privilege on `connectors`, readable columns EXACTLY
+  the four, no column write, no privilege on any other relation or sequence, `connectors` RLS enabled and forced.
+  Any deviation ends the pool and exits; the service never grants, repairs or widens anything, and there is no
+  "warn and continue" and no permissive fallback.
+- **No credential in Git.** The password is read only from the environment (`config/validate-env.ts`); delivering
+  it at deploy time is E5. A rebuilt validate image without that configuration refuses to start.
+- **Infrastructure failure is never a refusal at the consumer boundary.** A lookup failure is logged once with a
+  closed `lookup_failure` code and RETHROWN: no DLQ record, no dedup mark, no offset commit.
+- **Closed refusal logging.** A declaration refusal logs only `failure_reason`, `failure_detail_code`,
+  `refusal_cause`, the verified organization, the canonical connector id and the request id — never the event type,
+  payload, `source_raw`, declaration, configuration, `credential_ref` or a database message. Proved with seven
+  planted canaries across every DLQ record, log line and thrown error of the mounted end-to-end run.
+- **Defence in depth, proved.** With RLS deliberately defeated by an always-true policy (harness probe
+  `permissive-policy`), the mounted path still never sees a foreign connector: the explicit organization predicate
+  holds on its own. With the predicate mutated away under the same probe, the foreign connector becomes visible and
+  the run fails.
 
 | Role | Type | Purpose |
 |------|------|---------|

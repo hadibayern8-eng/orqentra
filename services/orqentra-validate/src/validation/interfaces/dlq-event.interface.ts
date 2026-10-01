@@ -20,7 +20,8 @@ export type DlqFailureReason = (typeof VALIDATE_FAILURE_REASONS)[number];
 /**
  * validate's CLOSED `failure_detail_code` vocabulary: the header or body field a refusal concerns, never a
  * submitted value. `body` is a body that is not a JSON object; `connector_contract` is a connector with no
- * registered contract.
+ * usable registered contract (not found under RLS, or an empty / malformed stored declaration); `event_type_contract`
+ * is an event whose carried type is absent, malformed or undeclared.
  */
 export const VALIDATE_FAILURE_DETAIL_CODES = [
   'schema_version',
@@ -41,6 +42,9 @@ export const VALIDATE_FAILURE_DETAIL_CODES = [
   'body.arrival_lag_sec',
   'body.processing_time',
   'connector_contract',
+  // Runtime event-type enforcement (E3): the carried event type (payload._source_event_type) is absent, malformed
+  // or not declared by the connector. Additive; dlq_schema_version unchanged.
+  'event_type_contract',
 ] as const;
 
 export type DlqFailureDetailCode = (typeof VALIDATE_FAILURE_DETAIL_CODES)[number];

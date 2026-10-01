@@ -5,8 +5,8 @@
 **Project:** Orqentra\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** the E2 commit `feat: add validate event contract core` (on
-`a437d03`, the E1 commit `feat: add validate contract read authority`, on `6663ca5`), preceded by
+**Current functional implementation baseline:** the E3 commit `feat: enforce event type contracts in validate` (on
+`4030b56`, the E2 commit `feat: add validate event contract core`, on `a437d03`, the E1 commit), preceded by
 `0523356 fix: repair event type declaration seed state`
 (repair tool + V041, pushed), on `5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration
 preflight). Later documentation-only commits do not move it; the 2026-09-30 live repair and V041 application
@@ -34,9 +34,10 @@ stale textual status silently overrides an explicitly approved phase decision.
 
 ## CURRENT ROADMAP POSITION
 
-**Current functional implementation baseline: the E2 commit** (`feat: add validate event contract core`,
-parent `a437d038e97c0ad5bd12c06eaac9bc75302ccc09` — the E1 commit `feat: add validate contract read authority`;
-a commit cannot name its own SHA — read it from `git log`). Earlier functional baseline:
+**Current functional implementation baseline: the E3 commit** (`feat: enforce event type contracts in validate`,
+parent `4030b567ee807c13b5814663c1cf647d6426b174` — the E2 commit `feat: add validate event contract core`, on
+`a437d038e97c0ad5bd12c06eaac9bc75302ccc09`, the E1 commit; a commit cannot name its own SHA — read it from
+`git log`). Earlier functional baseline:
 `052335620a0f88ac0912c8acb03d6921d4b640fd` (`fix: repair event type declaration seed state`). Documentation baseline before the post-repair preflight result:
 `22ee9edbcd9b6de20ffcc615b4e5f66963faef58` (`docs: record event type repair and v041 rollout`); later
 documentation-only commits do not move the functional baseline.
@@ -73,10 +74,16 @@ documentation-only commits do not move the functional baseline.
 >   harness as the direct `orqentra_validate` login (disposable cluster) and mutation probes. **The E2 components are
 >   NOT MOUNTED:** the active validate runtime still uses the permissive placeholder, with no pool and no database
 >   configuration; a permanent import-graph guard fails if they are wired early.
-> - **NOT ACTIVE:** runtime event-type enforcement — the validate and classify lookups in the running services are
->   still permissive placeholders. The real-development `orqentra_validate` role is still NOT PROVISIONED; V041
->   head; V042 absent.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**.
+> - **DONE + PUSHED (MOUNTED IN SOURCE, NOT DEPLOYED):** **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**: the
+>   committed validate source now requires its contract database (mandatory `POSTGRES_*` with the literal
+>   `orqentra_validate`, pool, startup posture check against the E1 contract — fail closed), the permissive
+>   placeholder is deleted, and every non-duplicate event passes the E2 lookup → carrier → decision; refusals go to
+>   the canonical DLQ as `CONNECTOR_UNKNOWN_EVENT_TYPE` and database failures throw. Proved end to end by
+>   `scripts/test-validate-enforcement-harness.ps1` on disposable PostgreSQL, Kafka and Redis.
+> - **NOT ACTIVE IN REAL DEVELOPMENT:** the E3 code is NOT DEPLOYED — real development still runs the pre-E3 validate
+>   image; `orqentra_validate` is NOT PROVISIONED there (no role, grant or credential); compose is unchanged (E5).
+>   Classify's placeholder is still present (E4). H1 is NOT DONE. V041 head; V042 absent.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It waits for a discovery-coverage guard or an
 >   equivalent enforced declaration-update gate (H1, D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -209,10 +216,13 @@ Event-type workstream
            E1 validate contract-read DB auth. DONE + PUSHED — orqentra_validate grant script (4-column SELECT),
                                                      guard tests, disposable-cluster harness; NON-ACTIVATING
            real-dev orqentra_validate role    NOT PROVISIONED — no role, grant or credential there
-           E2 lookup + pure decision core     DONE + PUSHED — NOT MOUNTED: src/contract/ lookup, parser, carrier
-                                                     reader, pure decision; placeholder still active
-           runtime declaration enforcement    NOT ACTIVE — running validate/classify lookups still placeholders
-           E3 mount enforcement in validate   NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           E2 lookup + pure decision core     DONE + PUSHED (4030b56) — the components E3 mounts
+           E3 mount enforcement in validate   DONE + PUSHED — MOUNTED IN SOURCE: mandatory DB config, pool, startup
+                                                     posture check, placeholder removed; NOT DEPLOYED
+           real-dev runtime enforcement       NOT ACTIVE — real-dev validate still runs the pre-E3 image; no role
+           classify placeholder retirement    NOT DONE — E4
+           H1 discovery-coverage guard        NOT DONE
+           E4 retire classify placeholder     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
            E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 exists (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -4810,9 +4820,21 @@ permissive placeholders.
     **The E2 components are NOT MOUNTED; the active validate runtime still uses the permissive placeholder.** No
     real-development role, grant, credential or database access; no Kafka, DLQ or classify change. V041 stays the
     head; V042 is absent. See docs/06 → "E2 — validate contract lookup + pure decision core".
-15. **Runtime enforcement — NOT ACTIVE.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E3 — MOUNT
-    EVENT-TYPE ENFORCEMENT IN VALIDATE**. The real-development cutover (E6) remains BLOCKED by the D4 discovery /
-    declaration coverage dependency (H1).
+15. **Runtime enforcement — NOT ACTIVE** (at E2). *(Superseded by items 16–17.)*
+16. **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE — DONE + PUSHED** (`feat: enforce event type contracts in
+    validate`): validate's committed source now REQUIRES its contract database — `POSTGRES_*` configuration with the
+    literal `orqentra_validate`, a 5-connection pool (3 s connect / 3 s statement timeout) and a startup posture check
+    against the E1 contract, all before the consumer exists, fail closed. The permissive placeholder (`src/connector/`)
+    is deleted; `ValidationService` runs the E2 lookup → carrier reader → pure decision after the dedup check;
+    refusals are `CONNECTOR_UNKNOWN_EVENT_TYPE` on the canonical DLQ (`event_type_contract` added to validate's closed
+    detail vocabulary, `connector_contract`, `body.source_system`), dedup marked only after the DLQ publish; database
+    failures THROW (no DLQ, no mark, no commit). Proved by unit tests, a permanent mounted-architecture guard and
+    `scripts/test-validate-enforcement-harness.ps1` (disposable PostgreSQL + Kafka + Redis, the production startup
+    and `AppModule`). **NOT DEPLOYED:** no real-development role, grant, credential, compose change, rebuild or
+    restart; real-development enforcement is NOT ACTIVE. See docs/06 → "E3 — mount event-type enforcement in validate".
+17. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**.
+    Classify placeholder retirement and H1 are NOT DONE; the real-development cutover (E6) remains BLOCKED by the D4
+    discovery / declaration coverage dependency (H1). E5 (credential + runtime tooling) must precede any deployment.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

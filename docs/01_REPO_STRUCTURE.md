@@ -17,7 +17,7 @@ orqentra/
 │   ├── orqentra-api/       Protected resource API — validates IAM-issued JWTs (C# / .NET 8) — 114 endpoints
 │   ├── orqentra-iam/       Authentication & identity owner — JWT issuance, sessions, MFA (TypeScript / NestJS)
 │   ├── orqentra-ingest/    Event ingestion gateway (TypeScript / NestJS)
-│   ├── orqentra-validate/  Normalization stage 1: validate + deduplicate (TypeScript / NestJS)
+│   ├── orqentra-validate/  Normalization stage 1: validate + deduplicate + connector event-type contract enforcement (TypeScript / NestJS)
 │   ├── orqentra-resolve/   Normalization stage 2: entity resolution (TypeScript / NestJS)
 │   ├── orqentra-classify/  Normalization stage 3: rule engine + routing (TypeScript / NestJS)
 │   ├── orqentra-enrich/    Normalization stage 4: graph traversal + UES assembly (TypeScript / NestJS)

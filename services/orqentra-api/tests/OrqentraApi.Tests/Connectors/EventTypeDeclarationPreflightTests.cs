@@ -355,6 +355,7 @@ public sealed class EventTypeDeclarationPreflightTests
         ("scripts/test-ingest-binding-rls-harness.ps1", 4),
         ("scripts/test-validate-contract-rls-harness.ps1", 3),
         ("scripts/test-validate-contract-lookup-harness.ps1", 4),
+        ("scripts/test-validate-enforcement-harness.ps1", 4),
         ("scripts/test-connector-config-migration.ps1", 1),
         ("services/orqentra-ingest/src/auth/connector-binding.integration.spec.ts", 1),
     ];

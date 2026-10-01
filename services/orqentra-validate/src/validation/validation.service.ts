@@ -1,8 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { IHeaders } from 'kafkajs';
 import { KafkaProducerService } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
-import { ConnectorContractService } from '../connector/connector-contract.service';
+import { CONNECTOR_CONTRACT_LOOKUP } from '../database/contract-database.module';
+import type { ConnectorContractLookup, ConnectorContractLookupResult } from '../contract/connector-event-contract';
+import { ConnectorContractLookupFailed } from '../contract/pg-connector-contract-lookup';
+import { readSourceEventTypeCarrier } from '../contract/source-event-type-carrier';
+import { decideEventTypeContract } from '../contract/event-type-contract-decision';
 import {
   RawEvent,
   RAW_EVENT_REQUIRED_FIELDS,
@@ -26,6 +30,9 @@ export interface RawKafkaRecord extends SourceCoordinates {
 
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
+/** Canonical lowercase UUID text — the only connector id a log line may carry. */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 @Injectable()
 export class ValidationService {
   private readonly logger = new Logger(ValidationService.name);
@@ -38,7 +45,7 @@ export class ValidationService {
   constructor(
     private readonly kafka: KafkaProducerService,
     private readonly redis: RedisService,
-    private readonly contracts: ConnectorContractService,
+    @Inject(CONNECTOR_CONTRACT_LOOKUP) private readonly contracts: ConnectorContractLookup,
   ) {
     this.lateArrivalThresholdSec = parseInt(
       process.env.LATE_ARRIVAL_THRESHOLD_SEC ?? '300',
@@ -176,28 +183,35 @@ export class ValidationService {
       return;
     }
 
-    // ── 3. Connector contract lookup ────────────────────────────────────────
-    const contract = await this.contracts.lookup(
-      event.connector_id,
-      event.organization_id,
-    );
-    if (!contract) {
-      await this.publishToDlq(verified('connector_contract'));
+    // ── 3. Event-type contract enforcement (runtime event-type enforcement, E3) ──
+    // The ONE declaration decision point. The lookup reads the connector's stored contract under the VERIFIED
+    // organization's RLS context; it THROWS on any database failure, which propagates: no validated publish, no
+    // DLQ record, no dedup mark, no offset commit — the record is redelivered. Only a terminal decision is refused.
+    const contract = await this.lookupContract(event, requestId);
+    const decision = decideEventTypeContract({
+      eventSourceSystem: event.source_system,
+      carrier: readSourceEventTypeCarrier(event),
+      contract,
+    });
+    if (decision.outcome === 'refused') {
+      await this.publishToDlq(verified(decision.detail));
       await this.markHandedOff(dedupKey);
+      // Closed vocabulary only: never the event type, payload, source_raw, declaration or a database message.
+      this.logger.warn(
+        JSON.stringify({
+          msg: 'Event refused by the connector event-type contract',
+          failure_reason: decision.code,
+          failure_detail_code: decision.detail,
+          refusal_cause: decision.cause,
+          organization_id: event.organization_id,
+          connector_id: canonicalConnectorId(event.connector_id),
+          request_id: requestId,
+        }),
+      );
       return;
     }
 
-    // ── 4. Allowed source_system check ──────────────────────────────────────
-    if (
-      contract.allowed_source_systems.length > 0 &&
-      !contract.allowed_source_systems.includes(event.source_system)
-    ) {
-      await this.publishToDlq(verified('body.source_system'));
-      await this.markHandedOff(dedupKey);
-      return;
-    }
-
-    // ── 5. Late arrival detection ────────────────────────────────────────────
+    // ── 4. Late arrival detection ────────────────────────────────────────────
     const isLateArrival = event.arrival_lag_sec > this.lateArrivalThresholdSec;
 
     const validatedEvent: ValidatedEvent = {
@@ -206,7 +220,7 @@ export class ValidationService {
       validation_time: new Date().toISOString(),
     };
 
-    // ── 6. Publish to validated topic (Kafka before any DB write) ───────────
+    // ── 5. Publish to validated topic (Kafka before any DB write) ───────────
     await this.kafka.publish({
       topic: this.validatedTopic,
       key: `${event.organization_id}:${event.connector_id}`,
@@ -222,7 +236,7 @@ export class ValidationService {
       },
     });
 
-    // ── 7. Only now is the handoff complete ─────────────────────────────────
+    // ── 6. Only now is the handoff complete ─────────────────────────────────
     await this.markHandedOff(dedupKey);
 
     this.logger.log(
@@ -237,6 +251,27 @@ export class ValidationService {
         topic: this.validatedTopic,
       }),
     );
+  }
+
+  /**
+   * The contract lookup, with ONE closed log line on failure. The error is RETHROWN unchanged — never converted to a
+   * NotFound, a refusal or a successful return. The log carries a closed failure code, never the driver's text.
+   */
+  private async lookupContract(event: RawEvent, requestId: string): Promise<ConnectorContractLookupResult> {
+    try {
+      return await this.contracts.lookup(event.organization_id, event.connector_id);
+    } catch (error) {
+      this.logger.error(
+        JSON.stringify({
+          msg: 'Connector contract lookup failed; record left uncommitted for redelivery',
+          lookup_failure: error instanceof ConnectorContractLookupFailed ? error.failure : 'unexpected',
+          organization_id: event.organization_id,
+          connector_id: canonicalConnectorId(event.connector_id),
+          request_id: requestId,
+        }),
+      );
+      throw error;
+    }
   }
 
   /**
@@ -303,4 +338,8 @@ export class ValidationService {
       }),
     );
   }
+}
+
+function canonicalConnectorId(value: unknown): string | null {
+  return typeof value === 'string' && CANONICAL_UUID.test(value) ? value : null;
 }

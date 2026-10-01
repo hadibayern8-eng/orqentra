@@ -5,10 +5,13 @@ import type { IHeaders } from 'kafkajs';
 import { RawKafkaRecord, ValidationService } from './validation.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
+import { CONNECTOR_CONTRACT_LOOKUP } from '../database/contract-database.module';
 import {
-  ConnectorContractService,
-  ConnectorContract,
-} from '../connector/connector-contract.service';
+  CONTRACT_NOT_FOUND,
+  ConnectorContractLookupResult,
+  contractFromRow,
+} from '../contract/connector-event-contract';
+import { ConnectorContractLookupFailed } from '../contract/pg-connector-contract-lookup';
 import { RawEvent } from './interfaces/raw-event.interface';
 import { RawEnvelope } from './raw-envelope';
 
@@ -26,7 +29,7 @@ function buildRawEvent(overrides: Partial<RawEvent> = {}): RawEvent {
     source_category: 'erp',
     source_system: 'sap',
     source_raw: 'order_created',
-    payload: { order_id: 'ORD-001', amount: 9500 },
+    payload: { _source_event_type: 'order_created', order_id: 'ORD-001', amount: 9500 },
     ...overrides,
   };
 }
@@ -42,11 +45,10 @@ function captureLogs() {
   return { text: () => lines.join('\n'), restore: () => spies.forEach((s) => s.mockRestore()) };
 }
 
-const DEFAULT_CONTRACT: ConnectorContract = {
-  connector_id: 'conn-erp-001',
-  organization_id: 'org-test-001',
-  allowed_source_systems: [],
-};
+/** The connector's stored contract, as the E2 lookup returns it: source system `sap`, one declared type. */
+const declaring = (...types: string[]): ConnectorContractLookupResult =>
+  contractFromRow('sap', types.map((event_type) => ({ event_type })));
+const DEFAULT_CONTRACT = declaring('order_created');
 
 // ── Test suite ────────────────────────────────────────────────────────────────
 
@@ -68,7 +70,7 @@ describe('ValidationService', () => {
         ValidationService,
         { provide: KafkaProducerService, useValue: { publish: publishMock } },
         { provide: RedisService, useValue: { exists: existsMock, markProcessed: markProcessedMock } },
-        { provide: ConnectorContractService, useValue: { lookup: contractLookupMock } },
+        { provide: CONNECTOR_CONTRACT_LOOKUP, useValue: { lookup: contractLookupMock } },
       ],
     }).compile();
 
@@ -168,7 +170,7 @@ describe('ValidationService', () => {
 
   describe('unknown event type (connector not found)', () => {
     beforeEach(() => {
-      contractLookupMock.mockResolvedValue(null); // connector not registered
+      contractLookupMock.mockResolvedValue(CONTRACT_NOT_FOUND); // not found under RLS: missing, foreign or hidden
     });
 
     it('publishes to the DLQ with CONNECTOR_UNKNOWN_EVENT_TYPE', async () => {
@@ -226,42 +228,24 @@ describe('ValidationService', () => {
     });
   });
 
-  describe('unknown event type (source_system not in contract allowlist)', () => {
-    it('rejects when source_system is not in the allowed list', async () => {
-      contractLookupMock.mockResolvedValue({
-        ...DEFAULT_CONTRACT,
-        allowed_source_systems: ['sap', 'oracle'],
-      });
-
-      await validateBody(buildRawEvent({ source_system: 'unknown-system' }), 'req-1');
+  describe('unknown event type (stored source_system differs from the event)', () => {
+    it('refuses with body.source_system when the stored source system differs', async () => {
+      await validateBody(buildRawEvent({ source_system: 'oracle' }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
       expect(opts.topic).toBe('orqentra.dlq.pipeline');
       expect((opts.value as any).failure_reason).toBe('CONNECTOR_UNKNOWN_EVENT_TYPE');
+      expect((opts.value as any).failure_detail_code).toBe('body.source_system');
     });
 
-    it('accepts when source_system is in the allowed list', async () => {
-      contractLookupMock.mockResolvedValue({
-        ...DEFAULT_CONTRACT,
-        allowed_source_systems: ['sap', 'oracle'],
-      });
+    it.each(['SAP', 'sap ', ' sap'])('equality is EXACT: %j is a mismatch', async (source) => {
+      await validateBody(buildRawEvent({ source_system: source }), 'req-1');
+      expect((publishMock.mock.calls[0][0].value as any).failure_detail_code).toBe('body.source_system');
+    });
 
+    it('accepts the exact stored source system', async () => {
       await validateBody(buildRawEvent({ source_system: 'sap' }), 'req-1');
-
-      const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
-      expect(opts.topic).toBe('orqentra.pipeline.validated');
-    });
-
-    it('accepts any source_system when the allowed list is empty', async () => {
-      contractLookupMock.mockResolvedValue({
-        ...DEFAULT_CONTRACT,
-        allowed_source_systems: [],
-      });
-
-      await validateBody(buildRawEvent({ source_system: 'any-system' }), 'req-1');
-
-      const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
-      expect(opts.topic).toBe('orqentra.pipeline.validated');
+      expect(publishMock.mock.calls[0][0].topic).toBe('orqentra.pipeline.validated');
     });
   });
 
@@ -291,7 +275,7 @@ describe('ValidationService', () => {
     });
 
     it('preserves payload without modification', async () => {
-      const payload = { order_id: 'ORD-999', amount: 12500, currency: 'USD' };
+      const payload = { _source_event_type: 'order_created', order_id: 'ORD-999', amount: 12500, currency: 'USD' };
       await validateBody(buildRawEvent({ payload }), 'req-1');
 
       const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
@@ -464,7 +448,7 @@ describe('ValidationService', () => {
     });
 
     it('5. a failed DLQ publish (contract rejection) marks nothing and propagates', async () => {
-      contractLookupMock.mockResolvedValue(null);
+      contractLookupMock.mockResolvedValue(CONTRACT_NOT_FOUND);
       publishMock.mockImplementationOnce(async () => {
         throw new Error('dlq unavailable');
       });
@@ -474,7 +458,7 @@ describe('ValidationService', () => {
     });
 
     it('6. a successful DLQ publish (contract rejection) marks the key after the DLQ publish', async () => {
-      contractLookupMock.mockResolvedValue(null);
+      contractLookupMock.mockResolvedValue(CONTRACT_NOT_FOUND);
 
       await validateBody(buildRawEvent(), 'req-1');
 
@@ -482,9 +466,7 @@ describe('ValidationService', () => {
     });
 
     it('6b. a rejected source_system is likewise marked only after its DLQ publish', async () => {
-      contractLookupMock.mockResolvedValue({ ...DEFAULT_CONTRACT, allowed_source_systems: ['oracle'] });
-
-      await validateBody(buildRawEvent(), 'req-1');
+      await validateBody(buildRawEvent({ source_system: 'oracle' }), 'req-1');
 
       expect(calls).toEqual(['exists', 'publish:orqentra.dlq.pipeline', 'markProcessed']);
     });
@@ -530,6 +512,7 @@ describe('ValidationService', () => {
 
   describe('source event-type carrier preservation', () => {
     it('publishes payload._source_event_type exactly as received, independent of source_raw', async () => {
+      contractLookupMock.mockResolvedValue(declaring('customer_snapshot'));
       const event = buildRawEvent({
         source_raw: 'Customer: Acme', // a display label - NOT the event type
         payload: { _source_event_type: 'customer_snapshot', _source_record_model: 'res.partner' },
@@ -543,6 +526,7 @@ describe('ValidationService', () => {
     });
 
     it('preserves the carrier verbatim, casing included', async () => {
+      contractLookupMock.mockResolvedValue(declaring('Sales_Order_Upserted'));
       await validateBody(buildRawEvent({ source_raw: 'salesOrders/6f1b8c2e-0d4a-4d4e-9a1c-2b3c4d5e6f70', payload: { _source_event_type: 'Sales_Order_Upserted' } }), 'req-1');
       const published = publishMock.mock.calls[0][0].value as { payload: Record<string, unknown> };
       expect(published.payload._source_event_type).toBe('Sales_Order_Upserted');
@@ -837,6 +821,191 @@ describe('ValidationService', () => {
       }
       expect(logs.text()).not.toContain('CANARY');
       logs.restore();
+    });
+  });
+
+  // ── Runtime event-type enforcement, MOUNTED (E3) ─────────────────────────────────────────────────────────
+  //
+  // The E2 lookup, carrier reader and pure decision are the ONLY declaration path. The lookup double here returns
+  // the closed E2 results (or throws ConnectorContractLookupFailed); the real PostgreSQL lookup is proved mounted in
+  // event-type-enforcement.integration.spec.ts.
+
+  describe('event-type contract enforcement (E3)', () => {
+    const ORG = '0e300000-0000-4000-8000-0000000000a1';
+    const CONN = '0e30c000-0000-4000-8000-0000000000a1';
+    const event = (overrides: Partial<RawEvent> = {}) =>
+      buildRawEvent({ organization_id: ORG, connector_id: CONN, ...overrides });
+    const dlqValue = () => {
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      const opts: KafkaPublishOptions = publishMock.mock.calls[0][0];
+      expect(opts.topic).toBe('orqentra.dlq.pipeline');
+      return opts.value as Record<string, unknown>;
+    };
+
+    it('looks the contract up with EXACTLY (verified organization, body connector id), once', async () => {
+      await validateBody(event(), 'req-1');
+      expect(contractLookupMock).toHaveBeenCalledTimes(1);
+      expect(contractLookupMock).toHaveBeenCalledWith(ORG, CONN);
+    });
+
+    it('a declared event: lookup → validated publish → mark', async () => {
+      await validateBody(event(), 'req-1');
+      expect(publishMock.mock.calls[0][0].topic).toBe('orqentra.pipeline.validated');
+      expect(contractLookupMock.mock.invocationCallOrder[0]).toBeLessThan(publishMock.mock.invocationCallOrder[0]);
+      expect(publishMock.mock.invocationCallOrder[0]).toBeLessThan(markProcessedMock.mock.invocationCallOrder[0]);
+    });
+
+    it.each<[string, unknown]>([
+      ['an undeclared type', { _source_event_type: 'order_deleted' }],
+      ['a case variant', { _source_event_type: 'ORDER_CREATED' }],
+      ['a padded variant', { _source_event_type: ' order_created' }],
+      ['a whitespace-only literal', { _source_event_type: '   ' }],
+      ['a missing carrier', { order_id: 'x' }],
+      ['an empty carrier', { _source_event_type: '' }],
+      ['a non-string carrier', { _source_event_type: 42 }],
+      ['a null carrier', { _source_event_type: null }],
+      ['a non-object payload', 'order_created'],
+      ['an array payload', [{ _source_event_type: 'order_created' }]],
+    ])('%s → DLQ CONNECTOR_UNKNOWN_EVENT_TYPE / event_type_contract; lookup → DLQ → mark', async (_l, payload) => {
+      await validateBody(event({ payload: payload as Record<string, unknown> }), 'req-1');
+      const value = dlqValue();
+      expect(value).toMatchObject({
+        refused_by: 'orqentra-validate',
+        failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE',
+        failure_detail_code: 'event_type_contract',
+        organization_id: ORG,
+        organization_verified: true,
+        connector_id: CONN,
+      });
+      expect(contractLookupMock.mock.invocationCallOrder[0]).toBeLessThan(publishMock.mock.invocationCallOrder[0]);
+      expect(publishMock.mock.invocationCallOrder[0]).toBeLessThan(markProcessedMock.mock.invocationCallOrder[0]);
+    });
+
+    it('NO source_raw FALLBACK: a declared type only in source_raw is refused', async () => {
+      await validateBody(event({ source_raw: 'order_created', payload: { order_id: 'x' } }), 'req-1');
+      expect(dlqValue().failure_detail_code).toBe('event_type_contract');
+    });
+
+    it.each<[string, ConnectorContractLookupResult]>([
+      ['NotFound (missing, foreign or hidden by RLS)', CONTRACT_NOT_FOUND],
+      ['an EMPTY stored declaration (no longer "accept all")', contractFromRow('sap', [])],
+      ['a malformed stored declaration', contractFromRow('sap', [{ event_type: '' }])],
+      ['the V007 object default', contractFromRow('sap', {})],
+    ])('%s → DLQ CONNECTOR_UNKNOWN_EVENT_TYPE / connector_contract', async (_l, contract) => {
+      contractLookupMock.mockResolvedValue(contract);
+      await validateBody(event(), 'req-1');
+      expect(dlqValue()).toMatchObject({ failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE', failure_detail_code: 'connector_contract' });
+    });
+
+    it('two NotFound refusals are identical apart from per-record identity fields', async () => {
+      contractLookupMock.mockResolvedValue(CONTRACT_NOT_FOUND);
+      const strip = (v: Record<string, unknown>) => {
+        const { dlq_event_id: _a, refused_at: _b, source_event_id: _c, ...rest } = v;
+        return rest;
+      };
+      await validateBody(event({ event_id: '0e30e000-0000-4000-8000-000000000001' }), 'req-1');
+      await validateBody(event({ event_id: '0e30e000-0000-4000-8000-000000000002' }), 'req-1');
+      const [a, b] = publishMock.mock.calls.map((c) => strip(c[0].value as Record<string, unknown>));
+      expect(a).toEqual(b);
+    });
+
+    describe('a contract-lookup INFRASTRUCTURE failure is never a refusal', () => {
+      it.each(['connect', 'begin', 'statement', 'row_shape', 'rollback'] as const)(
+        '%s failure → THROWS the same error; no publish, no DLQ, no mark; closed log only',
+        async (failure) => {
+          const logs = captureLogs();
+          const thrown = new ConnectorContractLookupFailed(failure);
+          contractLookupMock.mockRejectedValue(thrown);
+
+          const outcome = await validateBody(event(), 'req-1').then(() => 'resolved', (e: unknown) => e);
+          expect(outcome).toBe(thrown);
+          expect(publishMock).not.toHaveBeenCalled();
+          expect(markProcessedMock).not.toHaveBeenCalled();
+          expect(logs.text()).toContain(`"lookup_failure":"${failure}"`);
+          expect(logs.text()).not.toContain('CONNECTOR_UNKNOWN_EVENT_TYPE');
+          logs.restore();
+        },
+      );
+
+      it('an unexpected error type also propagates unchanged, and its text never reaches a log', async () => {
+        const logs = captureLogs();
+        contractLookupMock.mockRejectedValue(new Error('CANARY-PG-ERROR password=hunter2 host=db.internal'));
+        await expect(validateBody(event(), 'req-1')).rejects.toThrow('CANARY-PG-ERROR');
+        expect(publishMock).not.toHaveBeenCalled();
+        expect(markProcessedMock).not.toHaveBeenCalled();
+        expect(logs.text()).toContain('"lookup_failure":"unexpected"');
+        expect(logs.text()).not.toContain('CANARY');
+        expect(logs.text()).not.toContain('hunter2');
+        logs.restore();
+      });
+
+      it('at the RECORD boundary (handleRecord) the failure also throws — so KafkaJS commits nothing', async () => {
+        contractLookupMock.mockRejectedValue(new ConnectorContractLookupFailed('connect'));
+        await expect(
+          service.handleRecord({
+            ...SOURCE,
+            value: Buffer.from(JSON.stringify(event())),
+            headers: {
+              schema_version: Buffer.from('1'),
+              organization_id: Buffer.from(ORG),
+              request_id: Buffer.from('0e30f000-0000-4000-8000-000000000001'),
+              service_name: Buffer.from('orqentra-ingest'),
+              produced_at: Buffer.from('2026-06-07T10:00:00.000Z'),
+            },
+          }),
+        ).rejects.toBeInstanceOf(ConnectorContractLookupFailed);
+        expect(publishMock).not.toHaveBeenCalled();
+        expect(markProcessedMock).not.toHaveBeenCalled();
+      });
+    });
+
+    it('a DLQ publish failure on a declaration refusal → throws, NO mark', async () => {
+      publishMock.mockRejectedValueOnce(new Error('dlq unavailable'));
+      await expect(validateBody(event({ payload: { _source_event_type: 'order_deleted' } }), 'req-1')).rejects.toThrow('dlq unavailable');
+      expect(markProcessedMock).not.toHaveBeenCalled();
+    });
+
+    it('PRIVACY: no event type, payload, source_raw or declaration reaches the DLQ record or any log', async () => {
+      const logs = captureLogs();
+      contractLookupMock.mockResolvedValue(
+        contractFromRow('sap', [{ event_type: 'CANARY-DECLARED-TYPE', default_category: 'CANARY-DECLARATION' }]),
+      );
+      await validateBody(
+        event({
+          source_raw: 'CANARY-SOURCE-RAW',
+          payload: { _source_event_type: 'CANARY-EVENT-TYPE', secret_field: 'CANARY-PAYLOAD' },
+        }),
+        'req-1',
+      );
+      const dlq = publishMock.mock.calls[0][0] as KafkaPublishOptions;
+      expect((dlq.value as Record<string, unknown>).failure_detail_code).toBe('event_type_contract');
+      expect(JSON.stringify(dlq)).not.toContain('CANARY');
+      expect(logs.text()).toContain('"refusal_cause":"event_type_undeclared"');
+      expect(logs.text()).not.toContain('CANARY');
+      logs.restore();
+    });
+
+    it('the refusal log is closed: reason, detail, cause, verified organization, canonical connector id, request id', async () => {
+      const logs = captureLogs();
+      contractLookupMock.mockResolvedValue(CONTRACT_NOT_FOUND);
+      await validateBody(event(), 'req-1');
+      const line = logs.text().split('\n').find((l) => l.includes('Event refused by the connector event-type contract'))!;
+      expect(JSON.parse(line.slice(line.indexOf('{')))).toEqual({
+        msg: 'Event refused by the connector event-type contract',
+        failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE',
+        failure_detail_code: 'connector_contract',
+        refusal_cause: 'connector_not_found',
+        organization_id: ORG,
+        connector_id: CONN,
+        request_id: 'req-1',
+      });
+      logs.restore();
+    });
+
+    it('a duplicate is skipped BEFORE the lookup (no database read for a handed-off key)', async () => {
+      existsMock.mockResolvedValue(true);
+      await validateBody(event(), 'req-1');
+      expect(contractLookupMock).not.toHaveBeenCalled();
     });
   });
 });

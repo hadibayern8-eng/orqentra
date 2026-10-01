@@ -421,6 +421,34 @@ its own proof, separate from the components' correctness:
   characters (U+2028 broke a regex literal). Keep non-ASCII test data as explicit escapes and re-check with a byte
   scan after writing.
 
+### Proving a mounted enforcement path end to end (runtime event-type enforcement, E3)
+
+`scripts/test-validate-enforcement-harness.ps1` + `event-type-enforcement.integration.spec.ts`. What E3 adds:
+
+- **Compose the production startup, not a copy.** The spec calls the same `prepareValidateRuntime(process.env)` as
+  `main.ts`, then `AppModule.forRoot(runtime)`; only pass-through recorders are attached (they run the real lookup,
+  publish and mark, and note order and outcome).
+- **"Not committed" is observed at the broker.** Read the group's committed offset; a transient fault must hold it
+  still for a window (seconds, printed per test with `--verbose`), then the SAME record must be processed after the
+  fault is removed. A fault test that passes in milliseconds proves nothing.
+- **Inject faults the runtime role cannot cause, as the disposable owner:** narrow the column grant (42501), hold
+  `ACCESS EXCLUSIVE` past the 3 s `statement_timeout`, add a canary-raising RESTRICTIVE policy (puts attacker-chosen
+  text into a server error), stop the PostgreSQL container, delete the DLQ topic. Restore each in `finally`, and have
+  the harness assert afterwards that the privilege matrix is the approved four columns and no probe policy remains.
+- **Drifted postures are executed, not just unit-tested:** each widening (column, table-level, write, other table,
+  BYPASSRLS, INHERIT, membership, CREATE, RLS not forced) must refuse the real startup, naming the property.
+- **Plant canaries in every sensitive source** (event type, payload, `source_raw`, `credential_ref`, configuration,
+  declaration JSON, server error text) and scan every DLQ record, log line and thrown error of the whole run.
+- **Prove defence in depth with a control.** The harness `-Probe permissive-policy` defeats RLS; the committed code
+  must still pass, and the predicate-dropping mutation must fail under it.
+- **A guard must not read an ignored file.** `.env.*` is git-ignored, so a test that reads `.env.example` passes
+  locally and throws on a fresh clone; E3's mounted guard checks tracked runtime sources instead.
+- **When the development stack is up, isolate the API suite from it.** `OrqentraApi.Tests` loads Development
+  configuration (Kafka, ClickHouse, Vault, stage health URLs on localhost). Redirect Kafka to a disposable broker and
+  the URLs to an unroutable address for the run; tests that assert configuration DERIVATION
+  (`OdooOutboundCompositionTests`) then fail by construction and are re-run with default URLs and only Kafka
+  redirected.
+
 ### Tenant context on a pooled connection (Item 12, S3b)
 
 `connector-binding.integration.spec.ts` drives the production binder and lookup as the direct

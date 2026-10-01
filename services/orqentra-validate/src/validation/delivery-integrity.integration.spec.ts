@@ -7,7 +7,18 @@ import Redis from 'ioredis';
 import { KafkaConsumerService } from '../kafka/kafka.consumer';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { RedisService } from '../redis/redis.service';
-import { ConnectorContractService } from '../connector/connector-contract.service';
+import { CONNECTOR_CONTRACT_LOOKUP } from '../database/contract-database.module';
+import { contractFromRow } from '../contract/connector-event-contract';
+
+/**
+ * E3 mounted declaration enforcement in validate. This suite is about Kafka/Redis delivery semantics, not the
+ * PostgreSQL read, so the ONE contract-lookup token is bound to an explicit test double whose stored contract declares
+ * exactly this suite's source system and event type. The real PgConnectorContractLookup, mounted through AppModule,
+ * is proved against real PostgreSQL by scripts/test-validate-enforcement-harness.ps1.
+ */
+const DECLARING_LOOKUP = {
+  lookup: async () => contractFromRow('dgtest', [{ event_type: 'dgtest_event' }]),
+};
 import { ValidationService } from './validation.service';
 
 /**
@@ -158,7 +169,13 @@ describeReal('validate delivery integrity against REAL Kafka and Redis (disposab
     });
 
     app = await Test.createTestingModule({
-      providers: [KafkaProducerService, RedisService, ConnectorContractService, ValidationService, KafkaConsumerService],
+      providers: [
+        KafkaProducerService,
+        RedisService,
+        { provide: CONNECTOR_CONTRACT_LOOKUP, useValue: DECLARING_LOOKUP },
+        ValidationService,
+        KafkaConsumerService,
+      ],
     }).compile();
 
     // Pass-through spy: the REAL publish runs; only its outcomes are recorded.
