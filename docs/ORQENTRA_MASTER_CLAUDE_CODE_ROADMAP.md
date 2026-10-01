@@ -74,7 +74,9 @@ documentation-only commits do not move the functional baseline.
 >   harness as the direct `orqentra_validate` login (disposable cluster) and mutation probes. **The E2 components are
 >   NOT MOUNTED:** the active validate runtime still uses the permissive placeholder, with no pool and no database
 >   configuration; a permanent import-graph guard fails if they are wired early.
-> - **DONE + PUSHED (MOUNTED IN SOURCE, NOT DEPLOYED):** **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**: the
+> - **DONE + PUSHED + VERIFIED (MOUNTED IN SOURCE, NOT DEPLOYED):** **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN
+>   VALIDATE** (`f699bfd`; verification closeout PASS — clean full API aggregate 4298 / 3879 / 0 failed / 419
+>   infrastructure-gated skips): the
 >   committed validate source now requires its contract database (mandatory `POSTGRES_*` with the literal
 >   `orqentra_validate`, pool, startup posture check against the E1 contract — fail closed), the permissive
 >   placeholder is deleted, and every non-duplicate event passes the E2 lookup → carrier → decision; refusals go to
@@ -217,8 +219,9 @@ Event-type workstream
                                                      guard tests, disposable-cluster harness; NON-ACTIVATING
            real-dev orqentra_validate role    NOT PROVISIONED — no role, grant or credential there
            E2 lookup + pure decision core     DONE + PUSHED (4030b56) — the components E3 mounts
-           E3 mount enforcement in validate   DONE + PUSHED — MOUNTED IN SOURCE: mandatory DB config, pool, startup
-                                                     posture check, placeholder removed; NOT DEPLOYED
+           E3 mount enforcement in validate   DONE + PUSHED + VERIFIED (f699bfd) — MOUNTED IN SOURCE: mandatory DB
+                                                     config, pool, startup posture check, placeholder removed;
+                                                     NOT DEPLOYED; closeout gate PASS (full API 4298/3879/0/419)
            real-dev runtime enforcement       NOT ACTIVE — real-dev validate still runs the pre-E3 image; no role
            classify placeholder retirement    NOT DONE — E4
            H1 discovery-coverage guard        NOT DONE
@@ -4835,6 +4838,16 @@ permissive placeholders.
 17. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**.
     Classify placeholder retirement and H1 are NOT DONE; the real-development cutover (E6) remains BLOCKED by the D4
     discovery / declaration coverage dependency (H1). E5 (credential + runtime tooling) must precede any deployment.
+18. **E3 VERIFICATION CLOSEOUT — PASS** (documentation-only checkpoint; no executable, test or runtime change).
+    The E3 report's sharded API aggregate had 2 failures in `OdooOutboundCompositionTests`, caused by the run's own
+    isolation: it replaced service URLs with `http://127.0.0.1:1`, and `OdooProtectedDestinations` stores IP-literal
+    hosts in its ADDRESS set while those tests probe `Contains(host, [])` by NAME. Re-run with the URLs isolated as
+    unresolvable `.invalid` host NAMES (RFC 6761) and Kafka on a disposable broker: the class 12 / 12, then the full
+    `OrqentraApi.Tests` in 16 namespace shards **4298 total / 3879 passed / 0 failed / 419 skipped** — all skips
+    infrastructure-gated (338 + 42 real-RLS, 18 D4 Vault, 11 disposable Vault, 10 S5a end-to-end). One shard host hit
+    the documented librdkafka crash (WER: `librdkafka.DLL` @ `0x4bfd1`, `0xC0000005`) and was re-run in full. **E3 is
+    DONE + PUSHED + VERIFIED** at `f699bfd789293752501fea494cd4eba6b4f0ad18`; it remains NOT DEPLOYED / NOT ACTIVE in
+    real development.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

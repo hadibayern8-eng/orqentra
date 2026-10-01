@@ -82,6 +82,10 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > without database configuration refuses to start, by design — do not rebuild or redeploy validate before E5 (and
 > do not cut over before H1, D4).
 >
+> **E3 VERIFICATION CLOSEOUT — PASS:** E3 is **DONE + PUSHED + VERIFIED** at `f699bfd`. Clean full API aggregate
+> 4298 total / 3879 passed / **0 failed** / 419 infrastructure-gated skips (the E3 report's 2 failures were an
+> isolation artifact — see the testing rules). Still NOT DEPLOYED / NOT ACTIVE in real development.
+>
 > **WHAT IS NEXT?** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**. **It requires separate, explicit
 > authorization**, which nothing here grants.
 >
@@ -230,8 +234,9 @@ Event-type workstream
                                                      guard tests, disposable-cluster harness; NON-ACTIVATING
            real-dev orqentra_validate role    NOT PROVISIONED — no role, grant or credential there
            E2 lookup + pure decision core     DONE + PUSHED (4030b56) — the components E3 mounts
-           E3 mount enforcement in validate   DONE + PUSHED — MOUNTED IN SOURCE: mandatory DB config, pool, startup
-                                                     posture check, placeholder removed; NOT DEPLOYED
+           E3 mount enforcement in validate   DONE + PUSHED + VERIFIED (f699bfd) — MOUNTED IN SOURCE: mandatory DB
+                                                     config, pool, startup posture check, placeholder removed;
+                                                     NOT DEPLOYED; closeout gate PASS (full API 4298/3879/0/419)
            real-dev runtime enforcement       NOT ACTIVE — real-dev validate still runs the pre-E3 image; no role
            classify placeholder retirement    NOT DONE — E4
            H1 discovery-coverage guard        NOT DONE
@@ -8124,6 +8129,16 @@ permissive placeholders.
     (`feat: enforce event type contracts in validate`). See docs/06 → "E3 — mount event-type enforcement in validate".
 17. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**.
     The real-development cutover (E6) remains BLOCKED by the D4 discovery / declaration coverage dependency (H1).
+18. **E3 VERIFICATION CLOSEOUT — PASS** (documentation-only checkpoint; no executable, test or runtime change).
+    The E3 report's sharded API aggregate had 2 failures in `OdooOutboundCompositionTests`, caused by the run's own
+    isolation: it replaced service URLs with `http://127.0.0.1:1`, and `OdooProtectedDestinations` stores IP-literal
+    hosts in its ADDRESS set while those tests probe `Contains(host, [])` by NAME. Re-run with the URLs isolated as
+    unresolvable `.invalid` host NAMES (RFC 6761) and Kafka on a disposable broker: the class 12 / 12, then the full
+    `OrqentraApi.Tests` in 16 namespace shards **4298 total / 3879 passed / 0 failed / 419 skipped** — all skips
+    infrastructure-gated (338 + 42 real-RLS, 18 D4 Vault, 11 disposable Vault, 10 S5a end-to-end). One shard host hit
+    the documented librdkafka crash (WER: `librdkafka.DLL` @ `0x4bfd1`, `0xC0000005`) and was re-run in full. **E3 is
+    DONE + PUSHED + VERIFIED** at `f699bfd789293752501fea494cd4eba6b4f0ad18`; it remains NOT DEPLOYED / NOT ACTIVE in
+    real development.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

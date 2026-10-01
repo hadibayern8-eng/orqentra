@@ -443,11 +443,26 @@ its own proof, separate from the components' correctness:
   must still pass, and the predicate-dropping mutation must fail under it.
 - **A guard must not read an ignored file.** `.env.*` is git-ignored, so a test that reads `.env.example` passes
   locally and throws on a fresh clone; E3's mounted guard checks tracked runtime sources instead.
-- **When the development stack is up, isolate the API suite from it.** `OrqentraApi.Tests` loads Development
-  configuration (Kafka, ClickHouse, Vault, stage health URLs on localhost). Redirect Kafka to a disposable broker and
-  the URLs to an unroutable address for the run; tests that assert configuration DERIVATION
-  (`OdooOutboundCompositionTests`) then fail by construction and are re-run with default URLs and only Kafka
-  redirected.
+- **When the development stack is up, isolate the API suite from it — without changing what the tests assert.**
+  `OrqentraApi.Tests` runs the Development configuration, and some suites make real calls through it (for example
+  `IamTokenContractTests` → `GET /v1/platform/health` probes the stage URLs, ClickHouse and Kafka). Isolate at the
+  dependency, preserving each value's KIND:
+  - Kafka (`PlatformHealth__KafkaBootstrapServers`) → a disposable, labelled broker on loopback;
+  - `CLICKHOUSE_URL`, `Vault__Address`, `Odoo__IngestUrl` and `PlatformHealth__Stages__N__BaseUrl` → the same scheme
+    and port on an unresolvable `.invalid` host NAME (RFC 6761), e.g. `http://vault.e3-closeout.invalid:8200`;
+  - never set `ORQENTRA_RLS_TEST_*` against a real database: those suites skip.
+
+  **Do NOT substitute an IP literal** (`http://127.0.0.1:1`). `OdooProtectedDestinations` stores IP-literal hosts in
+  its address set and names in its host set; `OdooOutboundCompositionTests` asserts each configured host by NAME
+  (`Contains(host, [])`). An IP override therefore fails those tests by construction — this caused the E3 report's 2
+  "failures", resolved in the E3 verification closeout (control 12 / 12, aggregate 0 failed).
+- **Accounting for a sharded run.** Shards must partition the suite (complementary filters; a `root` shard for
+  everything outside the named namespaces). Read vstest's own totals per shard; a shard counts only when its run
+  completes (`Test Run Successful` / `Failed`). A host crash is retried — the WHOLE shard — only when Windows Error
+  Reporting (Application log, event 1000) shows the documented signature `librdkafka.DLL @ 0x4bfd1, 0xC0000005`
+  (or the console shows the AccessViolation in `rd_kafka_metadata` via `KafkaTelemetryWarmup`); any other crash
+  stops the run. The console often carries no stack for this native-thread fault, so the WER record is the evidence.
+  Assertion failures are never retried.
 
 ### Tenant context on a pooled connection (Item 12, S3b)
 

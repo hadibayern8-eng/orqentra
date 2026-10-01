@@ -8015,6 +8015,16 @@ it is now proved.)
 **What E3 does NOT do:** deploy, rebuild or restart validate; provision `orqentra_validate`, apply the E1 grants or
 create a credential in real development; change compose (E5); touch classify (E4); implement H1; add a migration.
 
+**E3 verification closeout — PASS** (documentation-only; no executable, test or runtime change). The 2 API failures
+reported above were an artifact of that run's isolation: replacing service URLs with the IP literal `127.0.0.1`
+moves those hosts into `OdooProtectedDestinations`' address set, while `OdooOutboundCompositionTests` asserts them by
+name. With the URLs isolated as `.invalid` host names and Kafka on a disposable broker, the class passed 12 / 12 and
+the full `OrqentraApi.Tests` (16 shards) **4298 total / 3879 passed / 0 failed / 419 skipped** — every skip
+infrastructure-gated (real-RLS 380, D4 Vault 18, disposable Vault 11, S5a end-to-end 10). One shard host hit the
+documented librdkafka native crash (WER `librdkafka.DLL @ 0x4bfd1`, `0xC0000005`; the API is unchanged since the
+pre-E2 baseline except two fixture-gate entries) and was re-run in full. **E3 is DONE + PUSHED + VERIFIED** at
+`f699bfd789293752501fea494cd4eba6b4f0ad18`; still NOT DEPLOYED / NOT ACTIVE in real development.
+
 **Next: E4 — RETIRE CLASSIFY DECLARATION PLACEHOLDER / SYNONYM**, under separate explicit authorization. E5
 (credential + runtime tooling) must precede any deployment, and the real-development cutover (E6) remains BLOCKED by
 the D4 discovery / declaration coverage dependency (H1).
