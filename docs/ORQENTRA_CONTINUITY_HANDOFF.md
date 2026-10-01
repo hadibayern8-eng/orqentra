@@ -1,7 +1,7 @@
 # Orqentra Continuity Handoff
 
-**Prepared/current through:** functional baseline **the E4 commit** (`refactor: retire classify event type
-contract placeholder`, on `1b8b774`; E3 at `f699bfd`; previously `0523356`) — ITEM 10 DONE; ITEM 11 DONE + CLOSED;
+**Prepared/current through:** functional baseline **the E5 commit** (`feat: add validate runtime credential
+tooling`, on `7818f4d` — E4; E3 at `f699bfd`; previously `0523356`) — ITEM 10 DONE; ITEM 11 DONE + CLOSED;
 **ITEM 12 DONE + CLOSED** (`9fa1b80`); **Platform Pipeline Hardening** delivered through `948d2bf`;
 **event-type workstream** delivered through the repair tool and V041 (`0523356`), then — runtime-only,
 2026-09-30 — the live declaration repair, V041's real-development application (head **V041**) and the
@@ -9,11 +9,12 @@ post-repair fleet preflight (**PASS**; runtime event-type data gate SATISFIED; r
 the enforcement **design** (`6663ca5`; D1–D4 approved), then **E1** — the validate contract-read authority
 (NON-ACTIVATING; nothing provisioned in real development), then **E2** — the validate contract lookup + pure
 decision core, then **E3** — enforcement MOUNTED in validate's source (verified), then **E4** — classify's
-declaration placeholder and synonym retired (validate is the sole declaration authority in source; NOT DEPLOYED;
-real-development enforcement NOT ACTIVE; NEXT **E5**).\
+declaration placeholder and synonym retired (validate is the sole declaration authority in source), then **E5** —
+the validate credential + runtime tooling, proven only in disposable infrastructure (NOT DEPLOYED; real-development
+`orqentra_validate` NOT PROVISIONED; real-development enforcement NOT ACTIVE; NEXT **H1**; E6 BLOCKED until H1).\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** the E3 commit `feat: enforce event type contracts in validate` (read its SHA from `git log`), on `4030b567ee807c13b5814663c1cf647d6426b174 feat: add validate event contract core` (E2), on `a437d038e97c0ad5bd12c06eaac9bc75302ccc09 feat: add validate contract read authority` (E1), on `6663ca5 docs: plan runtime event type enforcement`, on … `052335620a0f88ac0912c8acb03d6921d4b640fd fix: repair event type declaration seed state`, on `5cd03bf docs: reconcile project status through event type preflight`, on `ec07849 feat: add event type declaration preflight` (all PUSHED)\
+**Current functional implementation baseline:** the E5 commit `feat: add validate runtime credential tooling` (read its SHA from `git log`), on `7818f4d203b883e4d255d561bf9b03490aeb6be5 refactor: retire classify event type contract placeholder` (E4), on `1b8b77497a114ac14614e7d6c0bb07e000045d9b docs: close e3 validation gate`, on `f699bfd789293752501fea494cd4eba6b4f0ad18 feat: enforce event type contracts in validate` (E3), on `4030b567ee807c13b5814663c1cf647d6426b174 feat: add validate event contract core` (E2), on `a437d038e97c0ad5bd12c06eaac9bc75302ccc09 feat: add validate contract read authority` (E1), on `6663ca5 docs: plan runtime event type enforcement`, on … `052335620a0f88ac0912c8acb03d6921d4b640fd fix: repair event type declaration seed state`, on `5cd03bf docs: reconcile project status through event type preflight`, on `ec07849 feat: add event type declaration preflight` (all PUSHED)\
 **Remote state:** verified `HEAD` == `origin/main` == `git ls-remote origin refs/heads/main`, **ahead 0 /
 behind 0**, after each push. Every push was a normal fast-forward
 with no force, rebase or merge. This file does not assert live environment state; the real-development
@@ -80,8 +81,9 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 >
 > **IMPORTANT — RUNTIME VS DEPLOYMENT.** E3 changed SOURCE only. Real development still runs the pre-E3 validate image;
 > `orqentra_validate` is NOT PROVISIONED there; compose is unchanged. A validate image REBUILT from this source
-> without database configuration refuses to start, by design — do not rebuild or redeploy validate before E5 (and
-> do not cut over before H1, D4).
+> without database configuration refuses to start, by design. Since E5 the ONLY supported way to run it is
+> `scripts/validate-runtime.ps1 -Action activate` (with the overlay and a provisioned role) — and that is E6, which is
+> BLOCKED until H1 (D4). Do not rebuild or redeploy real-development validate.
 >
 > **E3 VERIFICATION CLOSEOUT — PASS:** E3 is **DONE + PUSHED + VERIFIED** at `f699bfd`. Clean full API aggregate
 > 4298 total / 3879 passed / **0 failed** / 419 infrastructure-gated skips (the E3 report's 2 failures were an
@@ -94,12 +96,24 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `payload._source_event_type` through its one reader, only for rule selection; an undeclared type is classified, never
 > refused, in classify. Full API aggregate 4298 / 3879 / 0 failed / 419 infrastructure-gated skips.
 >
-> **WHAT IS NEXT?** **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**. **It requires separate, explicit
+> Then **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING — DONE + PUSHED (tooling only)**:
+> `scripts/validate-db-credential.ps1` (status / load / provision-role / rotate-password / verify-role — DPAPI
+> CurrentUser store `%USERPROFILE%\.orqentra-pg-validate.xml`, never in the repo, an argument or `.env`; role literal
+> `orqentra_validate`; an existing role is REFUSED, never altered; the committed E1 grant script, byte-identical to
+> `HEAD`, is the only privilege authority; password proofs over the container network address, never trusted
+> loopback), the NON-auto-merged overlay `infra/docker/docker-compose.validate-db.yml` and
+> `scripts/validate-runtime.ps1` (validate / render / snapshot / activate / rollback / status; the secret reaches only
+> one `docker compose` child's environment; contamination and bypass names fail closed; rollback is the previous IMAGE).
+> Proven by hermetic tool tests and the disposable end-to-end harness `scripts/test-validate-runtime-harness.ps1`.
+> **Nothing was run against real development.**
+>
+> **WHAT IS NEXT?** **H1 — DISCOVERY / DECLARATION COVERAGE GUARD**. **It requires separate, explicit
 > authorization**, which nothing here grants.
 >
-> **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE (E3/E4 not
-> deployed; `orqentra_validate` not provisioned). Credential / runtime tooling (E5) and H1 are NOT DONE. The E6
-> real-development cutover is BLOCKED by D4 until H1 exists.
+> **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
+> deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
+> never been run against real development. H1 is NOT DONE. The E6 real-development cutover is BLOCKED until H1 is
+> DONE (D4).
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
 > `OrqentraApi.Tests` run can be aborted by a native `AccessViolationException` in librdkafka
@@ -248,9 +262,11 @@ Event-type workstream
            real-dev runtime enforcement       NOT ACTIVE — real-dev validate still runs the pre-E3 image; no role
            E4 retire classify placeholder     DONE + PUSHED — classify has no declaration lookup / membership check /
                                                      synonym; validate is the sole declaration authority in source
-           H1 discovery-coverage guard        NOT DONE
-           E5 validate credential + tooling   NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 exists (D4)
+           E5 validate credential + tooling   DONE + PUSHED — credential tool, non-auto-merged overlay, runtime
+                                                     tool; proven ONLY in a disposable compose project
+           real-dev orqentra_validate / E3-E4 NOT PROVISIONED / NOT DEPLOYED — E5 tooling never run against it
+           H1 discovery-coverage guard        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 is DONE (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8159,8 +8175,20 @@ permissive placeholders.
     `declaration-authority.guard.spec.ts` and `test-pipeline-dlq-contract.ps1` (classify checks inverted, 54 / 54).
     Not deployed; real-development enforcement NOT ACTIVE; `orqentra_validate` NOT PROVISIONED; H1 NOT DONE; V042
     absent. See docs/06 → "E4 — retire classify declaration placeholder / synonym".
-20. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**. The
-    real-development cutover (E6) remains BLOCKED by the D4 discovery / declaration coverage dependency (H1).
+20. **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING** was NEXT at E4. *(Superseded by items 21–22.)*
+21. **E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING — DONE + PUSHED (tooling only)** (`feat: add validate runtime
+    credential tooling`). `scripts/validate-db-credential.ps1` (status / load / provision-role / rotate-password /
+    verify-role; literal `orqentra_validate`; DPAPI store outside the repo; an existing role refused, never altered; the
+    committed E1 grant script, byte-identical to `HEAD`, the only privilege authority; scram proofs over the container
+    network address), the non-auto-merged overlay `infra/docker/docker-compose.validate-db.yml` and
+    `scripts/validate-runtime.ps1` (validate / render / snapshot / activate / rollback / status; the secret only in one
+    `docker compose` child's environment; contamination and bypass names fail closed; rollback = previous image). Tool
+    tests 87 / 87 and 87 / 87; disposable harness 61 / 61 (incl. a genuine pre-E3 image and rollback); 30 / 30
+    mutations caught; full API 4298 / 3879 / 0 failed / 419. **Real-development `orqentra_validate`, its credential and
+    grants are NOT PROVISIONED; E3/E4 are NOT DEPLOYED; the tools were never run against real development.** V041
+    head; V042 absent. See docs/06 → "E5 — validate credential + runtime tooling".
+22. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1 — DISCOVERY / DECLARATION COVERAGE GUARD**. The
+    real-development cutover (E6) remains BLOCKED until H1 is DONE (D4).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

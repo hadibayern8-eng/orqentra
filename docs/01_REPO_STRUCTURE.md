@@ -75,7 +75,8 @@ orqentra/
 │   └── ORQENTRA_CONTINUITY_HANDOFF.md          Continuity handoff, kept in step with the roadmap (tracked)
 │
 ├── infra/                  Infrastructure-as-code
-│   ├── docker/             Docker Compose for local development
+│   ├── docker/             Docker Compose for local development (service overlays such as
+│   │                       docker-compose.validate-db.yml are NEVER auto-merged; scripts/*-runtime.ps1 apply them)
 │   ├── kubernetes/         Kubernetes manifests (EKS production)
 │   └── terraform/          AWS infrastructure (EKS, RDS, MSK, ElastiCache, Route53)
 │

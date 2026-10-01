@@ -465,6 +465,17 @@ its own proof, separate from the components' correctness:
   literal backspace byte and an escaped apostrophe lost its backslash — both produced source that type-checked
   differently or not at all. Write edit scripts to files, avoid regex escapes where a character class works, and scan
   edited files for control characters.
+- **Operator tooling that holds a secret (E5) is tested in three layers.** Hermetic tool tests with stub `docker`
+  executables that RECORD argument lists, stdin hashes and inherited-environment hashes (so "no secret in argv",
+  "grant script byte-identical" and "only this child got the password" are asserted, not assumed) and model traps
+  faithfully (the psql stub accepts ANY password over loopback, as the postgres image does); a disposable end-to-end
+  harness that drives the REAL tools against its own compose project (unmistakable container/image names, unused
+  loopback ports, per-run passwords, temporary DPAPI stores, identifiers refused if they could collide with real
+  development) including a genuine pre-change image built from a temporary worktree so rollback is real; and
+  mutation probes restored byte-identically. Assert the operator's real credential store is unchanged before/after.
+- **`docker compose config --images <service>` lists the service's DEPENDENCIES' images too, in no stable order.**
+  Resolve a service's image from the resolved model (`config --format json` → `services.<name>.image`), parsed in
+  memory and never printed (it carries interpolated `.env` values).
 - **Accounting for a sharded run.** Shards must partition the suite (complementary filters; a `root` shard for
   everything outside the named namespaces). Read vstest's own totals per shard; a shard counts only when its run
   completes (`Test Run Successful` / `Failed`). A host crash is retried — the WHOLE shard — only when Windows Error

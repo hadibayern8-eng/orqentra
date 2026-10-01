@@ -195,6 +195,12 @@ The base `docker-compose.yml` alone does **not** configure that authentication, 
 start without it: the authenticated configuration is applied through the
 `docker-compose.ingest-auth.yml` overlay by `scripts/ingest-runtime.ps1 -Action activate`, which is
 the only supported way to (re)create the ingest container. There is no auth-bypass mode.
+Likewise the validate image built from current source (E3) refuses to start without its contract
+database: its configuration is applied only through the `docker-compose.validate-db.yml` overlay (never
+auto-merged) by `scripts/validate-runtime.ps1 -Action activate`, after
+`scripts/validate-db-credential.ps1 -Action provision-role` has created `orqentra_validate`. Neither has
+been run against real development (that is the E6 cutover, BLOCKED until H1); do not rebuild the
+real-development validate container from current source.
 All other pipeline services communicate exclusively via Kafka.
 
 **Tail logs:**

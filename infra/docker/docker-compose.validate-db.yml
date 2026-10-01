@@ -1,0 +1,35 @@
+# =============================================================================
+# Orqentra - orqentra-validate CONTRACT-DATABASE RUNTIME overlay (runtime event-type enforcement, E5)
+# =============================================================================
+# NOT AUTO-MERGED. Docker Compose only reads this file when it is named with -f, and only
+# scripts/validate-runtime.ps1 does that (together with docker-compose.yml and, when present,
+# docker-compose.override.yml, so every other setting stays exactly what the stack already runs).
+#
+# WHY A SEPARATE FILE. Since E3, orqentra-validate refuses to start without its direct orqentra_validate
+# database settings. Putting the ${VAR:?} reference below into docker-compose.yml would make EVERY compose
+# command in this project fail whenever the variable is not set.
+#
+# CONTAINS NO SECRET AND NO DEFAULT FOR ONE. The one ${...:?} value comes only from the environment of the
+# docker compose process that scripts/validate-runtime.ps1 starts, loaded from validate's own DPAPI store
+# (scripts/validate-db-credential.ps1). `:?` makes an unset or empty value a hard compose error rather than
+# a blank setting. The launcher refuses to run if infra/docker/.env defines that name.
+#
+# THE ROLE IS A LITERAL. POSTGRES_USER is fixed to orqentra_validate and is not interpolated: there is no
+# variable through which the owner or any other role could be substituted. The service also refuses any
+# other value at startup, and then verifies the role's E1 posture before its consumer exists.
+#
+# There is deliberately NO switch that makes declaration enforcement optional.
+# =============================================================================
+
+services:
+
+  orqentra-validate:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: orqentra
+      POSTGRES_USER: orqentra_validate
+      POSTGRES_PASSWORD: ${ORQENTRA_PG_VALIDATE_PASSWORD:?the orqentra_validate password is supplied only by scripts/validate-runtime.ps1}

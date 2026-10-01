@@ -272,6 +272,12 @@ refuses by design and must not be weakened. Container recreation, rotation and d
 `ingest-runtime.ps1`, `ingest-db-credential.ps1` and `ingest-service-principal.ps1`. See "Authenticated
 ingest activation tooling (Item 12, S5b)" in `docs/08_SECURITY_RULES.md`.
 
+**Validate runtime (E5 tooling; NOT run against real development).** The validate container gets its
+contract-database configuration only through `scripts/validate-runtime.ps1` and the
+`docker-compose.validate-db.yml` overlay (never auto-merged); the `orqentra_validate` role and its DPAPI
+credential come only from `scripts/validate-db-credential.ps1`. The real-development cutover (E6) is
+BLOCKED until H1. See "Validate credential and runtime tooling (E5)" in `docs/08_SECURITY_RULES.md`.
+
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
 the service does not start without a valid value, and there is no default. `TimeProvider.System`, the

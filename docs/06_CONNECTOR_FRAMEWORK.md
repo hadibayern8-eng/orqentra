@@ -7071,6 +7071,9 @@ Runtime enforcement is still NOT ACTIVE; NEXT is E3.)* *(Update: E3 is DONE — 
 source but NOT DEPLOYED; real-development enforcement is NOT ACTIVE; NEXT is E4 — see "E3 — mount event-type
 enforcement in validate" below.)* *(Update: E4 is DONE — classify's placeholder and synonym are retired; validate is the sole
 declaration authority in source — see "E4 — retire classify declaration placeholder / synonym" below. NEXT is E5.)*
+*(Update: E5 is DONE — the validate credential + runtime tooling exists and is proven only in disposable infrastructure;
+real-development `orqentra_validate` is NOT PROVISIONED and E3/E4 are NOT DEPLOYED — see "E5 — validate credential +
+runtime tooling" below. NEXT is H1; E6 stays BLOCKED until H1 is DONE.)*
 
 ### Source facts the design rests on
 
@@ -8115,3 +8118,121 @@ were corrected ("classify-only" → validate's detail / retired synonym).
 
 **Next: E5 — VALIDATE CREDENTIAL + RUNTIME TOOLING**, under separate explicit authorization. H1 is NOT DONE and the
 real-development cutover (E6) remains BLOCKED by D4.
+*(Update: E5 is DONE — see the next section.)*
+
+
+## E5 — validate credential + runtime tooling (DONE; TOOLING ONLY — NOTHING PROVISIONED OR DEPLOYED)
+
+*Tooling and deployment preparation only. Proven in disposable infrastructure; **real-development `orqentra_validate`,
+its credential and its grants are NOT PROVISIONED; E3/E4 are NOT DEPLOYED; the tools were never run against real
+development**, whose compose state and database are unchanged. No migration (V041 head, V042 absent); no service
+source change except one new allowlist spec.*
+
+**Delivered.**
+
+| file | role |
+|---|---|
+| `scripts/validate-db-credential.ps1` | `status \| load \| provision-role \| rotate-password \| verify-role` for the literal role `orqentra_validate` |
+| `infra/docker/docker-compose.validate-db.yml` | validate's contract-database overlay — NEVER auto-merged |
+| `scripts/validate-runtime.ps1` | `validate \| render \| snapshot \| activate \| rollback \| status` for the validate container |
+| `services/orqentra-validate/src/config/runtime-environment.guard.spec.ts` | allowlist of every environment variable validate reads |
+| `scripts/test-validate-db-credential.ps1`, `scripts/test-validate-runtime.ps1` (+ stubs in `scripts/test-support/`) | permanent hermetic tool tests |
+| `scripts/test-validate-runtime-harness.ps1` | disposable end-to-end proof of both tools |
+
+**The credential tool.** Modelled on `ingest-db-credential.ps1` (S5b):
+
+- Role literal, not a parameter. Password: 48 CSPRNG bytes over a 64-symbol alphabet, stored DPAPI CurrentUser at
+  `%USERPROFILE%\.orqentra-pg-validate.xml` (temp file + move), outside the repository. Never printed, never an argument,
+  never in `.env` or a plaintext file, never in an exception; `load` places it only in the calling process.
+- `provision-role`: refuses a stored credential, a pending rotation file, or an EXISTING role (it never ALTERs a role into
+  compliance). Order: store the DPAPI credential → `CREATE ROLE orqentra_validate LOGIN NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD …` over stdin with session statement logging suppressed (on
+  failure the stored credential is removed and psql's output withheld) → the committed E1 grant script, byte-for-byte,
+  refused unless the working file equals its `HEAD` blob → the exact E1 posture → proofs.
+- Proofs connect to the postgres container's NETWORK address (scram), never 127.0.0.1, which the image trusts with any
+  password: login (`session_user = current_user = orqentra_validate`, 0 connectors without tenant context), denials of
+  `credential_ref`, `SELECT *`, a write, `organizations`, `SET ROLE orqentra_dev`, and a wrong password refused.
+- `rotate-password`: exact posture first; the new password is staged in a pending DPAPI file, `ALTER ROLE … PASSWORD`
+  only (no attribute or grant), then promoted atomically; proofs repeat and the previous password must be refused.
+- `status` (no database call) / `status -IncludeDatabase`: `consistent`, `absent`, `MISMATCH` (credential without role,
+  role without credential, stored password not authenticating) or `POSTURE DRIFT`. `verify-role`: posture + proofs.
+
+**The overlay.** Only `orqentra-validate`: `depends_on` postgres healthy, `POSTGRES_HOST postgres`, port 5432, database
+`orqentra`, `POSTGRES_USER: orqentra_validate` (literal), `POSTGRES_PASSWORD:
+${ORQENTRA_PG_VALIDATE_PASSWORD:?…}` — no default password, no fallback role. Its LF-normalized SHA-256 is pinned in the
+runtime tool and by a test, so neither changes without the other.
+
+**The runtime tool.**
+
+- The secret is loaded from the DPAPI store, removed from this process's environment and handed ONLY to the one
+  `docker compose` child that renders or recreates `orqentra-validate` (`--no-deps`). Never an argument, `.env` or a
+  generated compose file. Accepted limitation: a container's environment is visible to `docker inspect` on the host.
+- Fails closed on contamination: foreign or privileged secrets in the caller's environment (`POSTGRES_PASSWORD`,
+  `PGPASSWORD`, `FLYWAY_PASSWORD`, the API / IAM / ingest database passwords, IAM / Vault tokens, private keys), a pre-set
+  `POSTGRES_USER` or validate password, an env file defining the validate password, and any enforcement-bypass name
+  (`VALIDATE_ENFORCEMENT_DISABLED`, `SKIP_CONTRACT_POSTURE_CHECK`, …) in either. There is no permissive mode; the
+  service-side allowlist spec proves validate reads no such variable.
+- `snapshot` tags the current service image `:pre-e3` once (never overwritten; refused if the container is already
+  enforcing). `activate`: snapshot present → clean environment and reviewed overlay → grant script committed →
+  `verify-role` (child process; the owner password is read in memory from the env file for that child only) →
+  `compose up -d --build --no-deps --force-recreate orqentra-validate` with the overlay → `/health/ready` with
+  `contract_database_verified` → the recreated container records the literal role. Any failure stops; nothing falls
+  back. `rollback -ConfirmRollbackToPreE3Image` re-tags the snapshot and recreates WITHOUT the overlay — the previous
+  build, not a permissive mode of the current one. `status` reads only.
+- The service image is resolved from the resolved compose model (`config --format json` → `services.orqentra-validate
+  .image`), parsed in memory: `config --images <svc>` also lists dependencies' images in no stable order — the first
+  harness run snapshotted the Kafka image that way.
+
+**Disposable proof** (`scripts/test-validate-runtime-harness.ps1`; its own compose project in `%TEMP%`: containers
+`orqentra-e5-*-disposable`, image `orqentra-validate-e5test:*`, Kafka `127.0.0.1:59099`, validate `127.0.0.1:3392`,
+per-run owner / Redis passwords, temporary DPAPI stores; identifiers that could collide with real development are
+refused before anything runs): PostgreSQL at V041 with two seeded connectors; A provision + catalog + independent scram
+login + wrong password + loopback-trust control + denials; B status consistent, verify-role, rotation (old refused,
+grants unchanged); P the GENUINE pre-E3 image (built from a temporary detached worktree of `f699bfd^`) runs without a
+database and is snapshotted, a second snapshot refused; C the E3/E4 image without the overlay exits naming
+`POSTGRES_HOST`; D activate refuses a drifted posture (`credential_ref` granted) and recreates nothing; E activate →
+ready + verified, literal role, the ROTATED password, no owner password; F a declared event reaches
+`orqentra.pipeline.validated`, an undeclared one reaches `orqentra.dlq.pipeline` as `CONNECTOR_UNKNOWN_EVENT_TYPE` /
+`event_type_contract` from `orqentra-validate`; G status read-only, no password in any output, container log or the
+PostgreSQL server log; H rollback refused without confirmation, then restores the pre-E3 image of record with no
+database credential, role and credential untouched; cleanup removes containers, images and the worktree, and the
+operator's real `%USERPROFILE%\.orqentra-pg-validate.xml` is unchanged (absent).
+
+**Tests.**
+
+- `test-validate-db-credential.ps1` 87 / 87; `test-validate-runtime.ps1` 87 / 87 (real `docker compose config` for
+  rendering; stub docker / psql that record argv, stdin hashes and inherited-environment hashes).
+- `test-validate-runtime-harness.ps1` (disposable): ALL 61 CHECKS PASSED.
+- E1 `test-validate-contract-rls-harness.ps1` 100 / 100; E2 `test-validate-contract-lookup-harness.ps1` 25 / 25 (42
+  tests); E3 `test-validate-enforcement-harness.ps1` 23 / 23 (36 tests); validate structural 8 / 8, delivery 8 / 8.
+- Validate Jest 621 total / 532 passed / 0 failed / 89 harness-gated skips (includes the new allowlist spec).
+- `test-pipeline-dlq-contract.ps1` 54 / 54; classify structural (E4 regression) 7 / 7 (10 tests).
+- Full `OrqentraApi.Tests` (16 shards, E3-closeout isolation, rebuilt test assembly — the fixture gate lists the new
+  harness): 4298 total / 3879 passed / 0 failed / 419 infrastructure-gated skips; one shard host hit the documented
+  librdkafka crash (WER `librdkafka.DLL @ 0x4bfd1`) and was re-run in full.
+
+**Non-vacuity** — 30 mutations, each applied, the catching suite run, the file restored byte-identically (SHA-256):
+
+| mutation | caught by | result |
+|---|---|---|
+| credential printed by `load` / by `validate` | cred 5f; runtime 1c | CAUGHT |
+| owner or role password on a command line (psql / compose) | cred 2a, 2b; runtime 10j | CAUGHT |
+| password written to the compose env file | runtime 13l (env file byte-identical) | CAUGHT |
+| role literal changed; login proof as the owner | cred 1b, 2g | CAUGHT |
+| grant-script `HEAD` check removed (credential tool / runtime tool) | cred 15a; runtime 10s, 10t | CAUGHT |
+| inline grant instead of the committed script | cred 3a, 3b | CAUGHT |
+| existing role altered instead of refused | cred 6a, 6b | CAUGHT |
+| password proof over trusted loopback; wrong password accepted | cred 2g | CAUGHT |
+| rotation does not change the role; previous-password check removed | cred 11a, 11c; 12e (server keeps the old password) | CAUGHT |
+| starts without a credential; starts after verify-role failure | runtime 2a, 2b; 10c, 10d | CAUGHT |
+| overlay always merged | runtime 12e (rollback without overlay) | CAUGHT |
+| bypass name dropped; owner password tolerated in the environment | runtime 6, 7; 4 | CAUGHT |
+| `status` recreates the container | runtime 11c | CAUGHT |
+| container role check after activate removed; overlay digest check removed | runtime 10q; 8a, 8b | CAUGHT |
+| overlay: default password / role `orqentra_dev` / a second service receives the password | digest refusal; 13b; 9g | CAUGHT |
+| validate reads a permissive switch | `runtime-environment.guard.spec.ts` | CAUGHT |
+| harness pointed at the real postgres container / validate image / port 3002 | harness identifier guard | CAUGHT |
+
+**Next: H1 — DISCOVERY / DECLARATION COVERAGE GUARD**, under separate explicit authorization. **E6, the real-development
+cutover (provisioning `orqentra_validate`, applying the E1 grants and activating E3/E4 there), remains BLOCKED until H1 is
+DONE** (D4).

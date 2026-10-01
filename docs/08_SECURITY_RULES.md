@@ -736,8 +736,8 @@ No role exists in real development and E3 is not deployed, so **no real-developm
   the four, no column write, no privilege on any other relation or sequence, `connectors` RLS enabled and forced.
   Any deviation ends the pool and exits; the service never grants, repairs or widens anything, and there is no
   "warn and continue" and no permissive fallback.
-- **No credential in Git.** The password is read only from the environment (`config/validate-env.ts`); delivering
-  it at deploy time is E5. A rebuilt validate image without that configuration refuses to start.
+- **No credential in Git.** The password is read only from the environment (`config/validate-env.ts`); E5's tooling
+  delivers it (below). A rebuilt validate image without that configuration refuses to start.
 - **Infrastructure failure is never a refusal at the consumer boundary.** A lookup failure is logged once with a
   closed `lookup_failure` code and RETHROWN: no DLQ record, no dedup mark, no offset commit.
 - **Closed refusal logging.** A declaration refusal logs only `failure_reason`, `failure_detail_code`,
@@ -751,6 +751,46 @@ No role exists in real development and E3 is not deployed, so **no real-developm
   `permissive-policy`), the mounted path still never sees a foreign connector: the explicit organization predicate
   holds on its own. With the predicate mutated away under the same probe, the foreign connector becomes visible and
   the run fails.
+
+#### Validate credential and runtime tooling (E5) — proven only in disposable infrastructure
+
+**Status.** Tooling only. **Real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED,
+and E3/E4 are NOT DEPLOYED.** Running these tools against real development is the E6 cutover, BLOCKED until H1 (D4).
+
+**The role and its credential** (`scripts/validate-db-credential.ps1`: `status | load | provision-role |
+rotate-password | verify-role`):
+- The role name is the literal `orqentra_validate` — not a parameter. The password (48 CSPRNG bytes over a 64-symbol
+  alphabet) is stored DPAPI CurrentUser at `%USERPROFILE%\.orqentra-pg-validate.xml`, outside the repository; it is
+  never printed, never an argument, never in `.env` or a plaintext file, never in an exception message.
+- `provision-role` refuses an existing role (it never ALTERs one into compliance), an existing stored credential and a
+  pending rotation artifact. It stores the credential FIRST (and removes it if `CREATE ROLE` fails), creates the role
+  `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT` over stdin with statement logging
+  suppressed for that session (failure output is withheld because it could echo the statement), then applies the
+  committed E1 grant script byte-for-byte — refused unless the working file equals its `HEAD` blob. There is no
+  PowerShell grant matrix.
+- Proofs: the exact E1 posture from the catalog; a direct login over the container's NETWORK address (scram) — never
+  trusted loopback, where any password is accepted; denials of `credential_ref`, `SELECT *`, a write, another table and
+  `SET ROLE orqentra_dev`; a wrong password refused.
+- `rotate-password` requires the exact posture first, stages the new password in a pending DPAPI file, `ALTER ROLE …
+  PASSWORD` only (no attribute or grant change), then promotes it atomically and proves the previous one is refused.
+  `status -IncludeDatabase` reports `consistent`, `absent`, `MISMATCH` or `POSTURE DRIFT`; plain `status` makes no
+  database call.
+
+**The container** (`scripts/validate-runtime.ps1`: `validate | render | snapshot | activate | rollback | status`;
+`infra/docker/docker-compose.validate-db.yml`):
+- The overlay is never auto-merged (not `docker-compose.override.yml`); it sets the literal role and
+  `${ORQENTRA_PG_VALIDATE_PASSWORD:?…}` — no default password, no fallback role. The tool pins its reviewed digest.
+- The password is loaded from the DPAPI store and passed ONLY in the environment of the one `docker compose` child
+  that renders or recreates `orqentra-validate` (`--no-deps`); never an argument, `.env` or a generated file.
+  Accepted limitation: like any container environment, it is visible to `docker inspect` on the host.
+- Fail closed on contamination: another service's or a privileged secret in the caller's environment
+  (`POSTGRES_PASSWORD`, `PGPASSWORD`, `FLYWAY_PASSWORD`, the API / IAM / ingest database passwords, Vault tokens,
+  private keys), a pre-set `POSTGRES_USER` or validate password, or any enforcement-bypass name — in the environment or
+  the env file. There is no permissive mode (validate reads an allowlisted, reviewed set of variables).
+- `activate` requires a pre-E3 snapshot, the committed grant script and a passing `verify-role` (the owner password is
+  read in memory from the env file for that child only), then waits for `/health/ready` with
+  `contract_database_verified` and checks the recreated container records the literal role. `status` is read-only.
+  `rollback` needs `-ConfirmRollbackToPreE3Image` and restores the previous IMAGE — not a permissive mode.
 
 | Role | Type | Purpose |
 |------|------|---------|
