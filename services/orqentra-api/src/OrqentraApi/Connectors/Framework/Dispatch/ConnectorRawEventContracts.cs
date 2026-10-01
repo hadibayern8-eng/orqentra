@@ -92,6 +92,17 @@ public enum ConnectorDispatchOutcome
     /// refusal that describes the DEPLOYMENT rather than the event. Never blamed on the record.
     /// </summary>
     ProtocolFailed,
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — ingest refused this run's event-type FENCE: the connector's declaration changed
+    /// after the run was admitted, so the run's frozen generation is superseded. The agreed ingest contract (DF-3;
+    /// enforced from H1c-F4) answers it with HTTP 409 BEFORE any raw publish, so it is DEFINITELY NOT SENT.
+    ///
+    /// TERMINAL FOR THE CURRENT RUN, NOT FOR THE RECORD: the run must stop and must not resend under the same
+    /// frozen fence; a later, independently admitted run with the current generation may send the same record.
+    /// Not a content rejection, not a deployment fault, not a transient boundary failure, not a source failure.
+    /// </summary>
+    FenceRejected,
 }
 
 /// <summary>
@@ -199,6 +210,16 @@ public readonly record struct ConnectorDispatchResult(ConnectorDispatchOutcome O
     public static ConnectorDispatchResult ProtocolFailedBeforeSend() =>
         new(ConnectorDispatchOutcome.ProtocolFailed, ConnectorDispatchMessages.ProtocolFailed)
         { Certainty = ConnectorDeliveryCertainty.DefinitelyNotSent };
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — ingest answered 409 on the event endpoint: the run's fence is superseded. Its
+    /// pairing is FIXED: <see cref="ConnectorDispatchOutcome.FenceRejected"/> WITH
+    /// <see cref="ConnectorDeliveryCertainty.DefinitelyNotSent"/>, because the ingest contract refuses a fence
+    /// before it publishes anything (H1c-F4 enforces it; until then ingest never answers 409 at all).
+    /// </summary>
+    public static ConnectorDispatchResult FenceRejected() =>
+        new(ConnectorDispatchOutcome.FenceRejected, ConnectorDispatchMessages.FenceRejected)
+        { Certainty = ConnectorDeliveryCertainty.DefinitelyNotSent };
 }
 
 /// <summary>Fixed operator-facing text. No status code, no URL, no service response is interpolated.</summary>
@@ -214,6 +235,11 @@ public static class ConnectorDispatchMessages
 
     public const string ProtocolFailed =
         "The ingest boundary answered outside its expected contract. Check the ingest deployment.";
+
+    /// <summary>H1c-F3. Names no generation: the fence is protocol state, not operator data.</summary>
+    public const string FenceRejected =
+        "The ingest boundary refused this run's event-type fence: the connector's event-type declaration changed " +
+        "after the run was admitted. Nothing was published; the next run continues under the current declaration.";
 
     /// <summary>
     /// ITEM 11, O3a. The caller stopped the dispatch. It says nothing about the boundary, because nothing

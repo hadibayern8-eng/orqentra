@@ -403,6 +403,21 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Do not seed through forbidden paths.** The fixture gate forbids `INSERT INTO connectors` in scripts; the harness
   needs no connector rows.
 
+### Proving a frozen protocol value (runtime event-type H1c-F3)
+
+- **Freeze with a barrier, never a race.** The mid-run declaration change is committed INSIDE the first dispatch
+  (the recording dispatcher's `AfterDispatch` hook advances the stub row's generation), so "the rest of the run still
+  carries 1" is deterministic; the stub's `OwnershipReads` counter proves the one read.
+- **Prove the required parameter by reflection AND by inventory.** The compiler makes a missing fence an error; the
+  reflection pins keep the parameter required and non-nullable, and the dispatch-site inventory makes a new emitting
+  path a deliberate edit.
+- **A new closed outcome breaks old theories on purpose.** 409 moved out of three "every non-202 is conservative"
+  theories into its own contract test; an 18-status theory pins that nothing else moved.
+- **Canary the caller boundary end-to-end.** Forge the header and fence-like body fields on the public route and assert
+  only the database value reaches the internal header, and no value leaks anywhere.
+- **A stub row must state its fence.** Fail-closed means a test double that omits the generation now fails the run —
+  the shared doubles default to the epoch value 1, and a test hanging on such a refusal is a double out of date.
+
 ### Proving trigger-maintained persistence (runtime event-type H1c-F2, V042)
 
 `scripts/test-event-type-fence-persistence-harness.ps1` (disposable cluster, no published port) and the static

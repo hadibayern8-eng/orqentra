@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework.EventTypeFence;
+
 namespace OrqentraApi.Connectors.Framework.Dispatch;
 
 /// <summary>
@@ -25,9 +27,20 @@ namespace OrqentraApi.Connectors.Framework.Dispatch;
 /// dispatches), and a genuinely non-HTTP caller passes <see cref="ConnectorRequestProvenance.System"/>. Only
 /// <see cref="ConnectorRequestProvenance.RequestId"/> is read, and only when it is canonical; the address is
 /// never sent. The id is tracing metadata — it is not part of the body, the event identity or idempotency.
+///
+/// RUNTIME EVENT-TYPE H1c-F3 — THE RUN'S FENCE TRAVELS AS <c>X-Orqentra-Event-Type-Fence</c>, ALSO NEVER IN THE EVENT.
+/// <paramref name="fence"/> is REQUIRED: there is no overload without it, no default and no header dictionary that
+/// could stand in for it, so an emitting executor that does not hold its run's frozen fence cannot compile a
+/// dispatch. Exactly one header value, the invariant base-10 generation; the body, <c>Authorization</c> and
+/// <c>X-Request-Id</c> are unchanged. HTTP 409 on this endpoint is reserved for the ingest fence refusal and
+/// classifies as <see cref="ConnectorDispatchOutcome.FenceRejected"/> — scoped to this dispatcher only, never a
+/// platform-wide meaning of 409.
 /// </summary>
 public interface IConnectorRawEventDispatcher
 {
     Task<ConnectorDispatchResult> DispatchAsync(
-        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default);
+        ConnectorRawEvent rawEvent,
+        ConnectorEventTypeFence fence,
+        ConnectorRequestProvenance provenance,
+        CancellationToken ct = default);
 }

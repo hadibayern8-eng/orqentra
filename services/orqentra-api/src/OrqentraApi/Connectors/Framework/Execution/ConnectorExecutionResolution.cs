@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 
 namespace OrqentraApi.Connectors.Framework.Execution;
@@ -102,6 +103,13 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
     /// </summary>
     internal StrictEventTypeDeclaration? Declaration { get; private init; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — the run's event-type fence, from the SAME ownership-row read as
+    /// <see cref="Declaration"/>. Populated only when eligible. INTERNAL: the orchestrator hands it to the executor,
+    /// and from there it reaches only the ingest dispatch header — never a run result, a response or a log.
+    /// </summary>
+    internal ConnectorEventTypeFence? EventTypeFence { get; private init; }
+
     public bool IsEligible => Eligibility == ConnectorExecutionEligibility.Eligible;
 
     internal static ConnectorExecutionResolution<TConfiguration> NotFound() =>
@@ -118,7 +126,7 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
 
     internal static ConnectorExecutionResolution<TConfiguration> Eligible(
         TConfiguration configuration, long revision, int? schemaVersion, bool canVerify,
-        string sourceSystem, StrictEventTypeDeclaration declaration) =>
+        string sourceSystem, StrictEventTypeDeclaration declaration, ConnectorEventTypeFence eventTypeFence) =>
         new()
         {
             Eligibility = ConnectorExecutionEligibility.Eligible,
@@ -128,5 +136,6 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
             CanVerify = canVerify,
             SourceSystem = sourceSystem,
             Declaration = declaration,
+            EventTypeFence = eventTypeFence,
         };
 }

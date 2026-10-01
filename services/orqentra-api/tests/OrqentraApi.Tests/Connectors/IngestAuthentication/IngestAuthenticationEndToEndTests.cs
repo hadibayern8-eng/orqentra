@@ -139,7 +139,7 @@ public sealed class IngestAuthenticationEndToEndTests
         var before = Records().Length;
         var rawEvent = Event();
 
-        var result = await Dispatcher(Provider()).DispatchAsync(rawEvent, ConnectorRequestProvenance.System);
+        var result = await Dispatcher(Provider()).DispatchAsync(rawEvent, TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.Accepted);
         result.Certainty.Should().Be(ConnectorDeliveryCertainty.Acknowledged);
@@ -159,7 +159,7 @@ public sealed class IngestAuthenticationEndToEndTests
     [RequiresS5EndToEndFact]
     public async Task ASecondTenant_BindsItsOwnConnector_UnderItsOwnToken()
     {
-        var result = await Dispatcher(Provider()).DispatchAsync(Event(OrgB, BOdoo), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(Provider()).DispatchAsync(Event(OrgB, BOdoo), TestEventTypeFences.One, ConnectorRequestProvenance.System);
         result.Should().Be(ConnectorDispatchResult.Accepted());
     }
 
@@ -177,7 +177,7 @@ public sealed class IngestAuthenticationEndToEndTests
                      Event(OrgA, ABc, "odoo"),
                  })
         {
-            var result = await dispatcher.DispatchAsync(rawEvent, ConnectorRequestProvenance.System);
+            var result = await dispatcher.DispatchAsync(rawEvent, TestEventTypeFences.One, ConnectorRequestProvenance.System);
             result.Outcome.Should().Be(ConnectorDispatchOutcome.ProtocolFailed, "ingest answered 403");
             result.Certainty.Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered, "an HTTP answer stays conservative");
         }
@@ -192,7 +192,7 @@ public sealed class IngestAuthenticationEndToEndTests
     {
         var before = Records().Length;
 
-        var result = await Dispatcher(Provider(secret: ClientSecret + "-wrong")).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(Provider(secret: ClientSecret + "-wrong")).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.ProtocolFailedBeforeSend());
         Records().Should().HaveCount(before);
@@ -207,7 +207,7 @@ public sealed class IngestAuthenticationEndToEndTests
         var closedPort = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
 
-        var result = await Dispatcher(Provider(baseUrl: $"http://127.0.0.1:{closedPort}")).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(Provider(baseUrl: $"http://127.0.0.1:{closedPort}")).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent));
         Records().Should().HaveCount(before);

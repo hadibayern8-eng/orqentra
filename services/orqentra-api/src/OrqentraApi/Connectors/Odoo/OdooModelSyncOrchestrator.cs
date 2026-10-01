@@ -7,6 +7,7 @@ using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Connectors.Odoo.Outbound;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -88,11 +89,12 @@ public sealed class OdooModelSyncOrchestrator(
         string? connectorTimezone,
         string? dateFormat,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
         => await RunFrozenAsync(
             await FreezePlanAsync(organizationId, connectorId, ct),
             syncRunId, connectorId, organizationId, apiClient, uid, apiKey, db,
-            connectorTimezone, dateFormat, provenance, ct);
+            connectorTimezone, dateFormat, provenance, fence, ct);
 
     /// <summary>
     /// Runs EXACTLY the frozen plan: its models, in its order, with its field sets. Reads no discovery snapshot.
@@ -109,9 +111,11 @@ public sealed class OdooModelSyncOrchestrator(
         string? connectorTimezone,
         string? dateFormat,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(fence);
 
         // The models, the fallback flag and the plan's warnings are the FROZEN ones coverage was decided on.
         var targetModels = plan.TargetModels;
@@ -127,6 +131,7 @@ public sealed class OdooModelSyncOrchestrator(
         var totalSkipped    = 0;
         var totalFailed     = 0;
         var totalInFlight   = 0;
+        var fenceSuperseded = false;
 
         foreach (var modelName in targetModels)
         {
@@ -149,7 +154,7 @@ public sealed class OdooModelSyncOrchestrator(
                 syncRunId, connectorId, organizationId,
                 apiClient, uid, apiKey, db,
                 adapter, availableFields,
-                connectorTimezone, dateFormat, provenance, ct);
+                connectorTimezone, dateFormat, provenance, fence, ct);
 
             var modelRun = scan.Run;
             syncRunModels.Add(modelRun with { StartedAt = modelStarted, FinishedAt = DateTimeOffset.UtcNow });
@@ -178,6 +183,15 @@ public sealed class OdooModelSyncOrchestrator(
             // Count it as 1 failure so the top-level status is never "success" when a model failed.
             totalFailed += modelRun.Status == "failed" && modelRun.FailedRecords == 0
                 ? 1 : modelRun.FailedRecords;
+
+            // RUNTIME EVENT-TYPE H1c-F3 — INGEST REFUSED THIS RUN'S FENCE. The run's admitted declaration is
+            // superseded, so no later model runs under it: the run stops here, and the next run is admitted under
+            // the current generation.
+            if (scan.FenceSuperseded)
+            {
+                fenceSuperseded = true;
+                break;
+            }
         }
 
         // Persist per-model run details
@@ -203,12 +217,17 @@ public sealed class OdooModelSyncOrchestrator(
             FallbackMode:    fallbackMode)
         {
             TotalInFlight = totalInFlight,
+            FenceSuperseded = fenceSuperseded,
         };
     }
 
     // ── Per-model sync ────────────────────────────────────────────────────────
 
-    private sealed record ModelScan(OdooSyncRunModel Run, IReadOnlyList<string> Warnings, int InFlight);
+    private sealed record ModelScan(OdooSyncRunModel Run, IReadOnlyList<string> Warnings, int InFlight)
+    {
+        /// <summary>H1c-F3: ingest refused the run's fence while this model ran; the run must stop.</summary>
+        public bool FenceSuperseded { get; init; }
+    }
 
     private async Task<ModelScan> RunModelAsync(
         Guid syncRunId, Guid connectorId, string organizationId,
@@ -216,6 +235,7 @@ public sealed class OdooModelSyncOrchestrator(
         IOdooModelSyncAdapter adapter, IReadOnlySet<string> availableFields,
         string? connectorTimezone, string? dateFormat,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -359,6 +379,7 @@ public sealed class OdooModelSyncOrchestrator(
         var duplicates = 0;
         var failed     = 0;
         var inFlight   = 0;
+        var fenceSuperseded = false;
 
         try
         {
@@ -369,9 +390,10 @@ public sealed class OdooModelSyncOrchestrator(
                 ct.ThrowIfCancellationRequested();
                 fetched++;
 
+                // The run's ONE frozen fence, for every row of every page: never re-read here.
                 var outcome = await ProcessRowAsync(
                     connectorId, organizationId, adapter, row.Record,
-                    connectorTimezone, dateFormat, provenance, ct, sourceCt);
+                    connectorTimezone, dateFormat, provenance, fence, ct, sourceCt);
 
                 switch (outcome)
                 {
@@ -380,10 +402,18 @@ public sealed class OdooModelSyncOrchestrator(
                     case RowOutcome.AlreadyDispatched:   duplicates++; break;
                     case RowOutcome.InFlight:            inFlight++;   break;
                     case RowOutcome.Failed:              failed++;     break;
+                    case RowOutcome.FenceRejected:       failed++; fenceSuperseded = true; break;
                 }
 
                 prefix.Observe(row.Second, outcome is RowOutcome.Dispatched or RowOutcome.AlreadyDispatched);
+
+                // H1c-F3 - the run is superseded: no later row is sent under this fence.
+                if (fenceSuperseded) break;
             }
+
+            // The page is abandoned with NO watermark write: the cursor stays where the last persisted terminal
+            // prefix left it, so the refused record (and anything after it) is read again by the next run.
+            if (fenceSuperseded) break;
 
             if (batch.ClosesThrough is { } closed)
                 prefix.CloseThrough(closed);
@@ -448,6 +478,16 @@ public sealed class OdooModelSyncOrchestrator(
         string status;
         string? error = null;
         string? skippedReason = null;
+
+        if (fenceSuperseded)
+        {
+            // H1c-F3: a closed reason, never the generation; not a source failure and not a mapping fault.
+            logger.LogWarning(
+                "Odoo sync stopped: ingest refused the run's event-type fence model={Model} connector_id={ConnectorId}",
+                modelName, connectorId);
+            return Finish("failed", fetched, dispatched, duplicates, failed, inFlight,
+                ConnectorEventTypeFenceMessages.Superseded) with { FenceSuperseded = true };
+        }
 
         switch (scanner.Stop)
         {
@@ -529,6 +569,11 @@ public sealed class OdooModelSyncOrchestrator(
         InFlight,
         /// <summary>Mapping, claim, dispatch or mark failure: not terminal.</summary>
         Failed,
+        /// <summary>
+        /// H1c-F3: ingest refused the run's event-type fence. Definitely not sent, so the claim was released; not
+        /// terminal for the record, but terminal for the RUN - nothing more is sent under this fence.
+        /// </summary>
+        FenceRejected,
     }
 
     /// <summary>
@@ -541,6 +586,7 @@ public sealed class OdooModelSyncOrchestrator(
         IOdooModelSyncAdapter adapter, IReadOnlyDictionary<string, object?> record,
         string? connectorTimezone, string? dateFormat,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct, CancellationToken dispatchCt)
     {
         var modelName = adapter.ModelName;
@@ -630,7 +676,7 @@ public sealed class OdooModelSyncOrchestrator(
         ConnectorDispatchResult dispatch;
         try
         {
-            dispatch = await dispatcher.DispatchAsync(rawEvent, provenance, dispatchCt);
+            dispatch = await dispatcher.DispatchAsync(rawEvent, fence, provenance, dispatchCt);
         }
         catch (ConnectorDispatchCanceledException cancel)
         {
@@ -729,6 +775,22 @@ public sealed class OdooModelSyncOrchestrator(
         // predicate reading certainty by itself would treat a CONTRADICTORY value as proof of non-delivery and
         // release a live claim on it. Requiring both fields means every contradictory pair falls through to the
         // ambiguous branch below and RETAINS, which is the direction it is safe to be wrong in.
+        // -- H1c-F3: THE RUN'S FENCE WAS REFUSED - DEFINITELY NOT SENT, AND THE RUN STOPS --
+        //
+        // The ingest contract refuses a superseded fence BEFORE any raw publish, so this is affirmative proof of
+        // non-delivery: the claim is released with the same fenced write as the never-sent pair below, and the
+        // record is re-dispatchable by the next run, under the current generation. It is never retried here - a
+        // resend under the same frozen fence would be refused identically - and it is not a source failure.
+        if (IsFenceRejected(dispatch))
+        {
+            logger.LogWarning(
+                "Ingest refused the run's event-type fence model={Model} connector_id={ConnectorId}",
+                modelName, connectorId);
+            await MarkFailedOrReportLossAsync(
+                organizationId, connectorId, key, claimToken, modelName, mapped.RecordId, ct);
+            return RowOutcome.FenceRejected;
+        }
+
         if (IsProvablyNeverSent(dispatch))
         {
             logger.LogWarning(
@@ -805,6 +867,15 @@ public sealed class OdooModelSyncOrchestrator(
     /// </summary>
     private static bool IsProvablyNeverSent(ConnectorDispatchResult dispatch)
         => dispatch.Outcome   == ConnectorDispatchOutcome.TransientFailed
+        && dispatch.Certainty == ConnectorDeliveryCertainty.DefinitelyNotSent;
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 - THE FENCE-REFUSAL AUTHORITY, ALSO A CLOSED PAIR: FenceRejected together with
+    /// DefinitelyNotSent, the only pair <see cref="ConnectorDispatchResult.FenceRejected"/> produces. A
+    /// contradictory value falls through to the ambiguous branch and retains, the safe direction.
+    /// </summary>
+    private static bool IsFenceRejected(ConnectorDispatchResult dispatch)
+        => dispatch.Outcome   == ConnectorDispatchOutcome.FenceRejected
         && dispatch.Certainty == ConnectorDeliveryCertainty.DefinitelyNotSent;
 
     /// <summary>
@@ -996,6 +1067,12 @@ public sealed record MultiModelSyncOutcome(
     public int TotalInFlight { get; init; }
 
     /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 - ingest refused this run's event-type fence, and the run stopped. The run fails
+    /// with the closed superseded reason; it is not a source failure and writes no connector health.
+    /// </summary>
+    public bool FenceSuperseded { get; init; }
+
+    /// <summary>
     /// THE RUN STATUS (Item 11, O1b). Models skipped for having no adapter are not enabled and do not count.
     /// success only if every enabled model succeeded; skipped when every enabled model was skipped for
     /// contention; failed when every non-skipped model failed and nothing was dispatched; partial_success
@@ -1003,6 +1080,9 @@ public sealed record MultiModelSyncOutcome(
     /// </summary>
     public string DecideRunStatus()
     {
+        // H1c-F3: a superseded run is aborted, whatever it achieved before the refusal.
+        if (FenceSuperseded) return "failed";
+
         var statuses = Models.Select(m => m.Status)
             .Concat(SkippedModels.Where(s => s.Reason == SkipReason.Contention).Select(_ => "skipped"))
             .ToList();

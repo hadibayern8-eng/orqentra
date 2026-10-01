@@ -542,7 +542,7 @@ public sealed class OdooStateOwnershipTests
         public Task<MultiModelSyncOutcome> RunAsync(CancellationToken ct = default)
             => Orchestrator.RunAsync(
                 Guid.NewGuid(), ConnectorId, OrgId, Client, 7, "fixture-key", "db",
-                null, null, ConnectorRequestProvenance.System, ct);
+                null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, ct);
     }
 
     private sealed class ExecutorRig

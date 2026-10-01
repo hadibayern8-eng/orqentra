@@ -349,6 +349,7 @@ public sealed class EventTypeDeclarationPreflightTests
         ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/ConnectorLookupRlsTests.cs", 1),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/GenericPersistenceRlsFixture.cs", 1),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/RealRlsHarnessCoverageTests.cs", 4),
+        ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/EventTypeFenceOwnershipReadRlsTests.cs", 1),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Migration/MigrationTestSupport.cs", 1),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Connectors/LegacySnapshotCleanupTests.cs", 1),
         ("scripts/test-ingest-rls-harness.ps1", 2),

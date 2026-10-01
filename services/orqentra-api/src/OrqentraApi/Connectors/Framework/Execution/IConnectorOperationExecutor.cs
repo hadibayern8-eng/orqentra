@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework.EventTypeFence;
+
 namespace OrqentraApi.Connectors.Framework.Execution;
 
 /// <summary>
@@ -36,8 +38,8 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 /// <c>IOdooRuntimeHintStore</c> already does.
 ///
 /// LIVE. The production executors are <c>OdooDiscoveryExecutor</c>, <c>OdooSyncExecutor</c>,
-/// <c>OdooBackfillExecutor</c> and <c>BusinessCentralDiscoveryExecutor</c>; a structural guard pins that
-/// exact set.
+/// <c>OdooBackfillExecutor</c>, <c>BusinessCentralDiscoveryExecutor</c> and <c>BusinessCentralSyncExecutor</c>; a
+/// structural guard pins that exact set.
 /// </summary>
 /// <typeparam name="TConfiguration">The source's typed runtime configuration.</typeparam>
 /// <typeparam name="TRequest">
@@ -101,9 +103,17 @@ public interface IConnectorOperationExecutor<TConfiguration, TRequest, TResult>
     /// or a permitted source-managed fallback. The executor does not re-check any of it.
     /// </param>
     /// <param name="request">The operation's already-validated inputs.</param>
+    /// <param name="fence">
+    /// RUNTIME EVENT-TYPE H1c-F3 — the run's event-type fence, from the SAME ownership-row read as the declaration
+    /// the run was coverage-admitted against, frozen for the whole run. REQUIRED, never optional and never
+    /// defaulted: an emitting executor cannot dispatch without it, because the dispatcher requires it, and it must
+    /// pass THIS value to every dispatch of the run — never re-read, never refreshed, never replaced on a retry or a
+    /// later page. A non-emitting executor receives it too and must not use it: it has no dispatcher.
+    /// </param>
     Task<TResult> ExecuteAsync(
         ConnectorExecutionContext context,
         TConfiguration configuration,
         TRequest request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default);
 }

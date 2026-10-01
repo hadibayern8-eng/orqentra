@@ -10,6 +10,7 @@ using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -101,6 +102,7 @@ public sealed class OdooBackfillExecutor(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,
         OdooBackfillExecution request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -126,9 +128,10 @@ public sealed class OdooBackfillExecutor(
             ConnectorBackfillMode.ResetSyncState =>
                 await ResetSyncStateAsync(organizationId, connectorId, request, startedAt, ct),
 
+            // reset_sync_state never sees the fence: it dispatches nothing, so it has nothing to send it with.
             ConnectorBackfillMode.RebuildMissing or ConnectorBackfillMode.ForceRepublish =>
                 await RebuildEventsAsync(
-                    organizationId, connectorId, configuration, request, startedAt, context.Provenance, ct),
+                    organizationId, connectorId, configuration, request, startedAt, context.Provenance, fence, ct),
 
             _ => throw new ArgumentOutOfRangeException(
                 nameof(request), request.Mode,
@@ -206,6 +209,7 @@ public sealed class OdooBackfillExecutor(
         OdooBackfillExecution request,
         DateTimeOffset startedAt,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
     {
         var mode      = OdooBackfillModes.ToWire(request.Mode);
@@ -265,6 +269,7 @@ public sealed class OdooBackfillExecutor(
         var totalPresent     = 0;
         var totalFailed      = 0;
         var warnings         = request.Plan.Warnings.ToList();
+        var fenceSuperseded  = false;
 
         foreach (var modelName in request.Plan.Models)
         {
@@ -294,13 +299,13 @@ public sealed class OdooBackfillExecutor(
                     detectedFrom?.ToString("O") ?? "null", modelName, organizationId);
             }
 
-            var (modelResult, modelWarnings) = await RunModelBackfillAsync(
+            var (modelResult, modelWarnings, modelFenceSuperseded) = await RunModelBackfillAsync(
                 organizationId, connectorId, adapter, request.Plan,
                 client!, uid, apiKey, db,
                 connTz, connFmt,
                 fromDate, toDate,
                 mode, request.DryRun,
-                detectedFrom, provenance, ct);
+                detectedFrom, provenance, fence, ct);
 
             modelResults.Add(modelResult);
             warnings.AddRange(modelWarnings);
@@ -309,13 +314,23 @@ public sealed class OdooBackfillExecutor(
             totalRepublished += modelResult.EventsRepublished;
             totalPresent     += modelResult.EventsAlreadyPresent;
             totalFailed      += modelResult.FailedRecords;
+
+            // RUNTIME EVENT-TYPE H1c-F3 - ingest refused this backfill's fence: the declaration it was admitted
+            // against is superseded, so no later model is republished under it. A NEW backfill is admitted under the
+            // current generation; nothing here was written, so every unsent record stays republishable.
+            if (modelFenceSuperseded)
+            {
+                fenceSuperseded = true;
+                break;
+            }
         }
 
         // NEVER A SILENT SUCCESS (Item 11, O1b). A model that stopped at a ceiling, or that could not be read at
         // all, keeps the operation from reporting success even when it counted no failed record.
         var anyIncomplete = modelResults.Any(m => m.Status == "partial_success");
         var anyFailedModel = modelResults.Any(m => m.Status == "failed");
-        var overallStatus = totalFailed == 0 && !anyIncomplete && !anyFailedModel ? "success"
+        var overallStatus = fenceSuperseded ? "failed"
+            : totalFailed == 0 && !anyIncomplete && !anyFailedModel ? "success"
             : totalRepublished > 0 || anyIncomplete ? "partial_success"
             : "failed";
 
@@ -356,7 +371,7 @@ public sealed class OdooBackfillExecutor(
     /// BACKFILL NEVER TOUCHES THE SYNC WATERMARK. It holds no model state and calls no state write; it only
     /// republishes and records claims dispatch-first.
     /// </summary>
-    private async Task<(OdooBackfillModelResult Result, IReadOnlyList<string> Warnings)> RunModelBackfillAsync(
+    private async Task<(OdooBackfillModelResult Result, IReadOnlyList<string> Warnings, bool FenceSuperseded)> RunModelBackfillAsync(
         string organizationId, Guid connectorId,
         IOdooModelSyncAdapter adapter, OdooBackfillPlan plan,
         IOdooApiClient client, int uid, string apiKey, string db,
@@ -365,6 +380,7 @@ public sealed class OdooBackfillExecutor(
         string mode, bool dryRun,
         DateTimeOffset? detectedFrom,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
     {
         var modelName   = adapter.ModelName;
@@ -378,7 +394,7 @@ public sealed class OdooBackfillExecutor(
 
         // ── JSON-2 FAILS CLOSED ───────────────────────────────────────────────
         if (!OdooPagedExtraction.IsVerifiedFor(client.ApiMode))
-            return (Failed(OdooPagedExtraction.UnverifiedModeReason), warnings);
+            return (Failed(OdooPagedExtraction.UnverifiedModeReason), warnings, false);
 
         DateTime? lower = adapter.SupportsIncrementalSync && fromDate is { } from ? OdooSourceTime.Floor(from) : null;
         DateTime? upper = toDate is { } to ? OdooSourceTime.Floor(to).AddSeconds(1) : null;
@@ -406,7 +422,7 @@ public sealed class OdooBackfillExecutor(
             warnings.Add(
                 $"Model '{modelName}': backfill stopped at the time budget before it could read anything; " +
                 "run it again or narrow the range.");
-            return (Failed(BudgetExhaustedBeforeAnyRead), warnings);
+            return (Failed(BudgetExhaustedBeforeAnyRead), warnings, false);
         }
 
         if (!probe.Success)
@@ -414,7 +430,7 @@ public sealed class OdooBackfillExecutor(
             logger.LogWarning(
                 "Backfill cutoff probe failed model={Model} connector={ConnectorId} stop={Stop}",
                 modelName, connectorId, probe.Failure);
-            return (Failed(probe.Error), warnings);
+            return (Failed(probe.Error), warnings, false);
         }
 
         var scanned         = 0;
@@ -424,6 +440,7 @@ public sealed class OdooBackfillExecutor(
         var failed          = 0;
         string? firstError  = null;
         var failedIds       = new List<string>();
+        var fenceSuperseded = false;
 
         OdooScanStop stop = OdooScanStop.Complete;
         string? scanError = null;
@@ -526,7 +543,8 @@ public sealed class OdooBackfillExecutor(
                         // now. The model budget still bounds this call, so the effective bound is unchanged:
                         // whichever of the two ends first ends the dispatch.
                         // The ONE backfill operation's provenance: every row it re-emits carries the same request id.
-                        var dispatch = await dispatcher.DispatchAsync(rawEvent, provenance, sourceCt);
+                        // H1c-F3: the backfill's ONE frozen fence, for every record of every page.
+                        var dispatch = await dispatcher.DispatchAsync(rawEvent, fence, provenance, sourceCt);
 
                         // THE SUCCESS AUTHORITY IS THE CLOSED PAIR, NEVER THE OUTCOME ALONE. Accepted is the
                         // PRE-EXISTING ZERO value of its enum, so default(ConnectorDispatchResult) reads as an
@@ -537,6 +555,20 @@ public sealed class OdooBackfillExecutor(
                         {
                             await RecordRepublishedAsync(organizationId, connectorId, modelName, mapped.RecordId, iKey, ct);
                             republished++;
+                        }
+                        else if (IsFenceRejected(dispatch))
+                        {
+                            // RUNTIME EVENT-TYPE H1c-F3 - THE BACKFILL IS SUPERSEDED. Ingest refused its fence before
+                            // publishing anything; nothing is written (backfill holds no claim) and nothing is resent
+                            // under this fence. The backfill stops here; a new one obtains the current generation.
+                            logger.LogWarning(
+                                "Backfill stopped: ingest refused the run's event-type fence model={Model} connector={ConnectorId}",
+                                modelName, connectorId);
+                            firstError = ConnectorEventTypeFenceMessages.Superseded;
+                            if (failedIds.Count < 10) failedIds.Add(mapped.RecordId);
+                            failed++;
+                            fenceSuperseded = true;
+                            break;
                         }
                         else
                         {
@@ -578,6 +610,9 @@ public sealed class OdooBackfillExecutor(
                         failed++;
                     }
                 }
+
+                // H1c-F3: no further page is read or republished under a refused fence.
+                if (fenceSuperseded) break;
             }
 
             }
@@ -595,7 +630,7 @@ public sealed class OdooBackfillExecutor(
 
         string status;
         string? error = failed > 0 ? firstError : null;
-        switch (stop)
+        switch (fenceSuperseded ? OdooScanStop.Complete : stop)
         {
             case OdooScanStop.CohortCeiling:
                 status = "failed";
@@ -613,7 +648,8 @@ public sealed class OdooBackfillExecutor(
                     " before the requested range was fully read; run it again or narrow the range to cover the rest.");
                 break;
             default:
-                status = failed == 0 ? "success" : republished > 0 ? "partial_success" : "failed";
+                status = fenceSuperseded ? "failed"
+                    : failed == 0 ? "success" : republished > 0 ? "partial_success" : "failed";
                 break;
         }
 
@@ -630,7 +666,7 @@ public sealed class OdooBackfillExecutor(
             FailedRecordIds      = failedIds.Count > 0 ? failedIds : null,
             DetectedFrom         = detectedFrom,
         };
-        return (result, warnings);
+        return (result, warnings, fenceSuperseded);
     }
 
     /// <summary>What a model reports when its time budget ended the very first read.</summary>
@@ -787,6 +823,15 @@ public sealed class OdooBackfillExecutor(
     private static bool IsAcknowledged(ConnectorDispatchResult dispatch)
         => dispatch.Outcome    == ConnectorDispatchOutcome.Accepted
         && dispatch.Certainty  == ConnectorDeliveryCertainty.Acknowledged;
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 - the fence refusal, as the closed pair FenceRejected + DefinitelyNotSent (the only
+    /// pair the dispatcher's factory produces). It is the ONE dispatcher verdict backfill acts on besides
+    /// acknowledgement, because it is an instruction about the RUN, not about the record: stop, resend nothing.
+    /// </summary>
+    private static bool IsFenceRejected(ConnectorDispatchResult dispatch)
+        => dispatch.Outcome    == ConnectorDispatchOutcome.FenceRejected
+        && dispatch.Certainty  == ConnectorDeliveryCertainty.DefinitelyNotSent;
 
     /// <summary>
     /// ITEM 11, O3b — THE ADAPTER'S ENVELOPE, SPLIT INTO THE GENERIC CONTRACT WITHOUT REWRITING IT.

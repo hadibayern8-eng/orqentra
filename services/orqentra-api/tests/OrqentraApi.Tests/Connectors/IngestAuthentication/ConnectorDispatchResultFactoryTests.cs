@@ -25,7 +25,9 @@ public sealed class ConnectorDispatchResultFactoryTests
                 "PermanentRejected()",
                 "TransientFailed(ConnectorDeliveryCertainty)",
                 "ProtocolFailed()",
-                "ProtocolFailedBeforeSend()");
+                "ProtocolFailedBeforeSend()",
+                // Runtime Event-Type H1c-F3: the ingest fence refusal, a fixed pair like every other factory.
+                "FenceRejected()");
     }
 
     public static TheoryData<string, ConnectorDispatchResult, ConnectorDispatchOutcome, ConnectorDeliveryCertainty> Pairs => new()
@@ -36,6 +38,7 @@ public sealed class ConnectorDispatchResultFactoryTests
         { "TransientFailed(NotSent)", ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent), ConnectorDispatchOutcome.TransientFailed, ConnectorDeliveryCertainty.DefinitelyNotSent },
         { "ProtocolFailed", ConnectorDispatchResult.ProtocolFailed(), ConnectorDispatchOutcome.ProtocolFailed, ConnectorDeliveryCertainty.PossiblyDelivered },
         { "ProtocolFailedBeforeSend", ConnectorDispatchResult.ProtocolFailedBeforeSend(), ConnectorDispatchOutcome.ProtocolFailed, ConnectorDeliveryCertainty.DefinitelyNotSent },
+        { "FenceRejected", ConnectorDispatchResult.FenceRejected(), ConnectorDispatchOutcome.FenceRejected, ConnectorDeliveryCertainty.DefinitelyNotSent },
     };
 
     [Theory]
@@ -80,7 +83,9 @@ public sealed class ConnectorDispatchResultFactoryTests
     [Fact]
     public void TheEnums_AndTheDefaultDebt_AreUnchanged()
     {
-        Enum.GetNames<ConnectorDispatchOutcome>().Should().Equal("Accepted", "PermanentRejected", "TransientFailed", "ProtocolFailed");
+        // H1c-F3 appended FenceRejected LAST: every existing value keeps its number, and Accepted stays the zero value.
+        Enum.GetNames<ConnectorDispatchOutcome>().Should().Equal(
+            "Accepted", "PermanentRejected", "TransientFailed", "ProtocolFailed", "FenceRejected");
         ((int)ConnectorDeliveryCertainty.PossiblyDelivered).Should().Be(0);
         ((int)ConnectorDeliveryCertainty.Acknowledged).Should().Be(1);
         ((int)ConnectorDeliveryCertainty.DefinitelyNotSent).Should().Be(2);

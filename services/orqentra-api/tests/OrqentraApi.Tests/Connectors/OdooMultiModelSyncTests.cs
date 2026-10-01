@@ -202,7 +202,7 @@ public sealed class OdooMultiModelSyncTests
         var outcome = await orchestrator.RunAsync(
             Guid.NewGuid(), Guid.NewGuid(), OrgId,
             fakeClient, 1, "key", "db",
-            null, null, ConnectorRequestProvenance.System, CancellationToken.None);
+            null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, CancellationToken.None);
 
         outcome.FallbackMode.Should().BeTrue("no discovery snapshot → fallback to sale.order");
         outcome.Warnings.Should().NotBeEmpty();
@@ -218,7 +218,7 @@ public sealed class OdooMultiModelSyncTests
         var outcome = await orchestrator.RunAsync(
             Guid.NewGuid(), Guid.NewGuid(), OrgId,
             fakeClient, 1, "key", "db",
-            null, null, ConnectorRequestProvenance.System, CancellationToken.None);
+            null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, CancellationToken.None);
 
         outcome.Models.Should().Contain(m => m.Model == "sale.order",
             "fallback mode always syncs sale.order");
@@ -233,7 +233,7 @@ public sealed class OdooMultiModelSyncTests
         var outcome = await orchestrator.RunAsync(
             Guid.NewGuid(), Guid.NewGuid(), OrgId,
             fakeClient, 1, "key", "db",
-            null, null, ConnectorRequestProvenance.System, CancellationToken.None);
+            null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, CancellationToken.None);
 
         outcome.TotalDispatched.Should().Be(3, "3 sale.order records dispatched");
         outcome.TotalFailed.Should().Be(0);
@@ -248,7 +248,7 @@ public sealed class OdooMultiModelSyncTests
         var outcome = await orchestrator.RunAsync(
             Guid.NewGuid(), Guid.NewGuid(), OrgId,
             fakeClient, 1, "key", "db",
-            null, null, ConnectorRequestProvenance.System, CancellationToken.None);
+            null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, CancellationToken.None);
 
         // Failed fetch → model status "failed" → total failure count > 0
         outcome.TotalFailed.Should().BeGreaterThan(0, "a failed fetch must count as a failure");
@@ -355,7 +355,7 @@ public sealed class OdooMultiModelSyncTests
         var outcome = await orchestrator.RunAsync(
             Guid.NewGuid(), Guid.NewGuid(), OrgId,
             fakeClient, 1, "key", "db",
-            null, null, ConnectorRequestProvenance.System, CancellationToken.None);
+            null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, CancellationToken.None);
 
         outcome.Models.Should().NotBeEmpty("per-model results must be included in the outcome");
         var saleOrderResult = outcome.Models.FirstOrDefault(m => m.Model == "sale.order");

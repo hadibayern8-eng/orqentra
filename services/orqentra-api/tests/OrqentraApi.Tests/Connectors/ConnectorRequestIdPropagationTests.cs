@@ -56,7 +56,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, _) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        var result = await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance(id, Address));
+        var result = await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance(id, Address));
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.Accepted);
         http.Requests.Should().ContainSingle("one dispatch is exactly one POST");
@@ -69,7 +69,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, _) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         RequestIdHeaders(http.Requests.Single()).Should().BeEmpty("orqentra-ingest mints for a non-HTTP caller");
     }
@@ -85,7 +85,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, _) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance(invalid, Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance(invalid, Address));
 
         RequestIdHeaders(http.Requests.Single()).Should().BeEmpty();
     }
@@ -96,7 +96,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, _) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance(new string('a', 129), Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance(new string('a', 129), Address));
 
         RequestIdHeaders(http.Requests.Single()).Should().BeEmpty();
     }
@@ -107,14 +107,15 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, _) = Build();
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("req-op-R", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-op-R", Address));
 
         var request = http.Requests.Single();
         request.Headers.ToString().Should().NotContain(Address);
         http.Bodies.Single().Should().NotContain(Address);
         // Header names are case-insensitive (.NET spells this known header "X-Request-ID" on the wire).
         request.Headers.Select(h => h.Key.ToUpperInvariant()).Should().BeEquivalentTo(
-            ["AUTHORIZATION", "X-REQUEST-ID"], "the dispatcher adds exactly its credential and the operation's request id");
+            ["AUTHORIZATION", "X-REQUEST-ID", "X-ORQENTRA-EVENT-TYPE-FENCE"],
+            "the dispatcher adds exactly its credential, the operation's request id and (H1c-F3) the run's fence");
     }
 
     [Fact]
@@ -125,8 +126,8 @@ public sealed class ConnectorRequestIdPropagationTests
         withIdHttp.Respond(HttpStatusCode.Accepted, "{}");
         withoutIdHttp.Respond(HttpStatusCode.Accepted, "{}");
 
-        await withId.DispatchAsync(Event(), new ConnectorRequestProvenance("req-op-R", Address));
-        await withoutId.DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await withId.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-op-R", Address));
+        await withoutId.DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         withIdHttp.Bodies.Single().Should().Be(withoutIdHttp.Bodies.Single(),
             "the request id is transport metadata; the event bytes ingest hashes are identical");
@@ -141,7 +142,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var operation = new ConnectorRequestProvenance("req-op-R", Address);
 
         foreach (var n in new[] { 1, 2, 3 })
-            await dispatcher.DispatchAsync(Event($"salesOrders/0bc50000-0000-4000-8000-00000000000{n}"), operation);
+            await dispatcher.DispatchAsync(Event($"salesOrders/0bc50000-0000-4000-8000-00000000000{n}"), TestEventTypeFences.One, operation);
 
         http.Requests.Should().HaveCount(3);
         http.Requests.Select(RequestIdHeaders).Should().AllSatisfy(ids => ids.Should().Equal("req-op-R"));
@@ -155,8 +156,8 @@ public sealed class ConnectorRequestIdPropagationTests
         http.Respond(HttpStatusCode.ServiceUnavailable, "{}");
         http.Respond(HttpStatusCode.Accepted, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("req-run-1", Address));
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("req-run-2", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-run-1", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-run-2", Address));
 
         http.Requests.Select(RequestIdHeaders).Should().BeEquivalentTo(
             new[] { new[] { "req-run-1" }, new[] { "req-run-2" } }, o => o.WithStrictOrdering());
@@ -172,7 +173,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, logs) = Build();
         http.Respond(status, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("req-op-R", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-op-R", Address));
 
         var warning = logs.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning).Subject;
         warning.Template.Should().Contain("request_id={RequestId}");
@@ -190,7 +191,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, logs) = Build();
         http.RespondTransportFailure();
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("req-op-R", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("req-op-R", Address));
 
         logs.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning)
             .Which.PropertyValues.Should().Contain("req-op-R");
@@ -202,7 +203,7 @@ public sealed class ConnectorRequestIdPropagationTests
         var (dispatcher, http, logs) = Build();
         http.Respond(HttpStatusCode.ServiceUnavailable, "{}");
 
-        await dispatcher.DispatchAsync(Event(), new ConnectorRequestProvenance("CANARY id, with spaces", Address));
+        await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, new ConnectorRequestProvenance("CANARY id, with spaces", Address));
 
         logs.Entries.Should().AllSatisfy(e => e.Rendered.Should().NotContain("CANARY"));
     }

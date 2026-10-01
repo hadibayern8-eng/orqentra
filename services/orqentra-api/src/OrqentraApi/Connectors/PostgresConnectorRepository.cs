@@ -438,6 +438,7 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                    c.ues_mapping -> '_odoo_config'          AS legacy_snapshot,
                    c.ues_mapping -> '_odoo_runtime_legacy'  AS legacy_hint,
                    c.ues_mapping -> '_odoo_runtime_generic' AS generic_hint,
+                   c.event_type_fence_generation            AS event_type_fence_generation,
                    c.event_type_definitions::text           AS event_type_definitions
               FROM connectors c
              WHERE c.id = @id AND c.organization_id = @org_id";
@@ -472,6 +473,11 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             LegacySnapshot     = ReadStringMap(reader, "legacy_snapshot"),
             LegacyRuntimeHint  = ReadStringMap(reader, "legacy_hint"),
             GenericRuntimeHint = ReadStringMap(reader, "generic_hint"),
+            // H1c-F3: the fence generation from THIS statement, beside the declaration it belongs to. Materialized
+            // as stored (a null or non-positive value is refused when a fence is made, never defaulted here).
+            EventTypeFenceGeneration = reader.IsDBNull(reader.GetOrdinal("event_type_fence_generation"))
+                ? null
+                : reader.GetFieldValue<long>(reader.GetOrdinal("event_type_fence_generation")),
             EventTypeDefinitionsJson = reader.IsDBNull(reader.GetOrdinal("event_type_definitions"))
                 ? null
                 : reader.GetString(reader.GetOrdinal("event_type_definitions")),

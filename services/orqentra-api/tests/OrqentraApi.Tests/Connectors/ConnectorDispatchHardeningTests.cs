@@ -184,7 +184,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Status(HttpStatusCode.Accepted);
 
-        var result = await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.Accepted);
         result.Certainty.Should().Be(ConnectorDeliveryCertainty.Acknowledged);
@@ -193,19 +193,21 @@ public sealed class ConnectorDispatchHardeningTests
     /// <summary>
     /// EVERY OTHER STATUS IS CONSERVATIVE ABOUT DELIVERY. A status means SOMETHING answered, and ingest has
     /// no try/catch around its producer, so a refusal never proves the broker did not persist the batch.
-    /// Only a transport proof may ever say DefinitelyNotSent.
+    /// Only a transport proof may ever say DefinitelyNotSent — with ONE contracted exception: since H1c-F3, 409 on the
+    /// event endpoint is the ingest fence refusal, which ingest issues before any publish (pinned separately in
+    /// EventTypeFencePropagationTests), so it is deliberately absent from this theory.
     /// </summary>
     [Theory]
     [InlineData(200)] [InlineData(201)] [InlineData(204)] [InlineData(206)]
     [InlineData(301)] [InlineData(302)] [InlineData(307)] [InlineData(308)]
     [InlineData(400)] [InlineData(401)] [InlineData(403)] [InlineData(404)]
-    [InlineData(409)] [InlineData(422)] [InlineData(429)]
+    [InlineData(422)] [InlineData(429)]
     [InlineData(500)] [InlineData(502)] [InlineData(503)] [InlineData(504)]
     public async Task EveryNon202Status_IsNotAccepted_AndNeverProvesNonDelivery(int status)
     {
         var handler = new DispatchHandler().Status((HttpStatusCode)status);
 
-        var result = await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().NotBe(ConnectorDispatchOutcome.Accepted,
             "only 202 evidences the durable accept-and-publish contract");
@@ -278,7 +280,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Throw(Transport(HttpRequestError.NameResolutionError));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent,
                 "no address was resolved, so no connection was attempted");
     }
@@ -291,7 +293,7 @@ public sealed class ConnectorDispatchHardeningTests
         var handler = new DispatchHandler().Throw(
             Transport(HttpRequestError.ConnectionError, new SocketException((int)code)));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent,
                 "the connection never reached ESTABLISHED, so no application byte was written");
     }
@@ -313,7 +315,7 @@ public sealed class ConnectorDispatchHardeningTests
         var handler = new DispatchHandler().Throw(
             Transport(HttpRequestError.ConnectionError, new SocketException((int)code)));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered);
     }
 
@@ -328,7 +330,7 @@ public sealed class ConnectorDispatchHardeningTests
         var handler = new DispatchHandler().Throw(
             Transport(HttpRequestError.ConnectionError, nested));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered,
                 "chain walking would trust a wrapper's shape to rule out the post-send case");
     }
@@ -344,7 +346,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Throw(Transport(error));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered);
     }
 
@@ -353,7 +355,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Throw(Transport(HttpRequestError.ConnectionError));
 
-        (await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Certainty
+        (await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Certainty
             .Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered);
     }
 
@@ -369,9 +371,9 @@ public sealed class ConnectorDispatchHardeningTests
         var reset = new DispatchHandler().Throw(
             Transport(HttpRequestError.ConnectionError, new SocketException((int)SocketError.ConnectionReset)));
 
-        (await Dispatcher(refused).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
+        (await Dispatcher(refused).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.TransientFailed);
-        (await Dispatcher(reset).DispatchAsync(Event(), ConnectorRequestProvenance.System)).Outcome
+        (await Dispatcher(reset).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Outcome
             .Should().Be(ConnectorDispatchOutcome.TransientFailed);
     }
 
@@ -385,7 +387,7 @@ public sealed class ConnectorDispatchHardeningTests
         await cts.CancelAsync();
 
         var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System, cts.Token));
+            () => Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, cts.Token));
 
         thrown.IsDispatchCancellation().Should().BeTrue();
         thrown.CertaintyOf().Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent);
@@ -404,7 +406,7 @@ public sealed class ConnectorDispatchHardeningTests
         var handler = new DispatchHandler().CancelOnceSendingThenStall(cts);
 
         var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System, cts.Token));
+            () => Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, cts.Token));
 
         thrown.IsDispatchCancellation().Should().BeTrue();
         thrown.CertaintyOf().Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered,
@@ -424,7 +426,7 @@ public sealed class ConnectorDispatchHardeningTests
         using var cts = new CancellationTokenSource();
         await cts.CancelAsync();
 
-        var act = () => Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System, cts.Token);
+        var act = () => Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
@@ -450,7 +452,7 @@ public sealed class ConnectorDispatchHardeningTests
         using var watchdog = new CancellationTokenSource(Watchdog);
 
         var result = await Dispatcher(handler, deadline: TimeSpan.FromMilliseconds(50))
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System, watchdog.Token);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, watchdog.Token);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.TransientFailed);
         result.Certainty.Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered,
@@ -470,7 +472,7 @@ public sealed class ConnectorDispatchHardeningTests
         using var cts = new CancellationTokenSource(Watchdog);
 
         var act = () => Dispatcher(handler, deadline: TimeSpan.FromMilliseconds(50))
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System, cts.Token);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, cts.Token);
 
         await act.Should().NotThrowAsync();
         cts.IsCancellationRequested.Should().BeFalse(
@@ -493,7 +495,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Status(HttpStatusCode.ServiceUnavailable);
 
-        await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         handler.Attempts.Should().Be(1, "there is no same-run retry; a later run re-sends the same key");
     }
@@ -503,7 +505,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Throw(Transport(HttpRequestError.ConnectionError));
 
-        await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         handler.Attempts.Should().Be(1);
     }
@@ -516,7 +518,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().StatusWithUnreadableBody((HttpStatusCode)status);
 
-        var act = () => Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var act = () => Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         await act.Should().NotThrowAsync(
             "the verdict is the status line; a body that throws on read must never be reached");
@@ -540,7 +542,7 @@ public sealed class ConnectorDispatchHardeningTests
                 Sentinel,
                 new SocketException((int)SocketError.ConnectionRefused)));
 
-        var result = await Dispatcher(handler, logger).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(handler, logger).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         logger.Entries.Should().NotBeEmpty();
         logger.Entries.Should().OnlyContain(e => e.Exception == null,
@@ -564,7 +566,7 @@ public sealed class ConnectorDispatchHardeningTests
         var logger = new CapturingLogger<ConnectorRawEventDispatcher>();
         var handler = new DispatchHandler().Stall();
 
-        await Dispatcher(handler, logger, TimeSpan.FromMilliseconds(50)).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler, logger, TimeSpan.FromMilliseconds(50)).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         logger.Entries.Should().OnlyContain(e => e.Exception == null);
     }
@@ -575,7 +577,7 @@ public sealed class ConnectorDispatchHardeningTests
         var logger = new CapturingLogger<ConnectorRawEventDispatcher>();
         var handler = new DispatchHandler().StatusWithUnreadableBody(HttpStatusCode.InternalServerError);
 
-        await Dispatcher(handler, logger).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler, logger).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         logger.Entries.Should().OnlyContain(e => e.Exception == null);
         logger.Entries.Should().Contain(e => e.Rendered.Contains("500"),
@@ -588,7 +590,7 @@ public sealed class ConnectorDispatchHardeningTests
     private static async Task<string> EventTimeOnTheWire(ConnectorRawEvent rawEvent)
     {
         var handler = new DispatchHandler().Status(HttpStatusCode.Accepted);
-        await Dispatcher(handler).DispatchAsync(rawEvent, ConnectorRequestProvenance.System);
+        await Dispatcher(handler).DispatchAsync(rawEvent, TestEventTypeFences.One, ConnectorRequestProvenance.System);
         return JsonDocument.Parse(handler.Bodies.Single())
             .RootElement.GetProperty("event_time").GetString()!;
     }
@@ -754,7 +756,7 @@ public sealed class ConnectorDispatchHardeningTests
     {
         var handler = new DispatchHandler().Status(HttpStatusCode.Accepted);
 
-        await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         var body = JsonDocument.Parse(handler.Bodies.Single()).RootElement;
         body.EnumerateObject().Select(p => p.Name).Should().Equal(
@@ -777,7 +779,7 @@ public sealed class ConnectorDispatchHardeningTests
         // service token, and the ONE generic dispatcher sends it — no connector holds one.
         var handler = new DispatchHandler().Status(HttpStatusCode.Accepted);
 
-        await Dispatcher(handler).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        await Dispatcher(handler).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         handler.Uris.Single().ToString().Should().Be("http://ingest.internal:3001/v1/events");
         handler.AuthorizationHeaders.Single().Should().Be($"Bearer {TestIngestServiceTokens.Token}");

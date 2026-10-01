@@ -44,8 +44,8 @@ public sealed class EventTypeCoverageWiringGuardTests
 
         code.Should().MatchRegex(@"if \(plan\.Emits\)\s*await coverage\.AdmitAsync\(context, resolution\.Declaration!, plan\.Producible!, ct\);",
             "every EMITTING plan is admitted against the declaration from the SAME eligibility read");
-        code.Should().Contain("executor.ExecuteAsync(context, resolution.Configuration, plan.Request, ct)",
-            "the executor receives the FROZEN request, never the caller's original");
+        code.Should().Contain("executor.ExecuteAsync(context, resolution.Configuration, plan.Request, resolution.EventTypeFence!, ct)",
+            "the executor receives the FROZEN request and (H1c-F3) the fence from the SAME eligibility read, never the caller's original");
         code.Should().NotMatchRegex(@"executor\.ExecuteAsync\([^)]*\brequest\b",
             "passing the original request would let a source re-derive its plan after coverage");
         code.Should().NotContain("catch", "a coverage refusal is never swallowed into an admission");

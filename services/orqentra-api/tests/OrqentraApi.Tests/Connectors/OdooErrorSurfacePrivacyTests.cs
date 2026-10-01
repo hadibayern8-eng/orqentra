@@ -636,7 +636,7 @@ public sealed class OdooErrorSurfacePrivacyTests
 
         var snapshot = await executor.ExecuteAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
-            RuntimeConfig(), default(OdooDiscoveryRequest));
+            RuntimeConfig(), default(OdooDiscoveryRequest), TestEventTypeFences.One);
 
         snapshot.Status.Should().Be("failed");
         AssertClean("the discovery snapshot error", snapshot.Error);
@@ -661,7 +661,7 @@ public sealed class OdooErrorSurfacePrivacyTests
 
         var snapshot = await executor.ExecuteAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
-            RuntimeConfig(), default(OdooDiscoveryRequest));
+            RuntimeConfig(), default(OdooDiscoveryRequest), TestEventTypeFences.One);
 
         var models = snapshot.SyncPlan!.Domains.SelectMany(d => d.Models).ToList();
         models.Should().NotBeEmpty("this test is vacuous if discovery produced no model rows");
@@ -725,7 +725,7 @@ public sealed class OdooErrorSurfacePrivacyTests
         var result = await executor.ExecuteAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
             RuntimeConfig(),
-            frozen.Request);
+            frozen.Request, TestEventTypeFences.One);
 
         result.Status.Should().Be("failed");
 
@@ -769,7 +769,7 @@ public sealed class OdooErrorSurfacePrivacyTests
             syncRunId: Guid.NewGuid(), connectorId: ConnectorId, organizationId: OrgId,
             apiClient: faulting.Create(UrlSentinel, OdooApiMode.XmlRpc),
             uid: 1, apiKey: ApiKeySentinel, db: DbSentinel,
-            connectorTimezone: null, dateFormat: null, provenance: ConnectorRequestProvenance.System, ct: default);
+            connectorTimezone: null, dateFormat: null, provenance: ConnectorRequestProvenance.System, TestEventTypeFences.One, ct: default);
 
         outcome.Models.Should().ContainSingle()
             .Which.Status.Should().Be("failed", "the source refused, so the model made no progress");
@@ -1220,7 +1220,7 @@ public sealed class OdooErrorSurfacePrivacyTests
                     From   = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
                     To     = new DateTimeOffset(2030, 1, 2, 0, 0, 0, TimeSpan.Zero),
                     Plan   = BackfillPlan(),
-                });
+                }, TestEventTypeFences.One);
         }
 
         private static OdooBackfillPlan BackfillPlan() => new()

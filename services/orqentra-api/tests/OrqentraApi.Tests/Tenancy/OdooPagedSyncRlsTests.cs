@@ -324,7 +324,7 @@ public sealed class OdooPagedSyncRlsTests
                 history, new FixedDiscovery(null),
                 OdooSyncDispatchHarness.Real(ingest ?? new RecordingIngest()),
                 NullLogger<OdooModelSyncOrchestrator>.Instance, new ManualClock())
-            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System,
+            .RunAsync(runId, connector, org, source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One,
                 CancellationToken.None);
     }
 

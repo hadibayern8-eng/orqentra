@@ -25,6 +25,14 @@ public enum BusinessCentralStreamIncompletion
 
     /// <summary>The operation's time or page budget ended a still-healthy stream.</summary>
     BudgetExhausted,
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 - ingest refused the run's event-type fence: the connector's declaration changed
+    /// after the run was admitted. The whole run stops (a global abort, so the run is Failed). Not a source failure
+    /// and not an ingest outage: the affected claim is marked transient, retryable by a later run under the
+    /// current generation, and connector health is never set to unreachable for it.
+    /// </summary>
+    EventTypeFenceSuperseded,
 }
 
 /// <summary>Everything one enabled stream did, as facts rather than as a status.</summary>

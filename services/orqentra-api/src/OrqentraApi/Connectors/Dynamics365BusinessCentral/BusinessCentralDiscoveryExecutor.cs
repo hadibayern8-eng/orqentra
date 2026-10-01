@@ -2,6 +2,7 @@ using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 
@@ -69,6 +70,7 @@ public sealed class BusinessCentralDiscoveryExecutor(
         ConnectorExecutionContext context,
         BusinessCentralRuntimeConfiguration configuration,
         BusinessCentralDiscoveryRequest request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);

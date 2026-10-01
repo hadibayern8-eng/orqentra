@@ -1,3 +1,4 @@
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Secrets;
@@ -254,7 +255,10 @@ public sealed class ConnectorExecutionEligibilityService<TConfiguration>(
             sourceSystem: row.SourceSystem,
             // Runtime Event-Type H1b: the stored declaration from THIS row read, parsed by the one strict
             // parser. No second connector read exists for coverage.
-            declaration: StrictEventTypeDeclaration.Parse(row.EventTypeDefinitionsJson));
+            declaration: StrictEventTypeDeclaration.Parse(row.EventTypeDefinitionsJson),
+            // Runtime Event-Type H1c-F3: the fence generation from THIS SAME row read, frozen for the run. A null or
+            // non-positive value is corruption V042 rules out and fails closed here (never "assume 1").
+            eventTypeFence: ConnectorEventTypeFence.FromPersisted(row.EventTypeFenceGeneration));
     }
 
     private CredentialReference? TryCredential(ConnectorOwnershipRow row)

@@ -141,13 +141,33 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
             f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal)
             || f.EndsWith("V042__event_type_fence_persistence.sql", StringComparison.Ordinal);
 
-        foreach (var token in new[] { "event_type_fence_generation", "connector_event_type_declaration_generations", "event_type_fence_", Role })
+        // H1c-F3: the API's ONE ownership read selects the generation column - and that is the only production reader
+        // of it (ingest and validate consume the fence only from F4 / F5). The history table and the owner role stay
+        // V042 / bootstrap-only.
+        static bool ApiOwnershipRead(string f) =>
+            f.EndsWith(Path.Combine("Connectors", "PostgresConnectorRepository.cs"), StringComparison.Ordinal);
+
+        foreach (var (token, alsoAllowed) in new (string, Func<string, bool>)[]
+                 {
+                     ("event_type_fence_generation", ApiOwnershipRead),
+                     // ...and the closed run-failure reason code 'event_type_fence_superseded', in the fence's own messages.
+                     ("event_type_fence_", f => ApiOwnershipRead(f)
+                         || f.EndsWith(Path.Combine("EventTypeFence", "ConnectorEventTypeFence.cs"), StringComparison.Ordinal)),
+                     ("connector_event_type_declaration_generations", _ => false),
+                     (Role, _ => false),
+                 })
         {
-            sources.Where(f => !Authorized(f))
+            sources.Where(f => !Authorized(f) && !alsoAllowed(f))
                 .Where(f => File.ReadAllText(f).Contains(token, StringComparison.Ordinal))
                 .Select(f => Path.GetRelativePath(RepoRoot(), f))
-                .Should().BeEmpty("no production code, tool or grant script consumes '{0}' before F3/F4/F5", token);
+                .Should().BeEmpty("no other production code, tool or grant script consumes '{0}' before F4/F5", token);
         }
+
+        // The API repository names the generation exactly in its ownership statement and its materialization, nowhere else.
+        var repository = File.ReadAllText(sources.Single(ApiOwnershipRead));
+        Regex.Matches(repository, "event_type_fence_[a-z_]+").Select(m => m.Value).Distinct()
+            .Should().Equal(["event_type_fence_generation"], "the API reads the generation column, never the history");
+        repository.Should().Contain("c.event_type_fence_generation            AS event_type_fence_generation,");
         Executable().Should().NotContain("connector_event_type_declaration_generations",
             "even the bootstrap names the history table only inside a literal, and creates nothing");
     }

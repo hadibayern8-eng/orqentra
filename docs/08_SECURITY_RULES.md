@@ -818,6 +818,13 @@ rotate-password | verify-role`):
   dangerous drift instead of repairing it (only INHERIT → NOINHERIT is normalized, as it only removes privilege), and
   never creates, reads, requests, stores or emits a password. V042 asserts the posture and refuses without it, so the
   triggers can never run as the SUPERUSER + BYPASSRLS migration identity.
+- **H1c-F3 (DONE in committed source; NOT DEPLOYED):** the fence is protocol state derived ONLY from the persisted
+  connector row, in the same tenant-scoped ownership statement as the declaration. No request header, body field,
+  query parameter or configuration value can produce or override it (a forged header and body canary are proved
+  ignored); it is never logged (pinned), never in an event payload, never in run history, health or a response, and
+  the run failure reason names no generation. A corrupt persisted generation fails closed as an infrastructure fault.
+  F3 alone is NOT a safety control — ingest does not verify the fence until F4 — so it must never be activated in
+  isolation.
 - **H1c-F2 (V042 DONE in source; NOT applied to real development):** the fence's SECURITY DEFINER trigger functions
   run as `orqentra_event_type_fence`, never as the SUPERUSER + BYPASSRLS migration identity — ownership moves inside
   V042 before any trigger exists, every function pins `search_path = pg_catalog`, schema-qualifies application objects

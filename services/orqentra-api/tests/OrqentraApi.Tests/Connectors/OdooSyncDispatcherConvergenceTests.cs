@@ -9,6 +9,7 @@ using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Adapters;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -982,10 +983,15 @@ public sealed class OdooSyncDispatcherConvergenceTests
     {
         public int Calls { get; private set; }
 
+        /// <summary>H1c-F3: the fence each dispatch carried.</summary>
+        public List<ConnectorEventTypeFence> Fences { get; } = [];
+
         public Task<ConnectorDispatchResult> DispatchAsync(
-            ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
+            ConnectorRawEvent rawEvent, ConnectorEventTypeFence fence, ConnectorRequestProvenance provenance,
+            CancellationToken ct = default)
         {
             Calls++;
+            Fences.Add(fence);
             return Task.FromResult(result);
         }
     }
@@ -1095,7 +1101,7 @@ public sealed class OdooSyncDispatcherConvergenceTests
                     Dispatcher ?? OdooSyncDispatchHarness.Real(Ingest),
                     Logger, new ManualClock())
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, ConnectorRequestProvenance.System, cts?.Token ?? CancellationToken.None);
+                    null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, cts?.Token ?? CancellationToken.None);
     }
 
     /// <summary>Captures the exact bytes that reached ingest, which is the only place identity is visible.</summary>

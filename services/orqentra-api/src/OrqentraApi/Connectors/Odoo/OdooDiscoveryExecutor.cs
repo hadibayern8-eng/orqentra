@@ -2,6 +2,7 @@ using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -205,6 +206,7 @@ public sealed class OdooDiscoveryExecutor(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,
         OdooDiscoveryRequest request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);

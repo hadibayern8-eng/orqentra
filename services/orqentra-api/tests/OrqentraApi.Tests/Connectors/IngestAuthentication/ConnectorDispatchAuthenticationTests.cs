@@ -84,7 +84,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         var tokens = ScriptedProvider.Granting();
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
 
-        var result = await Dispatcher(ingest, tokens).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(ingest, tokens).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.Accepted);
         result.Certainty.Should().Be(ConnectorDeliveryCertainty.Acknowledged);
@@ -105,7 +105,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
 
         var result = await Dispatcher(ingest, new ScriptedProvider(_ => IngestServiceTokenResult.Failed(kind)))
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent));
         ingest.Requests.Should().BeEmpty();
@@ -130,7 +130,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
 
         var result = await Dispatcher(ingest, new ScriptedProvider(_ => IngestServiceTokenResult.Failed(kind)))
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.ProtocolFailedBeforeSend());
         result.Outcome.Should().Be(ConnectorDispatchOutcome.ProtocolFailed);
@@ -145,7 +145,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         {
             var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
             var result = await Dispatcher(ingest, new ScriptedProvider(_ => IngestServiceTokenResult.Failed(kind)))
-                .DispatchAsync(Event(), ConnectorRequestProvenance.System);
+                .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
             result.Outcome.Should().NotBe(ConnectorDispatchOutcome.Accepted, kind.ToString());
             result.Certainty.Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent, kind.ToString());
@@ -162,7 +162,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         using var caller = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
         var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => Dispatcher(ingest, tokens).DispatchAsync(Event(), ConnectorRequestProvenance.System, caller.Token));
+            () => Dispatcher(ingest, tokens).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System, caller.Token));
 
         thrown.IsDispatchCancellation().Should().BeTrue("the dispatcher's own certainty-carrying cancellation");
         thrown.CertaintyOf().Should().Be(ConnectorDeliveryCertainty.DefinitelyNotSent);
@@ -176,7 +176,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         { Gate = new TaskCompletionSource() };
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
 
-        var result = await Dispatcher(ingest, tokens, deadline: TimeSpan.FromMilliseconds(100)).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(ingest, tokens, deadline: TimeSpan.FromMilliseconds(100)).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.DefinitelyNotSent));
         ingest.Requests.Should().BeEmpty();
@@ -203,7 +203,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         var tokens = ScriptedProvider.Granting();
         var ingest = CountingIngest.Answering((HttpStatusCode)status);
 
-        var result = await Dispatcher(ingest, tokens).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(ingest, tokens).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(outcome);
         result.Certainty.Should().Be(certainty, "an HTTP answer never proves non-delivery");
@@ -221,7 +221,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         });
 
         var result = await Dispatcher(ingest, ScriptedProvider.Granting(), deadline: TimeSpan.FromMilliseconds(150))
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.TransientFailed(ConnectorDeliveryCertainty.PossiblyDelivered));
         ingest.Requests.Should().ContainSingle();
@@ -232,7 +232,7 @@ public sealed class ConnectorDispatchAuthenticationTests
     {
         var ingest = new CountingIngest((_, _) => throw new HttpRequestException("reset"));
 
-        var result = await Dispatcher(ingest, ScriptedProvider.Granting()).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+        var result = await Dispatcher(ingest, ScriptedProvider.Granting()).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Outcome.Should().Be(ConnectorDispatchOutcome.TransientFailed);
         result.Certainty.Should().Be(ConnectorDeliveryCertainty.PossiblyDelivered);
@@ -248,8 +248,8 @@ public sealed class ConnectorDispatchAuthenticationTests
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
         var dispatcher = Dispatcher(ingest, provider);
 
-        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Should().Be(ConnectorDispatchResult.Accepted());
-        (await dispatcher.DispatchAsync(Event(), ConnectorRequestProvenance.System)).Should().Be(ConnectorDispatchResult.Accepted());
+        (await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Should().Be(ConnectorDispatchResult.Accepted());
+        (await dispatcher.DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System)).Should().Be(ConnectorDispatchResult.Accepted());
 
         iam.Seen.Should().ContainSingle("the second dispatch reuses the cached organization token");
         ingest.Requests.Should().HaveCount(2).And.OnlyContain(r => r.Parameter == S4.Jws(TokenCanary));
@@ -262,7 +262,7 @@ public sealed class ConnectorDispatchAuthenticationTests
         var ingest = CountingIngest.Answering(HttpStatusCode.Accepted);
 
         var result = await Dispatcher(ingest, new CachingIngestServiceTokenProvider(S4Factory.Client(iam)))
-            .DispatchAsync(Event(S4.OrgA.ToUpperInvariant()), ConnectorRequestProvenance.System);
+            .DispatchAsync(Event(S4.OrgA.ToUpperInvariant()), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.ProtocolFailedBeforeSend());
         iam.Seen.Should().BeEmpty();
@@ -277,10 +277,10 @@ public sealed class ConnectorDispatchAuthenticationTests
         var provider = new CachingIngestServiceTokenProvider(S4Factory.Client(iam));
 
         foreach (var status in new[] { 202, 401, 403, 503, 400 })
-            await Dispatcher(CountingIngest.Answering((HttpStatusCode)status), provider, log).DispatchAsync(Event(), ConnectorRequestProvenance.System);
+            await Dispatcher(CountingIngest.Answering((HttpStatusCode)status), provider, log).DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
         await Dispatcher(CountingIngest.Answering(HttpStatusCode.Accepted),
             new ScriptedProvider(_ => IngestServiceTokenResult.Failed(IngestServiceTokenFailure.CredentialsRejected)), log)
-            .DispatchAsync(Event(), ConnectorRequestProvenance.System);
+            .DispatchAsync(Event(), TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         log.Entries.Should().NotBeEmpty("anti-vacuity: the dispatcher did log");
         log.All.Should().NotContain(TokenCanary).And.NotContain(S4.SecretCanary).And.NotContain("Bearer");

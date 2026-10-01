@@ -86,7 +86,7 @@ public sealed class BusinessCentralDiscoveryExecutorTests
 
     private static Task<ConnectorDiscoveryOutcome> RunAsync(
         Rig rig, BusinessCentralRuntimeConfiguration? configuration = null, CancellationToken ct = default)
-        => rig.Executor.ExecuteAsync(Context(), configuration ?? Configuration(), default, ct);
+        => rig.Executor.ExecuteAsync(Context(), configuration ?? Configuration(), default, TestEventTypeFences.One, ct);
 
     /// <summary>Token, company, then the two entity responses in order.</summary>
     private static void Script(RecordingHttpHandler http, (HttpStatusCode Status, string Body) sales, (HttpStatusCode Status, string Body) ledger)

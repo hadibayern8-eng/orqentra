@@ -73,6 +73,13 @@ public sealed class LegacyBackedConfigurationRepository(InMemoryConnectorReposit
     /// </summary>
     public int OwnershipReads { get; private set; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — the V042 <c>event_type_fence_generation</c> this double's ownership row reports.
+    /// Defaults to the epoch generation 1. A test may set it to null or a non-positive value to model corruption,
+    /// or advance it MID-RUN to model a declaration narrowing committed while a run is in flight.
+    /// </summary>
+    public long? EventTypeFenceGeneration { get; set; } = 1;
+
     public async Task<ConnectorOwnershipRow?> GetOwnershipRowAsync(
         string organizationId, Guid connectorId, CancellationToken ct = default)
     {
@@ -104,6 +111,7 @@ public sealed class LegacyBackedConfigurationRepository(InMemoryConnectorReposit
             GenericRuntimeHint = genericHint,
             // Runtime Event-Type H1b: the record's stored declaration, as the real single-statement read returns it.
             EventTypeDefinitionsJson = CoverageTestSupport.DeclarationJson(record.EventTypeDefinitions),
+            EventTypeFenceGeneration = EventTypeFenceGeneration,
         };
     }
 

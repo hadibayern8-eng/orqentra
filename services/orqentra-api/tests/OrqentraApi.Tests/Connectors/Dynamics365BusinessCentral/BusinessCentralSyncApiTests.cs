@@ -285,6 +285,49 @@ public sealed class BusinessCentralSyncApiTests
         host.SyncState.Runs.Should().ContainSingle().Which.Trigger.Should().Be(ConnectorSyncTrigger.Manual);
     }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — NO CALLER CAN CHOOSE THE FENCE. A forged <c>X-Orqentra-Event-Type-Fence</c> header and
+    /// a fence-like body field on the public route are ignored: every dispatch carries the generation from the
+    /// persisted ownership row, and neither the forged value nor the real one appears in the response, the run
+    /// message, health or any event body.
+    /// </summary>
+    [Fact]
+    public async Task ACallerSuppliedFence_HeaderOrBody_NeverReplacesTheDatabaseGeneration()
+    {
+        const long Persisted = 7_340_033;
+        const string Forged = "999000999";
+
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        host.Configuration.EventTypeFenceGeneration = Persisted;
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/v1/connectors/{id}/sync")
+        {
+            Content = new StringContent(
+                $$"""{"event_type_fence_generation":{{Forged}},"fence":{{Forged}},"generation":{{Forged}}}""",
+                System.Text.Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Add("X-Orqentra-Event-Type-Fence", Forged);
+        request.Headers.Add("X-Orqentra-Event-Type-Fence-Generation", Forged);
+
+        var response = await client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        host.Ingest.Events.Should().HaveCount(2);
+        host.Ingest.Fences.Should().AllSatisfy(f => f.Generation.Should().Be(Persisted,
+            "the fence is built from the persisted row only; an inbound header or body is never read"));
+
+        var responseText = await response.Content.ReadAsStringAsync();
+        foreach (var leak in new[] { Forged, Persisted.ToString(System.Globalization.CultureInfo.InvariantCulture) })
+        {
+            responseText.Should().NotContain(leak, "the fence is not response data");
+            host.Ingest.Bodies.Should().AllSatisfy(b => b.Should().NotContain(leak), "nor event payload");
+            host.SyncState.Completions.Should().AllSatisfy(c => (c.Error ?? "").Should().NotContain(leak), "nor run history");
+        }
+    }
+
     [Fact]
     public async Task GetSyncHistory_ReturnsThePersistedRuns_WithModeReal()
     {

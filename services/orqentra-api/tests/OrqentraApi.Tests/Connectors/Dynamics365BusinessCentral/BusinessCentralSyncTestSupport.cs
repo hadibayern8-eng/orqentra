@@ -5,6 +5,7 @@ using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Persistence;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 
@@ -326,8 +327,17 @@ public sealed class RecordingRawEventDispatcher : IConnectorRawEventDispatcher
 
     /// <summary>The provenance each dispatch was made under, index-aligned with <see cref="Events"/>.</summary>
     public List<ConnectorRequestProvenance> Provenances { get; } = [];
+
+    /// <summary>H1c-F3: the fence each dispatch carried, index-aligned with <see cref="Events"/>.</summary>
+    public List<ConnectorEventTypeFence> Fences { get; } = [];
     public ConnectorDispatchResult Default { get; set; } = ConnectorDispatchResult.Accepted();
     public Exception? ThrowWith { get; set; }
+
+    /// <summary>
+    /// H1c-F3: a deterministic barrier, called after each dispatch is recorded with its zero-based index — e.g. to
+    /// commit a declaration change (advance the persisted fence generation) in the middle of a run.
+    /// </summary>
+    public Action<int>? AfterDispatch { get; set; }
 
     public RecordingRawEventDispatcher Respond(params ConnectorDispatchResult[] results)
     {
@@ -336,18 +346,22 @@ public sealed class RecordingRawEventDispatcher : IConnectorRawEventDispatcher
     }
 
     public Task<ConnectorDispatchResult> DispatchAsync(
-        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
+        ConnectorRawEvent rawEvent, ConnectorEventTypeFence fence, ConnectorRequestProvenance provenance,
+        CancellationToken ct = default)
     {
         if (ThrowWith is not null) throw ThrowWith;
 
         ct.ThrowIfCancellationRequested();
         Events.Add(rawEvent);
         Provenances.Add(provenance);
+        Fences.Add(fence);
 
         // The serialized payload is what the ingest boundary hashes, so tests compare THESE bytes.
         Bodies.Add(rawEvent.Payload.ToJsonString(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 
-        return Task.FromResult(_results.Count > 0 ? _results.Dequeue() : Default);
+        var result = _results.Count > 0 ? _results.Dequeue() : Default;
+        AfterDispatch?.Invoke(Events.Count - 1);
+        return Task.FromResult(result);
     }
 }
 

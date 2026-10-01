@@ -157,7 +157,7 @@ public sealed class ConnectorOperationOrchestrator<TConfiguration, TRequest, TRe
         // ── ADMITTED. Only now may source code run, and only with the approved value ──
         // The configuration handed over is the EXACT instance the gate approved, and the request is the
         // FROZEN one coverage was decided on — never the caller's original, so the plan cannot be re-derived.
-        var result = await executor.ExecuteAsync(context, resolution.Configuration, plan.Request, ct);
+        var result = await executor.ExecuteAsync(context, resolution.Configuration, plan.Request, resolution.EventTypeFence!, ct);
 
         // No re-read. No post-execution compare-and-set. See the start-time admission note.
         return ConnectorOperationalRun<TResult>.Executed(result);

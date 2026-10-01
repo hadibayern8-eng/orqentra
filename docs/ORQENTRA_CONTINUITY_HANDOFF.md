@@ -137,7 +137,12 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > per-generation history, triggers owned by the fence owner, epoch backfill). **V042 is NOT applied to real
 > development and the fence owner is NOT created there**; no runtime component reads the fence yet.
 >
-> **WHAT IS NEXT?** **H1c-F3 — API FENCE PROPAGATION**. **It requires separate, explicit authorization**, which nothing
+> Then **H1c-F3 — API FENCE PROPAGATION — DONE + PUSHED in committed source, NOT DEPLOYED**: every emitting run
+> freezes the generation from its one ownership read and sends `X-Orqentra-Event-Type-Fence`; ingest 409 →
+> `FenceRejected` stops the run. Ingest does NOT enforce or stamp the fence yet, raw Kafka does NOT carry it, and
+> validate does NOT read history — so F3 must never be activated alone.
+>
+> **WHAT IS NEXT?** **H1c-F4 — INGEST FENCE ENFORCEMENT**. **It requires separate, explicit authorization**, which nothing
 > here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
@@ -306,8 +311,9 @@ Event-type workstream
            H1c-F2 V042 fence persistence      first BLOCKED (no NOLOGIN trigger owner) → prerequisite-first (b) APPROVED
            H1c-F2a fence owner bootstrap      DONE + PUSHED — operator tooling only; role NOT created in real development
            H1c-F2 V042 fence persistence      DONE + PUSHED — V042 CREATED + FROZEN IN SOURCE; NOT applied to real development
-           H1c-F3 API fence propagation       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           H1c-F4 / H1c-F5                    NOT STARTED (ingest enforcement; validate generation-bound + raw-Kafka backlog gate)
+           H1c-F3 API fence propagation       DONE + PUSHED — committed source only, NOT DEPLOYED (never activate alone)
+           H1c-F4 ingest fence enforcement    NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1c-F5 validate generation-bound   NOT STARTED (raw-Kafka pre-fence backlog gate mandatory first)
            H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
@@ -8308,8 +8314,23 @@ permissive placeholders.
     consumes the fence; no runtime role gained a grant.** Recorded: the five `localhost:5433` harnesses refuse at V042
     until the E6 owner bootstrap; seven disposable harnesses are pinned to V041; the raw-Kafka pre-fence backlog gate
     is mandatory before F5.
-34. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F3 — API FENCE PROPAGATION**. F4 (ingest) and F5
-    (validate) NOT STARTED; then H1c declaration completion, H1d, closeout. H1d and E6 remain BLOCKED.
+34. **H1c-F3 — API FENCE PROPAGATION — DONE + PUSHED, NOT DEPLOYED** (`feat: propagate event type fence from connector
+    runs`). The H1b ownership statement also selects `event_type_fence_generation` (one row observation with the
+    declaration); the eligibility service alone makes the immutable `ConnectorEventTypeFence` (null / non-positive →
+    `ConnectorEventTypeFenceStateException`, 500, never "assume 1"); the orchestrator hands it to
+    `ExecuteAsync(…, fence, ct)`; every production dispatch passes the run's frozen fence to the now fence-required
+    `DispatchAsync`, sent as exactly one `X-Orqentra-Event-Type-Fence` header (body, Authorization and X-Request-Id
+    unchanged; no caller control; never logged). Ingest 409 → `FenceRejected` (DefinitelyNotSent): Odoo sync releases
+    the claim and aborts the run, backfill aborts writing nothing, Business Central marks the claim Transient and aborts
+    without blaming the source; closed reason `event_type_fence_superseded`. Mid-run narrowing never changes a run's
+    fence (deterministic barrier test); the next run reads the new one. **F3 must not be activated as an isolated
+    production step**: ingest does NOT verify or stamp the fence yet, raw Kafka does NOT carry it, validate does NOT
+    read history. V042 unchanged; no V043; no ingest / validate / Kafka-header / declaration-PUT change. Debt: a
+    future non-superuser `orqentra_migrator` needs an approved ownership-transfer model before it may run V042 or any
+    successor with the same ownership pattern.
+35. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F4 — INGEST FENCE ENFORCEMENT**. F5 (validate) NOT
+    STARTED — the raw-Kafka pre-fence backlog gate is mandatory before it; then H1c declaration completion, H1d,
+    closeout. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors.Framework.Dispatch.IngestAuthentication;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Framework.Dispatch;
 
@@ -74,10 +75,21 @@ public sealed class ConnectorRawEventDispatcher(
 
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — the run's frozen event-type fence. Built here from the
+    /// <see cref="ConnectorEventTypeFence"/> the caller holds and from nothing else: no inbound request header,
+    /// body field or configuration value is ever copied onto this request.
+    /// </summary>
+    public const string EventTypeFenceHeader = ConnectorEventTypeFence.HeaderName;
+
     public async Task<ConnectorDispatchResult> DispatchAsync(
-        ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
+        ConnectorRawEvent rawEvent,
+        ConnectorEventTypeFence fence,
+        ConnectorRequestProvenance provenance,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(rawEvent);
+        ArgumentNullException.ThrowIfNull(fence);
 
         var endpoint = ResolveEndpoint();
         var body = Serialize(rawEvent);
@@ -123,6 +135,10 @@ public sealed class ConnectorRawEventDispatcher(
             token.ApplyTo(request.Headers);
             if (requestId is not null)
                 request.Headers.Add(RequestIdHeader, requestId);
+
+            // EXACTLY ONE fence value, constructed from the run's frozen fence. Never logged: the generation is
+            // protocol state, and the classification below logs only the status and the request id.
+            request.Headers.Add(EventTypeFenceHeader, fence.HeaderValue);
 
             var client = httpClientFactory.CreateClient(ClientName);
 
@@ -202,7 +218,8 @@ public sealed class ConnectorRawEventDispatcher(
     /// 202 is acceptance and nothing else. 400/413 blame the EVENT and are terminal for it. 401/403/404
     /// and any unexpected 2xx blame the DEPLOYMENT — they must never mark a source record permanently
     /// failed, because the ledger has no delete and a misconfigured endpoint would poison every record
-    /// it touched. Everything else is a transient service condition.
+    /// it touched. 409 is the ingest event-type fence refusal (H1c-F3): the run is superseded, nothing was
+    /// published. Everything else is a transient service condition.
     ///
     /// <paramref name="requestId"/> is already canonical or null; it is logged so a failed dispatch can be tied to
     /// the operation that made it, and it never influences the verdict.
@@ -234,6 +251,17 @@ public sealed class ConnectorRawEventDispatcher(
             logger.LogWarning(
                 "Ingest refused the dispatch deployment-wide status={Status} request_id={RequestId}", status, requestId);
             return ConnectorDispatchResult.ProtocolFailed();
+        }
+
+        // RUNTIME EVENT-TYPE H1c-F3 — 409 ON THE EVENT ENDPOINT IS THE INGEST FENCE REFUSAL (DF-3), decided by the
+        // status alone (the body is never read). The ingest contract refuses a stale, unknown, missing or malformed
+        // fence BEFORE any raw publish (enforced from H1c-F4; the current ingest never answers 409), so it is
+        // definitely not sent. The fence value is not logged.
+        if (status == (int)HttpStatusCode.Conflict)
+        {
+            logger.LogWarning(
+                "Ingest refused the run's event-type fence; the run is superseded request_id={RequestId}", requestId);
+            return ConnectorDispatchResult.FenceRejected();
         }
 
         logger.LogWarning("Ingest dispatch failed status={Status} request_id={RequestId}", status, requestId);

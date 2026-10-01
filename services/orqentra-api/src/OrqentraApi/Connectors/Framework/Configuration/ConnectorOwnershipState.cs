@@ -131,6 +131,16 @@ public sealed record ConnectorOwnershipRow
     /// </summary>
     public string? EventTypeDefinitionsJson { get; init; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c-F3 — the connector's V042 fence generation column, read in the SAME statement as
+    /// <see cref="EventTypeDefinitionsJson"/>, so a run's fence and the declaration it was admitted against are one
+    /// row observation.
+    ///
+    /// FAIL-CLOSED WHEN ABSENT. Null here is never "generation 1": the execution eligibility service turns it into
+    /// a fence only through <c>ConnectorEventTypeFence.FromPersisted</c>, which refuses null and non-positive values.
+    /// </summary>
+    public long? EventTypeFenceGeneration { get; init; }
+
     public bool HasLegacySnapshot => LegacySnapshot is not null;
 
     /// <summary>

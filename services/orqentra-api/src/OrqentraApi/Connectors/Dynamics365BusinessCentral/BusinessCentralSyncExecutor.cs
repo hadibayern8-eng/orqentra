@@ -4,6 +4,7 @@ using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Dynamics365BusinessCentral;
 
@@ -74,6 +75,7 @@ public sealed class BusinessCentralSyncExecutor(
         ConnectorExecutionContext context,
         BusinessCentralRuntimeConfiguration configuration,
         ConnectorSyncRequest request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -108,7 +110,8 @@ public sealed class BusinessCentralSyncExecutor(
         var runId = await syncState.BeginRunAsync(
             organizationId, connectorId, request.Trigger, configuration.ConfigurationRevision, ct);
 
-        var run = new RunState(organizationId, connectorId, runId, configuration, startedAt, context.Provenance);
+        // H1c-F3: the run's ONE frozen fence, carried with its provenance to every dispatch of every stream.
+        var run = new RunState(organizationId, connectorId, runId, configuration, startedAt, context.Provenance, fence);
 
         try
         {
@@ -164,6 +167,7 @@ public sealed class BusinessCentralSyncExecutor(
         string? globalMessage = null;
         var sourceFailed = false;
         var sourceContacted = false;
+        var fenceSuperseded = false;
         string? streamMessage = null;
 
         foreach (var stream in streams)
@@ -173,6 +177,7 @@ public sealed class BusinessCentralSyncExecutor(
             outcomes.Add(result.Outcome);
             sourceContacted |= result.ContactedSource;
             sourceFailed |= result.Outcome.Incompletion == BusinessCentralStreamIncompletion.SourceFailure;
+            fenceSuperseded |= result.Outcome.Incompletion == BusinessCentralStreamIncompletion.EventTypeFenceSuperseded;
 
             if (result.Outcome.Warning is { } warning)
             {
@@ -195,7 +200,9 @@ public sealed class BusinessCentralSyncExecutor(
         // ── 5. ONE SOURCE OBSERVATION, AFTER THE OUTCOME IS KNOWN ─────────────
         // Never "reachable" early and "unreachable" later in the same run: the two would contradict each
         // other in the connector's history, and the streak counter would be wrong either way.
-        if (sourceFailed || globalAbort)
+        // H1c-F3: a fence refusal is a global abort but NOT a source fact - Business Central answered every page -
+        // so it never records the source as unreachable.
+        if (sourceFailed || (globalAbort && !fenceSuperseded))
         {
             await health.RecordSourceUnreachableAsync(
                 run.OrganizationId, run.ConnectorId,
@@ -408,7 +415,7 @@ public sealed class BusinessCentralSyncExecutor(
             }
 
             var dispatch = await dispatcher.DispatchAsync(
-                BusinessCentralEventMapper.ToRawEvent(run.OrganizationId, run.ConnectorId, row), run.Provenance, ct);
+                BusinessCentralEventMapper.ToRawEvent(run.OrganizationId, run.ConnectorId, row), run.Fence, run.Provenance, ct);
 
             switch (dispatch.Outcome)
             {
@@ -460,6 +467,26 @@ public sealed class BusinessCentralSyncExecutor(
                         counters, terminalThrough,
                         BusinessCentralStreamIncompletion.TransientIngestFailure,
                         dispatch.Message,
+                        GlobalAbort: true);
+                }
+
+                case ConnectorDispatchOutcome.FenceRejected:
+                {
+                    // RUNTIME EVENT-TYPE H1c-F3 - THE RUN IS SUPERSEDED. Ingest refused this run's fence before
+                    // publishing anything. The claim is marked TRANSIENT - the existing "not sent, retry later"
+                    // class - so a later run, admitted under the current generation, re-claims and resends it; it
+                    // is never PermanentRejected (the record is fine) and never retried under this fence. The
+                    // checkpoint cannot pass it, and the whole run stops.
+                    await syncState.MarkFailedAsync(
+                        run.OrganizationId, run.ConnectorId, key, claim.ClaimToken!.Value,
+                        ConnectorClaimFailureClass.Transient, ct);
+
+                    counters = counters with { FailedRecords = counters.FailedRecords + 1 };
+
+                    return new PagePrefix(
+                        counters, terminalThrough,
+                        BusinessCentralStreamIncompletion.EventTypeFenceSuperseded,
+                        ConnectorEventTypeFenceMessages.Superseded,
                         GlobalAbort: true);
                 }
 
@@ -580,7 +607,8 @@ public sealed class BusinessCentralSyncExecutor(
         Guid RunId,
         BusinessCentralRuntimeConfiguration Configuration,
         DateTimeOffset StartedAt,
-        ConnectorRequestProvenance Provenance);
+        ConnectorRequestProvenance Provenance,
+        ConnectorEventTypeFence Fence);
 
     private readonly record struct StreamRun(
         BusinessCentralStreamOutcome Outcome, bool ContactedSource, bool GlobalAbort);

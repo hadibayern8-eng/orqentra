@@ -147,7 +147,7 @@ public sealed class OdooOutboundCompositionTests(ApiWebApplicationFactory factor
                 OdooSyncDispatchHarness.Real(names),
                 NullLogger<OdooModelSyncOrchestrator>.Instance)
             .RunAsync(Guid.NewGuid(), Guid.NewGuid(), "0f2c0000-0000-4000-8000-00000000000c",
-                source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System,
+                source, 7, "fixture-key", "db", null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One,
                 CancellationToken.None);
 
         names.Names.Should().Equal([ConnectorRawEventDispatcher.ClientName],

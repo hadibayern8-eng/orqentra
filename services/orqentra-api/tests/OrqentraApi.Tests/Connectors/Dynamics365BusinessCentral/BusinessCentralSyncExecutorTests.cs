@@ -98,7 +98,7 @@ public sealed class BusinessCentralSyncExecutorTests
     private static Task<ConnectorSyncOutcome> RunAsync(
         Rig rig, BusinessCentralRuntimeConfiguration? configuration = null, CancellationToken ct = default)
         => rig.Executor.ExecuteAsync(
-            Context(), configuration ?? Configuration(), new ConnectorSyncRequest(), ct);
+            Context(), configuration ?? Configuration(), new ConnectorSyncRequest(), TestEventTypeFences.One, ct);
 
     private static void Token(RecordingHttpHandler http) => http.Respond(HttpStatusCode.OK, TokenSuccessBody());
 
@@ -820,7 +820,7 @@ public sealed class BusinessCentralSyncExecutorTests
         rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
         var operation = Operation("req-bc-R");
 
-        await rig.Executor.ExecuteAsync(operation, Configuration(), new ConnectorSyncRequest());
+        await rig.Executor.ExecuteAsync(operation, Configuration(), new ConnectorSyncRequest(), TestEventTypeFences.One);
 
         rig.Ingest.Events.Should().HaveCount(2);
         rig.Ingest.Provenances.Should().HaveCount(2).And.AllSatisfy(p => p.Should().Be(operation.Provenance,
@@ -835,13 +835,13 @@ public sealed class BusinessCentralSyncExecutorTests
         Token(first.Http);
         first.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
         first.Http.Respond(HttpStatusCode.OK, LedgerBody());
-        await first.Executor.ExecuteAsync(Operation("req-run-1"), Configuration(), new ConnectorSyncRequest());
+        await first.Executor.ExecuteAsync(Operation("req-run-1"), Configuration(), new ConnectorSyncRequest(), TestEventTypeFences.One);
 
         var second = Build();
         Token(second.Http);
         second.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
         second.Http.Respond(HttpStatusCode.OK, LedgerBody());
-        await second.Executor.ExecuteAsync(Operation("req-run-2"), Configuration(), new ConnectorSyncRequest());
+        await second.Executor.ExecuteAsync(Operation("req-run-2"), Configuration(), new ConnectorSyncRequest(), TestEventTypeFences.One);
 
         first.Ingest.Provenances.Select(p => p.RequestId).Should().Equal("req-run-1", "req-run-1");
         second.Ingest.Provenances.Select(p => p.RequestId).Should().Equal("req-run-2", "req-run-2");
@@ -859,6 +859,49 @@ public sealed class BusinessCentralSyncExecutorTests
 
         rig.Ingest.Provenances.Should().HaveCount(2)
             .And.AllSatisfy(p => p.Should().Be(ConnectorRequestProvenance.System));
+    }
+
+    // -- RUNTIME EVENT-TYPE H1c-F3: the run's frozen fence -----------------------------------------------------
+
+    [Fact]
+    public async Task EveryRecordOfEveryStream_IsDispatchedUnderTheRunsOneFrozenFence()
+    {
+        var rig = Build();
+        Token(rig.Http);
+        rig.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
+        var fence = TestEventTypeFences.Of(7_340_033);
+
+        await rig.Executor.ExecuteAsync(Context(), Configuration(), new ConnectorSyncRequest(), fence);
+
+        rig.Ingest.Events.Should().HaveCount(2);
+        rig.Ingest.Fences.Should().HaveCount(2).And.AllSatisfy(f => f.Should().BeSameAs(fence,
+            "one fence for the whole run: both streams, every record - nothing re-reads or rebuilds it"));
+    }
+
+    [Fact]
+    public async Task AFenceRefusal_StopsTheWholeRun_MarksTheClaimTransient_AndNeverBlamesTheSource()
+    {
+        var ingest = new RecordingRawEventDispatcher();
+        ingest.Respond(ConnectorDispatchResult.FenceRejected());
+
+        var rig = Build(ingest: ingest);
+        Token(rig.Http);
+        rig.Http.Respond(HttpStatusCode.OK, SalesOrderBody());
+        rig.Http.Respond(HttpStatusCode.OK, LedgerBody());
+
+        var outcome = await RunAsync(rig);
+
+        outcome.Status.Should().Be(ConnectorOperationStatus.Failed, "the run is superseded");
+        outcome.Message.Should().Be(OrqentraApi.Connectors.Framework.EventTypeFence.ConnectorEventTypeFenceMessages.Superseded);
+        rig.Ingest.Events.Should().ContainSingle("nothing more is sent under the superseded fence: no retry, no second stream");
+        rig.Store.Failed.Should().ContainSingle().Which.Class.Should().Be(ConnectorClaimFailureClass.Transient,
+            "definitely not sent and not the record's fault: a later run under the current generation re-claims it");
+        rig.Store.Dispatched.Should().BeEmpty();
+        rig.Store.Advances.Should().BeEmpty("the checkpoint never passes a refused record");
+        rig.Store.Completions.Should().ContainSingle().Which.Error.Should().StartWith("event_type_fence_superseded");
+        rig.Health.Observations.Should().NotContain("unreachable", "Business Central answered every page; this is not a source failure");
+        rig.Health.Observations.Should().NotContain("successful_sync");
     }
 
     private static string ErrorBodyText() => """{"error":{"code":"X","message":"CANARY-VENDOR-MESSAGE"}}""";

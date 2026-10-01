@@ -230,7 +230,7 @@ public sealed class OdooPagedBackfillTests
         var sync = new OdooModelSyncOrchestrator(
             history, new FixedDiscovery(null), OdooSyncDispatchHarness.Real(ingest),
             NullLogger<OdooModelSyncOrchestrator>.Instance, new ManualClock());
-        var outcome = await sync.RunAsync(Guid.NewGuid(), ConnectorId, OrgId, source, 7, "k", "db", null, null, ConnectorRequestProvenance.System,
+        var outcome = await sync.RunAsync(Guid.NewGuid(), ConnectorId, OrgId, source, 7, "k", "db", null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One,
             CancellationToken.None);
 
         ingest.PostedIds().Count(id => id == "1").Should().Be(2, "Backfill and Sync may each deliver the version");
@@ -294,7 +294,7 @@ public sealed class OdooPagedBackfillTests
                         Warnings = [],
                         AvailableFieldsByModel = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal),
                     },
-                });
+                }, TestEventTypeFences.One);
         }
     }
 

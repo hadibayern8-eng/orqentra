@@ -520,18 +520,21 @@ public sealed class OperationalExecutionStructureTests
     }
 
     [Fact]
-    public void TheExecutorContract_TakesExactlyContextConfigurationAndRequest()
+    public void TheExecutorContract_TakesExactlyContextConfigurationRequestAndTheRunsFence()
     {
         var method = typeof(IConnectorOperationExecutor<,,>).GetMethod("ExecuteAsync");
         method.Should().NotBeNull();
 
         var parameters = method!.GetParameters();
-        parameters.Should().HaveCount(4);
+        parameters.Should().HaveCount(5);
         parameters[0].ParameterType.Should().Be(typeof(OrqentraApi.Connectors.Framework.ConnectorExecutionContext));
         parameters[1].ParameterType.Name.Should().Be("TConfiguration",
             "the second parameter is the ALREADY-APPROVED typed runtime configuration");
         parameters[2].ParameterType.Name.Should().Be("TRequest");
-        parameters[3].ParameterType.Should().Be(typeof(CancellationToken));
+        // Runtime Event-Type H1c-F3: the run's frozen fence - required, never optional, never defaulted.
+        parameters[3].ParameterType.Should().Be(typeof(OrqentraApi.Connectors.Framework.EventTypeFence.ConnectorEventTypeFence));
+        parameters[3].HasDefaultValue.Should().BeFalse();
+        parameters[4].ParameterType.Should().Be(typeof(CancellationToken));
     }
 
     // ── THE RUN RESULT EXPOSES NO DECISION INPUTS ─────────────────────────────

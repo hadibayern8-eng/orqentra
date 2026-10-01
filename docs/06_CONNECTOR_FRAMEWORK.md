@@ -9494,5 +9494,170 @@ Four of these probes are caught by the harness alone: reorder, not widened, not 
   `event_type_fence_generation` header. Before validate requires that header, the backlog must be drained or
   accounted for. A valid old backlog must never be dead-lettered merely because validate was upgraded.
 
-**Next: H1c-F3 — API FENCE PROPAGATION**, under separate explicit authorization. F4, F5, H1c declaration completion,
+**Next: H1c-F3 — API FENCE PROPAGATION** *(done — see "Runtime Event-Type H1c-F3" below)*, under separate explicit authorization. F4, F5, H1c declaration completion,
+H1d, the H1 closeout and E6 remain NOT STARTED or BLOCKED.
+
+## Runtime Event-Type H1c-F3 — API fence propagation (DONE IN COMMITTED SOURCE; NOT DEPLOYED)
+
+**What changed.**
+- Every emitting API run now freezes its connector's V042 fence generation at admission.
+- It carries that generation, unchanged, to every ingest dispatch, as `X-Orqentra-Event-Type-Fence`.
+- The API dispatcher reserves ingest HTTP 409 for the future fence refusal.
+
+Ingest does not enforce or stamp the fence yet (that is F4). Validate does not read the history yet (F5).
+
+> **F3 MUST NOT BE ACTIVATED AS AN ISOLATED PRODUCTION STEP.** The current ingest ignores the extra header, so
+> deploying F3 alone is harmless. But it is not a fence: a stale run is still accepted until F4 refuses it, and
+> validate still judges events against the current declaration until F5. Operational cutover remains gated on the
+> full chain (F4, F5, H1c declaration completion, H1d, the H1 closeout), in the E6 order: fence-owner bootstrap →
+> V042 → API → ingest → validate.
+
+### 1. One read, one freeze
+
+**The read.** `PostgresConnectorRepository.GetOwnershipRowAsync`, the H1b ownership statement, now also selects
+`c.event_type_fence_generation`, right beside `c.event_type_definitions::text`.
+- The generation and the declaration are one row observation.
+- No second connector query exists.
+- `orqentra_api`'s existing table-level `SELECT` already covers the column, so no grant changed.
+
+**The freeze.** `ConnectorExecutionEligibilityService` makes the fence there, and only there (a structural guard pins
+this), with `ConnectorEventTypeFence.FromPersisted(row.EventTypeFenceGeneration)`. It sits beside the strictly parsed
+declaration in the resolution.
+
+The orchestrator order is:
+1. Eligibility: the frozen declaration and frozen fence.
+2. `FreezePlanAsync`.
+3. H1b coverage of that declaration.
+4. `ExecuteAsync(context, configuration, frozenRequest, fence, ct)`.
+
+**No refresh.** Nothing re-reads the generation after admission: not after the plan, Vault, the run row, a vendor
+call, a page, a claim or a dispatch. A declaration narrowing committed mid-run advances the persisted generation, but
+the admitted run keeps its frozen value (F4 will refuse it). The next run reads the new one.
+
+**Fail-closed state.** A null, zero or negative persisted generation raises `ConnectorEventTypeFenceStateException`:
+- it is not assumed to be 1;
+- it is not repaired;
+- it is not a coverage refusal and not a source failure.
+
+The exception is deliberately neither `InvalidOperationException` nor `ArgumentException`, so the global filter
+answers 500, the infrastructure arm. A pre-V042 database fails the ownership statement itself, which is also
+fail-closed.
+
+### 2. The fence value
+
+`ConnectorEventTypeFence` (`Connectors/Framework/EventTypeFence/`):
+- It is a sealed class with a private constructor, so there is no `default` and no implicit generation.
+- It holds only `Generation` (>= 1) and `HeaderValue`, the invariant base-10 digits.
+- `ToString()` never renders the number.
+
+### 3. The contracts (enforced by the compiler, pinned by reflection)
+
+- **Dispatch:** `IConnectorRawEventDispatcher.DispatchAsync(ConnectorRawEvent, ConnectorEventTypeFence, ConnectorRequestProvenance, CancellationToken)`.
+  The fence is required and non-nullable. There is no overload, no default and no header dictionary.
+- **Execution:** `IConnectorOperationExecutor.ExecuteAsync(context, configuration, request, ConnectorEventTypeFence fence, ct)`.
+  Every executor receives it. Non-emitting ones (discovery, `reset_sync_state`) have no dispatcher and never use it.
+- **Every production dispatch** passes its run's frozen fence: Odoo sync's `fence`, Odoo backfill's `fence` and
+  Business Central's `run.Fence`. The three call sites are an exact inventory, so a new emitting executor must be
+  added there deliberately.
+- **Funnels:** the scheduler, the legacy and generic routes and the Business Central adapter all converge on the same
+  orchestrator. None of them can mint a fence.
+
+### 4. Transport
+
+- **Exactly one header:** `X-Orqentra-Event-Type-Fence: <generation>`, built only in `ConnectorRawEventDispatcher`
+  from the run's fence.
+- **Never in** a query parameter or the body (the body is byte-identical across generations).
+- **Unchanged:** `Authorization`, `X-Request-Id` and the payload schema.
+- **Same value on every attempt** of the run; the dispatcher still has no retry of its own.
+- **No caller control.**
+  - No controller, DTO, middleware or filter touches the fence.
+  - An HTTP test sends a forged header and fence-like body fields on the public sync route and proves:
+    - only the persisted generation reaches the internal header;
+    - neither value appears in the response, an event body or the run history.
+- **Never logged:** a guard pins that no production log call takes the fence or its generation as an argument.
+
+### 5. 409 → `FenceRejected`
+
+`ConnectorDispatchOutcome.FenceRejected` is a new closed outcome, appended last.
+- **Pairing:** its factory pairs it only with `DefinitelyNotSent`, because the ingest contract refuses a fence before
+  any raw publish. The current ingest never answers 409 (verified), so the mapping is truthful today.
+- **Scope:** it applies only to the event-ingest dispatcher. Every other status keeps its mapping exactly; this is
+  pinned by an 18-status theory.
+- **Run reason:** a refused run closes with `ConnectorEventTypeFenceMessages.Superseded`
+  (`event_type_fence_superseded: …`). The reason never includes the generation.
+
+| Path | On `FenceRejected` |
+|---|---|
+| Odoo sync | The claim is **released**, using the same fenced write as the affirmative never-sent pair. The model and the whole run stop. No later row, page or model runs, and the stopped page writes no watermark, so the cursor never passes the refused record. The run ends `failed` with the closed reason and **no health write**. The next run resends it under the new generation. A contradictory pair (`FenceRejected` with `PossiblyDelivered`) is not a refusal and retains. |
+| Odoo backfill | The backfill stops: no later record, page or model. Nothing is written, because backfill holds no claim, so every unsent record stays republishable by a new backfill. Status `failed` with the closed reason. The `backfill_started` request-intent audit is unchanged and never carries the fence. |
+| Business Central | The claim is marked **Transient**, the existing "not sent, retry later" class, never Permanent. The checkpoint cannot pass the record. The whole run stops: `EventTypeFenceSuperseded` is a global abort, so the run is Failed. Health is **never** set to source unreachable, because the vendor answered. |
+
+### 6. Tests and probes
+
+Tests:
+- `EventTypeFencePropagationTests`. It runs the real orchestrator, eligibility, Odoo sync executor and model sync, and
+  covers:
+  - the value object and transport;
+  - the 409 mapping and the full status theory;
+  - no logging;
+  - the single read and the paginated freeze barrier;
+  - corrupt generations;
+  - `FenceRejected` handling for sync and backfill;
+  - `reset_sync_state`.
+- `EventTypeFenceWiringGuardTests`, the permanent guards.
+- Business Central executor fence tests, and the HTTP caller-control canary in `BusinessCentralSyncApiTests`.
+- `EventTypeFenceOwnershipReadRlsTests`, which is DB-backed: the real repository as `orqentra_api` on disposable V042
+  reads generation 1, sees 2 after a committed narrowing, and is invisible to another tenant.
+
+Existing pins were updated deliberately:
+- the factory set and enum order (`FenceRejected` appended);
+- the 409 rows removed from three status theories (409 now has its own contract);
+- the executor parameter pin;
+- the orchestrator call string;
+- the expected dispatch header set;
+- the F2 production-source guard (only the API ownership read may name the generation column).
+
+Mutation probes: 27 probes were run, and all 27 were caught; every file was restored byte-identically. The probes were:
+- the generation omitted from the ownership SELECT;
+- a second generation read added;
+- generation 1 used as a default;
+- the generation refreshed mid-run;
+- a different fence used on later pages;
+- the fence made optional on dispatch;
+- the fence omitted by Odoo sync, by backfill, or by Business Central;
+- the fence object rebuilt;
+- a scheduler bypass;
+- the header omitted, renamed, or duplicated;
+- the fence placed in the body;
+- an inbound header trusted;
+- 409 mapped to transient, or marked PossiblyDelivered;
+- a same-run retry after `FenceRejected`;
+- `FenceRejected` treated as a source failure;
+- the fence logged;
+- ingest, raw Kafka, or validate modified early;
+- V042 changed;
+- V043 created.
+
+### 7. Unchanged by F3
+
+| Area | Changed by F3? |
+|---|---|
+| ingest production code | No |
+| raw Kafka headers | No |
+| validate | No |
+| E1 / E5 | No |
+| declaration PUT | No |
+| discovery | No |
+| V042 | No (`5eca2401…5225`) |
+
+V043 does not exist. Nothing was deployed or applied to real development.
+
+**Recorded debt:**
+- **Raw-Kafka pre-fence backlog.** Before F5 makes `event_type_fence_generation` mandatory on raw Kafka, a valid
+  pre-F4 backlog must be drained or accounted for. It must never be dead-lettered merely because validate was
+  upgraded.
+- **Non-superuser `orqentra_migrator`.** A future non-superuser migrator needs an approved ownership-transfer model
+  before it may run V042, or any successor with the same ownership pattern.
+
+**Next: H1c-F4 — INGEST FENCE ENFORCEMENT**, under separate explicit authorization. F5, H1c declaration completion,
 H1d, the H1 closeout and E6 remain NOT STARTED or BLOCKED.

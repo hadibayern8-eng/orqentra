@@ -8,6 +8,7 @@ using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using Xunit;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Composition;
 
@@ -56,7 +57,7 @@ public sealed class OperationalExecutionCompositionTests
 
         public Task<ProbeResult> ExecuteAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
-            ProbeRequest request, CancellationToken ct = default)
+            ProbeRequest request, ConnectorEventTypeFence fence, CancellationToken ct = default)
             => Task.FromResult(new ProbeResult());
     }
 

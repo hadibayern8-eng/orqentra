@@ -5,6 +5,7 @@ using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using Xunit;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -75,7 +76,7 @@ public sealed class ConnectorOperationOrchestratorTests
         public Task<TestResult> ExecuteAsync(
             ConnectorExecutionContext context,
             OdooRuntimeConfiguration configuration,
-            TestRequest request,
+            TestRequest request, ConnectorEventTypeFence fence,
             CancellationToken ct = default)
         {
             Invocations++;
@@ -503,7 +504,7 @@ public sealed class ConnectorOperationOrchestratorTests
 
         public Task<TestResult> ExecuteAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
-            TestRequest request, CancellationToken ct = default)
+            TestRequest request, ConnectorEventTypeFence fence, CancellationToken ct = default)
         {
             onExecute();
             return Task.FromResult(new TestResult());
@@ -558,7 +559,7 @@ public sealed class ConnectorOperationOrchestratorTests
 
         public Task<TestResult> ExecuteAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
-            TestRequest request, CancellationToken ct = default)
+            TestRequest request, ConnectorEventTypeFence fence, CancellationToken ct = default)
             => throw new TimeoutException("the source went away");
     }
 

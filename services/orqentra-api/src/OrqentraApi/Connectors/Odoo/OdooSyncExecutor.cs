@@ -4,6 +4,7 @@ using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -113,6 +114,7 @@ public sealed class OdooSyncExecutor(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,
         OdooSyncExecution request,
+        ConnectorEventTypeFence fence,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -152,7 +154,7 @@ public sealed class OdooSyncExecutor(
 
         try
         {
-            return await RunAsync(organizationId, connectorId, configuration, request.Request, frozenPlan, context.Provenance, ct);
+            return await RunAsync(organizationId, connectorId, configuration, request.Request, frozenPlan, context.Provenance, fence, ct);
         }
         finally
         {
@@ -169,6 +171,7 @@ public sealed class OdooSyncExecutor(
         ConnectorSyncRequest request,
         OdooSyncPlan plan,
         ConnectorRequestProvenance provenance,
+        ConnectorEventTypeFence fence,
         CancellationToken ct)
     {
         var config    = RuntimeAsLegacyMap(runtime);
@@ -267,7 +270,7 @@ public sealed class OdooSyncExecutor(
             var outcome = await modelSync.RunFrozenAsync(
                 plan, syncRunId, connectorId, organizationId,
                 client!, uid, apiKey, db,
-                connTz, connDtFmt, provenance, ct);
+                connTz, connDtFmt, provenance, fence, ct);
 
             // Stale dispatch detection: if every record was skipped as a duplicate and nothing
             // was dispatched, check whether ClickHouse actually has any events. If not, the
@@ -331,10 +334,13 @@ public sealed class OdooSyncExecutor(
                 outcome.TotalDispatched, outcome.TotalSkipped, outcome.TotalFailed,
                 outcome.FallbackMode);
 
+            // H1c-F3: a run whose frozen fence ingest refused records the closed superseded reason (never the
+            // generation) and nothing else; it wrote no health above, because it is not a source failure.
             await historyRepository.FinishRunAsync(
                 syncRunId, organizationId, multiStatus,
                 outcome.TotalFetched, outcome.TotalDispatched,
-                outcome.TotalSkipped, outcome.TotalFailed, null, ct);
+                outcome.TotalSkipped, outcome.TotalFailed,
+                outcome.FenceSuperseded ? ConnectorEventTypeFenceMessages.Superseded : null, ct);
             finished = true;
 
             return new OdooSyncResult(

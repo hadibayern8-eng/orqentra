@@ -345,7 +345,7 @@ public sealed class OdooOperationBudgetTests
     [InlineData(403)]
     [InlineData(404)]
     [InlineData(405)]
-    [InlineData(409)]
+    // 409 is excluded since H1c-F3: it is the ingest fence refusal (definitely not sent), pinned in EventTypeFencePropagationTests.
     [InlineData(422)]
     [InlineData(429)]
     // 5xx: ingest's own producer failure looks exactly like a gateway's
@@ -556,7 +556,7 @@ public sealed class OdooOperationBudgetTests
     [InlineData(201)]
     [InlineData(204)]
     [InlineData(400)]
-    [InlineData(409)]
+    // 409 is excluded since H1c-F3: it is the ingest fence refusal (definitely not sent), pinned in EventTypeFencePropagationTests.
     [InlineData(429)]
     [InlineData(500)]
     [InlineData(502)]
@@ -622,6 +622,7 @@ public sealed class OdooOperationBudgetTests
                 ConfigurationRevision = 5,
             },
             default,
+            TestEventTypeFences.One,
             ct);
     }
 
@@ -695,7 +696,7 @@ public sealed class OdooOperationBudgetTests
                     NullLogger<OdooModelSyncOrchestrator>.Instance, TimeProvider.System,
                     OdooScanLimits.Default with { ModelTimeBudget = ModelBudget })
                 .RunAsync(Guid.NewGuid(), ConnectorId, OrgId, Source, 7, "fixture-key", "db",
-                    null, null, ConnectorRequestProvenance.System, ct);
+                    null, null, ConnectorRequestProvenance.System, TestEventTypeFences.One, ct);
         }
 
         public string KeyFor(int id) => OdooBudgetKeys.For(OrgId, ConnectorId, Source, id);
@@ -764,7 +765,7 @@ public sealed class OdooOperationBudgetTests
                         AvailableFieldsByModel =
                             new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal),
                     },
-                });
+                }, TestEventTypeFences.One);
         }
     }
 }

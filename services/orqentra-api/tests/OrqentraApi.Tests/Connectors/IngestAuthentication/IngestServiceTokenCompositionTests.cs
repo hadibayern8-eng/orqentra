@@ -164,7 +164,7 @@ public sealed class IngestServiceTokenCompositionTests(ApiWebApplicationFactory 
             SourceSystem = "odoo",
             SourceRaw = "sale.order",
             Payload = new JsonObject(),
-        }, ConnectorRequestProvenance.System);
+        }, TestEventTypeFences.One, ConnectorRequestProvenance.System);
 
         result.Should().Be(ConnectorDispatchResult.Accepted());
         tokens.Organizations.Should().Equal(S4.OrgA);

@@ -172,6 +172,6 @@ public sealed class OdooRequestIdPropagationTests
                     Warnings = [],
                     AvailableFieldsByModel = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal),
                 },
-            });
+            }, TestEventTypeFences.One);
     }
 }

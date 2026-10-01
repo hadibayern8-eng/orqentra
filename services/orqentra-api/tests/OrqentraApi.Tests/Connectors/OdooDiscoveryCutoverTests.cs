@@ -9,6 +9,7 @@ using OrqentraApi.Connectors.Models;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 using Xunit;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -515,7 +516,7 @@ public sealed class OdooDiscoveryCutoverTests
 
         public Task<OdooDiscoverySnapshot> ExecuteAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
-            OdooDiscoveryRequest request, CancellationToken ct = default)
+            OdooDiscoveryRequest request, ConnectorEventTypeFence fence, CancellationToken ct = default)
         {
             Invocations++;
             return Task.FromResult(Placeholder(context.OrganizationId));
@@ -565,7 +566,7 @@ public sealed class OdooDiscoveryCutoverTests
 
         public Task<OdooDiscoverySnapshot> ExecuteAsync(
             ConnectorExecutionContext context, OdooRuntimeConfiguration configuration,
-            OdooDiscoveryRequest request, CancellationToken ct = default)
+            OdooDiscoveryRequest request, ConnectorEventTypeFence fence, CancellationToken ct = default)
         {
             Seen = context;
             return Task.FromResult(Placeholder(context.OrganizationId));

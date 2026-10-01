@@ -9,6 +9,7 @@ using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Adapters;
 using OrqentraApi.Secrets;
 using OrqentraApi.Tests.Events;
+using OrqentraApi.Connectors.Framework.EventTypeFence;
 
 namespace OrqentraApi.Tests.Connectors;
 
@@ -503,10 +504,15 @@ public sealed class OdooBackfillDispatcherConvergenceTests
 
         public int Calls { get; private set; }
 
+        /// <summary>H1c-F3: the fence each dispatch carried.</summary>
+        public List<ConnectorEventTypeFence> Fences { get; } = [];
+
         public Task<ConnectorDispatchResult> DispatchAsync(
-            ConnectorRawEvent rawEvent, ConnectorRequestProvenance provenance, CancellationToken ct = default)
+            ConnectorRawEvent rawEvent, ConnectorEventTypeFence fence, ConnectorRequestProvenance provenance,
+            CancellationToken ct = default)
         {
             Calls++;
+            Fences.Add(fence);
             return Task.FromResult(_answer(rawEvent));
         }
     }
@@ -642,6 +648,7 @@ public sealed class OdooBackfillDispatcherConvergenceTests
                         AvailableFieldsByModel = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal),
                     },
                 },
+                TestEventTypeFences.One,
                 ct);
         }
     }
