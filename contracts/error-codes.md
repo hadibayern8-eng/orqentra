@@ -38,6 +38,7 @@ Standard machine-readable error codes used across all Orqentra API responses and
 | `CONNECTOR_NOT_FOUND` | 404 | Connector ID does not exist for this org |
 | `CONNECTOR_DISABLED` | 422 | Connector exists but is currently disabled |
 | `CONNECTOR_UNKNOWN_EVENT_TYPE` | 422 | Event type not declared in connector's event type contract |
+| `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` | 409 | A sync / backfill RUN was refused at admission, before any source work: the connector's stored `event_type_definitions` do not cover every event type the frozen run plan can emit (reason `missing_types`, `declaration_unusable` or `coverage_undeterminable`; the message lists only the missing catalog identifiers). Runtime Event-Type H1b. Distinct from the per-event pipeline refusal `CONNECTOR_UNKNOWN_EVENT_TYPE`. |
 | `CONNECTOR_CREDENTIAL_INVALID` | 422 | Vault credential reference failed to resolve or authenticate |
 | `CONNECTOR_TEST_FAILED` | 422 | test_connection check returned unreachable or auth failure |
 | `UNSUPPORTED_CONNECTOR_SOURCE` | 409 | Connector's persisted source_system has no registered adapter |

@@ -745,7 +745,8 @@ public sealed class OdooSyncDispatcherConvergenceTests
     /// </param>
     [Theory]
     [InlineData("OdooModelSyncOrchestrator.cs", "IConnectorRawEventDispatcher")]
-    [InlineData("OdooSyncExecutor.cs",          "modelSync.RunAsync")]
+    // H1b: the executor now runs the plan frozen at admission (RunFrozenAsync); the anchor follows the real call.
+    [InlineData("OdooSyncExecutor.cs",          "modelSync.RunFrozenAsync")]
     public void TheModernSyncFiles_HoldNoHttpTransportCapability(string file, string mustContain)
     {
         var code = CodeWithoutComments(ProductionSource(file));

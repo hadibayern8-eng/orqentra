@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 
@@ -87,6 +88,14 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
                 [new ApiError("AMBIGUOUS_CONNECTOR_INSTANCE",
                     $"{acie.Message} Candidate connector ids: " +
                     string.Join(", ", acie.CandidateConnectorIds))]),
+
+            // RUNTIME EVENT-TYPE H1b (D-H1-2). A run refused at admission because the connector's stored
+            // event_type_definitions do not cover what the frozen run can emit. 409: the connector's STATE
+            // conflicts with the operation, and nothing was attempted. The message carries only the closed
+            // reason and the missing catalog identifiers — never model names, configuration, credentials or
+            // the stored declaration. Distinct from the per-event pipeline code CONNECTOR_UNKNOWN_EVENT_TYPE.
+            ConnectorEventTypeCoverageIncompleteException cov => (StatusCodes.Status409Conflict,
+                [new ApiError(cov.ErrorCode, cov.Message)]),
 
             ValidationException ve => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("VALIDATION_ERROR", ve.Message)]),

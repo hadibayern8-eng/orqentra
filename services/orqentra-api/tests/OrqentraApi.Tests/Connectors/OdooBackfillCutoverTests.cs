@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -552,6 +553,9 @@ public sealed class OdooBackfillCutoverTests
         PollingIntervalSec = 300,
         Version = "17.0",
         Enabled = true,
+        // H1b: every rig backfill plan here is ["sale.order"] (explicit, or the no-snapshot fallback), so the smallest
+        // truthful declaration is exactly that adapter's three types.
+        EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
         CreatedAt = DateTimeOffset.UtcNow,
         UpdatedAt = DateTimeOffset.UtcNow,
     };

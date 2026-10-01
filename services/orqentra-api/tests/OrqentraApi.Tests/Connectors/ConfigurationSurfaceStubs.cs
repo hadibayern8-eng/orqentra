@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework.Configuration;
 
@@ -104,6 +105,8 @@ public sealed class StubConfigurationRepository : IConnectorConfigurationReposit
             LegacySnapshot = row.LegacySnapshot,
             LegacyRuntimeHint = row.LegacyHint,
             GenericRuntimeHint = row.GenericHint,
+            // Runtime Event-Type H1b: the record's stored declaration, as the real single-statement read returns it.
+            EventTypeDefinitionsJson = CoverageTestSupport.DeclarationJson(record?.EventTypeDefinitions),
         });
     }
 

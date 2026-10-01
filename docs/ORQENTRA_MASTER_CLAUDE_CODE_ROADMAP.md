@@ -106,7 +106,11 @@ documentation-only commits do not move the functional baseline.
 >   authority, Odoo `EmittableEventTypes` + frozen-plan calculation, Business Central enabled-stream calculation;
 >   code-evolution invariants ACTIVE in tests; no runtime path consults it (permanent guard). D-H1-1…D-H1-5 APPROVED
 >   (D-H1-3 amended).
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1b — EXECUTION ADMISSION GUARD**. H1c, H1d NOT STARTED.
+> - **DONE + PUSHED (ACTIVE IN COMMITTED SOURCE, NOT DEPLOYED):** **H1b — EXECUTION ADMISSION GUARD**: every emitting
+>   run is coverage-checked before source work (409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, configuration fault).
+>   The declaration-replacement / in-flight narrowing race is still OPEN.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY
+>   COVERAGE REPORT**. H1d NOT STARTED.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until H1b, H1c, H1d and the H1
 >   closeout are DONE and verified (D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -252,8 +256,9 @@ Event-type workstream
            E5 commit                          b3a5eb0 — DONE + PUSHED
            Runtime Event-Type H1 design       DONE — documentation-only (coverage guard; V042 NOT required)
            H1a coverage authority             DONE + PUSHED — pure; code-evolution invariants ACTIVE in tests; NOT WIRED
-           H1b execution admission guard      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           H1c / H1d / H1e                    NOT STARTED (declaration guard, fleet preflight, closeout)
+           H1b execution admission guard      DONE + PUSHED — every emitting run coverage-checked before source work
+           H1c declaration guard + audit      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (in-flight narrowing race OPEN)
+           H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -4922,8 +4927,20 @@ permissive placeholders.
     APPROVED; D-H1-3 amended: narrowing is blocked while ANY execution can still emit a removed type — lease age alone
     is not enough unless H1c proves expired runs are fenced from publishing. 14 / 14 mutations caught; full API
     4411 total / 3992 passed / 0 failed / 419. No runtime behaviour, database, migration or real-development change; V041 head; V042 absent.
-26. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1b — EXECUTION ADMISSION GUARD**. H1c and H1d NOT
-    STARTED. E6 remains BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified.
+26. **H1b** was NEXT at H1a. *(Superseded by items 27–28.)*
+27. **H1b — EXECUTION ADMISSION GUARD — DONE + PUSHED** (`feat: guard connector execution event type coverage`).
+    Every emitting run (Odoo sync — manual, legacy route, scheduler; Odoo backfill rebuild / force-republish / dry run
+    with explicit entities as supplied; Business Central sync) is coverage-checked by the generic orchestrator AFTER
+    eligibility and a read-only plan freeze and BEFORE any Vault, vendor, run-row, claim, cursor or dispatch work; the
+    declaration comes from the same ownership-row read; the executor runs the FROZEN request (Odoo's snapshot is read
+    once, before the run row, and never again). Refusal: 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` + configuration
+    fault, no pipeline traffic; transient snapshot / DB failures throw. `reset_sync_state` and discovery are
+    non-emitting. `backfill_started` stays a REQUEST-INTENT audit before eligibility / coverage (the one approved
+    exception). Fixtures reconciled to the smallest truthful declarations; contention waits bounded. 26 / 26 mutations
+    caught; full API 4442 total / 4022 passed / 0 failed / 420. **The declaration-replacement / in-flight narrowing race is still OPEN (H1c).**
+    Not deployed; V041 head; V042 absent.
+28. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY
+    COVERAGE REPORT**. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

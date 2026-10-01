@@ -8726,4 +8726,155 @@ composition root mentions coverage. H1b / H1c / H1d must amend its allowlist in 
   (case-insensitive), so the H1a folders are named `EventTypeCoverage/`.
 
 **Next: H1b — EXECUTION ADMISSION GUARD**, under separate explicit authorization. H1c and H1d are NOT STARTED. E6
-remains BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified.
+remains BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified. *(Update: H1b is DONE — see the next
+section; NEXT is H1c.)*
+
+
+## Runtime Event-Type H1b — execution admission guard (DONE; ACTIVE IN COMMITTED SOURCE, NOT DEPLOYED)
+
+*The H1a authority is now MOUNTED at run admission in committed source. No declaration writer, discovery response,
+operator tool, migration, role, credential or deployment changed. Real-development enforcement is NOT ACTIVE (E3/E4
+not deployed, the API not redeployed by this slice). V041 is the head; V042 is absent. **H1c is NOT STARTED, so the
+declaration-replacement / in-flight narrowing race is still OPEN; H1d and the H1 closeout are NOT STARTED; E6 is
+BLOCKED.***
+
+### The admission order (every emitting run)
+
+`ConnectorOperationOrchestrator.RunAsync`:
+
+1. operational eligibility — ONE ownership-row read, which now also returns `event_type_definitions`;
+2. blocked / not found → return (nothing is frozen);
+3. ordinal source-identity check;
+4. **`executor.FreezePlanAsync`** — read-only: no Vault, vendor, run row, claim, cursor or dispatch;
+5. **coverage** — if the frozen plan emits, `IConnectorEventTypeCoverageAdmission.AdmitAsync(declaration-from-step-1,
+   producible)`, once per run;
+6. `executor.ExecuteAsync` with the approved configuration and the **frozen request** (never the caller's original).
+
+- `FreezePlanAsync` is a REQUIRED member of `IConnectorOperationExecutor`, so a new executor cannot forget it (compile
+  error).
+- `ConnectorRunPlan<TRequest>` is `Emitting(frozenRequest, producible)` or `NonEmitting(request)`.
+- The declaration is strictly parsed by H1a's `StrictEventTypeDeclaration` from the SAME row read as the revision
+  facts (`ConnectorOwnershipRow.EventTypeDefinitionsJson`; a row built without it parses as unusable — fail closed).
+  There is no second connector query.
+
+| executor | plan | producible |
+|---|---|---|
+| `OdooSyncExecutor` (manual, legacy route, scheduler — all via `OdooConnectorService.SyncNowAsync`) | **moved earlier**: `OdooModelSyncOrchestrator.FreezePlanAsync` reads the latest snapshot ONCE, before the lock, Vault and the run row; `OdooSyncPlan` keeps the unchanged policy (latest by `discovered_at` whatever its status; missing / `failed` → `sale.order` fallback; recommended ∧ accessible; first entry's fields) | `OdooProducibleEventTypes.ForFrozenPlan(plan.TargetModels)` |
+| `OdooBackfillExecutor` rebuild / force-republish / dry run | the plan already frozen by `OdooBackfillService` (explicit `entities` honoured as requested, D-H1-4) | `ForFrozenPlan(request.Plan.Models)` |
+| `OdooBackfillExecutor` `reset_sync_state` | — | **non-emitting** (clears dedup state only; no Vault, source or dispatch) |
+| `BusinessCentralSyncExecutor` | the approved configuration's stream toggles | `BusinessCentralProducibleEventTypes.ForConfiguration` |
+| `OdooDiscoveryExecutor`, `BusinessCentralDiscoveryExecutor` | — | **non-emitting** |
+
+**The frozen plan runs:**
+
+- The Odoo sync request is now `OdooSyncExecution { Request, Plan }`. `ExecuteAsync` refuses to run without a frozen
+  plan, and `OdooModelSyncOrchestrator.RunFrozenAsync` runs exactly its models and field sets, reading no snapshot.
+- A discovery snapshot that lands after admission changes the NEXT run only.
+- The snapshot-reading `RunAsync` overload remains for direct model-sync tests; no production file calls it (guarded).
+
+### Refusal
+
+- **Error:** `ConnectorEventTypeCoverageIncompleteException` → `GlobalExceptionFilter` → **409
+  `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`** (D-H1-2).
+  - The message carries the closed reason (`missing_types | declaration_unusable | coverage_undeterminable`) and the
+    missing catalog identifiers, ordinal-sorted.
+  - It carries no model name, configuration, URL, credential, field list or stored JSON.
+  - It is not an `InvalidOperationException`, so the legacy backfill route's 400 `BACKFILL_FAILED` mapping does not
+    relabel it; both routes answer 409.
+  - The scheduler logs it through its existing closed catch.
+- **Health:** `RecordConfigurationFaultAsync` (D-H1-5) with a fixed sentence plus the reason — never a
+  source-unreachable observation. A failing health write is logged by exception type and the 409 stands.
+- **Side effects:** none before the refusal — no Vault presence check or read, no source client, no run row, no claim,
+  no cursor / dedup mutation, no dispatch, therefore no pipeline event and no validate DLQ record.
+- **Transient failures** (snapshot / database read at plan freeze) THROW unchanged — never a 409, never a health write.
+
+### `backfill_started` — the one approved exception
+
+The `backfill_started` audit is a fail-closed **REQUEST-INTENT** audit. It is intentionally written BEFORE eligibility
+and coverage: it records that an operator requested a backfill, including requests later refused by state or by coverage.
+
+It is the sole approved exception to the earlier shorthand "no backfill audit before coverage". It is not source work,
+a run row, a dispatch, a Vault read, vendor contact, a cursor / state mutation or a pipeline publication — all of
+which remain coverage-gated.
+
+### Fixture reconciliation (tests only)
+
+Test connectors that never declared what they ran now declare the SMALLEST TRUTHFUL set, derived from H1a
+(`CoverageTestSupport.OdooDefinitionsForPlan` / `SaleOrderFallbackDefinitions` / `BusinessCentralRequiredDefinitions`),
+never all 32 types:
+
+- **Odoo service / sync / backfill / missing-credential / Vault-runtime / state-ownership / request-id / paged-sync
+  rigs:** plan = `sale.order` (no-snapshot fallback or explicit) → `sale_order_cancelled`, `sale_order_confirmed`,
+  `sale_order_created`.
+- **Business Central record builder:** the required pair.
+- **Real-PostgreSQL sync and backfill harnesses:** `['sale_order_created']` → the three `sale.order` types.
+- **In-memory configuration doubles:** now carry the record's declaration into the ownership row, as the real
+  statement does.
+
+**Intent preserved:**
+
+- Two run-finalization tests that used a discovery fault as their "after run start" failure now fail at the credential
+  read, because H1b moved discovery before the run row.
+- A new test pins a discovery failure at plan freeze as transient (no run row, no Vault).
+- `OdooSyncDispatcherConvergenceTests`' positive anchor follows the real call (`modelSync.RunFrozenAsync`).
+
+### Hang prevention
+
+Contention tests waited unboundedly for a run to reach the source; an admission refusal left the host hung.
+`TestStageWaits.ReachAsync` bounds every such wait (10 s) and fails with the run's own exception if it ends first.
+`TestStageWaitsTests` proves both the early-refusal and the no-progress cases fail instead of hanging.
+
+### Evidence
+
+- **New tests:**
+  - `ExecutionAdmissionCoverageTests` — the real chain:
+    - covered fallback runs the frozen plan with one discovery read and one admission;
+    - missing / unusable / undeterminable refusals with zero source side effects and a configuration fault;
+    - a wider discovery plan is refused until declared;
+    - snapshot failure is transient;
+    - the discovery race;
+    - explicit / multi-entity / adapterless backfill;
+    - `reset_sync_state` is exempt;
+    - the scheduled trigger;
+    - 409 mapping and five planted canaries.
+  - `BusinessCentralSyncApiTests` — over HTTP: under-coverage returns 409 before run / Vault / Entra / dispatch; the
+    toggle-specific producible set; the required pair covers every combination.
+  - `EventTypeCoverageWiringGuardTests` replaces H1a's not-wired guard: orchestrator order, the one row read, every
+    executor classified, `reset_sync_state` the only exempt backfill mode, the Odoo plan never re-derived, every entry
+    path through the funnel, coverage symbols only at admission (not per record, discovery or declaration writers),
+    no bypass.
+  - `BackfillCutoverLiveRlsTests.ACoverageRefusedBackfill_IsAudited_Refused409_AndChangesNothing` — real PostgreSQL,
+    infrastructure-gated.
+- **Full `OrqentraApi.Tests`** (16 shards, E3-closeout isolation): 4442 total / 4022 passed / 0 failed / 420 infrastructure-gated skips.
+- **Non-vacuity:** 26 mutations, all CAUGHT, every file restored byte-identically:
+  - skip H1 on Odoo sync;
+  - coverage after execution;
+  - snapshot recomputed after coverage;
+  - whole catalog instead of the plan;
+  - one adapter ignored;
+  - under-coverage allowed;
+  - 200 instead of 409;
+  - the wrong code;
+  - a snapshot failure turned into a 409;
+  - Vault before coverage;
+  - explicit backfill exempted;
+  - explicit entities filtered;
+  - the scheduler trigger exempted;
+  - legacy route and scheduler bypassing the funnel;
+  - Business Central guard skipped;
+  - a disabled stream included;
+  - the refusal swallowed (events reach the pipeline);
+  - a model-name canary exposed;
+  - a bypass environment variable;
+  - an empty declaration accepted;
+  - fixtures missing a `sale.order` or Business Central required type;
+  - the request audit removed;
+  - a run row before coverage;
+  - an unbounded contention wait.
+
+**STILL OPEN — H1c.** H1b reads ONE declaration at admission. A `PUT /v1/connectors/{id}` that narrows the declaration
+while a run is in flight is not prevented yet (H1c: locked, audited replacement, and the D-H1-3 in-flight rule).
+H1 is NOT complete and E6 is NOT safe.
+
+**Next: H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY COVERAGE REPORT**, under separate explicit
+authorization. H1d and the H1 closeout are NOT STARTED; E6 remains BLOCKED.

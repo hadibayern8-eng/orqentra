@@ -120,6 +120,17 @@ public sealed record ConnectorOwnershipRow
     /// </summary>
     public required IReadOnlyDictionary<string, string>? GenericRuntimeHint { get; init; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — the stored <c>event_type_definitions</c> column text, read in this SAME statement
+    /// so coverage is decided on the same row version as eligibility. Untrusted persisted state: it is only ever
+    /// parsed by <c>StrictEventTypeDeclaration</c>, never returned to a caller.
+    ///
+    /// FAIL-CLOSED WHEN ABSENT. The production repository always sets it. A row built for another purpose (the
+    /// operator tools derive ownership only) may leave it null, which parses as an UNUSABLE declaration — so such a
+    /// row can never be admitted to an emitting run.
+    /// </summary>
+    public string? EventTypeDefinitionsJson { get; init; }
+
     public bool HasLegacySnapshot => LegacySnapshot is not null;
 
     /// <summary>

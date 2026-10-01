@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework;
 using FluentAssertions;
@@ -99,6 +100,8 @@ public sealed class OdooMissingCredentialTests
     {
         var record = new ConnectorRecord
         {
+            // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+            EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
             ConnectorId    = Guid.NewGuid(),
             OrganizationId = OrgId,
             ConnectorType  = "erp",

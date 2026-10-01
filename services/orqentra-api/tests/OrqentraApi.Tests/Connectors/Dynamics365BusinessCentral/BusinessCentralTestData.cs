@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -254,6 +255,9 @@ internal static class BusinessCentralTestData
         AuthMethod = authMethod,
         TransportMode = transportMode,
         PollingIntervalSec = 900,
+        // H1b: a valid Business Central connector declares the REQUIRED pair (registration refuses less); the
+        // producible set stays toggle-specific and the declaration safely over-covers it.
+        EventTypeDefinitions = CoverageTestSupport.BusinessCentralRequiredDefinitions(),
         CredentialRef = CanonicalReference(organizationId, connectorId),
         Version = "1",
         Enabled = true,

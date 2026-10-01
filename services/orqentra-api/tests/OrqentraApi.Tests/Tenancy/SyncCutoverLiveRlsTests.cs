@@ -90,12 +90,12 @@ public sealed class SyncCutoverLiveRlsTests
         var sp = scope.ServiceProvider;
 
         sp.GetRequiredService<IConnectorOperationOrchestrator<
-                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>()
+                OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>>()
             .Should().BeOfType<ConnectorOperationOrchestrator<
-                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>();
+                OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>>();
 
         sp.GetRequiredService<IConnectorOperationExecutor<
-                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>()
+                OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>>()
             .Should().BeOfType<OdooSyncExecutor>();
 
         sp.GetRequiredService<IConnectorExecutionEligibilityService<OdooRuntimeConfiguration>>()
@@ -663,6 +663,8 @@ public sealed class SyncCutoverLiveRlsTests
             ? """{"_odoo_config":{"url":"https://legacy.example.com","database":"legacy_db","username":"legacy_user","api_mode":"auto"}}"""
             : "{}";
 
+        // H1b: a fresh database has no discovery snapshot, so every sync here runs the sale.order fallback plan;
+        // the smallest truthful declaration is exactly sale.order's three types.
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             INSERT INTO connectors
@@ -674,7 +676,7 @@ public sealed class SyncCutoverLiveRlsTests
                  pending_secret_mutation_started_at)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cref,
-                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
+                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_cancelled"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""},{""event_type"":""sale_order_confirmed"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""},{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
                  @ues::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true,
                  @configuration::jsonb, @schema, @revision, @verified, @pending, @pending_at)";
 

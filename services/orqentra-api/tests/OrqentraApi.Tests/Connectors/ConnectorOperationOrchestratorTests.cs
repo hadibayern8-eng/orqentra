@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using FluentAssertions;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
@@ -57,6 +58,12 @@ public sealed class ConnectorOperationOrchestratorTests
     private sealed class RecordingExecutor
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, TestRequest, TestResult>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<TestRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, TestRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<TestRequest>.NonEmitting(request));
+
         public string SourceSystem { get; init; } = OdooConnectorAdapter.OdooSourceSystem;
         public int Invocations { get; private set; }
         public OdooRuntimeConfiguration? SeenConfiguration { get; private set; }
@@ -174,7 +181,7 @@ public sealed class ConnectorOperationOrchestratorTests
             Configuration = configuration,
             Orchestrator =
                 new ConnectorOperationOrchestrator<OdooRuntimeConfiguration, TestRequest, TestResult>(
-                    eligibility, executor),
+                    eligibility, executor, CoverageTestSupport.Admission()),
         };
     }
 
@@ -466,7 +473,8 @@ public sealed class ConnectorOperationOrchestratorTests
                         verifiedRevision: 5,
                         document: GenericDocument());
                     moved = true;
-                }));
+                }),
+                CoverageTestSupport.Admission());
 
         var run = await orchestrator.RunAsync(Context(), new TestRequest());
 
@@ -485,6 +493,12 @@ public sealed class ConnectorOperationOrchestratorTests
     private sealed class AdvancingExecutor(Action onExecute)
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, TestRequest, TestResult>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<TestRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, TestRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<TestRequest>.NonEmitting(request));
+
         public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
         public Task<TestResult> ExecuteAsync(
@@ -524,7 +538,7 @@ public sealed class ConnectorOperationOrchestratorTests
         var rig = Build(revision: 5, verified: 5);
         var orchestrator =
             new ConnectorOperationOrchestrator<OdooRuntimeConfiguration, TestRequest, TestResult>(
-                rig.Eligibility, new ThrowingExecutor());
+                rig.Eligibility, new ThrowingExecutor(), CoverageTestSupport.Admission());
 
         var act = async () => await orchestrator.RunAsync(Context(), new TestRequest());
 
@@ -534,6 +548,12 @@ public sealed class ConnectorOperationOrchestratorTests
     private sealed class ThrowingExecutor
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, TestRequest, TestResult>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<TestRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, TestRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<TestRequest>.NonEmitting(request));
+
         public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
         public Task<TestResult> ExecuteAsync(

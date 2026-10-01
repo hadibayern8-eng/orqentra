@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+
 namespace OrqentraApi.Connectors.Framework.Execution;
 
 /// <summary>
@@ -17,9 +19,12 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 ///   1. resolve OPERATIONAL eligibility        ← ONE ownership row read, inside the gate
 ///   2. blocked or not found -> return          ← the executor is never reached
 ///   3. ordinal source-identity check           ← before any source code runs
-///   4. run the source executor                 ← with the ALREADY-APPROVED configuration
+///   4. FREEZE the run plan                     ← read-only; no Vault, vendor, run row or mutation
+///   5. EVENT-TYPE COVERAGE (Runtime H1b)       ← an emitting plan must be covered by the declaration
+///                                                read in step 1, or the run is refused here (409)
+///   6. run the source executor                 ← with the APPROVED configuration and the FROZEN request
 ///
-/// There is no step 5. NOTHING IS RE-READ AFTER THE GATE — no second ownership read, no
+/// There is no step 7. NOTHING IS RE-READ AFTER THE GATE — no second ownership read, no
 /// configuration re-fetch, no post-execution compare-and-set. See the start-time admission note
 /// below for why that is correct here and not merely convenient.
 ///
@@ -84,7 +89,8 @@ public interface IConnectorOperationOrchestrator<TConfiguration, TRequest, TResu
 /// </summary>
 public sealed class ConnectorOperationOrchestrator<TConfiguration, TRequest, TResult>(
     IConnectorExecutionEligibilityService<TConfiguration> eligibility,
-    IConnectorOperationExecutor<TConfiguration, TRequest, TResult> executor)
+    IConnectorOperationExecutor<TConfiguration, TRequest, TResult> executor,
+    IConnectorEventTypeCoverageAdmission coverage)
     : IConnectorOperationOrchestrator<TConfiguration, TRequest, TResult>
     where TConfiguration : class
 {
@@ -134,10 +140,24 @@ public sealed class ConnectorOperationOrchestrator<TConfiguration, TRequest, TRe
                 $"connector whose persisted source system is '{resolution.SourceSystem}'.");
         }
 
+        // ── FREEZE THE RUN PLAN (Runtime Event-Type H1b) ─────────────────────────
+        // Read-only by contract: the executor resolves WHAT this run will execute (Odoo's discovery-derived
+        // model set, a backfill's explicit entities, Business Central's enabled streams) and what that plan
+        // can emit — no Vault, no vendor, no run row, no claim, no cursor. A read failure here THROWS: an
+        // infrastructure fault is never turned into a coverage answer.
+        var plan = await executor.FreezePlanAsync(context, resolution.Configuration, request, ct);
+
+        // ── EVENT-TYPE COVERAGE, ONCE PER RUN, BEFORE ANY SOURCE WORK ───────────
+        // The declaration was read by the gate in the SAME ownership-row read as every other admission fact.
+        // An emitting plan whose producible types are not all declared is refused here, whole (D-H1-1),
+        // with 409 CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE and a configuration fault — never a DLQ record.
+        if (plan.Emits)
+            await coverage.AdmitAsync(context, resolution.Declaration!, plan.Producible!, ct);
+
         // ── ADMITTED. Only now may source code run, and only with the approved value ──
-        // The configuration handed over is the EXACT instance the gate approved. The request is
-        // passed through untouched; the framework has never inspected it and does not start now.
-        var result = await executor.ExecuteAsync(context, resolution.Configuration, request, ct);
+        // The configuration handed over is the EXACT instance the gate approved, and the request is the
+        // FROZEN one coverage was decided on — never the caller's original, so the plan cannot be re-derived.
+        var result = await executor.ExecuteAsync(context, resolution.Configuration, plan.Request, ct);
 
         // No re-read. No post-execution compare-and-set. See the start-time admission note.
         return ConnectorOperationalRun<TResult>.Executed(result);

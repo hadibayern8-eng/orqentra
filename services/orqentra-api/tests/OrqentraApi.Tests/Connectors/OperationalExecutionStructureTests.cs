@@ -317,13 +317,17 @@ public sealed class OperationalExecutionStructureTests
                 : p.ParameterType)
             .ToList();
 
+        // Runtime Event-Type H1b added exactly ONE generic framework collaborator: the event-type coverage
+        // admission, consulted once per emitting run between plan freeze and execution. It is source-neutral and
+        // holds only the generic health writer — still no source, Vault, transport, persistence or audit dependency.
         dependencies.Should().BeEquivalentTo(new[]
         {
             typeof(IConnectorExecutionEligibilityService<>),
             typeof(IConnectorOperationExecutor<,,>),
-        }, "the orchestrator owns exactly four things — eligibility, executor composition, source " +
-           "identity verification and the blocked-versus-ran decision. Anything else it held " +
-           "would be source responsibility leaking into the framework");
+            typeof(OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorEventTypeCoverageAdmission),
+        }, "the orchestrator owns exactly five things — eligibility, executor composition, source " +
+           "identity verification, run-admission coverage (H1b) and the blocked-versus-ran decision. Anything " +
+           "else it held would be source responsibility leaking into the framework");
     }
 
     [Fact]

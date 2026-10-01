@@ -46,6 +46,12 @@ public sealed class OperationalExecutionCompositionTests
     private sealed class ProbeExecutor
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, ProbeRequest, ProbeResult>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<ProbeRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, ProbeRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<ProbeRequest>.NonEmitting(request));
+
         public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
         public Task<ProbeResult> ExecuteAsync(

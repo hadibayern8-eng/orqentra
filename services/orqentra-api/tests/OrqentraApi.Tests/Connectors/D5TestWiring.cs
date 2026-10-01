@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Framework;
@@ -101,7 +102,7 @@ public static class D5TestWiring
 
         var orchestrator = new ConnectorOperationOrchestrator<
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
-                eligibility, executor);
+                eligibility, executor, CoverageTestSupport.Admission());
 
         // The facade holds the orchestrator and nothing else since C+1 retired its persisted reads;
         // discoveryRepo is still needed here, by the EXECUTOR, which persists the snapshot.
@@ -118,7 +119,7 @@ public static class D5TestWiring
     /// is precisely what these tests exist to rule out.
     /// </summary>
     public static IConnectorOperationOrchestrator<
-        OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> BuildSyncOrchestrator(
+        OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult> BuildSyncOrchestrator(
         IConnectorConfigurationRepository configuration,
         IConfiguration appConfiguration,
         OrqentraApi.Secrets.ISecretStore secretStore,
@@ -137,7 +138,7 @@ public static class D5TestWiring
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooSyncExecutor>.Instance);
 
         return new ConnectorOperationOrchestrator<
-            OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>(eligibility, executor);
+            OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>(eligibility, executor, CoverageTestSupport.Admission(health));
     }
 
     /// <summary>
@@ -168,7 +169,7 @@ public static class D5TestWiring
             Microsoft.Extensions.Logging.Abstractions.NullLogger<OdooBackfillExecutor>.Instance);
 
         return new ConnectorOperationOrchestrator<
-            OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>(eligibility, executor);
+            OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>(eligibility, executor, CoverageTestSupport.Admission());
     }
 
     /// <summary>The production Backfill service over the real chain above.</summary>

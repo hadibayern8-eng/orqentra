@@ -59,7 +59,7 @@ public sealed class OdooSyncExecutor(
     IOdooRuntimeHintStore runtimeHints,
     IConnectorHealthWriter health,
     ILogger<OdooSyncExecutor> logger)
-    : IConnectorOperationExecutor<OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>
+    : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>
 {
     /// <summary>
     /// The canonical persisted identity, compared ORDINALLY against the persisted
@@ -87,15 +87,42 @@ public sealed class OdooSyncExecutor(
     private static SemaphoreSlim GetOrCreateSyncLock(Guid connectorId) =>
         SyncLocks.GetOrAdd(connectorId, _ => new SemaphoreSlim(1, 1));
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — freezes this run's model set from ONE discovery-snapshot read (the unchanged snapshot
+    /// policy, see <see cref="OdooSyncPlan"/>) and declares what it can emit: the union of the planned models'
+    /// adapter vocabularies. Read-only — no Vault, no Odoo call, no history row, no lock. A snapshot read failure
+    /// throws (transient), never a coverage answer.
+    /// </summary>
+    public async Task<ConnectorRunPlan<OdooSyncExecution>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        OdooRuntimeConfiguration configuration,
+        OdooSyncExecution request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(request);
+        var connectorId = context.ConnectorId
+            ?? throw new ArgumentException("An Odoo sync requires an explicit ConnectorId.", nameof(context));
+
+        var plan = await modelSync.FreezePlanAsync(context.OrganizationId, connectorId, ct);
+        var producible = OdooProducibleEventTypes.ForFrozenPlan(plan.TargetModels).Producible;
+        return ConnectorRunPlan<OdooSyncExecution>.Emitting(request with { Plan = plan }, producible);
+    }
+
     public async Task<OdooSyncResult> ExecuteAsync(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,
-        ConnectorSyncRequest request,
+        OdooSyncExecution request,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(request);
+
+        // H1b: only a plan frozen (and coverage-checked) at admission may run. Never re-derived here.
+        var frozenPlan = request.Plan
+            ?? throw new InvalidOperationException(
+                "An Odoo sync can only execute the plan frozen at admission; none was supplied.");
 
         var organizationId = context.OrganizationId;
         var connectorId = context.ConnectorId
@@ -125,7 +152,7 @@ public sealed class OdooSyncExecutor(
 
         try
         {
-            return await RunAsync(organizationId, connectorId, configuration, request, context.Provenance, ct);
+            return await RunAsync(organizationId, connectorId, configuration, request.Request, frozenPlan, context.Provenance, ct);
         }
         finally
         {
@@ -140,6 +167,7 @@ public sealed class OdooSyncExecutor(
         Guid connectorId,
         OdooRuntimeConfiguration runtime,
         ConnectorSyncRequest request,
+        OdooSyncPlan plan,
         ConnectorRequestProvenance provenance,
         CancellationToken ct)
     {
@@ -236,8 +264,8 @@ public sealed class OdooSyncExecutor(
             // generic dispatcher, which reads the platform's own validated Connectors:IngestBaseUrl. This
             // executor holds no IConfiguration at all, so it cannot resolve one even by accident.
             // THE OPERATION'S PROVENANCE, UNCHANGED: every row this run dispatches carries this one request id.
-            var outcome = await modelSync.RunAsync(
-                syncRunId, connectorId, organizationId,
+            var outcome = await modelSync.RunFrozenAsync(
+                plan, syncRunId, connectorId, organizationId,
                 client!, uid, apiKey, db,
                 connTz, connDtFmt, provenance, ct);
 

@@ -326,7 +326,7 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             // see SyncCutoverLiveRlsTests — precisely because a shared factory that fakes the service
             // could never prove the executor.
             services.RemoveAll<IConnectorOperationExecutor<
-                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>();
+                OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>>();
 
             // Swap out OdooBackfillService with the in-memory test double.
             services.RemoveAll<IOdooBackfillService>();

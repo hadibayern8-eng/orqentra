@@ -190,6 +190,17 @@ public sealed class OdooDiscoveryExecutor(
     /// call, and the snapshot-persistence catch stays non-fatal — moving code is exactly when those
     /// boundaries drift, so they were copied line-for-line and are pinned by regression tests.
     /// </summary>
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — discovery dispatches no connector event (it writes a snapshot), so it is
+    /// NON-EMITTING: no coverage applies, and the request passes through unchanged.
+    /// </summary>
+    public Task<ConnectorRunPlan<OdooDiscoveryRequest>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        OdooRuntimeConfiguration configuration,
+        OdooDiscoveryRequest request,
+        CancellationToken ct = default)
+        => Task.FromResult(ConnectorRunPlan<OdooDiscoveryRequest>.NonEmitting(request));
+
     public async Task<OdooDiscoverySnapshot> ExecuteAsync(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,

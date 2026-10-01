@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors.Framework;
@@ -46,7 +47,7 @@ public sealed class OdooRequestIdPropagationTests
         var dispatcher = new RecordingRawEventDispatcher();
         var sync = await SyncRigAsync(SourceWith(1, 2, 3), dispatcher);
 
-        await sync.RunAsync(Operation("req-sync-R"), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+        await sync.RunAsync(Operation("req-sync-R"), new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
 
         dispatcher.Events.Should().HaveCount(3);
         dispatcher.Provenances.Select(p => p.RequestId).Should().Equal("req-sync-R", "req-sync-R", "req-sync-R");
@@ -60,9 +61,9 @@ public sealed class OdooRequestIdPropagationTests
         var second = new RecordingRawEventDispatcher();
 
         await (await SyncRigAsync(SourceWith(1), first)).RunAsync(
-            Operation("req-run-1"), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+            Operation("req-run-1"), new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
         await (await SyncRigAsync(SourceWith(1), second)).RunAsync(
-            Operation("req-run-2"), new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+            Operation("req-run-2"), new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
 
         first.Provenances.Should().ContainSingle().Which.RequestId.Should().Be("req-run-1");
         second.Provenances.Should().ContainSingle().Which.RequestId.Should().Be("req-run-2");
@@ -76,7 +77,7 @@ public sealed class OdooRequestIdPropagationTests
 
         await sync.RunAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId, provenance: ConnectorRequestProvenance.System),
-            new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+            new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
 
         dispatcher.Provenances.Should().HaveCount(2).And.AllSatisfy(p => p.Should().Be(ConnectorRequestProvenance.System));
     }
@@ -99,7 +100,7 @@ public sealed class OdooRequestIdPropagationTests
 
     // ── Rigs ──────────────────────────────────────────────────────────────────
 
-    private static async Task<IConnectorOperationOrchestrator<OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>>
+    private static async Task<IConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>>
         SyncRigAsync(StatefulOdooSource source, RecordingRawEventDispatcher dispatcher)
     {
         var connectors = new InMemoryConnectorRepository();
@@ -109,6 +110,8 @@ public sealed class OdooRequestIdPropagationTests
 
         await connectors.CreateAsync(new ConnectorRecord
         {
+            // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+            EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
             ConnectorId = ConnectorId, OrganizationId = OrgId, ConnectorType = "erp", SourceSystem = "odoo",
             CredentialRef = reference.ToString(), AuthMethod = "api_key", TransportMode = "polling",
             PollingIntervalSec = 300, Version = "17.0", Enabled = true,

@@ -250,6 +250,41 @@ public sealed class BackfillCutoverLiveRlsTests
         });
     }
 
+    // ── H1b. A coverage-refused backfill: request audited, nothing executed ───
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b, ON REAL ROWS. The backfill_started REQUEST-INTENT audit is written BEFORE eligibility
+    /// and coverage (the one approved exception: it records that a backfill was requested, it is not source work).
+    /// Coverage then refuses — this connector declares only sale_order_created, while the frozen ["sale.order"] plan
+    /// can also emit sale_order_cancelled and sale_order_confirmed — with 409 CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE:
+    /// no Vault, no source, no ingest, and every dedup row byte-identical.
+    /// </summary>
+    [RequiresBothRlsConnectionsFact]
+    public async Task ACoverageRefusedBackfill_IsAudited_Refused409_AndChangesNothing()
+    {
+        await WithFixtureAsync(async factory =>
+        {
+            await SeedConnectorAsync(OrgA, ConnectorA1, revision: 5, verified: 5,
+                eventTypeDefinitionsJson: """[{"event_type":"sale_order_created"}]""");
+            await SeedDedupAsync(OrgA, ConnectorA1, "sale.order", "1");
+            var before = await SnapshotDedupAsync(ConnectorA1);
+            var since = await DbNowAsync();
+
+            var response = await factory.CreateClientForOrg(OrgA).PostAsJsonAsync(
+                $"/v1/connectors/{ConnectorA1}/backfill",
+                new { mode = "rebuild_missing", entities = new[] { "sale.order" } });
+
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await ErrorCodeOf(response)).Should().Be("CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE");
+            (await ReadAuditsAsync(ConnectorA1, since)).Should().ContainSingle(
+                "the request-intent audit precedes eligibility and coverage");
+            (await SnapshotDedupAsync(ConnectorA1)).Should().Be(before, "no cursor or dedup mutation");
+            factory.Secrets.HasSecretCalls.Should().Be(0, "no Vault");
+            factory.Clients.CreateCalls.Should().Be(0, "no source");
+            factory.Ingest.Requests.Should().Be(0, "no ingest — and so no pipeline event and no DLQ record");
+        });
+    }
+
     // ── I/J. Source-managed fallbacks run through the gate ───────────────────
 
     [RequiresBothRlsConnectionsTheory]
@@ -670,7 +705,7 @@ public sealed class BackfillCutoverLiveRlsTests
     private static async Task SeedConnectorAsync(
         string organizationId, Guid connectorId, long revision, long? verified,
         bool pendingMarker = false, int schemaVersion = Schema,
-        string? credentialRef = null, bool legacySnapshot = false)
+        string? credentialRef = null, bool legacySnapshot = false, string? eventTypeDefinitionsJson = null)
     {
         await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.AdminConnectionString);
         await conn.OpenAsync();
@@ -702,7 +737,7 @@ public sealed class BackfillCutoverLiveRlsTests
                  pending_secret_mutation_started_at)
             VALUES
                 (@id, @org, 'erp', 'odoo', @cref,
-                 'api_key', 'polling', 300, '[{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb,
+                 'api_key', 'polling', 300, COALESCE(@declaration::jsonb, '[{""event_type"":""sale_order_cancelled"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""},{""event_type"":""sale_order_confirmed"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""},{""event_type"":""sale_order_created"",""default_category"":""commercial"",""default_subcategory"":""sales"",""default_severity"":""info""}]'::jsonb),
                  @ues::jsonb, '{}'::jsonb, '{}'::jsonb, '17.0', true,
                  @configuration::jsonb, @schema, @revision, @verified, @pending, @pending_at)";
 
@@ -712,6 +747,12 @@ public sealed class BackfillCutoverLiveRlsTests
         cmd.Parameters.AddWithValue("cref", credentialRef
             ?? $"vault:secret/orqentra/development/organizations/{organizationId}/connectors/{connectorId}");
         cmd.Parameters.AddWithValue("ues", uesMapping);
+        // H1b: every backfill here plans ["sale.order"], so the default (the literal above) is exactly sale.order's three
+        // types — the smallest truthful declaration; an override is passed only for the coverage-refusal case.
+        cmd.Parameters.Add(new NpgsqlParameter("declaration", NpgsqlDbType.Text)
+        {
+            Value = (object?)eventTypeDefinitionsJson ?? DBNull.Value,
+        });
         cmd.Parameters.AddWithValue("configuration", revision > 0
             ? """{"url":"https://generic.example.com","database":"generic_db","username":"generic_user","api_mode":"auto"}"""
             : "{}");

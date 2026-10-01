@@ -717,10 +717,15 @@ public sealed class OdooErrorSurfacePrivacyTests
                 NullLogger<OdooModelSyncOrchestrator>.Instance),
             new InMemoryEventRepository(), new NoopHintStore(), health, logs);
 
+        // H1b: the executor runs only a plan frozen at admission, so a direct caller freezes it first.
+        var frozen = await executor.FreezePlanAsync(
+            ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
+            RuntimeConfig(),
+            new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
         var result = await executor.ExecuteAsync(
             ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
             RuntimeConfig(),
-            new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+            frozen.Request);
 
         result.Status.Should().Be("failed");
 

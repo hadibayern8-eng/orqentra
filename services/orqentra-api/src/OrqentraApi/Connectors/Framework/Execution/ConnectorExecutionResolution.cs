@@ -1,3 +1,5 @@
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+
 namespace OrqentraApi.Connectors.Framework.Execution;
 
 /// <summary>Whether generic execution may proceed for one connector, right now.</summary>
@@ -92,6 +94,14 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
     /// </summary>
     public bool CanVerify { get; private init; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — the connector's stored <c>event_type_definitions</c>, strictly parsed, from the SAME
+    /// ownership-row read as every other fact here. Populated only when eligible. INTERNAL: consumed by the
+    /// orchestrator's coverage admission and by nothing outside this assembly; it never reaches a run result,
+    /// a response or a log.
+    /// </summary>
+    internal StrictEventTypeDeclaration? Declaration { get; private init; }
+
     public bool IsEligible => Eligibility == ConnectorExecutionEligibility.Eligible;
 
     internal static ConnectorExecutionResolution<TConfiguration> NotFound() =>
@@ -108,7 +118,7 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
 
     internal static ConnectorExecutionResolution<TConfiguration> Eligible(
         TConfiguration configuration, long revision, int? schemaVersion, bool canVerify,
-        string sourceSystem) =>
+        string sourceSystem, StrictEventTypeDeclaration declaration) =>
         new()
         {
             Eligibility = ConnectorExecutionEligibility.Eligible,
@@ -117,5 +127,6 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
             ConfigurationSchemaVersion = schemaVersion,
             CanVerify = canVerify,
             SourceSystem = sourceSystem,
+            Declaration = declaration,
         };
 }

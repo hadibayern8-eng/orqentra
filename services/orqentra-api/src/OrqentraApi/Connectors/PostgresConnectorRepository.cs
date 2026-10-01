@@ -437,7 +437,8 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                    c.pending_secret_mutation_started_at,
                    c.ues_mapping -> '_odoo_config'          AS legacy_snapshot,
                    c.ues_mapping -> '_odoo_runtime_legacy'  AS legacy_hint,
-                   c.ues_mapping -> '_odoo_runtime_generic' AS generic_hint
+                   c.ues_mapping -> '_odoo_runtime_generic' AS generic_hint,
+                   c.event_type_definitions::text           AS event_type_definitions
               FROM connectors c
              WHERE c.id = @id AND c.organization_id = @org_id";
         cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
@@ -471,6 +472,9 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             LegacySnapshot     = ReadStringMap(reader, "legacy_snapshot"),
             LegacyRuntimeHint  = ReadStringMap(reader, "legacy_hint"),
             GenericRuntimeHint = ReadStringMap(reader, "generic_hint"),
+            EventTypeDefinitionsJson = reader.IsDBNull(reader.GetOrdinal("event_type_definitions"))
+                ? null
+                : reader.GetString(reader.GetOrdinal("event_type_definitions")),
         };
     }
 

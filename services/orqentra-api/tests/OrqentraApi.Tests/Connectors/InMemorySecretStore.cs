@@ -22,12 +22,20 @@ public sealed class InMemorySecretStore : ISecretStore
         return Task.CompletedTask;
     }
 
+    /// <summary>Counts secret reads, so a test can prove a refused run never read a credential.</summary>
+    public int GetSecretCallCount { get; private set; }
+
+    /// <summary>Set to make a secret READ fail — a fault after a sync run has started (the run row exists).</summary>
+    public Exception? ThrowOnGetSecret { get; set; }
+
     public Task<string?> GetSecretAsync(
         CredentialReference reference, string secretName,
         CancellationToken ct = default)
     {
         lock (_lock)
         {
+            GetSecretCallCount++;
+            if (ThrowOnGetSecret is not null) throw ThrowOnGetSecret;
             _store.TryGetValue(Key(reference, secretName), out var v);
             return Task.FromResult(v);
         }

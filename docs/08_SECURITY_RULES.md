@@ -802,6 +802,11 @@ rotate-password | verify-role`):
 - **Refusal precedes secrets:** an under-covered run is refused before any Vault read or vendor call.
 - **H1a (DONE, NOT WIRED):** the coverage result type is API-safe by construction — outcome, missing catalog
   identifiers and closed codes only; Odoo model names stay in an internal diagnostic that is never part of it.
+- **H1b (DONE):** a coverage refusal happens before ANY credential presence check or read, source client, run row or
+  dispatch; its 409 message and its configuration-fault health text carry only the closed reason and catalog
+  identifiers (five planted canaries — URL, secret, model name, field name, declaration JSON — proven absent). The
+  `backfill_started` request-intent audit is intentionally written before eligibility / coverage, so refused requests
+  stay audited; no source work precedes coverage.
 - **D-H1-3 amendment:** a declaration narrowing must be refused while ANY execution can still emit a removed type;
   the run lease is an acceptable boundary only if H1c proves expired runs are fenced from publishing.
 

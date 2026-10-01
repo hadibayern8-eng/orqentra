@@ -269,6 +269,16 @@ that it executed.
 
 No route, request or response shape changed, and no error code was added.
 
+**Event-type coverage refusal (Runtime Event-Type H1b).** `POST /v1/connectors/{id}/sync`, the legacy
+`POST /v1/connectors/odoo/sync-now`, and both backfill routes (except `reset_sync_state`, which emits nothing) refuse a
+run whose connector's stored `event_type_definitions` do not cover every event type the run's FROZEN plan can emit:
+**409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`**, before any credential read, source call, run row or dispatch. The
+message names the closed reason (`missing_types`, `declaration_unusable`, `coverage_undeterminable`) and the missing
+catalog event-type identifiers, ordinal-sorted — never model names, configuration, URLs, credentials or the stored
+declaration. Both backfill routes answer 409 (the legacy route's 400 `BACKFILL_FAILED` mapping covers state refusals
+only). A refused backfill's `backfill_started` request audit is still written, before eligibility. Distinct from
+`CONNECTOR_UNKNOWN_EVENT_TYPE`, which is validate's per-event pipeline refusal. Registered in `contracts/error-codes.md`.
+
 **Paged backfill (Item 11, O1b).** Backfill no longer reads a fixed 500 records per model: it pages the whole requested
 range from the source, `from` inclusive at its second and `to` inclusive at its whole displayed second. A model that
 reaches its page or time ceiling reports `partial_success` with a warning, one that exceeds the single-second cohort

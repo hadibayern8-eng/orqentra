@@ -54,6 +54,22 @@ public sealed class BusinessCentralSyncExecutor(
 
     public string SourceSystem => BusinessCentralSourceIdentity.SourceSystem;
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — a Business Central sync emits exactly the families of the streams its APPROVED
+    /// configuration enables (the same instance <see cref="ExecuteAsync"/> receives, so the frozen plan is the
+    /// configuration itself). Read-only: no run row, no Vault, no Entra or Business Central call.
+    /// </summary>
+    public Task<ConnectorRunPlan<ConnectorSyncRequest>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        BusinessCentralRuntimeConfiguration configuration,
+        ConnectorSyncRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        return Task.FromResult(ConnectorRunPlan<ConnectorSyncRequest>.Emitting(
+            request, BusinessCentralProducibleEventTypes.ForConfiguration(configuration)));
+    }
+
     public async Task<ConnectorSyncOutcome> ExecuteAsync(
         ConnectorExecutionContext context,
         BusinessCentralRuntimeConfiguration configuration,

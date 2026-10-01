@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using System.Net;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -115,7 +116,7 @@ public sealed class BusinessCentralDiscoveryOrchestrationTests
 
         var orchestrator = new ConnectorOperationOrchestrator<
             BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>(
-            eligibility, executor);
+            eligibility, executor, CoverageTestSupport.Admission());
 
         return new Rig(
             BusinessCentralTestData.Adapter(discovery: orchestrator),

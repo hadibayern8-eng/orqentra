@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -311,7 +312,10 @@ public sealed class OdooStateOwnershipTests
     [Fact]
     public async Task AnExceptionAfterRunStart_FinalizesTheRunFailed_AndPropagates()
     {
-        var rig = await ExecutorRig.CreateAsync(discoveryFault: new InvalidOperationException("boom"));
+        // H1b moved the discovery read BEFORE the run row (plan freeze at admission), so a discovery fault is no
+        // longer "after run start". The fault is injected where it still is: the credential READ, which happens
+        // after StartRunAsync inside the controlled-finalization block.
+        var rig = await ExecutorRig.CreateAsync(afterRunStartFault: new InvalidOperationException("boom"));
 
         var act = () => rig.RunAsync();
 
@@ -348,15 +352,35 @@ public sealed class OdooStateOwnershipTests
     [Fact]
     public async Task ACleanupFailure_PreservesTheOriginalException()
     {
-        var rig = await ExecutorRig.CreateAsync(discoveryFault: new InvalidOperationException("original"));
+        var rig = await ExecutorRig.CreateAsync(afterRunStartFault: new InvalidOperationException("original"));
+        var cleanupAttempted = false;
         rig.History.OnFinishRun = (_, status, _) =>
         {
-            if (status == "failed") throw new TimeoutException("cleanup failed too");
+            if (status == "failed") { cleanupAttempted = true; throw new TimeoutException("cleanup failed too"); }
         };
 
         var act = () => rig.RunAsync();
 
         (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("original");
+        cleanupAttempted.Should().BeTrue("anti-vacuity: the failure must happen after run start, so cleanup ran and failed");
+    }
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b. The discovery snapshot is read at ADMISSION (plan freeze), before coverage and before
+    /// any Vault, history or source work. Its infrastructure failure is TRANSIENT: it propagates unchanged — never a
+    /// coverage 409, never a run row, never a credential read.
+    /// </summary>
+    [Fact]
+    public async Task ADiscoveryReadFailure_AtPlanFreeze_PropagatesBeforeAnyRunRowOrVaultRead()
+    {
+        var rig = await ExecutorRig.CreateAsync(discoveryFault: new TimeoutException("snapshot store timed out"));
+
+        var act = () => rig.RunAsync();
+
+        (await act.Should().ThrowAsync<TimeoutException>()).Which.Message.Should().Be("snapshot store timed out");
+        rig.History.StartedRuns.Should().BeEmpty("the plan is frozen before any run row exists");
+        rig.Secrets.HasSecretCallCount.Should().Be(0, "no credential presence check before the plan is frozen");
+        rig.Secrets.GetSecretCallCount.Should().Be(0);
     }
 
     // ── Backfill: claim bookkeeping after a republish ─────────────────────────
@@ -525,17 +549,20 @@ public sealed class OdooStateOwnershipTests
     {
         public required InMemoryConnectorRepository Connectors { get; init; }
         public required InMemoryOdooSyncHistoryRepository History { get; init; }
+        public required InMemorySecretStore Secrets { get; init; }
         public required IConnectorOperationOrchestrator<
-            OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> Sync { get; init; }
+            OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult> Sync { get; init; }
 
         public Task<ConnectorOperationalRun<OdooSyncResult>> RunAsync(CancellationToken ct = default)
             => Sync.RunAsync(
                 ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
-                new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual }, ct);
+                new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } }, ct);
 
-        public static async Task<ExecutorRig> CreateAsync(Exception? discoveryFault = null, Action? onFetch = null)
+        public static async Task<ExecutorRig> CreateAsync(
+            Exception? discoveryFault = null, Action? onFetch = null, Exception? afterRunStartFault = null)
         {
             var (connectors, configuration, secrets, cfg) = await EligibleConnectorAsync();
+            secrets.ThrowOnGetSecret = afterRunStartFault;
             var history = new InMemoryOdooSyncHistoryRepository();
             var ingest = new HookedIngest { Status = HttpStatusCode.Accepted };
 
@@ -547,6 +574,7 @@ public sealed class OdooStateOwnershipTests
             {
                 Connectors = connectors,
                 History = history,
+                Secrets = secrets,
                 Sync = D5TestWiring.BuildSyncOrchestrator(
                     configuration, cfg, secrets, new FixedClientFactory(new EmptyClient(onFetch)),
                     history, modelSync, new InMemoryEventRepository(), connectors),
@@ -606,6 +634,8 @@ public sealed class OdooStateOwnershipTests
 
         await connectors.CreateAsync(new ConnectorRecord
         {
+            // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+            EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
             ConnectorId = ConnectorId,
             OrganizationId = OrgId,
             ConnectorType = "erp",

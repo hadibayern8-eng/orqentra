@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using OrqentraApi.Connectors.Framework.Dispatch;
 using OrqentraApi.Connectors.Framework;
 using System.Net;
@@ -151,6 +152,8 @@ public sealed class OdooConnectorServiceTests
     {
         var record = new ConnectorRecord
         {
+            // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+            EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
             ConnectorId    = Guid.NewGuid(),
             OrganizationId = orgId,
             ConnectorType  = "erp",
@@ -1292,6 +1295,8 @@ public sealed class OdooConnectorServiceTests
         // Seed a connector matching the eventRepo's connector_id so the count query is correct.
         var connRecord = new ConnectorRecord
         {
+            // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+            EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
             ConnectorId    = connectorId,
             OrganizationId = OrgId,
             ConnectorType  = "erp",

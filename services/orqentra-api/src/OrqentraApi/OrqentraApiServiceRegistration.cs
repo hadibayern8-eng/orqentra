@@ -11,6 +11,7 @@ using OrqentraApi.Connectors.Dynamics365BusinessCentral;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Connectors.Framework.Dispatch;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Connectors.Framework.Reads;
@@ -400,6 +401,11 @@ public static class OrqentraApiServiceRegistration
             typeof(IConnectorOperationOrchestrator<,,>),
             typeof(ConnectorOperationOrchestrator<,,>));
 
+        // RUNTIME EVENT-TYPE H1b — the run-admission coverage decision the orchestrator consults ONCE per
+        // emitting run, after plan freeze and before the executor. Scoped with the orchestrator; it holds only
+        // the generic health writer (configuration fault, D-H1-5) and a logger.
+        services.AddScoped<IConnectorEventTypeCoverageAdmission, ConnectorEventTypeCoverageAdmission>();
+
         // THE PRODUCTION OPERATION EXECUTORS. Discovery, sync AND backfill are live on the generic
         // operational orchestrator. There is no unmigrated ordinary operation left, and
         // ResolveOperationalAsync has been removed from the old resolver entirely.
@@ -420,7 +426,7 @@ public static class OrqentraApiServiceRegistration
         // lifetime — the captive-dependency defect the composition gate exists to catch.
         services.AddScoped<
             IConnectorOperationExecutor<
-                OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult>,
+                OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>,
             OdooSyncExecutor>();
 
         // EXECUTOR #3, AND THE LAST ORDINARY OPERATION. With backfill migrated, no production path

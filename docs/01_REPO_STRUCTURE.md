@@ -113,7 +113,8 @@ the implemented Microsoft connector is **Business Central**, identity
 `dynamics365_business_central`, and it lives in-process in `orqentra-api`
 (`Connectors/Dynamics365BusinessCentral/`), not under `connectors/`. (`orqentra-api`'s source-neutral connector
 framework lives in `Connectors/Framework/`; the H1a event-type coverage authority is
-`Connectors/Framework/EventTypeCoverage/` — not `Coverage/`, which `.gitignore` would exclude.) Directory name and source
+`Connectors/Framework/EventTypeCoverage/` — not `Coverage/`, which `.gitignore` would exclude — and since H1b also
+holds the run-admission `ConnectorEventTypeCoverageAdmission` the generic orchestrator consults.) Directory name and source
 identity are therefore allowed to differ; `connectors.source_system` is the authority. See
 `docs/06_CONNECTOR_FRAMEWORK.md`.
 

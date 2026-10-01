@@ -40,7 +40,7 @@ public sealed class OdooConnectorService(
     OdooConnectionTester                connectionTester,
     IConnectorHealthWriter              health,
     IConnectorOperationOrchestrator<
-        OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> sync,
+        OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult> sync,
     ILogger<OdooConnectorService> logger) : IOdooConnectorService
 {
     // Surfaced when a CONFIGURED connector's required secret is absent from the secret store.
@@ -180,7 +180,8 @@ public sealed class OdooConnectorService(
                 + "inferred from the organization alone.",
                 nameof(context));
 
-        var run = await sync.RunAsync(context, request, ct);
+        // H1b: the executor freezes the plan into this request at admission; the caller supplies none.
+        var run = await sync.RunAsync(context, new OdooSyncExecution { Request = request }, ct);
 
         // ── NOT FOUND: missing, or another tenant's. Deliberately the same answer ──
         // The generic layer already established this from its own ownership read, so recovering the

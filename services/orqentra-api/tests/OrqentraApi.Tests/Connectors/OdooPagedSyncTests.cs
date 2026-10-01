@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -870,12 +871,12 @@ public sealed class OdooPagedSyncTests
         public required StatefulOdooSource Source { get; init; }
         public required InMemoryOdooSyncHistoryRepository History { get; init; }
         public required InMemoryConnectorRepository Connectors { get; init; }
-        public required IConnectorOperationOrchestrator<OdooRuntimeConfiguration, ConnectorSyncRequest, OdooSyncResult> Sync { get; init; }
+        public required IConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult> Sync { get; init; }
 
         public Task<ConnectorOperationalRun<OdooSyncResult>> RunAsync()
             => Sync.RunAsync(
                 ConnectorExecutionContext.ForOrganization(OrgId, ConnectorId),
-                new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual });
+                new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Manual } });
 
         public static async Task<ExecutorRig> CreateAsync()
         {
@@ -886,6 +887,8 @@ public sealed class OdooPagedSyncTests
 
             await connectors.CreateAsync(new ConnectorRecord
             {
+                // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+                EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
                 ConnectorId = ConnectorId, OrganizationId = OrgId, ConnectorType = "erp", SourceSystem = "odoo",
                 CredentialRef = reference.ToString(), AuthMethod = "api_key", TransportMode = "polling",
                 PollingIntervalSec = 300, Version = "17.0", Enabled = true,

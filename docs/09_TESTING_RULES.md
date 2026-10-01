@@ -484,6 +484,14 @@ its own proof, separate from the components' correctness:
   that does so must fail. *(H1a delivered this: `OdooEmittableEventTypesTests` — per-adapter behavioural equality,
   3,000 generated records per adapter, and a per-class source scan; `EventTypeCoverageNotWiredTests` — symbol
   allowlist over the API and tools.)*
+- **An earlier admission gate changes what fixtures must truthfully declare (H1b).** Fixtures that never declared the
+  event types their plan emits are reconciled to the SMALLEST TRUTHFUL set derived from the production calculation
+  (`CoverageTestSupport`), never a broad default. A test whose purpose is a later failure (Vault, cancellation, state,
+  run finalization) is made COVERED and keeps its original assertion; if its injection point moved before the run row,
+  the injection moves (it is not rewritten into a coverage assertion).
+- **Never wait unboundedly for a run to reach a stage.** `TestStageWaits.ReachAsync` (10 s, fails with the run's own
+  exception if it ends first). An unbounded `await entered.Task` hung the whole test host when H1b refused the run
+  before the source; `TestStageWaitsTests` pins the bound.
 - **A probe that leaves the suite green is a finding, not noise.** H1a's first probe pass MISSED case-folded
   declaration membership (case variants collapsed silently); the fix was a new test, then a re-run of every probe.
 - **`.gitignore` is case-insensitive on Windows.** The repository's `coverage/` entry ignores a source folder named

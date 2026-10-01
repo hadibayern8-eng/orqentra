@@ -55,6 +55,16 @@ public sealed class BusinessCentralDiscoveryExecutor(
 
     public string SourceSystem => BusinessCentralSourceIdentity.SourceSystem;
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — discovery dispatches no connector event, so it is NON-EMITTING.
+    /// </summary>
+    public Task<ConnectorRunPlan<BusinessCentralDiscoveryRequest>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        BusinessCentralRuntimeConfiguration configuration,
+        BusinessCentralDiscoveryRequest request,
+        CancellationToken ct = default)
+        => Task.FromResult(ConnectorRunPlan<BusinessCentralDiscoveryRequest>.NonEmitting(request));
+
     public async Task<ConnectorDiscoveryOutcome> ExecuteAsync(
         ConnectorExecutionContext context,
         BusinessCentralRuntimeConfiguration configuration,

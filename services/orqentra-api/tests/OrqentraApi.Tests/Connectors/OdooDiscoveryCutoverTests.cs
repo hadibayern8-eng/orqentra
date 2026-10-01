@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors;
@@ -212,7 +213,7 @@ public sealed class OdooDiscoveryCutoverTests
 
         var orchestrator = new ConnectorOperationOrchestrator<
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
-                eligibility, executor);
+                eligibility, executor, CoverageTestSupport.Admission());
 
         var service = new OdooDiscoveryService(orchestrator);
 
@@ -491,7 +492,7 @@ public sealed class OdooDiscoveryCutoverTests
             rig.Configuration, D5TestWiring.Providers, cfg, new OdooRuntimeConfigurationBuilder());
         var orchestrator = new ConnectorOperationOrchestrator<
             OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
-                eligibility, foreign);
+                eligibility, foreign, CoverageTestSupport.Admission());
         var service = new OdooDiscoveryService(orchestrator);
 
         var act = async () => await service.RunDiscoveryAsync(rig.Context());
@@ -503,6 +504,12 @@ public sealed class OdooDiscoveryCutoverTests
     private sealed class ForeignSourceExecutor
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<OdooDiscoveryRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, OdooDiscoveryRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<OdooDiscoveryRequest>.NonEmitting(request));
+
         public string SourceSystem => "wincc";
         public int Invocations { get; private set; }
 
@@ -532,7 +539,7 @@ public sealed class OdooDiscoveryCutoverTests
         var service = new OdooDiscoveryService(
             new ConnectorOperationOrchestrator<
                 OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>(
-                    eligibility, capturing));
+                    eligibility, capturing, CoverageTestSupport.Admission()));
 
         await service.RunDiscoveryAsync(context);
 
@@ -547,6 +554,12 @@ public sealed class OdooDiscoveryCutoverTests
     private sealed class CapturingExecutor
         : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>
     {
+        // Runtime Event-Type H1b: a test double that dispatches no connector event.
+        public Task<ConnectorRunPlan<OdooDiscoveryRequest>> FreezePlanAsync(
+            ConnectorExecutionContext context, OdooRuntimeConfiguration configuration, OdooDiscoveryRequest request,
+            CancellationToken ct = default)
+            => Task.FromResult(ConnectorRunPlan<OdooDiscoveryRequest>.NonEmitting(request));
+
         public ConnectorExecutionContext? Seen { get; private set; }
         public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 

@@ -102,10 +102,18 @@ public sealed class BusinessCentralSyncApiTests
     }
 
     private static async Task<Guid> SeedConnectorAsync(
-        Host host, string organizationId, long revision = 1, long? verified = 1)
+        Host host, string organizationId, long revision = 1, long? verified = 1,
+        bool syncSalesOrders = true, bool syncInventoryLedgerEntries = true,
+        List<OrqentraApi.Connectors.Models.EventTypeDefinition>? declaration = null)
     {
         var connectorId = Guid.NewGuid();
-        await host.Connectors.CreateAsync(BusinessCentralTestData.Record(organizationId, connectorId));
+        var record = BusinessCentralTestData.Record(organizationId, connectorId);
+        if (declaration is not null) record.EventTypeDefinitions = declaration;
+        await host.Connectors.CreateAsync(record);
+
+        var values = BusinessCentralTestData.StoredValues();
+        values[BusinessCentralConfigurationProvider.Keys.SyncSalesOrders] = syncSalesOrders;
+        values[BusinessCentralConfigurationProvider.Keys.SyncInventoryLedgerEntries] = syncInventoryLedgerEntries;
 
         host.Configuration.Rows.Add(new StubConfigurationRepository.Row
         {
@@ -116,7 +124,7 @@ public sealed class BusinessCentralSyncApiTests
             Revision = revision,
             SchemaVersion = BusinessCentralConfigurationProvider.CurrentSchemaVersion,
             VerifiedRevision = verified,
-            Document = BusinessCentralTestData.StoredDocument(),
+            Document = BusinessCentralTestData.Document(values),
         });
 
         await host.Vault.StoreSecretAsync(
@@ -130,6 +138,98 @@ public sealed class BusinessCentralSyncApiTests
         => host.Http.Respond(HttpStatusCode.OK, TokenSuccessBody())
                     .Respond(HttpStatusCode.OK, SalesOrderBody())
                     .Respond(HttpStatusCode.OK, LedgerBody());
+
+    // ── Runtime Event-Type H1b: execution admission ──────────────────────────
+
+    private static OrqentraApi.Connectors.Models.EventTypeDefinition Declared(string eventType) => new()
+    {
+        EventType = eventType, DefaultCategory = "commercial", DefaultSubcategory = "sales_order", DefaultSeverity = "info",
+    };
+
+    /// <summary>
+    /// H1b. Both streams enabled, but the stored declaration names only sales_order_upserted: the run is refused at
+    /// admission with 409 CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE before BeginRun, Vault, Entra, Business Central and
+    /// ingest — a configuration fault, never a source outage, never a pipeline event.
+    /// </summary>
+    [Fact]
+    public async Task AnUnderCoveredConnector_IsRefused409_BeforeAnyRunVaultVendorOrDispatch()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA, declaration: [Declared(BusinessCentralEventTypes.SalesOrderUpserted)]);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var error = document.RootElement.GetProperty("errors")[0];
+        error.GetProperty("code").GetString().Should().Be("CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE");
+        error.GetProperty("message").GetString().Should().Contain("inventory_ledger_entry_upserted")
+            .And.NotContain(ClientSecret).And.NotContain(BusinessCentralTestData.CompanyId.ToString());
+
+        host.SyncState.Runs.Should().BeEmpty("no run row before coverage");
+        host.Http.CallCount.Should().Be(0, "no Entra token request, no Business Central call");
+        host.Vault.GetSecretCallCount.Should().Be(0, "no client-secret read");
+        host.Ingest.Events.Should().BeEmpty("no raw event, so no validate DLQ record either");
+        host.Health.Observations.Should().Equal(new[] { "configuration_fault" },
+            "a coverage refusal is a configuration fault, never a reachability observation");
+    }
+
+    /// <summary>
+    /// H1b. The PRODUCIBLE set follows the toggles: with inventory disabled, a declaration naming only
+    /// sales_order_upserted covers the run (registration would demand both — the required minimum safely over-covers).
+    /// With sales orders disabled, the same declaration does not.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    public async Task ASalesOrderOnlyDeclaration_CoversExactlyTheRunsWhoseEnabledStreamsItNames(
+        bool salesOrders, bool ledgerEntries, bool covered)
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA,
+            syncSalesOrders: salesOrders, syncInventoryLedgerEntries: ledgerEntries,
+            declaration: [Declared(BusinessCentralEventTypes.SalesOrderUpserted)]);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        if (covered)
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            host.SyncState.Runs.Should().ContainSingle("a covered run proceeds to normal execution");
+        }
+        else
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            host.SyncState.Runs.Should().BeEmpty();
+            host.Http.CallCount.Should().Be(0);
+        }
+    }
+
+    /// <summary>
+    /// H1b. With the REQUIRED declaration (both families) every valid toggle combination is covered and runs.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task TheRequiredDeclaration_CoversEveryValidToggleCombination(bool salesOrders, bool ledgerEntries)
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA,
+            syncSalesOrders: salesOrders, syncInventoryLedgerEntries: ledgerEntries);
+        ScriptSync(host);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        host.SyncState.Runs.Should().ContainSingle();
+    }
 
     private static async Task<JsonElement> DataOf(HttpResponseMessage response)
     {

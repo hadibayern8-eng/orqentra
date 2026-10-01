@@ -75,6 +75,28 @@ public sealed class OdooBackfillExecutor(
     /// </summary>
     public string SourceSystem => OdooConnectorAdapter.OdooSourceSystem;
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — the backfill plan was ALREADY frozen before admission
+    /// (<c>OdooBackfillService.ResolveBackfillPlanAsync</c>: explicit <c>entities</c> honoured as requested, D-H1-4, or
+    /// the discovery rule with its <c>sale.order</c> fallback). Rebuild / force-republish, dry run included, emit
+    /// from exactly <c>request.Plan.Models</c>, so that list is coverage-checked — never filtered through discovery.
+    ///
+    /// <c>reset_sync_state</c> is NON-EMITTING: it only clears this connector's dedup / sync state for the planned
+    /// models (no Vault, no Odoo call, no dispatch), so coverage does not apply to it.
+    /// </summary>
+    public Task<ConnectorRunPlan<OdooBackfillExecution>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        OdooRuntimeConfiguration configuration,
+        OdooBackfillExecution request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return Task.FromResult(request.Mode == ConnectorBackfillMode.ResetSyncState
+            ? ConnectorRunPlan<OdooBackfillExecution>.NonEmitting(request)
+            : ConnectorRunPlan<OdooBackfillExecution>.Emitting(
+                request, OdooProducibleEventTypes.ForFrozenPlan(request.Plan.Models).Producible));
+    }
+
     public async Task<OdooBackfillResult> ExecuteAsync(
         ConnectorExecutionContext context,
         OdooRuntimeConfiguration configuration,

@@ -63,6 +63,30 @@ public interface IConnectorOperationExecutor<TConfiguration, TRequest, TResult>
     string SourceSystem { get; }
 
     /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — FREEZES what this run will execute and declares what it can emit. Called by the
+    /// orchestrator exactly once, after eligibility and BEFORE <see cref="ExecuteAsync"/>.
+    ///
+    /// <para>
+    /// READ-ONLY BY CONTRACT: no Vault read, no vendor or source call, no run row, no claim, no cursor or state
+    /// mutation, no dispatch. It may read the plan inputs execution would read (for Odoo, the latest discovery
+    /// snapshot) and must put everything the run needs into the returned frozen request, because that request —
+    /// not the original — is what <see cref="ExecuteAsync"/> receives.
+    /// </para>
+    ///
+    /// <para>
+    /// REQUIRED OF EVERY EXECUTOR, SO FORGETTING IS A COMPILE ERROR. An operation that can dispatch a connector
+    /// event returns <see cref="ConnectorRunPlan{TRequest}.Emitting"/> with its producible set; only an operation
+    /// that dispatches nothing returns <see cref="ConnectorRunPlan{TRequest}.NonEmitting"/>. A permanent structural
+    /// guard pins which executors are which.
+    /// </para>
+    /// </summary>
+    Task<ConnectorRunPlan<TRequest>> FreezePlanAsync(
+        ConnectorExecutionContext context,
+        TConfiguration configuration,
+        TRequest request,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Performs the source's real work for one operation.
     /// </summary>
     /// <param name="context">

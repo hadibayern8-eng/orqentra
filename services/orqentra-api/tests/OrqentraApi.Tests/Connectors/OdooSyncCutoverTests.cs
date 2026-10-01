@@ -1,3 +1,4 @@
+using OrqentraApi.Tests.Connectors.EventTypeCoverage;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrqentraApi.Connectors;
@@ -240,8 +241,9 @@ public sealed class OdooSyncCutoverTests
         var first = Task.Run(() => rig.Service.SyncNowAsync(
             rig.Context(), new ConnectorSyncRequest()));
 
-        // The first sync is now provably INSIDE the executor, holding the lock.
-        await entered.Task;
+        // The first sync is now provably INSIDE the executor, holding the lock. BOUNDED (H1b): an early refusal
+        // fails this test with its reason instead of hanging the host.
+        await TestStageWaits.ReachAsync(entered.Task, first, "first sync authenticating inside the executor");
 
         var secretsBefore = rig.Secrets.HasSecretCallCount;
         var networkBefore = rig.Clients.CreateCalls;
@@ -292,7 +294,7 @@ public sealed class OdooSyncCutoverTests
                 provenance: ConnectorRequestProvenance.System),
             new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled }));
 
-        await entered.Task;
+        await TestStageWaits.ReachAsync(entered.Task, scheduled, "scheduled sync authenticating inside the executor");
 
         // HTTP second — a full request context with the Manual trigger.
         var http = await rig.Service.SyncNowAsync(
@@ -423,6 +425,8 @@ public sealed class OdooSyncCutoverTests
 
             await repository.CreateAsync(new ConnectorRecord
             {
+                // H1b: the run plan here is the sale.order fallback (no usable discovery snapshot), so the smallest truthful declaration is exactly its three types.
+                EventTypeDefinitions = CoverageTestSupport.SaleOrderFallbackDefinitions(),
                 ConnectorId = ConnectorId,
                 OrganizationId = OrgId,
                 ConnectorType = "erp",

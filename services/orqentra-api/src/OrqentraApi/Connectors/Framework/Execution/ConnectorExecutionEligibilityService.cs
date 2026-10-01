@@ -2,6 +2,8 @@ using Microsoft.Extensions.Configuration;
 using OrqentraApi.Connectors.Framework.Configuration;
 using OrqentraApi.Secrets;
 
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+
 namespace OrqentraApi.Connectors.Framework.Execution;
 
 /// <summary>
@@ -249,7 +251,10 @@ public sealed class ConnectorExecutionEligibilityService<TConfiguration>(
             canVerify: !useFallback,
             // The PERSISTED identity, from the same row version everything else here came from.
             // Carried so a downstream collaborator can be checked against it without a second read.
-            sourceSystem: row.SourceSystem);
+            sourceSystem: row.SourceSystem,
+            // Runtime Event-Type H1b: the stored declaration from THIS row read, parsed by the one strict
+            // parser. No second connector read exists for coverage.
+            declaration: StrictEventTypeDeclaration.Parse(row.EventTypeDefinitionsJson));
     }
 
     private CredentialReference? TryCredential(ConnectorOwnershipRow row)

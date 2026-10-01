@@ -64,6 +64,19 @@ public sealed class OdooModelSyncOrchestrator(
     /// run dispatches carries it unchanged, so one operation keeps one request id; it is required so no caller
     /// can drop it silently, and a genuinely non-HTTP caller passes <see cref="ConnectorRequestProvenance.System"/>.
     /// </summary>
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1b — freezes ONE run's plan from ONE read of the tenant's latest discovery snapshot.
+    /// Read-only. Called by <c>OdooSyncExecutor.FreezePlanAsync</c> at admission, before coverage and before any
+    /// Vault, vendor or run-row work. A repository failure THROWS (transient), never a coverage answer.
+    /// </summary>
+    public async Task<OdooSyncPlan> FreezePlanAsync(string organizationId, Guid connectorId, CancellationToken ct)
+        => OdooSyncPlan.FromSnapshot(await discoveryRepository.GetLatestSnapshotAsync(organizationId, connectorId, ct));
+
+    /// <summary>
+    /// Freeze-then-run, for direct callers (the model-sync tests). PRODUCTION NEVER CALLS THIS: the sync executor
+    /// runs the plan frozen at admission through <see cref="RunFrozenAsync"/>, so the snapshot is never re-read
+    /// after coverage — a structural guard pins that no production file calls this overload.
+    /// </summary>
     public async Task<MultiModelSyncOutcome> RunAsync(
         Guid syncRunId,
         Guid connectorId,
@@ -76,28 +89,34 @@ public sealed class OdooModelSyncOrchestrator(
         string? dateFormat,
         ConnectorRequestProvenance provenance,
         CancellationToken ct)
+        => await RunFrozenAsync(
+            await FreezePlanAsync(organizationId, connectorId, ct),
+            syncRunId, connectorId, organizationId, apiClient, uid, apiKey, db,
+            connectorTimezone, dateFormat, provenance, ct);
+
+    /// <summary>
+    /// Runs EXACTLY the frozen plan: its models, in its order, with its field sets. Reads no discovery snapshot.
+    /// </summary>
+    public async Task<MultiModelSyncOutcome> RunFrozenAsync(
+        OdooSyncPlan plan,
+        Guid syncRunId,
+        Guid connectorId,
+        string organizationId,
+        IOdooApiClient apiClient,
+        int uid,
+        string apiKey,
+        string db,
+        string? connectorTimezone,
+        string? dateFormat,
+        ConnectorRequestProvenance provenance,
+        CancellationToken ct)
     {
-        var snapshot = await discoveryRepository.GetLatestSnapshotAsync(
-            organizationId, connectorId, ct);
+        ArgumentNullException.ThrowIfNull(plan);
 
-        // Determine which models to sync
-        List<string> targetModels;
-        List<string> warnings = [];
-        bool fallbackMode;
-
-        if (snapshot is null || snapshot.Status == "failed")
-        {
-            targetModels  = ["sale.order"];
-            fallbackMode  = true;
-            warnings.Add(
-                "No discovery snapshot found. Falling back to sale.order only. " +
-                "Run discovery to enable multi-model sync.");
-        }
-        else
-        {
-            targetModels = BuildTargetModels(snapshot);
-            fallbackMode = false;
-        }
+        // The models, the fallback flag and the plan's warnings are the FROZEN ones coverage was decided on.
+        var targetModels = plan.TargetModels;
+        List<string> warnings = [.. plan.Warnings];
+        var fallbackMode = plan.FallbackMode;
 
         var modelResults   = new List<OdooModelSyncResult>();
         var skippedModels  = new List<OdooSkippedModelResult>();
@@ -122,8 +141,8 @@ public sealed class OdooModelSyncOrchestrator(
                 continue;
             }
 
-            // Tenant-safe: get model-specific available fields from THIS tenant's snapshot
-            var availableFields = GetAvailableFieldsForModel(snapshot, modelName);
+            // Tenant-safe: the model's available fields from THIS tenant's snapshot, as frozen in the plan
+            var availableFields = plan.AvailableFieldsFor(modelName);
 
             var modelStarted = DateTimeOffset.UtcNow;
             var scan = await RunModelAsync(
@@ -947,34 +966,6 @@ public sealed class OdooModelSyncOrchestrator(
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private static List<string> BuildTargetModels(OdooDiscoverySnapshot snapshot)
-    {
-        var models = new List<string>();
-        foreach (var domain in snapshot.SyncPlan.Domains)
-        {
-            foreach (var m in domain.Models)
-            {
-                if (m.SyncEnabledRecommended && m.Accessible)
-                    models.Add(m.Model);
-            }
-        }
-        return models;
-    }
-
-    private static IReadOnlySet<string> GetAvailableFieldsForModel(
-        OdooDiscoverySnapshot? snapshot, string modelName)
-    {
-        if (snapshot is null) return new HashSet<string>(StringComparer.Ordinal);
-        foreach (var domain in snapshot.SyncPlan.Domains)
-        {
-            foreach (var m in domain.Models)
-            {
-                if (m.Model == modelName)
-                    return new HashSet<string>(m.AvailableFields, StringComparer.Ordinal);
-            }
-        }
-        return new HashSet<string>(StringComparer.Ordinal);
-    }
 
     private static string ComputeIdempotencyKey(
         string organizationId, string connectorId,
