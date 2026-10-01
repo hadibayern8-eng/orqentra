@@ -107,13 +107,17 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > Proven by hermetic tool tests and the disposable end-to-end harness `scripts/test-validate-runtime-harness.ps1`.
 > **Nothing was run against real development.**
 >
-> **WHAT IS NEXT?** **H1 — DISCOVERY / DECLARATION COVERAGE GUARD**. **It requires separate, explicit
-> authorization**, which nothing here grants.
+> Then the **Runtime Event-Type H1 — Discovery / Declaration Coverage Guard** design — DONE (documentation-only; docs/06, last section). Coverage becomes an
+> execution-admission precondition (`ProducibleEventTypes(frozen plan) ⊆ Declared`, before Vault / vendor work);
+> V042 is not required; implementation NOT STARTED.
+>
+> **WHAT IS NEXT?** **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION** (pure, non-activating). **It requires
+> separate, explicit authorization**, which nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
-> never been run against real development. H1 is NOT DONE. The E6 real-development cutover is BLOCKED until H1 is
-> DONE (D4).
+> never been run against real development. H1 implementation is NOT STARTED (design DONE). The E6 real-development
+> cutover is BLOCKED until all required H1 protection (H1a–H1d) is DONE and verified (D4).
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
 > `OrqentraApi.Tests` run can be aborted by a native `AccessViolationException` in librdkafka
@@ -265,8 +269,11 @@ Event-type workstream
            E5 validate credential + tooling   DONE + PUSHED — credential tool, non-auto-merged overlay, runtime
                                                      tool; proven ONLY in a disposable compose project
            real-dev orqentra_validate / E3-E4 NOT PROVISIONED / NOT DEPLOYED — E5 tooling never run against it
-           H1 discovery-coverage guard        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 is DONE (D4)
+           E5 commit                          b3a5eb0 — DONE + PUSHED
+           Runtime Event-Type H1 design       DONE — documentation-only (coverage guard; V042 NOT required)
+           H1a coverage authority             NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1b-H1e                            NOT STARTED (admission guard, declaration guard, fleet preflight, closeout)
+           E6 real-development cutover        BLOCKED — until H1a-H1d are DONE and verified (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8187,8 +8194,19 @@ permissive placeholders.
     mutations caught; full API 4298 / 3879 / 0 failed / 419. **Real-development `orqentra_validate`, its credential and
     grants are NOT PROVISIONED; E3/E4 are NOT DEPLOYED; the tools were never run against real development.** V041
     head; V042 absent. See docs/06 → "E5 — validate credential + runtime tooling".
-22. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1 — DISCOVERY / DECLARATION COVERAGE GUARD**. The
-    real-development cutover (E6) remains BLOCKED until H1 is DONE (D4).
+22. **H1 — DISCOVERY / DECLARATION COVERAGE GUARD** was NEXT at E5. *(Superseded by items 23–24.)*
+23. **Runtime Event-Type H1 — Discovery / Declaration Coverage Guard — DESIGN DONE** (documentation-only, `docs: plan event type coverage guard`, on E5
+    `b3a5eb0`). Audit: Odoo's executed model set follows the LATEST discovery snapshot (recommended ∧ accessible ∩ 19
+    adapters; `sale.order` fallback), so a discovery refresh alone changes what a connector can emit; backfill's
+    explicit `entities` are honoured as-is; `PUT /connectors/{id}` replaces the declaration with no lock, CAS or audit;
+    Business Central is structurally covered (Required = both types). Design: `ProducibleEventTypes(frozen plan) ⊆
+    Declared` is checked at EXECUTION ADMISSION before Vault / vendor / run-row work (the authority), plus a locked,
+    audited declaration-replacement guard, a discovery coverage report, per-adapter `EmittableEventTypes` tests and a
+    fleet coverage preflight. Over-declaration allowed; widen-first expansion; no persisted state — **V042 not
+    required**. The live Odoo connector is COVERED (14 models → 24 = 24 declared). Open decisions D-H1-1…D-H1-5.
+    Implementation NOT STARTED; real-development enforcement NOT ACTIVE; V041 head. See docs/06 → "Runtime Event-Type H1 — Discovery / Declaration Coverage Guard".
+24. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION**.
+    E6 remains BLOCKED until all required H1 protection (H1a–H1d) is DONE and verified.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -476,6 +476,12 @@ its own proof, separate from the components' correctness:
 - **`docker compose config --images <service>` lists the service's DEPENDENCIES' images too, in no stable order.**
   Resolve a service's image from the resolved model (`config --format json` → `services.<name>.image`), parsed in
   memory and never printed (it carries interpolated `.env` values).
+- **Coverage invariants must be proved from behaviour AND source (Runtime Event-Type H1 — Discovery / Declaration Coverage Guard, design).** A per-adapter
+  `EmittableEventTypes` set is tested both ways against real `MapRecord` behaviour, plus a source scan that every
+  catalog entry an adapter references is in its own set — a behaviour table alone misses a branch it never exercises.
+  Execution guards are proved with stub Vault / vendor clients that record ZERO calls on refusal, for every entry path
+  (generic, legacy, scheduler, backfill with explicit entities). Never compare against the whole catalog: a probe
+  that does so must fail.
 - **Accounting for a sharded run.** Shards must partition the suite (complementary filters; a `root` shard for
   everything outside the named namespaces). Read vstest's own totals per shard; a shard counts only when its run
   completes (`Test Run Successful` / `Failed`). A host crash is retried — the WHOLE shard — only when Windows Error

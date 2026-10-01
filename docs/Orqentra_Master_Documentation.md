@@ -1902,7 +1902,7 @@ Current state beyond the gate:
 - E2 delivered validate's contract lookup, strict declaration parser, carrier reader and pure decision core.
 - E3 mounted them in validate's committed source (mandatory database configuration and startup posture check; the permissive placeholder removed), and E4 retired classify's placeholder and synonym, so validate is the sole declaration authority in source. Neither is DEPLOYED: real-development enforcement is NOT ACTIVE.
 - E5 delivered the validate credential and runtime tooling (`scripts/validate-db-credential.ps1`, the non-auto-merged overlay `infra/docker/docker-compose.validate-db.yml`, `scripts/validate-runtime.ps1`), proven only in disposable infrastructure. The real-development role, credential and grants are NOT PROVISIONED.
-- NEXT is H1, the discovery / declaration coverage guard (separate authorization).
+- The Runtime Event-Type H1 — Discovery / Declaration Coverage Guard is DESIGNED (not implemented): no connector run may begin source work unless the event types its frozen plan can produce are covered by its stored declaration; checked at execution admission, with locked and audited declaration replacement and a fleet coverage preflight against adapter-code drift. No schema change is required. NEXT is H1a (separate authorization); E6 remains blocked until H1a–H1d are done.
 - The real-development cutover stays BLOCKED until a discovery-coverage guard, or an equivalent enforced declaration-update gate, exists (approved D4 amendment).
 5. Every connector must implement a `test_connection` endpoint that validates credentials and returns reachability status without producing events.
 

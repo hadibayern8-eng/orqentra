@@ -7073,7 +7073,8 @@ enforcement in validate" below.)* *(Update: E4 is DONE — classify's placeholde
 declaration authority in source — see "E4 — retire classify declaration placeholder / synonym" below. NEXT is E5.)*
 *(Update: E5 is DONE — the validate credential + runtime tooling exists and is proven only in disposable infrastructure;
 real-development `orqentra_validate` is NOT PROVISIONED and E3/E4 are NOT DEPLOYED — see "E5 — validate credential +
-runtime tooling" below. NEXT is H1; E6 stays BLOCKED until H1 is DONE.)*
+runtime tooling" below. NEXT is H1; E6 stays BLOCKED until H1 is DONE.)* *(Update: the Runtime Event-Type H1 — Discovery / Declaration Coverage Guard design is
+DONE — see that section at the end of this document; implementation NOT STARTED; NEXT is H1a.)*
 
 ### Source facts the design rests on
 
@@ -7302,7 +7303,8 @@ operator sees the DLQ record and validate's warn log, both naming the connector.
 **Scope:** enforcement can ship first, because the live declaration covers the audited discovery selection. The
 E6 cutover re-verifies that the latest discovery snapshot is still the audited one. A discovery-coverage guard,
 which would refuse a model selection whose types are undeclared (or offer an audited declaration expansion), is
-**later hardening H1**. Nothing expands a declaration automatically.
+**later hardening H1**. Nothing expands a declaration automatically. *(Update: designed as "Runtime Event-Type H1 — Discovery / Declaration Coverage Guard" at the end
+of this document — coverage becomes an execution-admission precondition.)*
 
 ### 8. Performance
 
@@ -8236,3 +8238,359 @@ operator's real `%USERPROFILE%\.orqentra-pg-validate.xml` is unchanged (absent).
 **Next: H1 — DISCOVERY / DECLARATION COVERAGE GUARD**, under separate explicit authorization. **E6, the real-development
 cutover (provisioning `orqentra_validate`, applying the E1 grants and activating E3/E4 there), remains BLOCKED until H1 is
 DONE** (D4).
+
+
+## Runtime Event-Type H1 — Discovery / Declaration Coverage Guard (DESIGN DONE; IMPLEMENTATION NOT STARTED)
+
+*Design / audit slice ONLY, on baseline `b3a5eb0` (E5). No production code, test, migration, role, grant, connector,
+discovery or deployment change. Not to be confused with the unrelated historical "H1" of Item 11 O1b (full
+current-state reconciliation).*
+
+*E6, the real-development enforcement cutover, remains **BLOCKED** until the required H1 protection (H1a–H1d below) is
+DONE and verified. Real-development enforcement is NOT ACTIVE. V041 is the head; **V042 is not required** by this design.*
+
+### Why
+
+After E6, validate refuses any event whose `payload._source_event_type` is not in the connector's stored
+`event_type_definitions`. That is safe, but if a discovery or configuration change (or an adapter code change) makes a
+connector able to emit a new type, the FIRST signal would be canonical-DLQ traffic. H1 makes coverage a precondition of
+execution, so that drift is refused **before** extraction, never discovered through the DLQ.
+
+### Audit facts the design rests on
+
+**Odoo — the producible set is decided by discovery, not by configuration.**
+
+- The Odoo configuration document (`url`, `database`, `username`, `api_key`, `api_mode`, `timezone`, `date_format`)
+  has **no model selection**.
+- **Sync** (`OdooModelSyncOrchestrator.RunAsync`) reads the LATEST discovery snapshot (`odoo_discovery_snapshots`,
+  `ORDER BY discovered_at DESC LIMIT 1`, any status):
+  - snapshot missing or `failed`: `["sale.order"]` (fallback);
+  - otherwise the snapshot's `sync_enabled_recommended ∧ accessible` models (`BuildTargetModels`);
+  - in both cases intersected with the 19 adapters in `OdooAdapterRegistry`, because models without an adapter are skipped.
+- **Backfill** (`OdooBackfillService.ResolveBackfillPlanAsync`) freezes its own plan from one snapshot read, BEFORE the
+  gate:
+  - explicit `entities` are honoured **as-is**, including models the snapshot does not list;
+  - otherwise the same recommended ∧ accessible rule;
+  - an empty recommended set falls back to `sale.order` (sync, by contrast, syncs nothing).
+- **Discovery refresh** writes only a new snapshot row. It does not touch configuration, `configuration_revision`,
+  verification, health or the declaration, **yet it changes the next sync's and backfill's model set**. Discovery
+  itself is gated (operational eligibility) and dispatches no events.
+- **Mapping:** every Odoo branch selects an `OdooEventTypes` entry, and `BuildBaseEvent` stamps
+  `_source_event_type`. Per model, the branch vocabulary is fixed in code. 19 adapters produce 32 identifiers, pinned by
+  behaviour in `OdooEmittedEventTypeVocabularyTests` (24 conditional cases + 10 single-family). No production code maps
+  "model → event types"; nothing reads `event_type_definitions` on any execution path.
+- **The live 24.** Snapshot `b7b42c92…` has 17 recommended ∧ accessible models. Three have no adapter (`stock.move.line`,
+  `stock.quant`, `calendar.event`). The remaining 14 adapter-backed models have a complete branch vocabulary of exactly
+  the 24 declared types. The 8 excluded types belong to the `purchase.order`, `pos.order`, `mrp.production`,
+  `project.task` and `helpdesk.ticket` models; their modules are not installed. The repair tool and V041 never computed the
+  24: the tool validated an operator-supplied list against the catalog, fenced by snapshot id, revision and declaration
+  hash.
+
+**Business Central — the producible set is configuration-gated but structurally covered.**
+
+- Two streams map to fixed types (`SalesOrders` → `sales_order_upserted`, `ItemLedgerEntries` →
+  `inventory_ledger_entry_upserted`).
+- The executor syncs the streams enabled by `sync_sales_orders` / `sync_inventory_ledger_entries`, and at least one must
+  be enabled.
+- `RequiredEventTypes` = `Declarable` = both types, enforced at registration AND on every declaration replacement.
+  So `Producible ⊆ Required ⊆ Declared` always holds. A connector with one toggle off over-declares, which is safe.
+  (The "emitted for every tenant" comment in `BusinessCentralEventTypes` is therefore loose wording, not a coverage
+  defect.)
+- Discovery is informational and never read by sync. There is no scheduler and no backfill.
+
+**Mutation and execution paths.**
+
+- **Declaration writers:**
+  - `POST /v1/connectors` (registration);
+  - `PUT /v1/connectors/{id}` — replaces the whole set when `event_type_definitions` is supplied. It runs the catalog
+    and required checks, but takes no lock, uses no CAS and writes **no audit**. A declaration change never touches
+    `configuration_revision` or verification;
+  - the offline repair tool (CAS + audit);
+  - V018 / V041.
+- **Configuration** (`PUT …/configuration`): If-Match CAS, `configuration_revision + 1`. Verification moves only via
+  test-connection / activate-legacy (`TryMarkConfigurationVerifiedAsync`, CAS). Execution needs
+  `verified == revision` (`IsOperationallyEligible`).
+- **Execution choke point:** every emitting run (Odoo sync, Odoo backfill rebuild / force-republish, BC sync) is an
+  `IConnectorOperationExecutor` reachable only through `ConnectorOperationOrchestrator.RunAsync` →
+  `ConnectorExecutionEligibilityService` (one row read; no re-read, no post-admission CAS). All emission goes through
+  `IConnectorRawEventDispatcher`.
+  - The Odoo **sync's model set is computed inside the executor, AFTER** the credential presence check and
+    `StartRunAsync`.
+  - The **backfill plan is computed before the gate**.
+  - `OdooSchedulerService` reuses `SyncNowAsync` but is non-functional today: `Odoo:PollingEnabled=false`, and
+    cross-tenant enumeration throws by design.
+  - Retries and reclaims happen only inside later sync runs.
+  - Test-connection and discovery emit nothing.
+- **Health:** `healthy | degraded | failed | disabled`. `RecordConfigurationFaultAsync` (immediate `failed`, no streak)
+  is distinct from `RecordSourceUnreachableAsync`. An infrastructure outage (Vault, DB) throws and writes no health.
+
+### 1. `ProducibleEventTypes`
+
+`ProducibleEventTypes(connector, plan)` is the set of identifiers the **frozen execution plan** of one run can stamp,
+computed from adapter code:
+
+- **Odoo:** the union, over the plan's models that have an adapter, of that adapter's complete branch vocabulary
+  (`EmittableEventTypes`, a new per-adapter production property that selects `OdooEventTypes` entries). The plan is:
+  - for sync: the latest snapshot's recommended ∧ accessible models, or `sale.order` when there is none / it failed;
+  - for backfill: explicit `entities`, or the same rule with its `sale.order` fallback.
+
+  Models without an adapter contribute nothing (they are skipped, as today). It is **not** the 32-type catalog.
+  Branches are over-approximated per model (e.g. `activity_done` counts whether or not a tenant's Odoo ever reports
+  it): a declared type that is never reached is safe, while an unreached branch that later fires is exactly the drift
+  H1 must prevent.
+- **Business Central:** the types of the enabled streams (`EnabledStreams(configuration)`).
+- **Generic boundary:** the adapter computes its producible set for a frozen plan; a source-neutral framework
+  authority decides coverage. A plan that cannot be computed (unknown model shape, adapter registry inconsistency) is
+  `UnableToDetermineCoverage`, never "covered".
+
+### 2. The invariant
+
+> **No run may begin source work unless `ProducibleEventTypes(plan) ⊆ Declared(connector)`, where `Declared` is the
+> stored declaration parsed by the same strict rules validate uses (a non-empty array of objects with non-blank string
+> `event_type`, ordinal, no normalization), read in the same row read as the eligibility facts.**
+
+- **Over-declaration** (declared ⊋ producible) is ALLOWED. It is what the repair, BC toggles and widen-first all rely
+  on. It is never a refusal, though a future report may show it as information.
+- **Under-declaration** (a producible type not declared) is a deterministic configuration / contract defect: refuse
+  before source work.
+- **A malformed or empty declaration** is `UnusableDeclaration` and refused. Validate would refuse every event anyway.
+- **Catalog drift:**
+  - every `EmittableEventTypes` entry must be a catalog entry (descriptor invariant + test);
+  - a declared identifier that left the catalog is caught by the existing registration and preflight `LEGACY_UNKNOWN`
+    rules, not by H1;
+  - an adapter that gains a branch changes `ProducibleEventTypes` with no data change, and the admission guard then
+    refuses that connector until it is widened (§9).
+
+Exact equality is NOT required.
+
+### 3. Where it must run (minimum durable set)
+
+| transition | can change producible set? | current guard | H1 guard required? | proposed enforcement point |
+|---|---|---|---|---|
+| registration | sets the declaration (no snapshot yet → sale.order fallback for Odoo) | catalog / required | yes (advisory) | none mandatory; admission decides. Optional coverage info in the response |
+| declaration update (`PUT /connectors/{id}`) | narrows / widens Declared | catalog / required only; no lock / CAS / audit | **yes** | refuse a replacement that drops a type producible by the CURRENT plan inputs; row lock + observed-declaration predicate; fail-closed audit (H1c) |
+| configuration update | Odoo: no (no selection); BC: toggles (always covered) | revision CAS, re-verification | no separate guard | admission |
+| discovery refresh | **YES** (Odoo plan follows the latest snapshot) | none | yes — but NOT by blocking discovery | discovery stays observation; its response reports coverage (newly producible undeclared types); admission refuses the run |
+| verification / promotion | no (Odoo); BC toggles only | CAS | no | admission |
+| manual sync (generic + legacy) | executes the plan | eligibility | **yes** | admission, before `HasSecretAsync` / `StartRunAsync` (H1b) |
+| scheduler | same path as manual sync | eligibility (scheduler non-functional) | **yes** (inherits) | same as manual sync — through `SyncNowAsync` → executor |
+| backfill (incl. explicit entities) | executes the frozen plan | eligibility | **yes** | on the frozen plan, before audit / gate side effects and before Vault (H1b) |
+| retries / reclaims | only inside a later sync | — | inherits | — |
+| test-connection, discovery | emit nothing | — | no | — |
+| adapter code deploy | **YES** (new branch / model) | vocabulary tests | **yes** | permanent per-adapter tests (H1a) + fleet coverage preflight before deploy / E6 (H1d) + admission fails closed at runtime (H1b) |
+
+The **execution-admission guard is the authority** (it sees the exact plan that will run, in the same row read as the
+declaration). The mutation-time and discovery-time checks are early, operator-friendly refusals and reports. They are
+not trusted to be complete, because a discovery insert does not lock the connector row.
+
+### 4. Safe expansion (widen-first)
+
+1. Discovery reports new recommended models, and its response shows the coverage result: the newly producible
+   undeclared types.
+2. The operator widens the declaration (`PUT /connectors/{id}` with the full new set). It is validated against the
+   catalog, written under a row lock with an observed-declaration predicate, and a fail-closed
+   `connector.event_type_definitions.updated` audit row is written with safe facts (old / new counts and hashes, added /
+   removed identifiers).
+3. The next run's admission sees `Producible ⊆ Declared` and proceeds.
+
+If a run is attempted before step 2, it is refused before any source work. No event is emitted, and nothing reaches the
+DLQ. No atomic "candidate configuration + declaration" API is needed: Odoo has no model selection to stage, and BC is
+structurally covered. Widening first never under-declares.
+
+### 5. Safe shrink
+
+Shrinking the declaration is never needed for safety; over-declaration is the safe state. Rules:
+
+- A declaration replacement must still cover `ProducibleEventTypes` for the CURRENT plan inputs (latest snapshot or
+  fallback), or it is refused.
+- **In-flight runs:** a run admitted under the old declaration may still emit a type after a later narrowing. Validate
+  then DLQs those events (safe, but the drift H1 exists to prevent). Recommended (decision D-H1-3): refuse a narrowing
+  while any run of that connector is non-terminal within its lease (Odoo `odoo_sync_runs` `running`, generic
+  `connector_sync_runs` `running`, younger than the 15-minute claim lease), so a stale row cannot block forever.
+- Order for removing a model: the model leaves the plan first (a discovery refresh no longer recommends it, or it is no
+  longer named in a backfill); then, after no run is in flight, the declaration may shrink.
+
+### 6. Discovery semantics
+
+- A refresh observes and persists; it does NOT select and is NOT blocked by H1. Refusing to persist a snapshot would hide
+  the truth the operator needs.
+- **When coverage is recalculated:**
+  - at every run admission, from the plan frozen for that run;
+  - at declaration replacement, from the current plan inputs;
+  - in the discovery response, as a report.
+- **Missing snapshot:** the `sale.order` fallback is the plan (3 types).
+- **Latest snapshot `failed`:** the same fallback. This pins today's behaviour, including the fact that a newer failed
+  snapshot shadows an older good one; recorded, not changed.
+- **`partial` snapshot:** its listed models.
+- There is no staleness timer. A snapshot is the plan input until a newer one exists.
+
+### 7. Adapter-code evolution
+
+- **Permanent tests (H1a):**
+  - every Odoo adapter declares `EmittableEventTypes`;
+  - its `MapRecord` behaviour over the existing case table yields EXACTLY that set (both directions);
+  - a source scan proves every `OdooEventTypes.*` reference in an adapter class is in its own set;
+  - the union over the registry equals the catalog (32);
+  - every set is a catalog subset;
+  - BC: every `BusinessCentralSyncStream` value maps to a `Required` entry, and enabled-stream sets ⊆ Required.
+
+  A new branch, a new model adapter or a renamed type fails a test before merge.
+- **Fleet coverage preflight (H1d):** the read-only declaration preflight gains a coverage mode. Per connector it
+  computes the producible set from the latest snapshot (or fallback) with the CURRENT build's adapters and reports
+  `UNDER_COVERED` (missing identifiers only). It runs against the target build before any adapter deploy and is
+  mandatory immediately before E6.
+- **Runtime:** admission recomputes from the running code on every run. A deploy that widens a model's vocabulary
+  therefore refuses that connector's runs (configuration fault, no DLQ) instead of emitting.
+
+Configuration guards alone are NOT sufficient, because code can widen the vocabulary with no data change.
+
+### 8. Execution admission guard
+
+- **Placement:** a source-neutral step at the start of `IConnectorOperationExecutor.ExecuteAsync` for emitting
+  operations, fed by:
+  - the adapter's frozen plan;
+  - the declaration, added to the eligibility service's single `GetOwnershipRowAsync` read (no extra query, same row
+    snapshot as the revision facts).
+- **Odoo sync:** the plan (snapshot read + `BuildTargetModels` / fallback + registry intersection) moves BEFORE
+  `HasSecretAsync` / `StartRunAsync` and is passed into `OdooModelSyncOrchestrator`, which stops re-reading the
+  snapshot. One read, as backfill already does.
+- **Odoo backfill:** the existing frozen plan (explicit entities included) is checked right after it is resolved, so the
+  refusal precedes the `backfill_started` audit and Vault. `reset_sync_state` emits nothing and is exempt.
+- **BC sync:** enabled streams, checked before `BeginRunAsync` and Vault.
+- **Cost:** one set comparison per RUN (at most 32 identifiers); nothing per record, and nothing in the pipeline.
+- **On refusal:**
+  - no run row, no Vault read, no vendor call, no dispatch;
+  - `RecordConfigurationFaultAsync` (decision D-H1-5);
+  - a closed warn log (connector id, organization, missing count);
+  - the operation result carries the error code below.
+
+### 9. Failure semantics
+
+| condition | deterministic / transient | action | API / error code | health effect | audit |
+|---|---|---|---|---|---|
+| covered | — | proceed | — | — | — |
+| declaration missing a producible type | deterministic | refuse run / refuse declaration replacement | `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` (409) with the missing identifiers | run: configuration fault; replacement: none | replacement refusal: no write, audit `…updated` not written; backfill keeps its own audit order (refusal precedes it) |
+| declaration unusable (malformed / empty) | deterministic | refuse | same code, reason `declaration_unusable` | configuration fault | — |
+| discovery snapshot missing / failed | deterministic (fallback plan) | evaluate the `sale.order` plan | — / code if uncovered | as above | — |
+| selected model without adapter | deterministic | excluded (skipped, as today) | — | — | — |
+| `EmittableEventTypes` not a catalog subset / adapter inconsistency | deterministic (code defect) | `UnableToDetermineCoverage` → refuse; also a startup-time descriptor invariant | same code, reason `coverage_undeterminable` | configuration fault | — |
+| database / snapshot read failure | transient | throw (500 / 503 as today) | existing | none | — |
+| configuration unverified / pending secret mutation | existing gate | existing refusal (before H1) | existing codes | existing | existing |
+
+Coverage defects never become event-DLQ traffic: the run never starts.
+
+### 10. Security / privacy
+
+- Tenant-scoped reads only (the existing RLS paths and the organization from the token).
+- Errors return only catalog identifiers (adapter vocabulary, not tenant data) and counts. No model names, field lists,
+  configuration, URLs or credentials.
+- No bypass flag, force mode, environment switch or override.
+- Declaration replacements become audited (H1c). Today they are not.
+
+### 11. Concurrency
+
+- **Admission:** the declaration is read in the same row read as revision / verified / pending, and the plan is frozen
+  before source work. There is no re-read during the run.
+- **Declaration replacement:** `SELECT … FOR UPDATE`, then `UPDATE … WHERE event_type_definitions = @observed`, in one
+  transaction with the audit row.
+- **Discovery insert vs declaration replacement:** not serialized. The admission guard is the backstop.
+- **Declaration narrowing vs an in-flight run:** D-H1-3.
+- **Configuration revision:** unchanged semantics. A declaration change does not need re-verification, because
+  coverage, not connectivity, is what it affects.
+
+### 12. Persistence
+
+No new state. `ProducibleEventTypes` is derived from the frozen plan and adapter code on each run. A persisted coverage
+fingerprint would add a second truth that adapter deploys silently invalidate. **V042 is not required.**
+
+### 13. Current fleet
+
+- **Real-development Odoo connector `a1b2c3d4…`:** plan = 14 adapter-backed models of `b7b42c92…` → 24 producible =
+  24 declared → **COVERED** (exact).
+  - Evidence: committed docs plus a read-only catalog check made during this audit
+    (`BEGIN READ ONLY … ROLLBACK`; latest snapshot still `b7b42c92…` `success`, revision 1 = verified 1, no pending
+    mutation).
+  - A re-run of discovery that finds newly installed modules would make it under-covered until widened, by design.
+- **Fresh-database seed:** no snapshot → `sale.order` fallback (3) = V041's 3 → COVERED.
+- **Business Central fixtures:** both types declared → COVERED for every toggle combination.
+- **Test fixtures:** some Odoo fixtures declare a single type that the `sale.order` fallback does not cover. H1b must
+  update those that execute; this is expected test churn.
+- **Later:** a read-only real-development coverage preflight (H1d) is required as an E6 precondition.
+
+### 14. Permanent test plan
+
+- **Coverage authority:**
+  - subset / missing / unusable / undeterminable;
+  - ordinal (case variant ≠ declared);
+  - no catalog-all shortcut: a 32-type answer for a 14-model plan fails;
+  - empty plan → covered vacuously only when the plan is empty by rule (sync with no recommended models).
+- **Odoo producible set:**
+  - per-adapter exact sets;
+  - inaccessible / unrecommended / adapterless models excluded;
+  - sale.order fallback;
+  - explicit backfill entities;
+  - the live 14-model fixture → the exact 24.
+- **BC:** each toggle combination ⊆ Required.
+- **Mutation (H1c):**
+  - narrowing below producible refused (nothing written, no audit);
+  - widening accepted and audited;
+  - lost-update race on the declaration refused;
+  - narrowing during an active run refused (if D-H1-3).
+- **Execution (H1b):**
+  - manual, legacy, scheduler and backfill refused before Vault / vendor / `StartRunAsync` / dispatch;
+  - a covered connector runs unchanged;
+  - no event emitted;
+  - configuration fault written;
+  - a stub vendor proves zero calls.
+- **Discovery:**
+  - a refresh adding a recommended model → next sync refused until widened;
+  - a refresh changing nothing → still covered;
+  - missing / failed snapshot pinned.
+- **Adapter evolution:** the §7 tests.
+- **Security:** no model names / config / secrets in errors or logs; cross-tenant connector indistinguishable.
+- **Mutation probes:**
+  - skip the guard on sync / legacy sync / scheduler / backfill;
+  - compare against the catalog instead of the plan;
+  - drop a branch from `EmittableEventTypes`;
+  - ignore explicit backfill entities;
+  - allow narrowing below producible;
+  - remove the observed-declaration predicate;
+  - check after `HasSecretAsync`;
+  - add a bypass variable.
+- **Existing gates:** the vocabulary tests, catalog tests, preflight / repair tests and the full API aggregate.
+
+### 15. Slices
+
+| slice | purpose | expected files / components | tests / proof | runtime activation | dependency |
+|---|---|---|---|---|---|
+| **H1a** | coverage authority + producible-set calculation + adapter-evolution invariants | `Connectors/Framework/EventTypes/` coverage authority (pure); `IOdooModelSyncAdapter.EmittableEventTypes` + `OdooProducibleEventTypes`; BC enabled-stream producible set | unit + behaviour + source-scan tests (§7, §14 coverage); probes | NONE (not mounted; a guard proves nothing calls it yet) | — |
+| **H1b** | execution admission guard | eligibility row read gains the declaration; Odoo sync plan frozen before Vault / StartRun; backfill check after plan freeze; BC before BeginRun; error code + configuration fault | execution tests with stub vendor / Vault; fixture updates; probes; full API | ACTIVE in the API build (the API is not redeployed in real development by this slice) | H1a |
+| **H1c** | declaration mutation guard + audit | `ConnectorService.UpdateAsync` declaration path: lock, observed predicate, coverage, fail-closed audit; discovery response coverage report | mutation / race / audit tests; probes | API build | H1a (H1b recommended first) |
+| **H1d** | fleet coverage preflight | `tools/OrqentraEventTypeDeclarationPreflight` coverage mode (`UNDER_COVERED`), read-only | tool tests + RLS tests; E6 runbook precondition | operator tool only | H1a |
+| **H1e** | closeout | docs; E6 precondition list updated | full gates | — | H1a–H1d |
+
+**Exact next slice: H1a — COVERAGE AUTHORITY + PRODUCIBLE-SET CALCULATION.**
+
+- It is pure and non-activating.
+- Every later slice consumes its answer, and its adapter-evolution tests close the code-drift path immediately.
+- It changes no runtime behaviour, so it carries no fleet risk.
+
+### 16. Open decisions requiring approval
+
+- **D-H1-1:** whole-run refusal (recommended) vs per-model exclusion of under-covered models.
+- **D-H1-2:** a new stable code `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` (409, with missing catalog identifiers and
+  reason `missing_types | declaration_unusable | coverage_undeterminable`). Recommended, because
+  `CONNECTOR_UNKNOWN_EVENT_TYPE` is a per-event pipeline refusal and should not be overloaded for a pre-execution
+  refusal.
+- **D-H1-3:** refuse declaration narrowing while a run is in flight within its lease (recommended) vs accept the
+  residual (validate DLQs).
+- **D-H1-4:** keep explicit backfill `entities` "honoured as-is" but coverage-checked (recommended) vs also restrict them
+  to the snapshot's recommended set.
+- **D-H1-5:** a coverage refusal records a configuration fault (`failed`, no streak) (recommended) vs no health write.
+
+**Recorded, not changed by H1:**
+
+- `enabled` is not enforced on the manual / backfill paths;
+- `PUT /connectors/{id}`, enable and disable are whole-row last-writer-wins and rewrite health columns from a stale read;
+- the BC "every tenant" comment;
+- a newer `failed` snapshot shadows an older good one.

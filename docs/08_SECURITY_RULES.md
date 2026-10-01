@@ -792,6 +792,15 @@ rotate-password | verify-role`):
   `contract_database_verified` and checks the recreated container records the literal role. `status` is read-only.
   `rollback` needs `-ConfirmRollbackToPreE3Image` and restores the previous IMAGE — not a permissive mode.
 
+#### Runtime Event-Type H1 — Discovery / Declaration Coverage Guard (designed; NOT IMPLEMENTED)
+
+- **Audit finding:** `PUT /v1/connectors/{id}` can replace (narrow) `event_type_definitions` with no lock, no CAS and
+  **no audit row**; H1c makes declaration replacement row-locked, observed-value-predicated and fail-closed audited
+  (`connector.event_type_definitions.updated`, safe facts only).
+- **No bypass:** no force flag, environment switch or override for coverage. Refusals carry catalog identifiers and
+  counts only — never model names, field lists, configuration, URLs or credentials — and are tenant-scoped.
+- **Refusal precedes secrets:** an under-covered run is refused before any Vault read or vendor call.
+
 | Role | Type | Purpose |
 |------|------|---------|
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |
