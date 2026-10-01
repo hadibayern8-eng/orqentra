@@ -55,6 +55,7 @@ Version numbers are zero-padded to three digits. Descriptions use lowercase snak
 | V039 | Odoo state ownership fencing (Item 11, O1a): `odoo_model_sync_state.version BIGINT NOT NULL DEFAULT 0` with `CHECK (version >= 0)`, and `odoo_synced_records.claim_token UUID NULL`, plus two column comments. Nothing else: no index, no policy, no CHECK coupling claim status to a token, no DML, no GRANT, no rename. Versioned and fail-loudly (`SET LOCAL lock_timeout`, no `IF NOT EXISTS`). The companion runtime change — removing `orqentra_api`'s `DELETE` on `odoo_model_sync_state` — lives only in the operator grants script. Applied to real development 2026-09-14 21:19:45 (database clock), Flyway checksum `-1710959514`, file SHA-256 `517ee6b78d9e1cacdd49f9a6e94a3245b2ad41607e8bd7a0013ad10027eb619a`. **Frozen** |
 | V040 | **APPLIED 2026-09-24 — FROZEN.** Odoo RLS policy normalisation (Item 11, O5): `ALTER POLICY` on `odoo_discovery_snapshots`, `odoo_model_sync_state` and `odoo_sync_run_models` to the canonical `organization_id = NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID` form with an explicit identical `WITH CHECK`, plus `FORCE ROW LEVEL SECURITY` on those three tables. Six catalog-only statements; policy names and OIDs preserved; no GRANT, no DML, no schema change. SHA-256 `b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440`. See the status note below. |
 | V041 | **APPLIED 2026-09-30 — FROZEN** (real-development head; Flyway checksum `2139402412`; already-repaired no-op path there). Event-type declaration repair for the UNTOUCHED V018 development seed (data-only: no table, column, default, constraint, grant or policy change). Owns exactly one row in one state — the V018 seed id and organization, `source_system = 'odoo'`, `credential_ref = ''`, `event_type_definitions = '[]'` — and writes the three `sale.order` definitions (the untouched seed's no-snapshot fallback) with production catalog metadata. Seed absent or already non-empty: no-op. Seed still `'[]'` but configured, re-homed or re-sourced: RAISES (repair it with `tools/OrqentraEventTypeDeclarationRepair` first). SHA-256 `b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38`, pinned by `V041MigrationTests`. |
+| V042 | **CREATED + FROZEN IN SOURCE — NOT APPLIED to real development** (H1c-F2). Event-type fence persistence: `connectors.event_type_fence_generation BIGINT NOT NULL DEFAULT 1 CHECK (>= 1)`; `connector_event_type_declaration_generations` (per-generation declaration history, RLS-forced, PK `(organization_id, connector_id, fence_generation)`, composite FK to `connectors (organization_id, id)` ON DELETE NO ACTION, one current row per connector); five `event_type_fence_*` functions owned by `orqentra_event_type_fence` and three triggers (classify / record on `connectors`, immutability guard on the history); epoch backfill at generation 1. Requires the F2a operator bootstrap first and the superuser migration identity. SHA-256 `5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225`, pinned by `EventTypeFencePersistenceGuardTests`. |
 
 ### V040 status — APPLIED AND FROZEN
 
@@ -76,8 +77,13 @@ policy names and OIDs unchanged, relfilenodes unchanged, row counts unchanged, g
 
 **V038, V039, V040 and V041 are all FROZEN. The real-development head is V041** (applied 2026-09-30, after
 the live connector's declaration was repaired by the operator tool, so V041 took its already-repaired no-op
-path; V041 refuses a configured seed row that still declares `'[]'`). The next migration number would be
-V042 — not reserved.
+path; V041 refuses a configured seed row that still declares `'[]'`).
+
+**V042 (H1c-F2) — CREATED + FROZEN IN SOURCE, NOT APPLIED to real development.** Event-type fence persistence:
+`connectors.event_type_fence_generation` and `connector_event_type_declaration_generations`, maintained by triggers
+owned by `orqentra_event_type_fence`. **Prerequisite:** run `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql`
+first — V042 refuses without the fence owner, and must run as the superuser migration identity. SHA-256
+`5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225`, pinned by `EventTypeFencePersistenceGuardTests`. A correction is V043.
 
 ## Running migrations
 

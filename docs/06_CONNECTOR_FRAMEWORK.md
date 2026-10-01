@@ -9194,7 +9194,8 @@ API → ingest → validate**).
 - **DF-6:** the raw-hop header name `event_type_fence_generation`, and the request header
   `X-Orqentra-Event-Type-Fence`.
 
-*H1d and E6 remain BLOCKED. Real-development enforcement is NOT ACTIVE. V042 is NOT CREATED.*
+*H1d and E6 remain BLOCKED. Real-development enforcement is NOT ACTIVE. V042 is NOT CREATED.* *(Update: V042 was
+created and frozen by H1c-F2 — see "Runtime Event-Type H1c-F2" below; it is not applied to real development.)*
 
 ## Runtime Event-Type H1c-F2a — event-type fence owner bootstrap (DONE; ROLE NOT CREATED IN REAL DEVELOPMENT; V042 NOT CREATED)
 
@@ -9280,7 +9281,8 @@ The first pass surfaced two overlaps that hid single-layer coverage:
 
 - The role exists only as repository operator tooling. **It has NOT been created in real development.** The script
   was never run against the real cluster.
-- **V042 is NOT CREATED.** No fence column, history table, function or trigger exists.
+- **V042 is NOT CREATED.** No fence column, history table, function or trigger exists. *(Superseded by H1c-F2:
+  V042 is created and frozen in source, not applied to real development.)*
 - No runtime source changed: API, connector execution, H1b admission, dispatcher, ingest, Kafka headers, validate,
   declaration PUT, discovery, health and audit are all untouched.
 - The E6 operator order gains one step: **fence-owner bootstrap → V042 → API → ingest → validate**.
@@ -9291,3 +9293,206 @@ The first pass surfaced two overlaps that hid single-layer coverage:
 
 **Next: H1c-F2 — V042 FENCE PERSISTENCE**, under separate explicit authorization. F3, F4, F5, the H1c declaration
 guard, H1d, the H1 closeout and E6 are NOT STARTED or BLOCKED.
+
+## Runtime Event-Type H1c-F2 — V042 event-type fence persistence (DONE; FROZEN IN SOURCE; NOT APPLIED TO REAL DEVELOPMENT)
+
+V042 (`migrations/postgresql/V042__event_type_fence_persistence.sql`, SHA-256 `5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225`, frozen) is the
+persistent half of the H1c-F1 protocol. **Nothing reads it yet.** The API (F3), ingest (F4) and validate (F5) consume
+it in later slices that each need separate authorization.
+
+### 1. Ownership-transfer gate (passed)
+
+- **Rule.** In PostgreSQL 16, `ALTER FUNCTION … OWNER TO r` requires one of:
+  - SUPERUSER; or
+  - the ability to `SET ROLE r`, plus `CREATE` on the schema for `r`.
+- **The supported authority passes.** The only migration identity in repository tooling and in real development is
+  `orqentra_dev` (docs/04), the SUPERUSER schema owner. It transfers ownership directly. **No temporary schema CREATE
+  is needed, and none is granted.**
+- **The planned non-superuser `orqentra_migrator` cannot run V042** (it is not created, and terraform is a
+  placeholder). It would need a SET membership in `orqentra_event_type_fence`, which the F2a contract forbids.
+- **V042 refuses such an identity explicitly.** The refusal runs right after the prerequisite contract, before any
+  object exists, and the harness proves it. This is fail-closed: the migration is unavailable to that identity, but it
+  is never unsafe.
+- **Recorded production prerequisite.** A future non-superuser migrator needs an approved decision first, for example
+  an operator superuser step for V042.
+
+### 2. Schema
+
+| Object | Shape |
+|---|---|
+| `connectors.event_type_fence_generation` | `BIGINT NOT NULL DEFAULT 1`, `CHECK (>= 1)` (`connectors_event_type_fence_generation_check`). Uses a constant default, so there is no table rewrite. |
+| `connector_event_type_declaration_generations` | Columns: `organization_id`, `connector_id`, `fence_generation`, `event_type_definitions JSONB`, `declaration_sha256` (lowercase hex, CHECKed), `opened_at`, and `superseded_at` (NULL means current; `>= opened_at`). |
+| PK | `(organization_id, connector_id, fence_generation)`. |
+| FK | `(organization_id, connector_id) → connectors (organization_id, id)`, reusing V038's `connectors_organization_id_id_key` with no new key. It is `ON DELETE NO ACTION`, as for every V038 child. Connectors are disabled, never hard-deleted. Deleting one means deleting its history first. Test cleanups now do this child-first, exactly as they already did for V038's tables. |
+| One current row | Enforced by `UNIQUE (organization_id, connector_id) WHERE superseded_at IS NULL`. |
+| RLS | ENABLED + FORCED, with the V038 `tenant_isolation` shape (`NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID`) for both USING and WITH CHECK. |
+
+### 3. Classification
+
+The classification uses the **effective set**: the distinct `event_type` identifiers of a usable declaration.
+- Comparison is ordinal: no trim, no case folding, no aliasing, no Unicode normalization.
+- "Usable" means exactly what it means for H1a `StrictEventTypeDeclaration` and validate's `parseStoredDeclaration`.
+- The blank character class is byte-identical to validate's `BLANK`, and a guard pins this.
+
+| Change | Result |
+|---|---|
+| Stored JSON text literally unchanged, even if malformed | Nothing happens: no advance and no history write. |
+| Object key order (jsonb stores one form) | Literally unchanged, so as above. |
+| Reordered array, duplicates, a widening (both usable, new ⊇ old) | The generation is kept. The current history row is rewritten in place, with its declaration and hash updated. |
+| Narrowing, mixed add+remove, or either side unusable | Generation + 1. The current row is superseded (frozen) and a new current row opens, with one shared timestamp. **Malformed data is never "safe widening".** |
+| Generation already at 2^63−1 and an advance is needed | Refused (`numeric_value_out_of_range`). A widening at that maximum still works. |
+
+### 4. Trigger architecture (smallest safe split)
+
+| Function (all `public.event_type_fence_*`, owned by `orqentra_event_type_fence`, `SET search_path = pg_catalog`, `REVOKE ALL FROM PUBLIC`) | Kind | Role |
+|---|---|---|
+| `event_type_fence_classify_connector_write()` | `BEFORE INSERT OR UPDATE ON connectors`, SECURITY DEFINER | Decides `NEW.event_type_fence_generation` and writes nothing. It refuses any writer that sets the generation, an INSERT that does not start at 1, and an UPDATE that changes `id` or `organization_id`. |
+| `event_type_fence_record_connector_write()` | `AFTER INSERT OR UPDATE ON connectors`, SECURITY DEFINER | Writes the history inside the connector's transaction. If the history write fails, the connector write rolls back. |
+| `event_type_fence_guard_history_write()` | `BEFORE INSERT OR UPDATE ON` history, invoker | The immutability guard for every writer, including the trigger pathway and the superuser. A superseded row never changes. A current row may only be superseded as it stands, or widened in place to a usable superset. Identity columns never change. The hash must equal the hash of the declaration. |
+| `event_type_fence_declared_set(jsonb)` | Helper | Returns the effective set, or NULL when the declaration is unusable. |
+| `event_type_fence_declaration_sha256(jsonb)` | Helper | Computes the hash. |
+
+**Order inside V042:**
+1. Embedded F2a posture contract, byte-for-byte.
+2. The authority check.
+3. The column.
+4. The table, index, RLS and policy.
+5. Create, harden and **transfer** the five functions.
+6. Grant the fence owner exactly `USAGE` on `public` and `SELECT, INSERT, UPDATE` on the history table.
+7. Assert the posture (owners, `SECURITY DEFINER` flags, `search_path`, no foreign EXECUTE, exact history ACL, no
+   schema CREATE, no connectors privilege, role posture).
+8. Create the history guard trigger.
+9. **Backfill.**
+10. Create the connector triggers.
+11. Assert the backfill.
+
+No trigger exists while a function is still owned by the migration identity. A trigger function cannot be called
+directly at all, so there is no callable mutation API.
+
+**Writers covered.** Every writer is covered, because the triggers are on the table itself: the API, the repair tool
+(proved: a repair advances the generation by one), raw or privileged SQL, `COPY`, upserts and future writers. Only
+a superuser who deliberately suspends triggers (`session_replication_role = replica`) can bypass them, and such a
+superuser can bypass anything.
+
+### 5. Tenant context
+
+The record trigger **inherits** `app.current_organization_id`. A context that differs from the connector's
+organization is refused (`insufficient_privilege`). Only when no context is set does the trigger set it, and only for
+the history write: it sets it transaction-locally to `NEW.organization_id` and restores the prior value.
+
+This is safe for the following reasons:
+- **No-context writes come only from privileged identities.** `connectors` RLS is FORCED, so a connectors write
+  without a context reaches the AFTER trigger only for a superuser or BYPASSRLS identity, which can already write any
+  row.
+- **The organization cannot be rewritten to escape the tenant.** The BEFORE trigger and the composite FK both refuse
+  it.
+- **Trigger functions cannot be invoked directly.**
+- **The adversarial cases are proved.** For a runtime role:
+  - a cross-tenant UPDATE is indistinguishable from a missing id, so there is no oracle;
+  - an INSERT into another tenant is refused;
+  - a no-context INSERT is refused, and a no-context UPDATE touches nothing;
+  - direct history DML, direct function calls and a `search_path` hijack (shadow schema and `pg_temp`) all fail.
+
+### 6. Epoch backfill
+
+V042 is the fencing epoch:
+- Every existing connector gets generation 1 and exactly one current generation-1 row.
+- The declaration is copied exactly, including legacy `{}` and `[]` and non-ASCII values.
+- The hash is the repair tool's.
+- One migration-transaction timestamp covers the whole epoch.
+- No earlier history is inferred.
+
+### 7. Hash
+
+The hash is `encode(sha256(convert_to(event_type_definitions::text, 'UTF8')), 'hex')`. It uses the built-in
+`pg_catalog.sha256`: no extension, no grant, and it cannot be shadowed. It is byte-identical to
+`RepairPlanner.Sha256Of`. This is proved two ways:
+- by the harness, against .NET SHA-256 over multi-byte UTF-8;
+- by a DB-backed test that calls the repair tool's own method.
+
+No fencing decision reads the hash.
+
+### 8. Not mounted (unchanged runtime)
+
+| Question | Answer |
+|---|---|
+| API reads fence | NO |
+| Dispatcher sends fence | NO |
+| Ingest checks fence | NO |
+| Kafka carries fence | NO |
+| Validate reads history | NO |
+| Declaration PUT guard active | NO |
+| Discovery report changed | NO |
+
+`EventTypeFenceRoleBootstrapGuardTests` pins that no production source outside V042 and the F2a script names the fence
+objects or the role.
+- **Runtime grants:** none were added.
+- **`orqentra_ingest`:** its existing **table-level** `SELECT` on `connectors` now covers the new column. This is
+  recorded, not broadened; ingest reads it only from F4.
+- **`orqentra_validate`:** its column-level grant does not cover the new column.
+
+### 9. Tests
+
+- **`scripts/test-event-type-fence-persistence-harness.ps1`:** 214 checks, on a disposable cluster with no
+  published port. It covers:
+  - the fresh V001→V042 chain and the V041→V042 upgrade;
+  - refusals for a missing owner, LOGIN, BYPASSRLS, SUPERUSER, INHERIT, both membership directions and a
+    non-superuser migrator;
+  - second migrate and `flyway validate`;
+  - the schema and posture, and the F2a bootstrap accepting the post-V042 posture;
+  - the backfill, hash parity and 40 parity vectors;
+  - classification cases B–P, raw writers, atomicity, immutability, the BIGINT boundary, RLS and attacks.
+- **`EventTypeFencePersistenceGuardTests`:** static pins plus the vector table through `StrictEventTypeDeclaration`
+  and a DB hash-parity test.
+- **DB-backed suites:** the Tenancy, Migration and Connectors suites ran green against a disposable V042 database.
+  Real development was not used.
+- **Mutation probes:** 30 probes were run, and every one was caught. Each probe was judged by the structural guards, with the frozen-hash pin excluded, and by the real-PostgreSQL harness. Files were restored byte-identically.
+
+The probes were:
+- the prerequisite contract removed or weakened;
+- the authority check removed;
+- a function left migration-owned;
+- PUBLIC EXECUTE restored;
+- an unsafe `search_path`;
+- the owner given BYPASSRLS;
+- a schema CREATE retained;
+- RLS, FORCE RLS or the policy removed;
+- the generation made nullable, given a default other than 1, or left without its CHECK;
+- a backfill row omitted;
+- the INSERT or UPDATE trigger removed;
+- a reorder or a widening incrementing the generation;
+- a narrowing or a mixed change failing to increment;
+- a malformed change classified as widening;
+- the current row not widened;
+- the old row not superseded;
+- a superseded row left mutable;
+- two current rows allowed;
+- a trigger failure swallowed;
+- the hash broken;
+- a runtime role given a history grant;
+- production source consuming the fence.
+
+Four of these probes are caught by the harness alone: reorder, not widened, not superseded, and the swallowed failure.
+
+### 10. Debt and gates recorded by F2
+
+- **Local real-development cluster harnesses.** These harnesses migrate a database on the local real-development
+  cluster (`localhost:5433`) to head:
+  - `test-ingest-rls-harness.ps1`
+  - `test-mfa-proof-harness.ps1`
+  - `test-iam-rls-harness.ps1` (when run without a target)
+  - `test-connector-config-migration.ps1`
+  - `test-connector-config-rehearsal.ps1`
+
+  They will **refuse at V042** until the fence owner exists on that cluster (an E6 operator step). They fail closed
+  and were not run: real development is out of bounds.
+- **Disposable harnesses pinned to V041.** The six disposable ingest/validate harnesses, which were written as
+  V001→V041 proofs, now pass `-target=041`. So does the F2a harness, which proves the bootstrap before V042. F4 and F5
+  re-target them.
+- **E6 operator order:** fence-owner bootstrap → V042 → API → ingest → validate.
+- **Raw-Kafka pre-fence backlog gate (mandatory before F5).** Raw events accepted before F4 carry no
+  `event_type_fence_generation` header. Before validate requires that header, the backlog must be drained or
+  accounted for. A valid old backlog must never be dead-lettered merely because validate was upgraded.
+
+**Next: H1c-F3 — API FENCE PROPAGATION**, under separate explicit authorization. F4, F5, H1c declaration completion,
+H1d, the H1 closeout and E6 remain NOT STARTED or BLOCKED.

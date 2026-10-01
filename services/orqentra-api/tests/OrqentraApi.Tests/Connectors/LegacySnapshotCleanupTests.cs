@@ -56,7 +56,7 @@ public sealed class LegacySnapshotCleanupTests : IAsyncLifetime
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             DELETE FROM audit_log     WHERE organization_id = @org;
-            DELETE FROM connectors    WHERE organization_id = @org;
+            DELETE FROM connector_event_type_declaration_generations WHERE organization_id = @org; DELETE FROM connectors    WHERE organization_id = @org;
             DELETE FROM organizations WHERE id = @org;";
         cmd.Parameters.AddWithValue("@org", NpgsqlDbType.Uuid, _org);
         await cmd.ExecuteNonQueryAsync();
@@ -81,7 +81,7 @@ public sealed class LegacySnapshotCleanupTests : IAsyncLifetime
         await conn.OpenAsync();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            DELETE FROM connectors WHERE id = @id;
+            DELETE FROM connector_event_type_declaration_generations WHERE connector_id = @id; DELETE FROM connectors WHERE id = @id;
             INSERT INTO connectors
                 (id, organization_id, connector_type, source_system, credential_ref,
                  transport_mode, event_type_definitions, ues_mapping, enabled, health_status,

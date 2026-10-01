@@ -153,6 +153,10 @@ public sealed class V041MigrationTests
         {
             var otherOrg = await OtherOrganizationAsync(conn, tx);
             var set = drift == "source_system" ? "source_system = 'd4test'" : "organization_id = @other";
+            // Since V042 a connector cannot be re-homed: its fence lineage (trigger and composite FK) binds the
+            // organization. This drift is simulated with triggers suspended, inside the rolled-back transaction only.
+            if (drift == "organization")
+                await ExecAsync(conn, tx, "SET LOCAL session_replication_role = replica");
             await ExecAsync(conn, tx, $"UPDATE connectors SET event_type_definitions = '[]'::jsonb, credential_ref = '', {set} WHERE id = @id",
                 ("id", SeedConnector), ("other", otherOrg));
 
@@ -182,7 +186,7 @@ public sealed class V041MigrationTests
     {
         await InRolledBackTransactionAsync(async (conn, tx) =>
         {
-            await ExecAsync(conn, tx, "DELETE FROM connectors WHERE id = @id", ("id", SeedConnector));
+            await ExecAsync(conn, tx, "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = @id; DELETE FROM connectors WHERE id = @id", ("id", SeedConnector));
             var before = await ScalarAsync<string>(conn, tx, "SELECT md5(string_agg(id::text || event_type_definitions::text, ',' ORDER BY id)) FROM connectors");
 
             await ExecAsync(conn, tx, V041Sql());

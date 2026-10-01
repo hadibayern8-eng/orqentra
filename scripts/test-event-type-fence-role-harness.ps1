@@ -155,11 +155,11 @@ try {
     if ($script:Failures -gt 0) { throw 'Refusing to continue: the cluster is not provably disposable.' }
 
     Write-Host ''
-    Write-Host '=== 2. Flyway V001 -> V041 ===' -ForegroundColor Cyan
+    Write-Host '=== 2. Flyway V001 -> V041 (pinned: this proves the bootstrap BEFORE V042, which refuses without it) ===' -ForegroundColor Cyan
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flywayOut = & docker run --rm -e FLYWAY_PASSWORD --network $Network `
         -v "$RepoRoot\migrations\postgresql:/flyway/sql:ro" flyway/flyway:10 `
-        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' migrate 2>&1 | ForEach-Object { "$_" } | Out-String
+        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' '-target=041' migrate 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')
     Check 'disposable head is V041' ((OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '041')

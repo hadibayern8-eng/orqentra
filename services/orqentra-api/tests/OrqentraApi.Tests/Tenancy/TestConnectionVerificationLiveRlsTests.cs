@@ -579,7 +579,7 @@ public sealed class TestConnectionVerificationLiveRlsTests
 
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "DELETE FROM connectors WHERE id = ANY(@ids)";
+            cmd.CommandText = "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = ANY(@ids); DELETE FROM connectors WHERE id = ANY(@ids)";
             cmd.Parameters.AddWithValue("ids", new[] { ConnectorA1, ConnectorA2, ConnectorB1 });
             await cmd.ExecuteNonQueryAsync();
         }

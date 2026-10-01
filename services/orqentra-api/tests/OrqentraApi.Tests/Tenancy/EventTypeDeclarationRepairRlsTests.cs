@@ -75,6 +75,7 @@ public sealed class EventTypeDeclarationRepairRlsTests
         await WithSeedAsync(async () =>
         {
             var before = await RowAsync(Target);
+            var generationBefore = await AdminScalarAsync<long>("SELECT event_type_fence_generation FROM connectors WHERE id = @id", ("id", Target));
             var fence = await FenceFromDryRunAsync(Target, OrgA);
 
             var run = await RunAsync(["repair", "--yes", .. Base(Target, OrgA), .. fence], ApiCs);
@@ -82,6 +83,16 @@ public sealed class EventTypeDeclarationRepairRlsTests
             run.Exit.Should().Be(RepairCommand.ExitSuccess, run.Stdout + run.Stderr);
             Field(run.Stdout, "outcome").Should().Be("REPAIRED");
             (await RowAsync(Target)).Should().Be(before, "every column except event_type_definitions is untouched");
+
+            // V042 (H1c-F2): the database fences every writer, the repair tool included. Replacing an unusable
+            // declaration is never a widening, so the generation advances by exactly one and the new generation's
+            // history row carries the repaired declaration.
+            (await AdminScalarAsync<long>("SELECT event_type_fence_generation FROM connectors WHERE id = @id", ("id", Target)))
+                .Should().Be(generationBefore + 1);
+            (await AdminScalarAsync<bool>(
+                "SELECT h.event_type_definitions = c.event_type_definitions FROM connectors c JOIN connector_event_type_declaration_generations h " +
+                "ON h.organization_id = c.organization_id AND h.connector_id = c.id AND h.fence_generation = c.event_type_fence_generation " +
+                "AND h.superseded_at IS NULL WHERE c.id = @id", ("id", Target))).Should().BeTrue();
 
             var stored = await DeclarationAsync(Target);
             DeclarationClassifier.ForRegisteredAdapters().Classify("odoo", stored).Status.Should().Be(DeclarationStatus.Valid);
@@ -287,7 +298,7 @@ public sealed class EventTypeDeclarationRepairRlsTests
 
     /// <summary>Every column EXCEPT the declaration and the trigger-maintained updated_at.</summary>
     private static Task<string?> RowAsync(Guid id) => AdminScalarAsync<string>(
-        "SELECT (to_jsonb(c) - 'event_type_definitions' - 'updated_at')::text FROM connectors c WHERE id = @id", ("id", id));
+        "SELECT (to_jsonb(c) - 'event_type_definitions' - 'updated_at' - 'event_type_fence_generation')::text FROM connectors c WHERE id = @id", ("id", id));
 
     private static Task<string?> DeclarationAsync(Guid id) => AdminScalarAsync<string>(
         "SELECT event_type_definitions::text FROM connectors WHERE id = @id", ("id", id));
@@ -380,7 +391,7 @@ public sealed class EventTypeDeclarationRepairRlsTests
         await AdminAsync("DROP TRIGGER IF EXISTS repair_audit_block ON audit_log; DROP FUNCTION IF EXISTS repair_test_audit_block();");
         await AdminAsync("DELETE FROM odoo_discovery_snapshots WHERE organization_id = ANY(@orgs)", ("orgs", new[] { OrgA, OrgB }));
         await AdminAsync("DELETE FROM audit_log WHERE organization_id = ANY(@orgs)", ("orgs", new[] { OrgA, OrgB }));
-        await AdminAsync("DELETE FROM connectors WHERE organization_id = ANY(@orgs)", ("orgs", new[] { OrgA, OrgB }));
+        await AdminAsync("DELETE FROM connector_event_type_declaration_generations WHERE organization_id = ANY(@orgs); DELETE FROM connectors WHERE organization_id = ANY(@orgs)", ("orgs", new[] { OrgA, OrgB }));
         await AdminAsync("DELETE FROM organizations WHERE id = ANY(@orgs)", ("orgs", new[] { OrgA, OrgB }));
     }
 }

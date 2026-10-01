@@ -144,7 +144,7 @@ internal static class MigrationDb
         {
             await using var del = conn.CreateCommand();
             del.CommandText = @"DELETE FROM connector_secrets WHERE organization_id=@org AND connector_id=@id;
-                                DELETE FROM connectors WHERE organization_id=@org AND id=@id;";
+                                DELETE FROM connector_event_type_declaration_generations WHERE organization_id=@org AND connector_id=@id; DELETE FROM connectors WHERE organization_id=@org AND id=@id;";
             del.Parameters.AddWithValue("org", org);
             del.Parameters.AddWithValue("id", id);
             await del.ExecuteNonQueryAsync();

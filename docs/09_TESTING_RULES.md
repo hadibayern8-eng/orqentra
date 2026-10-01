@@ -403,6 +403,27 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Do not seed through forbidden paths.** The fixture gate forbids `INSERT INTO connectors` in scripts; the harness
   needs no connector rows.
 
+### Proving trigger-maintained persistence (runtime event-type H1c-F2, V042)
+
+`scripts/test-event-type-fence-persistence-harness.ps1` (disposable cluster, no published port) and the static
+`EventTypeFencePersistenceGuardTests` prove V042:
+
+- **Refusal before creation.** Missing / unsafe prerequisite and a non-superuser migrator are refused, and the
+  catalog afterwards holds no fence column, table, function or trigger — a refused migration must leave nothing.
+- **Prove who the code runs as, by behaviour.** Revoking the FENCE OWNER's INSERT (inside a rolled-back transaction)
+  must break a connector write: that proves the trigger runs as the owner, not as the migration identity.
+- **One vector table, two parsers.** `EventTypeFenceParityVectors.json` (ASCII only — non-ASCII as `\u` escapes) is
+  read by the SQL harness and by the C# theory, so SQL and H1a cannot silently disagree on usability or membership.
+  Non-ASCII fixtures in harness SQL are built with `chr()`; a tool, console or PowerShell 5.1 pipe can otherwise
+  re-encode them and make a "parity" check vacuous or wrong.
+- **Adversarial tenancy.** Cross-tenant writes must be indistinguishable from a missing id; shadow schemas and
+  `pg_temp` tables must not capture a definer's writes.
+- **Structural guards are judged without the hash pin.** A frozen-file SHA pin catches every byte change, so mutation
+  probes evaluate the remaining guards with the pin excluded — otherwise every probe is "caught" vacuously.
+- **A new child of `connectors` breaks every test cleanup that deletes connectors.** Run the DB-backed suites against a
+  disposable database at the new head (never the real-development cluster: roles are cluster-wide) and delete
+  children first.
+
 ### Proving a component that must NOT be mounted yet (runtime event-type enforcement, E2)
 
 E2 built validate's contract lookup and pure decision core without changing what validate does. That claim needs

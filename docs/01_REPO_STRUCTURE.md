@@ -79,6 +79,7 @@ orqentra/
 │   │                       docker-compose.validate-db.yml are NEVER auto-merged; scripts/*-runtime.ps1 apply them)
 │   │   └── postgres/operator/  Operator-run role/grant scripts (psql, migration identity) — e.g.
 │   │                           orqentra_event_type_fence_grants.sql, the H1c-F2a fence-owner bootstrap that V042 requires
+│   │                           (V042 refuses without it; run it before migrating to V042)
 │   ├── kubernetes/         Kubernetes manifests (EKS production)
 │   └── terraform/          AWS infrastructure (EKS, RDS, MSK, ElastiCache, Route53)
 │

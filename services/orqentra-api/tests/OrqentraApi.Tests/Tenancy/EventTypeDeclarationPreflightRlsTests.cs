@@ -345,7 +345,7 @@ public sealed class EventTypeDeclarationPreflightRlsTests
         await using var conn = new NpgsqlConnection(AdminCs);
         await conn.OpenAsync();
 
-        await using (var cmd = new NpgsqlCommand("DELETE FROM connectors WHERE organization_id = ANY(@orgs)", conn))
+        await using (var cmd = new NpgsqlCommand("DELETE FROM connector_event_type_declaration_generations WHERE organization_id = ANY(@orgs); DELETE FROM connectors WHERE organization_id = ANY(@orgs)", conn))
         {
             cmd.Parameters.AddWithValue("orgs", new[] { OrgA, OrgB, OrgEmpty });
             await cmd.ExecuteNonQueryAsync();

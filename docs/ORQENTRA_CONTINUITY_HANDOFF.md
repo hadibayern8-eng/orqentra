@@ -133,7 +133,11 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql` and its posture contract. **The role has NOT
 > been created in real development**; the script has never run there.
 >
-> **WHAT IS NEXT?** **H1c-F2 — V042 FENCE PERSISTENCE**. **It requires separate, explicit authorization**, which nothing
+> Then **H1c-F2 — V042 FENCE PERSISTENCE — DONE + PUSHED**: V042 created and **frozen in source** (generation column,
+> per-generation history, triggers owned by the fence owner, epoch backfill). **V042 is NOT applied to real
+> development and the fence owner is NOT created there**; no runtime component reads the fence yet.
+>
+> **WHAT IS NEXT?** **H1c-F3 — API FENCE PROPAGATION**. **It requires separate, explicit authorization**, which nothing
 > here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
@@ -301,8 +305,9 @@ Event-type workstream
            H1c-F1 fencing redesign            DONE — documentation-only (V042 generation + history, ingest-verified, validate generation-bound)
            H1c-F2 V042 fence persistence      first BLOCKED (no NOLOGIN trigger owner) → prerequisite-first (b) APPROVED
            H1c-F2a fence owner bootstrap      DONE + PUSHED — operator tooling only; role NOT created in real development
-           H1c-F2 V042 fence persistence      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (V042 NOT CREATED)
-           H1c-F3/F4/F5                       NOT STARTED (API propagation, ingest enforcement, validate generation-bound)
+           H1c-F2 V042 fence persistence      DONE + PUSHED — V042 CREATED + FROZEN IN SOURCE; NOT applied to real development
+           H1c-F3 API fence propagation       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1c-F4 / H1c-F5                    NOT STARTED (ingest enforcement; validate generation-bound + raw-Kafka backlog gate)
            H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
@@ -8286,8 +8291,25 @@ permissive placeholders.
     **The role has NOT been created in real development. V042 NOT CREATED. No runtime source changed.**
     F5 carries a gate: the raw-Kafka pre-fence backlog must be drained or accounted for before validate requires
     the fence header.
-33. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. F3 (API), F4 (ingest),
-    F5 (validate) NOT STARTED; then H1c, H1d, closeout. H1d and E6 remain BLOCKED.
+33. **H1c-F2 — V042 FENCE PERSISTENCE — DONE + PUSHED** (`feat: add event type fence persistence`). V042
+    (`V042__event_type_fence_persistence.sql`, SHA-256 `5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225`, **FROZEN**; a correction
+    is V043) adds `connectors.event_type_fence_generation BIGINT NOT NULL DEFAULT 1 CHECK (>= 1)` and the RLS-forced
+    `connector_event_type_declaration_generations` (PK `(organization_id, connector_id, fence_generation)`, composite FK
+    to `connectors (organization_id, id)` ON DELETE NO ACTION, one current row per connector by a unique partial index).
+    Trigger-maintained for every writer: a BEFORE trigger classifies (unchanged / reorder / duplicates / widening keep
+    the generation and widen the current row in place; narrowing, mixed or any unusable side advance it; malformed is
+    never "safe"; a writer can never set it), an AFTER trigger records atomically, and a guard keeps superseded
+    generations immutable. Five `event_type_fence_*` functions, `search_path = pg_catalog`, no PUBLIC EXECUTE, owned by
+    `orqentra_event_type_fence` (transferred inside V042 before any trigger exists; the superuser migration identity
+    needs no temporary privilege; a non-superuser migrator is refused). The owner holds exactly `public` USAGE + history
+    SELECT/INSERT/UPDATE. Epoch backfill: every connector at generation 1. Hash = the repair tool's SHA-256. Harness
+    214 checks; DB-backed Tenancy / Migration / Connectors suites green on a disposable V042 database; mutation
+    probes all caught. **V042 NOT APPLIED to real development; the owner role NOT created there; no runtime component
+    consumes the fence; no runtime role gained a grant.** Recorded: the five `localhost:5433` harnesses refuse at V042
+    until the E6 owner bootstrap; seven disposable harnesses are pinned to V041; the raw-Kafka pre-fence backlog gate
+    is mandatory before F5.
+34. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F3 — API FENCE PROPAGATION**. F4 (ingest) and F5
+    (validate) NOT STARTED; then H1c declaration completion, H1d, closeout. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -802,7 +802,7 @@ public sealed class RealRlsHarnessCoverageTests
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             DELETE FROM odoo_discovery_snapshots WHERE organization_id = @org;
-            DELETE FROM connectors WHERE organization_id = @org;
+            DELETE FROM connector_event_type_declaration_generations WHERE organization_id = @org; DELETE FROM connectors WHERE organization_id = @org;
             DELETE FROM organizations WHERE id = @org";
         cmd.Parameters.AddWithValue("org", Guid.Parse(org));
         await cmd.ExecuteNonQueryAsync();
@@ -863,7 +863,7 @@ public sealed class RealRlsHarnessCoverageTests
         cmd.CommandText = $@"
             DELETE FROM audit_log                WHERE organization_id IN ('{OrgA}', '{OrgB}');
             DELETE FROM odoo_discovery_snapshots WHERE organization_id IN ('{OrgA}', '{OrgB}');
-            DELETE FROM connectors               WHERE organization_id IN ('{OrgA}', '{OrgB}');
+            DELETE FROM connector_event_type_declaration_generations WHERE organization_id IN ('{OrgA}', '{OrgB}'); DELETE FROM connectors               WHERE organization_id IN ('{OrgA}', '{OrgB}');
             DELETE FROM invitations              WHERE organization_id IN ('{OrgA}', '{OrgB}');
             DELETE FROM organization_memberships WHERE organization_id IN ('{OrgA}', '{OrgB}');
             DELETE FROM users                    WHERE organization_id IN ('{OrgA}', '{OrgB}');

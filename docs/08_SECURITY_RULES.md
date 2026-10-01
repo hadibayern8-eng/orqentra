@@ -818,6 +818,16 @@ rotate-password | verify-role`):
   dangerous drift instead of repairing it (only INHERIT → NOINHERIT is normalized, as it only removes privilege), and
   never creates, reads, requests, stores or emits a password. V042 asserts the posture and refuses without it, so the
   triggers can never run as the SUPERUSER + BYPASSRLS migration identity.
+- **H1c-F2 (V042 DONE in source; NOT applied to real development):** the fence's SECURITY DEFINER trigger functions
+  run as `orqentra_event_type_fence`, never as the SUPERUSER + BYPASSRLS migration identity — ownership moves inside
+  V042 before any trigger exists, every function pins `search_path = pg_catalog`, schema-qualifies application objects
+  and has no PUBLIC EXECUTE, and trigger functions cannot be called directly. The history is RLS-forced and its writer
+  is NOBYPASSRLS: the trigger inherits the caller's tenant context, refuses a mismatching one, and sets one
+  (transaction-locally, restored) only when absent — reachable only by a superuser/BYPASSRLS writer, since
+  `connectors` RLS is forced. Superseded generations are immutable for every writer, including the owner. No runtime
+  role gained any grant; `orqentra_ingest`'s existing table-level `connectors` SELECT now covers the new column
+  (recorded, not broadened). Only a superuser migrator can run V042 (ownership transfer); a non-superuser migrator is
+  refused before any object exists.
 - **D-H1-3 amendment:** a declaration narrowing must be refused while ANY execution can still emit a removed type;
   the run lease is an acceptable boundary only if H1c proves expired runs are fenced from publishing.
 
@@ -826,7 +836,7 @@ rotate-password | verify-role`):
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |
 | `orqentra_api` | runtime (login) | `orqentra-api` runtime. Non-superuser, no BYPASSRLS. No cross-tenant auth-function execution. |
 | `orqentra_auth` | NOLOGIN owner | Owns the hardened `SECURITY DEFINER` auth functions. |
-| `orqentra_event_type_fence` | NOLOGIN owner (H1c-F2a bootstrap; owns nothing until V042) | Will own only the V042 event-type fence `SECURITY DEFINER` trigger functions. NOINHERIT, no memberships, no password. |
+| `orqentra_event_type_fence` | NOLOGIN owner (H1c-F2a bootstrap; owns the V042 fence functions) | Owns only the five V042 `event_type_fence_*` functions; holds only `public` USAGE + history SELECT/INSERT/UPDATE. NOINHERIT, no memberships, no password. Not created in real development. |
 | `orqentra_migrator` | deployment | Flyway/deployment role only. |
 
 **No service may run with `SUPERUSER` or `BYPASSRLS` in production.** Runtime roles are subject to Row-Level Security; tenant isolation is enforced by RLS, never bypassed.

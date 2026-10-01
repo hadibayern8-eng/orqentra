@@ -167,7 +167,7 @@ try {
     $flywayArgs = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                     '-v', "$RepoRoot\migrations\postgresql:/flyway/sql", 'flyway/flyway:10',
                     "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner",
-                    '-connectRetries=10', 'migrate')
+                    '-connectRetries=10', "-target=$TargetVer", 'migrate')   # pinned: V042 needs the fence-owner prerequisite
     $flywayOut = & docker @flywayArgs 2>&1 | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')

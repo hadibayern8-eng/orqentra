@@ -246,7 +246,7 @@ public sealed class BusinessCentralRegistrationConfigurationRlsTests
 
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "DELETE FROM connectors WHERE organization_id = ANY(@orgs)";
+            cmd.CommandText = "DELETE FROM connector_event_type_declaration_generations WHERE organization_id = ANY(@orgs); DELETE FROM connectors WHERE organization_id = ANY(@orgs)";
             cmd.Parameters.AddWithValue("orgs", orgs);
             await cmd.ExecuteNonQueryAsync();
         }

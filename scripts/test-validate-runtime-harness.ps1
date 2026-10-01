@@ -240,7 +240,7 @@ services:
     $net = ((& docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' $PgC) | Out-String).Trim()
     $env:FLYWAY_PASSWORD = $OwnerPw
     $fw = & docker run --rm -e FLYWAY_PASSWORD --network $net -v "$RepoRoot\migrations\postgresql:/flyway/sql:ro" flyway/flyway:10 `
-        "-url=jdbc:postgresql://postgres:5432/orqentra" "-user=$Owner" '-connectRetries=10' 'migrate' 2>&1 | Out-String
+        "-url=jdbc:postgresql://postgres:5432/orqentra" "-user=$Owner" '-connectRetries=10' '-target=041' 'migrate' 2>&1 | Out-String
     Remove-Item Env:FLYWAY_PASSWORD
     Check 'Flyway V001 -> V041 applied' ($fw -notmatch '(?m)^ERROR' -and (OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success;').Out -eq '041')
     $seed = OwnerSql @"

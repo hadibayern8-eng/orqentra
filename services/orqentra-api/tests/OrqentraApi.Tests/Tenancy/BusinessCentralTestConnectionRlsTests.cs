@@ -345,7 +345,7 @@ public sealed class BusinessCentralTestConnectionRlsTests
         foreach (var sql in new[]
                  {
                      "DELETE FROM audit_log WHERE organization_id = ANY(@orgs)",
-                     "DELETE FROM connectors WHERE organization_id = ANY(@orgs)",
+                     "DELETE FROM connector_event_type_declaration_generations WHERE organization_id = ANY(@orgs); DELETE FROM connectors WHERE organization_id = ANY(@orgs)",
                      "DELETE FROM organizations WHERE id = ANY(@orgs)",
                  })
         {

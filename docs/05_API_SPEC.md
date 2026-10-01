@@ -279,7 +279,7 @@ declaration. Both backfill routes answer 409 (the legacy route's 400 `BACKFILL_F
 only). A refused backfill's `backfill_started` request audit is still written, before eligibility. Distinct from
 `CONNECTOR_UNKNOWN_EVENT_TYPE`, which is validate's per-event pipeline refusal. Registered in `contracts/error-codes.md`.
 
-**Event-type fence (Runtime Event-Type H1c-F1 — DESIGNED, NOT IMPLEMENTED).** The API → ingest raw-event request would
+**Event-type fence (Runtime Event-Type H1c-F1 — DESIGNED; persistence V042 DONE in source (H1c-F2), NOT consumed by any route).** V042 changes no route and no response: the generation is database-maintained, and a PUT that would set it is impossible (no API field maps to it). The API → ingest raw-event request would
 carry `X-Orqentra-Event-Type-Fence: <generation>` from the run's admission; ingest would answer 409 (fixed body, no raw
 publish) to a stale, unknown, missing or malformed fence, and the API would end that run with a closed "event-type fence
 superseded" failure. No public route changes.

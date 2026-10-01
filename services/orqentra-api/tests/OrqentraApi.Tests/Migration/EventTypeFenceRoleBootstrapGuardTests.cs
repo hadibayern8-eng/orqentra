@@ -108,11 +108,16 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
             "the contract reads only pg_roles / pg_auth_members, so V042 can assert it under any migration identity");
     }
 
+    /// <summary>
+    /// H1c-F2a pinned that no V042 object existed. H1c-F2 created V042 — the ONLY other place the fence objects and the
+    /// role may be named. This guard keeps the rest of production source from consuming them before F3/F4/F5.
+    /// </summary>
     [Fact]
-    public void NoV042ObjectExists_YetInTheMigrationChainOrAnyProductionSource()
+    public void TheFenceObjects_AreNamedOnlyByTheBootstrapAndV042_InProductionSource()
     {
         var migrations = Path.Combine(RepoRoot(), "migrations", "postgresql");
-        Directory.EnumerateFiles(migrations, "V042__*").Should().BeEmpty("H1c-F2a creates no migration — V042 is the next slice");
+        Directory.EnumerateFiles(migrations, "V042__*").Select(Path.GetFileName)
+            .Should().Equal(["V042__event_type_fence_persistence.sql"], "H1c-F2 is the one fence migration");
         Directory.EnumerateFiles(migrations, "V04[3-9]__*").Should().BeEmpty();
 
         var sources = new[] { "services", "tools", "packages", "infra", "migrations" }
@@ -129,22 +134,22 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
             .ToList();
         sources.Should().NotBeEmpty("anti-vacuity: the scan must see production sources");
 
-        // The bootstrap script may NAME the future history table (its rerun allowance for V042's exact grants), and
-        // does so only inside a string literal; every other production file must not mention either V042 object.
-        foreach (var token in new[] { "event_type_fence_generation", "connector_event_type_declaration_generations" })
+        // The bootstrap names the history table only inside a string literal (its rerun allowance for V042's exact
+        // grants); V042 creates it. No other production file — API, ingest, validate, tools, operator grants — may
+        // mention the fence objects or the owner role until F3/F4/F5 are separately authorized.
+        static bool Authorized(string f) =>
+            f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal)
+            || f.EndsWith("V042__event_type_fence_persistence.sql", StringComparison.Ordinal);
+
+        foreach (var token in new[] { "event_type_fence_generation", "connector_event_type_declaration_generations", "event_type_fence_", Role })
         {
-            sources.Where(f => !f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal))
+            sources.Where(f => !Authorized(f))
                 .Where(f => File.ReadAllText(f).Contains(token, StringComparison.Ordinal))
                 .Select(f => Path.GetRelativePath(RepoRoot(), f))
-                .Should().BeEmpty("no production code, tool, schema or migration consumes or creates '{0}' before V042", token);
+                .Should().BeEmpty("no production code, tool or grant script consumes '{0}' before F3/F4/F5", token);
         }
         Executable().Should().NotContain("connector_event_type_declaration_generations",
-            "even the bootstrap names the future table only inside a literal, and creates nothing");
-
-        sources.Where(f => !f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal)
-                           && File.ReadAllText(f).Contains(Role, StringComparison.Ordinal))
-            .Select(f => Path.GetRelativePath(RepoRoot(), f))
-            .Should().BeEmpty("only the bootstrap script names the fence owner role before V042 (no runtime role is wired to it)");
+            "even the bootstrap names the history table only inside a literal, and creates nothing");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

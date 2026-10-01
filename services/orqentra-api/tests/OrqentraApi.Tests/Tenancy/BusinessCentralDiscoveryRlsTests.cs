@@ -559,7 +559,7 @@ public sealed class BusinessCentralDiscoveryRlsTests
                      // Children first: the snapshot's composite foreign key references the connector.
                      "DELETE FROM connector_discovery_snapshots WHERE organization_id = ANY(@orgs)",
                      "DELETE FROM audit_log WHERE organization_id = ANY(@orgs)",
-                     "DELETE FROM connectors WHERE organization_id = ANY(@orgs)",
+                     "DELETE FROM connector_event_type_declaration_generations WHERE organization_id = ANY(@orgs); DELETE FROM connectors WHERE organization_id = ANY(@orgs)",
                      "DELETE FROM organizations WHERE id = ANY(@orgs)",
                  })
         {

@@ -782,7 +782,7 @@ public sealed class BackfillCutoverLiveRlsTests
         await using var conn = new NpgsqlConnection(RlsHarnessEnvironment.AdminConnectionString);
         await conn.OpenAsync();
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM connectors WHERE id = @id";
+        cmd.CommandText = "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = @id; DELETE FROM connectors WHERE id = @id";
         cmd.Parameters.AddWithValue("id", connectorId);
         await cmd.ExecuteNonQueryAsync();
     }
@@ -799,7 +799,7 @@ public sealed class BackfillCutoverLiveRlsTests
                  {
                      "DELETE FROM odoo_synced_records WHERE connector_id = ANY(@ids)",
                      "DELETE FROM odoo_model_sync_state WHERE connector_id = ANY(@ids)",
-                     "DELETE FROM connectors WHERE id = ANY(@ids)",
+                     "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = ANY(@ids); DELETE FROM connectors WHERE id = ANY(@ids)",
                  })
         {
             await using var cmd = conn.CreateCommand();

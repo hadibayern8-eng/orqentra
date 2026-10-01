@@ -176,7 +176,7 @@ try {
     Check 'disposable cluster is NOT real development' ($sysId -match '^\d+$' -and $sysId -ne $devSysId)
     $env:FLYWAY_PASSWORD = $OwnerPw
     $fw = & docker run --rm -e FLYWAY_PASSWORD --network $Network -v "$RepoRoot\migrations\postgresql:/flyway/sql" flyway/flyway:10 `
-        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' 'migrate' 2>&1 | Out-String
+        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' '-target=041' 'migrate' 2>&1 | Out-String
     Remove-Item Env:FLYWAY_PASSWORD
     Check 'Flyway applied without error' ($fw -notmatch '(?m)^ERROR')
     Check 'disposable head is V041' ((DisposableSql 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '041')

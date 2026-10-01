@@ -733,7 +733,7 @@ public sealed class SyncCutoverLiveRlsTests
             await runs.ExecuteNonQueryAsync();
         }
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM connectors WHERE id = @id";
+        cmd.CommandText = "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = @id; DELETE FROM connectors WHERE id = @id";
         cmd.Parameters.AddWithValue("id", connectorId);
         await cmd.ExecuteNonQueryAsync();
     }
@@ -755,7 +755,7 @@ public sealed class SyncCutoverLiveRlsTests
         }
 
         await using var connectors = conn.CreateCommand();
-        connectors.CommandText = "DELETE FROM connectors WHERE id = ANY(@ids)";
+        connectors.CommandText = "DELETE FROM connector_event_type_declaration_generations WHERE connector_id = ANY(@ids); DELETE FROM connectors WHERE id = ANY(@ids)";
         connectors.Parameters.AddWithValue("ids", ids);
         await connectors.ExecuteNonQueryAsync();
     }
