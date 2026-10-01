@@ -22,7 +22,7 @@ The five normalization-pipeline producers emit all five required headers on thei
 
 | Hop | Producer (`service_name`) | Service-specific optional headers |
 |-----|---------------------------|-----------------------------------|
-| raw | `orqentra-ingest` | `event_id` |
+| raw | `orqentra-ingest` | `event_id`, `event_type_fence_generation` (H1c-F4 — committed source, not deployed) |
 | validated | `orqentra-validate` | `event_id` |
 | resolved | `orqentra-resolve` | `event_id`, `entity_resolution_status` |
 | classified | `orqentra-classify` | `event_id`, `preliminary_severity`, `classified_route` |
@@ -122,6 +122,24 @@ Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vector
 - **Transport.** The generic dispatcher sends the operation's id to `orqentra-ingest` as the `X-Request-Id` HTTP header — never in the event body, so the event bytes and their idempotency are unchanged — and never sends the provenance address. A non-HTTP (`System`) operation sends no header.
 - **Ingest canonicalizes before Kafka.** `orqentra-ingest` keeps a canonical `X-Request-Id` verbatim and otherwise (absent, empty, two headers joined as `"A, B"`, overlong, …) mints one UUID; that value is the raw event's `request_id` header. Validate, resolve, classify and enrich forward the value they received unchanged.
 - **Not delivered here:** OpenTelemetry / W3C trace context (none exists; `request_id` is the only correlation mechanism), and three `orqentra-api` sites that still use `HttpContext.TraceIdentifier` as a request id (one log line, two configuration-audit actor ids) — carried debt with its own review.
+
+### Event-type fence on the raw hop (H1c-F4 — committed source, NOT DEPLOYED)
+
+- **Request header.** `orqentra-api` → `orqentra-ingest` carries exactly one `X-Orqentra-Event-Type-Fence: <generation>`
+  (H1c-F3). It is an HTTP request header, not a Kafka header.
+- **Raw Kafka header.** `orqentra-ingest` verifies it, after authentication and connector binding, against the
+  connector's current `event_type_fence_generation`. Every accepted raw message then carries exactly one
+  `event_type_fence_generation` header holding the generation ingest VERIFIED. Its value is canonical base-10 ASCII
+  digits, `1` … `9223372036854775807`, with no sign, no padding and no JSON. It is never a JavaScript number, so values
+  above 2^53 are exact.
+- **Header inventory.** Raw messages produced by F4 carry seven headers: the five mandatory ones, `event_id`, and
+  `event_type_fence_generation`. The body is unchanged.
+- **Refusal.** A missing, repeated, malformed, stale or future fence is one fixed HTTP 409 and nothing is published.
+- **Validate before F5.** Validate does not consume the header yet. It verifies its five mandatory headers and ignores
+  extras.
+- **F5 rollout gate (mandatory).** H1c-F5 will make the header mandatory and judge each event against that
+  generation's declaration. Raw messages accepted before F4 activation do not carry it, so the pre-F4 raw backlog must
+  be drained or safely transitioned before F5 is activated.
 
 ## Optional Headers
 

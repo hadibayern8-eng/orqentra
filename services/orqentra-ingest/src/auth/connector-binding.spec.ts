@@ -41,7 +41,7 @@ class RecordingLookup implements ConnectorBindingLookup {
   }
 }
 
-const found = (row: BoundConnectorRow = { enabled: true, sourceSystem: 'odoo' }) =>
+const found = (row: BoundConnectorRow = { enabled: true, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' }) =>
   new RecordingLookup(async () => row);
 
 function expectRejected(result: ConnectorBindingResult, rejection: ConnectorBindingRejection) {
@@ -55,7 +55,7 @@ describe('ConnectorBinder — success', () => {
 
     expect(result).toEqual({
       ok: true,
-      binding: { organizationId: ORG_A, connectorId: CONN, sourceSystem: 'odoo' },
+      binding: { organizationId: ORG_A, connectorId: CONN, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' },
     });
     expect(result.ok && Object.isFrozen(result.binding)).toBe(true);
     expect(lookup.calls).toEqual([[ORG_A, CONN]]);
@@ -159,7 +159,7 @@ describe('ConnectorBinder — persisted state decides', () => {
 
   it('refuses a disabled connector', async () => {
     expectRejected(
-      await new ConnectorBinder(found({ enabled: false, sourceSystem: 'odoo' })).bind(principal(), request()),
+      await new ConnectorBinder(found({ enabled: false, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' })).bind(principal(), request()),
       ConnectorBindingRejection.ConnectorDisabled,
     );
   });
@@ -177,7 +177,7 @@ describe('ConnectorBinder — persisted state decides', () => {
   });
 
   it('reports the PERSISTED source system on success', async () => {
-    const result = await new ConnectorBinder(found({ enabled: true, sourceSystem: 'odoo' })).bind(principal(), request());
+    const result = await new ConnectorBinder(found({ enabled: true, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' })).bind(principal(), request());
     expect(result.ok && result.binding.sourceSystem).toBe('odoo');
   });
 });

@@ -818,6 +818,14 @@ rotate-password | verify-role`):
   dangerous drift instead of repairing it (only INHERIT → NOINHERIT is normalized, as it only removes privilege), and
   never creates, reads, requests, stores or emits a password. V042 asserts the posture and refuses without it, so the
   triggers can never run as the SUPERUSER + BYPASSRLS migration identity.
+- **H1c-F4 (DONE in committed source; NOT DEPLOYED):** ingest checks the fence only after authentication and a
+  successful tenant binding, so a foreign connector — even with its real generation — gets the existing
+  byte-identical 403 and the fence is never an existence oracle; a database failure stays 503. Every fence defect
+  is one fixed 409 that names no generation and never distinguishes stale from future; the closed category alone is
+  logged. The generation is read under the existing transaction-local tenant context and RLS with no grant change,
+  no cache and no history access, and is never converted through a JavaScript number. The raw header carries the
+  VERIFIED persisted value — the only fence-value transport after ingest. F4 is not a standalone control: validate
+  stays generation-unaware until F5.
 - **H1c-F3 (DONE in committed source; NOT DEPLOYED):** the fence is protocol state derived ONLY from the persisted
   connector row, in the same tenant-scoped ownership statement as the declaration. No request header, body field,
   query parameter or configuration value can produce or override it (a forged header and body canary are proved

@@ -70,9 +70,10 @@ class TableLookup implements ConnectorBindingLookup {
   readonly calls: Array<[string, string]> = [];
   failWith?: Error;
   private readonly rows = new Map<string, BoundConnectorRow>([
-    [`${ORG_A}/${CONN_A}`, { enabled: true, sourceSystem: 'odoo' }],
-    [`${ORG_A}/${CONN_OFF}`, { enabled: false, sourceSystem: 'odoo' }],
-    [`${ORG_B}/${CONN_FOREIGN}`, { enabled: true, sourceSystem: 'odoo' }],
+    // H1c-F4: every persisted row carries its current fence generation; requests below send the matching one.
+    [`${ORG_A}/${CONN_A}`, { enabled: true, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' }],
+    [`${ORG_A}/${CONN_OFF}`, { enabled: false, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' }],
+    [`${ORG_B}/${CONN_FOREIGN}`, { enabled: true, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' }],
   ]);
 
   async findConnector(organizationId: string, connectorId: string) {
@@ -179,7 +180,7 @@ describe('S5a — the mounted application', () => {
   });
 
   async function post(authorization: string | undefined, body: Record<string, unknown> = eventBody()) {
-    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'x-orqentra-event-type-fence': '7' };
     if (authorization !== undefined) headers.authorization = authorization;
     const res = await fetch(`${baseUrl}/v1/events`, { method: 'POST', headers, body: JSON.stringify(body) });
     return { status: res.status, text: await res.text(), wwwAuthenticate: res.headers.get('www-authenticate') };
@@ -362,7 +363,7 @@ describe('S5a — the mounted application', () => {
     const json = JSON.stringify(body);
     const lines = [
       'POST /v1/events HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Content-Type: application/json',
-      `Content-Length: ${Buffer.byteLength(json)}`, 'Connection: close',
+      `Content-Length: ${Buffer.byteLength(json)}`, 'Connection: close', 'X-Orqentra-Event-Type-Fence: 7',
       ...(authorization === undefined ? [] : [`Authorization: ${authorization}`]),
       ...requestIdLines,
     ];

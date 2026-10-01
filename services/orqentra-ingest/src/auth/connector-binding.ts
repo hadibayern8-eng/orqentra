@@ -50,6 +50,12 @@ export interface ConnectorBinding {
   readonly connectorId: string;
   /** The PERSISTED source_system (equal to the request's, which is why the binding succeeded). */
   readonly sourceSystem: string;
+  /**
+   * RUNTIME EVENT-TYPE H1c-F4 — the connector's CURRENT V042 fence generation, read in the SAME statement that
+   * proved this binding, as a canonical decimal string (never a JavaScript number). The events controller compares
+   * the request fence with it; nothing else reads it.
+   */
+  readonly eventTypeFenceGeneration: string;
 }
 
 export type ConnectorBindingResult =
@@ -60,6 +66,8 @@ export type ConnectorBindingResult =
 export interface BoundConnectorRow {
   readonly enabled: boolean;
   readonly sourceSystem: string;
+  /** H1c-F4: canonical decimal text of `connectors.event_type_fence_generation`, from the same row read. */
+  readonly eventTypeFenceGeneration: string;
 }
 
 /**
@@ -142,6 +150,7 @@ export class ConnectorBinder {
         organizationId: authority,
         connectorId,
         sourceSystem: row.sourceSystem,
+        eventTypeFenceGeneration: row.eventTypeFenceGeneration,
       }),
     };
   }

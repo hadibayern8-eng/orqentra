@@ -17,6 +17,7 @@ import { bindingRefusal } from '../auth/binding-refusal';
 import { CONNECTOR_BINDER } from '../auth/ingest-auth.module';
 import { ServiceTokenGuard, VerifiedPrincipal } from '../auth/service-token.guard';
 import { canonicalRequestId } from './request-id';
+import { eventTypeFenceRejection, verifyEventTypeFence } from './event-type-fence';
 import type { VerifiedServicePrincipal } from '../auth/service-token-verifier';
 
 @Controller('v1/events')
@@ -37,7 +38,11 @@ export class EventsController {
    *   3. the S3b binder, with the VERIFIED principal and the body's three identity values — the token's
    *      organization is the only tenant authority; the body's is compared for equality and discarded;
    *   4. only then the existing ingestion and Kafka publish, using the BINDING's values.
-   * Nothing reaches Kafka unless 1–3 succeeded. Returns 202 only after the publish resolves.
+   *   5. RUNTIME EVENT-TYPE H1c-F4 — only for a SUCCESSFUL binding: the X-Orqentra-Event-Type-Fence request header
+   *      must equal the connector's current generation (read in the binding's own statement). Any defect —
+   *      missing, repeated, malformed, stale or future — is one fixed 409, decided before Kafka is touched, so a
+   *      foreign or missing connector can never be probed through the fence (it is refused at 3 first).
+   * Nothing reaches Kafka unless 1–3 and 5 succeeded. Returns 202 only after the publish resolves.
    *
    * X-Request-Id — the connector OPERATION's request id, sent by orqentra-api's dispatcher — becomes the Kafka
    * `request_id` header after canonicalization (./request-id.ts): a canonical value is kept verbatim, anything
@@ -66,6 +71,14 @@ export class EventsController {
       throw bindingRefusal(bound.rejection);
     }
 
-    return this.eventsService.ingest(bound.binding, dto, requestId);
+    // H1c-F4: the raw header list keeps every occurrence, so a repeated fence cannot hide behind normalization.
+    const fence = verifyEventTypeFence(req.rawHeaders, bound.binding.eventTypeFenceGeneration);
+    if (!fence.ok) {
+      // A closed category only — never the requested or current generation, never which of stale / future it was.
+      this.logger.warn(JSON.stringify({ msg: 'Event-type fence rejected', category: fence.defect }));
+      throw eventTypeFenceRejection();
+    }
+
+    return this.eventsService.ingest(bound.binding, dto, requestId, fence.fence);
   }
 }

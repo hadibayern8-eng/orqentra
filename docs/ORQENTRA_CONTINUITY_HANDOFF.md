@@ -142,8 +142,13 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `FenceRejected` stops the run. Ingest does NOT enforce or stamp the fence yet, raw Kafka does NOT carry it, and
 > validate does NOT read history — so F3 must never be activated alone.
 >
-> **WHAT IS NEXT?** **H1c-F4 — INGEST FENCE ENFORCEMENT**. **It requires separate, explicit authorization**, which nothing
-> here grants.
+> Then **H1c-F4 — INGEST FENCE ENFORCEMENT — DONE + PUSHED in committed source, NOT DEPLOYED**: ingest requires the
+> frozen API fence, refuses any non-current generation with a fixed definitely-not-sent 409 before Kafka, and stamps
+> accepted raw events with the verified `event_type_fence_generation`. Validate does NOT consume it yet, so F3/F4 must
+> not be activated without F5. **The pre-F4 raw-Kafka backlog barrier is a mandatory F5 deployment prerequisite.**
+>
+> **WHAT IS NEXT?** **H1c-F5 — VALIDATE GENERATION-BOUND CONTRACT ENFORCEMENT**. **It requires separate, explicit
+> authorization**, which nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
@@ -312,8 +317,8 @@ Event-type workstream
            H1c-F2a fence owner bootstrap      DONE + PUSHED — operator tooling only; role NOT created in real development
            H1c-F2 V042 fence persistence      DONE + PUSHED — V042 CREATED + FROZEN IN SOURCE; NOT applied to real development
            H1c-F3 API fence propagation       DONE + PUSHED — committed source only, NOT DEPLOYED (never activate alone)
-           H1c-F4 ingest fence enforcement    NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-           H1c-F5 validate generation-bound   NOT STARTED (raw-Kafka pre-fence backlog gate mandatory first)
+           H1c-F4 ingest fence enforcement    DONE + PUSHED — committed source only, NOT DEPLOYED (never activate without F5)
+           H1c-F5 validate generation-bound   NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (pre-F4 raw backlog barrier first)
            H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
@@ -8328,9 +8333,21 @@ permissive placeholders.
     read history. V042 unchanged; no V043; no ingest / validate / Kafka-header / declaration-PUT change. Debt: a
     future non-superuser `orqentra_migrator` needs an approved ownership-transfer model before it may run V042 or any
     successor with the same ownership pattern.
-35. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F4 — INGEST FENCE ENFORCEMENT**. F5 (validate) NOT
-    STARTED — the raw-Kafka pre-fence backlog gate is mandatory before it; then H1c declaration completion, H1d,
-    closeout. H1d and E6 remain BLOCKED.
+35. **H1c-F4 — INGEST FENCE ENFORCEMENT — DONE + PUSHED, NOT DEPLOYED** (`feat: enforce event type fence at
+    ingest`). Ingest requires exactly one `X-Orqentra-Event-Type-Fence` (raw-header duplicate detection in any case,
+    comma-joined = repeated; canonical `[1-9][0-9]{0,18}` ≤ BIGINT max, exact — never a JavaScript Number), and only
+    AFTER authentication and a successful binding compares it with `event_type_fence_generation::text` read in the
+    EXISTING binding statement (one read, per event, no cache, no history, no grant change). Missing / repeated /
+    malformed / stale / future → one fixed 409 (`event_type_fence_rejected`), zero Kafka calls; foreign connector stays
+    the existing 403 (no oracle); DB failure stays 503. Accepted events carry exactly one new raw header
+    `event_type_fence_generation` = the VERIFIED persisted generation (ASCII decimal; body unchanged). 409 on
+    `POST /v1/events` is reserved for the fence (guard). Verify→narrow→publish publishes the verified G1 (barrier tests,
+    in-process and real PostgreSQL); the next G1 is 409. Disposable harness `scripts/test-ingest-fence-harness.ps1`
+    (F2a + V042 + real orqentra_ingest; no real-development contact). **F4 must not be activated without F5**; validate
+    production unchanged (compat spec). **MANDATORY F5 PREREQUISITE: the pre-F4 raw-Kafka backlog (no fence header)
+    must be drained or safely transitioned before F5 makes the header mandatory.**
+36. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F5 — VALIDATE GENERATION-BOUND CONTRACT ENFORCEMENT**.
+    Then H1c declaration replacement completion, H1d, closeout. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

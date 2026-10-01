@@ -56,7 +56,7 @@ describe('CONNECTOR_BINDING_SQL — the exact statements', () => {
       begin: 'BEGIN READ ONLY',
       setTenant: "SELECT set_config('app.current_organization_id', $1, true)",
       selectConnector:
-        'SELECT enabled, source_system FROM connectors WHERE id = $1 AND organization_id = $2',
+        'SELECT enabled, source_system, event_type_fence_generation::text AS event_type_fence_generation FROM connectors WHERE id = $1 AND organization_id = $2',
       commit: 'COMMIT',
       rollback: 'ROLLBACK',
     });
@@ -74,10 +74,10 @@ describe('CONNECTOR_BINDING_SQL — the exact statements', () => {
 
 describe('PgConnectorBindingLookup — one client, one transaction', () => {
   it('sends BEGIN, the local tenant context, the SELECT and COMMIT, in order, on ONE client', async () => {
-    const client = new ScriptedClient({ [S.selectConnector]: { rows: [{ enabled: true, source_system: 'odoo' }] } });
+    const client = new ScriptedClient({ [S.selectConnector]: { rows: [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '7' }] } });
     const { pool, lookup } = lookupWith(client);
 
-    expect(await lookup.findConnector(ORG, CONN)).toEqual({ enabled: true, sourceSystem: 'odoo' });
+    expect(await lookup.findConnector(ORG, CONN)).toEqual({ enabled: true, sourceSystem: 'odoo', eventTypeFenceGeneration: '7' });
     expect(client.sent).toEqual(HAPPY_SEQUENCE);
     expect(pool.connects).toBe(1);
     expect(client.releaseCalls).toBe(1);
@@ -111,7 +111,7 @@ describe('PgConnectorBindingLookup — every failure after BEGIN is rolled back 
     ['COMMIT', S.commit, 4],
   ])('a failure in %s → ROLLBACK, fixed error, client returned', async (_label, failing, sentBeforeRollback) => {
     const client = new ScriptedClient({
-      [S.selectConnector]: { rows: [{ enabled: true, source_system: 'odoo' }] },
+      [S.selectConnector]: { rows: [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '7' }] },
       [failing]: { fail: pgError() },
     });
     const error = await lookupWith(client).lookup.findConnector(ORG, CONN).catch((e: unknown) => e);
@@ -126,9 +126,16 @@ describe('PgConnectorBindingLookup — every failure after BEGIN is rolled back 
   });
 
   it.each([
-    ['two rows', [{ enabled: true, source_system: 'odoo' }, { enabled: true, source_system: 'odoo' }]],
-    ['enabled as text', [{ enabled: 'true', source_system: 'odoo' }]],
-    ['source_system missing', [{ enabled: true }]],
+    ['two rows', [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '7' }, { enabled: true, source_system: 'odoo', event_type_fence_generation: '7' }]],
+    ['enabled as text', [{ enabled: 'true', source_system: 'odoo', event_type_fence_generation: '7' }]],
+    ['source_system missing', [{ enabled: true, event_type_fence_generation: '7' }]],
+    // H1c-F4: a generation that is not a canonical positive BIGINT decimal is corrupt state - a FAILURE (503),
+    // never a fence answer, never coerced.
+    ['fence generation missing', [{ enabled: true, source_system: 'odoo' }]],
+    ['fence generation as a number', [{ enabled: true, source_system: 'odoo', event_type_fence_generation: 7 }]],
+    ['fence generation zero', [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '0' }]],
+    ['fence generation negative', [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '-7' }]],
+    ['fence generation above BIGINT', [{ enabled: true, source_system: 'odoo', event_type_fence_generation: '9223372036854775808' }]],
   ])('an unexpected row shape (%s) is a failure, rolled back, never COMMITted', async (_label, rows) => {
     const client = new ScriptedClient({ [S.selectConnector]: { rows } });
     await expect(lookupWith(client).lookup.findConnector(ORG, CONN)).rejects.toBeInstanceOf(ConnectorBindingLookupFailed);

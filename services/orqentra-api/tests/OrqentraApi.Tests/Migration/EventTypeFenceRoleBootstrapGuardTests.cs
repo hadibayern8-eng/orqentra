@@ -130,6 +130,7 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
                      && !f.Contains($"{Path.DirectorySeparatorChar}dist{Path.DirectorySeparatorChar}")
                      && !f.Contains($"{Path.DirectorySeparatorChar}tests{Path.DirectorySeparatorChar}")
                      && !f.EndsWith(".md", StringComparison.Ordinal)
+                     && !f.EndsWith(".spec.ts", StringComparison.Ordinal)   // co-located TypeScript tests are tests
                      && Regex.IsMatch(Path.GetExtension(f), @"^\.(cs|ts|sql|ps1|json|ya?ml)$"))
             .ToList();
         sources.Should().NotBeEmpty("anti-vacuity: the scan must see production sources");
@@ -147,11 +148,16 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
         static bool ApiOwnershipRead(string f) =>
             f.EndsWith(Path.Combine("Connectors", "PostgresConnectorRepository.cs"), StringComparison.Ordinal);
 
+        // H1c-F4: ingest verifies the request fence against the generation column (its binding read) and stamps the
+        // raw header of the same name. It never reads the history table and never names the owner role.
+        static bool IngestFence(string f) =>
+            f.Contains(Path.Combine("services", "orqentra-ingest", "src") + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+
         foreach (var (token, alsoAllowed) in new (string, Func<string, bool>)[]
                  {
-                     ("event_type_fence_generation", ApiOwnershipRead),
+                     ("event_type_fence_generation", f => ApiOwnershipRead(f) || IngestFence(f)),
                      // ...and the closed run-failure reason code 'event_type_fence_superseded', in the fence's own messages.
-                     ("event_type_fence_", f => ApiOwnershipRead(f)
+                     ("event_type_fence_", f => ApiOwnershipRead(f) || IngestFence(f)
                          || f.EndsWith(Path.Combine("EventTypeFence", "ConnectorEventTypeFence.cs"), StringComparison.Ordinal)),
                      ("connector_event_type_declaration_generations", _ => false),
                      (Role, _ => false),

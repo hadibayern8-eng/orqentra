@@ -118,7 +118,9 @@ the implemented Microsoft connector is **Business Central**, identity
 framework lives in `Connectors/Framework/`; the H1a event-type coverage authority is
 `Connectors/Framework/EventTypeCoverage/` — not `Coverage/`, which `.gitignore` would exclude — and since H1b also
 holds the run-admission `ConnectorEventTypeCoverageAdmission` the generic orchestrator consults; since H1c-F3
-`Connectors/Framework/EventTypeFence/` holds the run's immutable `ConnectorEventTypeFence`.) Directory name and source
+`Connectors/Framework/EventTypeFence/` holds the run's immutable `ConnectorEventTypeFence`; since H1c-F4 `orqentra-ingest`'s
+`src/events/event-type-fence.ts` verifies it and names the raw `event_type_fence_generation` header, proved on real
+PostgreSQL by `scripts/test-ingest-fence-harness.ps1`.) Directory name and source
 identity are therefore allowed to differ; `connectors.source_system` is the authority. See
 `docs/06_CONNECTOR_FRAMEWORK.md`.
 

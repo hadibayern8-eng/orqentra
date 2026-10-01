@@ -9659,5 +9659,185 @@ V043 does not exist. Nothing was deployed or applied to real development.
 - **Non-superuser `orqentra_migrator`.** A future non-superuser migrator needs an approved ownership-transfer model
   before it may run V042, or any successor with the same ownership pattern.
 
-**Next: H1c-F4 — INGEST FENCE ENFORCEMENT**, under separate explicit authorization. F5, H1c declaration completion,
+**Next: H1c-F4 — INGEST FENCE ENFORCEMENT** *(done — see "Runtime Event-Type H1c-F4" below)*, under separate explicit authorization. F5, H1c declaration completion,
 H1d, the H1 closeout and E6 remain NOT STARTED or BLOCKED.
+
+## Runtime Event-Type H1c-F4 — ingest fence enforcement (DONE IN COMMITTED SOURCE; NOT DEPLOYED)
+
+**What changed.** `orqentra-ingest` now:
+1. requires the API's `X-Orqentra-Event-Type-Fence`;
+2. compares it with the connector's current V042 generation, which it reads in its existing binding statement;
+3. rejects anything else with one fixed **409** before Kafka is touched;
+4. stamps every accepted raw event with the **verified** generation as the raw header `event_type_fence_generation`.
+
+> **F4 MUST NOT BE ACTIVATED INDEPENDENTLY.** Validate is still generation-unaware until F5. Ingest may accept and
+> stamp G1, the declaration may then advance to G2, and today's validate would judge the event against the
+> *current* declaration. F5's generation-bound history lookup closes that gap. The operational cutover stays gated
+> on F5, the H1c declaration completion, H1d and the H1 closeout, in the E6 order: fence-owner bootstrap → V042 →
+> API → ingest → validate.
+
+### 1. Ordering: the fence never outranks authentication or binding
+
+| Step | Check | Failure answer |
+|---|---|---|
+| 1 | `ServiceTokenGuard` | 401 |
+| 2 | `ValidationPipe` | 400 |
+| 3 | The S3b binder (organization equality, connector id, source system; then the tenant-scoped read for existence, enabled and source match) | 403 / 400 / 503 |
+| 4 | The fence (only for a **successful** binding) | 409 |
+| 5 | Kafka publish | — |
+
+- A foreign connector, even with its real generation, gets the existing byte-identical 403. That is the same answer as
+  a missing connector, so the fence is never a connector-existence oracle.
+- A database failure stays 503, never 409.
+- The order is pinned by mounted HTTP tests (auth, binding, source mismatch and disabled, each combined with good and
+  bad fences) and by a source guard.
+
+### 2. Parsing
+
+The header is read from Node's **raw header list**, which keeps every occurrence.
+
+| Input | Result |
+|---|---|
+| Two headers in any letter case | `repeated` |
+| A proxy-joined `a, b` value | `repeated` |
+| Nothing | `missing` |
+| Anything other than canonical `[1-9][0-9]{0,18}` with a value of at most `9223372036854775807` | `malformed` |
+
+`malformed` covers zero, a sign, a leading zero, inner whitespace, a decimal point, an exponent, non-ASCII digits,
+and values above BIGINT.
+
+- **Exact integers.** No generation ever passes through a JavaScript `Number`. It is a canonical decimal string,
+  range-checked with `BigInt`, and compared as a string. A test pins `9007199254740993` (which `Number` would round)
+  and `9223372036854775807`.
+- **Surrounding whitespace.** Optional whitespace around a field value is not part of the value (RFC 9110 §5.5), and
+  Node's parser removes it before the application sees the header.
+
+### 3. One read, no cache, no history, no grant
+
+The existing binding statement now selects `event_type_fence_generation::text`:
+
+`SELECT enabled, source_system, event_type_fence_generation::text AS event_type_fence_generation FROM connectors WHERE id = $1 AND organization_id = $2`
+
+It runs in the same read-only transaction, under the same transaction-local tenant context and RLS. The binding and
+the current generation are one database observation, made per event:
+- there is no second query, no cache and no history read;
+- a non-canonical persisted value is corrupt state and fails as 503;
+- `orqentra_ingest`'s existing table-level `SELECT` on `connectors` covers the column, so **no grant changed**.
+
+The harness proves the role's privileges are byte-identical before and after, and that it holds nothing on
+`connector_event_type_declaration_generations`.
+
+### 4. The 409 (DF-3)
+
+The response is one fixed body: `{"statusCode":409,"message":"Conflict","error":"event_type_fence_rejected"}`.
+- **Indistinguishable defects:** missing, repeated, malformed, stale and future all get it.
+- **Nothing leaks:** it names no generation, and never says whether the fence was stale or future.
+- **Logging:** only the closed category (`missing` / `repeated` / `malformed` / `mismatch`) is logged, never a value.
+- **Kafka is never called on a 409**, which is what makes the API's `FenceRejected` / `DefinitelyNotSent` truthful.
+
+**409 on `POST /v1/events` is reserved for this refusal.** An audit found no other 409 in ingest, and a permanent
+guard pins that only the fence module can produce one. A Kafka failure after a valid fence keeps its existing
+non-409 failure answer.
+
+### 5. The raw Kafka header
+
+- **One new raw-hop header,** `event_type_fence_generation`: the **persisted** generation that verification proved
+  equal to the request's. It is not the raw request bytes; a verified-fence type makes publishing without verification
+  a compile error.
+- **Wire form:** canonical ASCII decimal bytes, pinned through KafkaJS's own record encoder and decoder.
+- **Inventory:** the raw message carries exactly seven headers — the five-header envelope, `event_id`, and the fence.
+- **Unchanged:** the body. It is byte-identical for generation 1 and for BIGINT max. A body-supplied fence field is
+  stripped by the `ValidationPipe` and is never stamped.
+- **Validate:** pre-F5 validate verifies only its five mandatory headers and ignores extras, so a fenced message is
+  never refused for the new header. A compatibility spec pins this; production validate is unchanged.
+
+### 6. The verify → narrow → publish race (expected, and safe after F5)
+
+1. A request carrying G1 is verified against G1 in a committed read.
+2. Another session's narrowing advances the connector to G2.
+3. The paused publish resumes.
+
+**The event is published at G1.** There is no re-read, no lock held across Kafka, and no outbox. This is proved with
+deterministic barriers twice: in-process, and on real PostgreSQL with an owner session advancing the generation
+through V042's trigger. In both, the next G1 request is 409 with no publish, and G2 is accepted and stamped G2. F5's
+validate will judge each event against the declaration of the generation it carries.
+
+### 7. Tests and probes
+
+- **`event-type-fence.spec.ts`:**
+  - the parser matrix;
+  - exact BIGINT handling;
+  - the fixed 409;
+  - KafkaJS wire bytes;
+  - guards for 409 exclusivity, no `Number`, one read, no cache, no history, ordering, and no logged generation.
+- **`event-type-fence.mounted.spec.ts`:** real app, guard, `ValidationPipe`, binder and controller over raw HTTP. It
+  covers:
+  - the outcome matrix with zero publishes;
+  - BIGINT values;
+  - the ordering matrix;
+  - the foreign-equals-missing check;
+  - a database failure answering 503;
+  - body invariance;
+  - the barrier race;
+  - Kafka failure;
+  - retry;
+  - log and response canaries.
+- **`event-type-fence.integration.spec.ts`**, run by **`scripts/test-ingest-fence-harness.ps1`**: a disposable
+  cluster with F2a, Flyway to V042, and the real `orqentra_ingest` role with its committed grant script. No
+  real-development contact, not even read. It covers posture and RLS, the real race, BIGINT generations stored in the
+  database, cross-tenant behavior and a real database failure.
+- **Validate:** `raw-envelope.fence-compat.spec.ts`.
+- **API guards:** the F2 and F3 production-source guards now admit ingest as the generation reader. Validate
+  production code stays fence-free until F5.
+
+Mutation probes: 28 probes were run, and all 28 were caught; every file was restored byte-identically. The probes were:
+- the fence header not required;
+- a duplicate accepted;
+- a comma-joined value accepted;
+- a malformed value accepted;
+- a leading zero accepted;
+- the value parsed through `Number`;
+- a value above BIGINT accepted;
+- a second database query added;
+- the generation cached;
+- the connector binding bypassed;
+- the source-system check removed;
+- a fence-specific answer given for a foreign connector;
+- a stale or a future generation accepted;
+- a 409 that still publishes;
+- a 409 that exposes the generation;
+- a database failure turned into a 409;
+- the raw header omitted, renamed, or duplicated;
+- the raw request value stamped without database equality;
+- the fence added to the body;
+- a re-read before publish;
+- the history table queried;
+- a broad history grant added;
+- validate production code changed;
+- V042 modified;
+- V043 created.
+
+Two of them, the binding bypass and the fence in the body, are refused by the TypeScript compiler itself.
+
+### 8. The raw-Kafka backlog gate — MANDATORY BEFORE F5 ACTIVATION
+
+Once F4 is activated, every raw event it accepts carries `event_type_fence_generation`; events accepted before F4
+activation do not. F5 will make the header mandatory. **Before F5 is activated, the pre-F4 raw backlog must be proven
+drained, or otherwise safely transitioned.** A valid pre-F4 event must never be dead-lettered merely because validate
+was upgraded. F4 deliberately implements no dual-mode validate.
+
+### 9. Unchanged by F4
+
+| Area | Changed by F4? |
+|---|---|
+| API production code | No |
+| Validate production code | No |
+| Declaration PUT | No |
+| Discovery | No |
+| E1 / E5 | No |
+| V042 | No (`5eca2401…5225`) |
+
+V043 does not exist. Nothing was deployed, migrated or applied to real development.
+
+**Next: H1c-F5 — VALIDATE GENERATION-BOUND CONTRACT ENFORCEMENT**, under separate explicit authorization. The
+pre-F4 raw-Kafka backlog barrier must be solved before F5 activation.

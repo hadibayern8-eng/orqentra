@@ -6,6 +6,7 @@ import { resolveRawEventTopic } from '../common/topic-routing';
 import { IngestEventDto } from './dto/ingest-event.dto';
 import type { ConnectorBinding } from '../auth/connector-binding';
 import { RawEvent } from './interfaces/raw-event.interface';
+import { RAW_EVENT_TYPE_FENCE_HEADER, VerifiedEventTypeFence } from './event-type-fence';
 
 export interface IngestResult {
   event_id: string;
@@ -33,6 +34,7 @@ export class EventsService {
     binding: ConnectorBinding,
     dto: IngestEventDto,
     requestId: string,
+    fence: VerifiedEventTypeFence,
   ): Promise<IngestResult> {
     const now = new Date();
     const processingTime = now.toISOString();
@@ -91,7 +93,7 @@ export class EventsService {
       // land on the same partition (ordering guarantee per connector).
       key: `${binding.organizationId}:${binding.connectorId}`,
       value: rawEvent,
-      // The five-header pipeline envelope (contracts/kafka-message-headers.md). schema_version is the
+      // The five-header pipeline envelope plus event_id and (H1c-F4) the verified fence (contracts/kafka-message-headers.md). schema_version is the
       // Kafka ENVELOPE version "1", distinct from the final UES body version "1.0.0".
       headers: {
         schema_version: '1',
@@ -100,6 +102,10 @@ export class EventsService {
         service_name: 'orqentra-ingest',
         produced_at: new Date().toISOString(),
         event_id: eventId,
+        // RUNTIME EVENT-TYPE H1c-F4 — the generation ingest VERIFIED (the persisted value, equal to the request's),
+        // as canonical decimal text. Never re-read here: an event verified at G1 is published at G1 even if the
+        // declaration advanced meanwhile; validate (H1c-F5) judges it against G1's history.
+        [RAW_EVENT_TYPE_FENCE_HEADER]: fence.generation,
       },
     });
 

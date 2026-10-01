@@ -403,6 +403,22 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Do not seed through forbidden paths.** The fixture gate forbids `INSERT INTO connectors` in scripts; the harness
   needs no connector rows.
 
+### Proving a boundary check that must not leak (runtime event-type H1c-F4)
+
+- **Read duplicates where they survive.** Node's normalized `req.headers` joins repeated unknown headers into
+  `"a, b"`; `req.rawHeaders` keeps each line. Send raw HTTP on a socket (fetch would join them first) and pin
+  same-case, differently-cased and comma-joined duplicates.
+- **Pin precedence as a matrix.** Every combination of an auth / binding defect with a good and a bad fence must keep
+  the EXISTING answer; foreign-with-real-generation must equal missing byte-for-byte.
+- **Prove "nothing was published", not "an error was returned".** Every 409 asserts zero Kafka calls; that is what makes
+  the caller's DefinitelyNotSent truthful.
+- **Exactness above 2^53.** Use a value `Number` would round onto its neighbour (9007199254740993 vs …992) — equality
+  must still fail — and round-trip the header through the client library's own record encoder.
+- **Barrier the race twice** — in-process, and against real PostgreSQL with a second session committing the narrowing
+  through the real trigger.
+- **A disposable harness need not read real development to prove it is disposable**: a fresh cluster (no `orqentra`
+  database, no runtime roles), its own label and a non-development port are enough.
+
 ### Proving a frozen protocol value (runtime event-type H1c-F3)
 
 - **Freeze with a barrier, never a race.** The mid-run declaration change is committed INSIDE the first dispatch

@@ -4,10 +4,18 @@ import { EventsService } from './events.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { IngestEventDto } from './dto/ingest-event.dto';
 import type { ConnectorBinding } from '../auth/connector-binding';
+import { EVENT_TYPE_FENCE_REQUEST_HEADER, VerifiedEventTypeFence, verifyEventTypeFence } from './event-type-fence';
+
+/** H1c-F4: a fence verified the only way one can be — against an equal persisted generation. */
+function verifiedFence(generation = '7'): VerifiedEventTypeFence {
+  const verdict = verifyEventTypeFence([EVENT_TYPE_FENCE_REQUEST_HEADER, generation], generation);
+  if (!verdict.ok) throw new Error('fixture fence must verify');
+  return verdict.fence;
+}
 
 /** Item 12 S5a: the binding a successful S3b bind would produce for this DTO (byte-equal identity). */
 function bindingOf(dto: IngestEventDto): ConnectorBinding {
-  return { organizationId: dto.organization_id, connectorId: dto.connector_id, sourceSystem: dto.source_system };
+  return { organizationId: dto.organization_id, connectorId: dto.connector_id, sourceSystem: dto.source_system, eventTypeFenceGeneration: '7' };
 }
 
 function buildDto(overrides: Partial<IngestEventDto> = {}): IngestEventDto {
@@ -45,7 +53,7 @@ describe('EventsService', () => {
     service = module.get<EventsService>(EventsService);
   });
 
-  const ingest = (dto: IngestEventDto, requestId: string) => service.ingest(bindingOf(dto), dto, requestId);
+  const ingest = (dto: IngestEventDto, requestId: string) => service.ingest(bindingOf(dto), dto, requestId, verifiedFence());
 
   afterEach(() => {
     jest.clearAllMocks();
@@ -225,9 +233,9 @@ describe('EventsService', () => {
   describe('authoritative identity after binding', () => {
     it('publishes the BINDING organization, connector and source system — never re-read from the DTO', async () => {
       const dto = buildDto({ organization_id: 'dto-org', connector_id: 'dto-conn', source_system: 'dto-src' });
-      const binding = { organizationId: 'bound-org', connectorId: 'bound-conn', sourceSystem: 'bound-src' };
+      const binding = { organizationId: 'bound-org', connectorId: 'bound-conn', sourceSystem: 'bound-src', eventTypeFenceGeneration: '7' };
 
-      await service.ingest(binding, dto, 'req-authority');
+      await service.ingest(binding, dto, 'req-authority', verifiedFence());
 
       const opts = publishMock.mock.calls[0][0] as KafkaPublishOptions;
       const value = opts.value as Record<string, unknown>;
@@ -254,7 +262,10 @@ describe('EventsService', () => {
       const opts = publishMock.mock.calls[0][0] as { key: string; value: Record<string, unknown>; headers: Record<string, string> };
       const h = opts.headers;
 
-      expect(Object.keys(h).sort()).toEqual(['schema_version', 'organization_id', 'request_id', 'service_name', 'produced_at', 'event_id'].sort());
+      // H1c-F4 adds exactly ONE raw-hop header: the verified event-type fence generation.
+      expect(Object.keys(h).sort()).toEqual(
+        ['schema_version', 'organization_id', 'request_id', 'service_name', 'produced_at', 'event_id', 'event_type_fence_generation'].sort());
+      expect(h.event_type_fence_generation).toBe('7');
       // The Kafka ENVELOPE version "1" - never "1.0", never the UES body version "1.0.0".
       expect(h.schema_version).toBe('1');
       expect(h.schema_version).not.toBe('1.0');

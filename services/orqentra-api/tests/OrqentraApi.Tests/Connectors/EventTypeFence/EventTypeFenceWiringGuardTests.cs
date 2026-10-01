@@ -193,16 +193,21 @@ public sealed class EventTypeFenceWiringGuardTests
     // ── F3 boundaries: no F4 / F5 work, no migration change ───────────────────
 
     [Fact]
-    public void IngestAndValidate_AreUntouched_ByF3()
+    public void ValidateProduction_IsUntouched_UntilF5()
     {
-        foreach (var service in new[] { "orqentra-ingest", "orqentra-validate" })
-        {
-            var src = Path.Combine(RepoRoot(), "services", service, "src");
-            var files = Directory.EnumerateFiles(src, "*.ts", SearchOption.AllDirectories).ToList();
-            files.Should().NotBeEmpty();
-            files.Where(f => Regex.IsMatch(File.ReadAllText(f), @"event[-_ ]?type[-_ ]?fence", RegexOptions.IgnoreCase))
-                .Should().BeEmpty("{0} neither reads the header nor stamps a raw Kafka fence header before F4/F5", service);
-        }
+        // H1c-F4 implemented the fence in orqentra-ingest (pinned by ingest's own guards); validate PRODUCTION source
+        // must still not consume it before F5. A validate SPEC may name it (the F4 compatibility test does).
+        var src = Path.Combine(RepoRoot(), "services", "orqentra-validate", "src");
+        var files = Directory.EnumerateFiles(src, "*.ts", SearchOption.AllDirectories)
+            .Where(f => !f.EndsWith(".spec.ts", StringComparison.Ordinal)).ToList();
+        files.Should().NotBeEmpty();
+        files.Where(f => Regex.IsMatch(File.ReadAllText(f), @"event[-_ ]?type[-_ ]?fence", RegexOptions.IgnoreCase))
+            .Should().BeEmpty("validate neither requires nor reads the raw fence header before F5");
+
+        var ingest = Path.Combine(RepoRoot(), "services", "orqentra-ingest", "src");
+        File.ReadAllText(Path.Combine(ingest, "events", "event-type-fence.ts"))
+            .Should().Contain("export const RAW_EVENT_TYPE_FENCE_HEADER = 'event_type_fence_generation';",
+                "ingest (F4) stamps the raw header validate will require in F5");
     }
 
     [Fact]

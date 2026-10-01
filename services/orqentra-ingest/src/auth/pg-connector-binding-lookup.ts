@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { BoundConnectorRow, ConnectorBindingLookup } from './connector-binding';
+import { isCanonicalGeneration } from '../events/event-type-fence';
 
 /**
  * THE BINDING SQL — every statement the lookup runs, and nothing else. Exported so a test can pin
@@ -17,8 +18,10 @@ import type { BoundConnectorRow, ConnectorBindingLookup } from './connector-bind
 export const CONNECTOR_BINDING_SQL = Object.freeze({
   begin: 'BEGIN READ ONLY',
   setTenant: "SELECT set_config('app.current_organization_id', $1, true)",
+  // H1c-F4: the current fence generation rides in the SAME statement, as exact text (BIGINT may exceed
+  // Number.MAX_SAFE_INTEGER, so it is never materialized as a JavaScript number). No second query, no cache.
   selectConnector:
-    'SELECT enabled, source_system FROM connectors WHERE id = $1 AND organization_id = $2',
+    'SELECT enabled, source_system, event_type_fence_generation::text AS event_type_fence_generation FROM connectors WHERE id = $1 AND organization_id = $2',
   commit: 'COMMIT',
   rollback: 'ROLLBACK',
 });
@@ -95,8 +98,19 @@ function toRow(rows: ReadonlyArray<Record<string, unknown>>): BoundConnectorRow 
     return null;
   }
   const [row] = rows;
-  if (rows.length !== 1 || typeof row.enabled !== 'boolean' || typeof row.source_system !== 'string') {
+  // A generation that is not a canonical positive BIGINT is corrupt persisted state (V042 forbids it): a lookup
+  // FAILURE (503), never a fence answer.
+  if (
+    rows.length !== 1 ||
+    typeof row.enabled !== 'boolean' ||
+    typeof row.source_system !== 'string' ||
+    !isCanonicalGeneration(row.event_type_fence_generation)
+  ) {
     throw new ConnectorRowShapeError('Unexpected connector row shape.');
   }
-  return { enabled: row.enabled, sourceSystem: row.source_system };
+  return {
+    enabled: row.enabled,
+    sourceSystem: row.source_system,
+    eventTypeFenceGeneration: row.event_type_fence_generation,
+  };
 }

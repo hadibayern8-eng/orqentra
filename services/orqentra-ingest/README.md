@@ -32,7 +32,13 @@ PostgreSQL.
    the same `source_system`. Refusals are a generic `403 Forbidden` (a foreign connector answers like a
    missing one). The read runs under transaction-local RLS as the direct-login `orqentra_ingest` role;
    if that database is unavailable the answer is `503`.
-4. **Publish** — to Kafka with the binding's identity. Exactly `202 Accepted`
+4. **Event-type fence (Runtime Event-Type H1c-F4 — committed source, NOT DEPLOYED)** — only for a successful
+   binding: exactly one `X-Orqentra-Event-Type-Fence` header (canonical positive BIGINT decimal) must equal the
+   connector's current `event_type_fence_generation`, read in the same binding statement. A missing, repeated,
+   malformed, stale or future fence is one fixed `409` (`event_type_fence_rejected`), and nothing is published. 409 on
+   this route means nothing else.
+5. **Publish** — to Kafka with the binding's identity, plus the raw header `event_type_fence_generation` (the verified
+   generation). Exactly `202 Accepted`
    (`event_id`, `source_idempotency_key`) is the only acknowledgement; an internal invariant or Kafka failure after a successful binding is `500`.
 
 The full status contract is in `docs/05_API_SPEC.md`.
