@@ -112,7 +112,11 @@ documentation-only commits do not move the functional baseline.
 > - **BLOCKED → REDESIGNED:** H1c needs a cross-process fence. **Option B APPROVED** and designed (H1c-F1, docs-only):
 >   a V042 fencing generation + per-generation declaration history, verified by ingest, with generation-bound validate.
 >   V042 NOT CREATED.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. H1d NOT STARTED.
+> - **DONE + PUSHED (OPERATOR TOOLING ONLY):** **H1c-F2a — EVENT-TYPE FENCE OWNER BOOTSTRAP**: the NOLOGIN owner
+>   `orqentra_event_type_fence` bootstrap + posture contract (prerequisite-first, ordering (b)). The role is NOT
+>   created in real development; V042 NOT CREATED.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. F3/F4/F5 and H1d NOT
+>   STARTED.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until H1b, H1c, H1d and the H1
 >   closeout are DONE and verified (D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -261,6 +265,8 @@ Event-type workstream
            H1b execution admission guard      DONE + PUSHED — every emitting run coverage-checked before source work
            H1c declaration guard + audit      BLOCKED — needs the event-type fence (Option B approved; in-flight race OPEN)
            H1c-F1 fencing redesign            DONE — documentation-only (V042 generation + history, ingest-verified, validate generation-bound)
+           H1c-F2 V042 fence persistence      first BLOCKED (no NOLOGIN trigger owner) → prerequisite-first (b) APPROVED
+           H1c-F2a fence owner bootstrap      DONE + PUSHED — operator tooling only; role NOT created in real development
            H1c-F2 V042 fence persistence      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (V042 NOT CREATED)
            H1c-F3/F4/F5                       NOT STARTED (API propagation, ingest enforcement, validate generation-bound)
            H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
@@ -4958,8 +4964,20 @@ permissive placeholders.
     declaration of THAT generation (closes the ingest→validate race; the verify→publish race is safe by construction).
     Narrowing supersedes in-flight runs instead of waiting. Decisions DF-1…DF-6 open. **V042 NOT CREATED; nothing
     implemented.**
-31. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. Then F3 (API), F4
-    (ingest), F5 (validate), H1c, H1d, closeout. H1d and E6 remain BLOCKED.
+31. **H1c-F2 — V042 FENCE PERSISTENCE — BLOCKED (no commit)**: the SECURITY DEFINER trigger owner did not exist and
+    the Flyway identity is SUPERUSER + BYPASSRLS. DF-1…DF-6 APPROVED. Ordering **(b) prerequisite-first APPROVED**: the
+    NOLOGIN owner exists before V042; V042 asserts it, refuses on absence / drift, and transfers function ownership
+    inside the migration. Flyway-owned-then-repaired was REJECTED.
+32. **H1c-F2a — EVENT-TYPE FENCE OWNER BOOTSTRAP — DONE + PUSHED** (`feat: add event type fence owner bootstrap`).
+    `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql` creates `orqentra_event_type_fence`
+    (`NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`, no password, no membership,
+    no grant, no object) and refuses every dangerous drift (only INHERIT is normalized); its delimited posture contract
+    is what V042 will embed. Disposable real-PostgreSQL harness 71/71; 5 static guards; mutation probes all caught.
+    **The role has NOT been created in real development. V042 NOT CREATED. No runtime source changed.**
+    F5 carries a gate: the raw-Kafka pre-fence backlog must be drained or accounted for before validate requires
+    the fence header.
+33. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. F3 (API), F4 (ingest),
+    F5 (validate) NOT STARTED; then H1c, H1d, closeout. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

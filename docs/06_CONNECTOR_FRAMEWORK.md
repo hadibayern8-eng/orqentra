@@ -9145,8 +9145,9 @@ is not: it only grows, so a stale copy could wrongly refuse.
 
 ### 15. Slices — every one fail-closed if deployed alone
 
-1. **H1c-F2 — V042 fence persistence:**
-   - the column, the history table, RLS, the NOLOGIN owner and SECURITY DEFINER triggers, the backfill;
+1. **H1c-F2 — V042 fence persistence** (preceded by **H1c-F2a — fence owner bootstrap, DONE**: the NOLOGIN owner role
+   is an operator prerequisite that V042 asserts, never creates — see "Runtime Event-Type H1c-F2a" below):
+   - the column, the history table, RLS, ownership transfer to the NOLOGIN owner, SECURITY DEFINER triggers, the backfill;
    - migration / RLS / trigger tests.
 
    Nothing consumes it yet; inert.
@@ -9173,7 +9174,8 @@ is not: it only grows, so a stale copy could wrongly refuse.
 5. **H1c — declaration replacement guard + audit + discovery coverage report** (narrowing now safe).
 6. **H1d — fleet coverage preflight**, then the **H1 closeout**.
 
-The E6 deployment order becomes **V042 → API → ingest → validate**.
+The E6 deployment order becomes **V042 → API → ingest → validate** (after H1c-F2a: **fence-owner bootstrap → V042 →
+API → ingest → validate**).
 
 **Exact next slice: H1c-F2 — V042 FENCE PERSISTENCE.**
 
@@ -9193,3 +9195,99 @@ The E6 deployment order becomes **V042 → API → ingest → validate**.
   `X-Orqentra-Event-Type-Fence`.
 
 *H1d and E6 remain BLOCKED. Real-development enforcement is NOT ACTIVE. V042 is NOT CREATED.*
+
+## Runtime Event-Type H1c-F2a — event-type fence owner bootstrap (DONE; ROLE NOT CREATED IN REAL DEVELOPMENT; V042 NOT CREATED)
+
+**Why this slice exists.** H1c-F2 (V042) was first BLOCKED. The F1 design gives the per-generation declaration history
+to SECURITY DEFINER trigger functions, owned by a NOLOGIN role. No such role existed. The Flyway identity
+(`orqentra_dev`) is SUPERUSER and BYPASSRLS in development, so the functions cannot be left owned by it: a privileged
+definer is an escalation path, and it would write the RLS-forced history while bypassing RLS.
+
+**Decision — ordering (b), prerequisite-first (APPROVED).**
+
+- The role `orqentra_event_type_fence` must exist before V042 runs.
+- V042 will:
+  - refuse to run if the role is absent or has drifted, by embedding the posture contract below;
+  - create the fence objects;
+  - grant only what its functions need;
+  - transfer function ownership to the role inside the migration.
+- **Rejected alternatives:**
+  - functions owned by the Flyway identity and "repaired" later;
+  - any interim state in which the triggers run with the wrong owner.
+
+**What was added.**
+
+| Artefact | Purpose |
+|---|---|
+| `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql` | Operator bootstrap. One transaction. Creates the role when it is absent, with exactly `NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT` and no password. If the role exists, the script **refuses** dangerous drift and never repairs it. The only drift it normalizes is `INHERIT → NOINHERIT`, because that change only removes privilege. It then asserts the posture contract. |
+| The delimited **posture contract** (`-- BEGIN/END EVENT-TYPE FENCE ROLE POSTURE CONTRACT`) | Read-only. It reads only `pg_roles` and `pg_auth_members`. It fails if the role is absent, if any of the seven attributes is set, or if the role has any membership. V042 will embed it byte-for-byte, and a permanent test will compare the two copies. |
+| `scripts/test-event-type-fence-role-harness.ps1` | A disposable real-PostgreSQL proof. It uses a labelled `postgres:16-alpine` container on its own network with no published port, and runs Flyway V001→V041. **71/71 checks pass.** |
+| `EventTypeFenceRoleBootstrapGuardTests` (5 static guards) | Pins the attribute set, the refusals, and the absence of grants, objects and ownership transfers. Also pins that the contract only asserts, that no V042 migration exists, and that no production source names a V042 object or the role. |
+
+**What the script refuses (fail closed; drift is never repaired):**
+
+- LOGIN, SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE or REPLICATION;
+- a password;
+- any membership, in either direction — the role being a member, or any role (for example a runtime role) being a
+  member of it;
+- ownership of any relation, schema, database or type, or of any function other than the future
+  `public.event_type_fence_*` functions;
+- any explicit privilege on tables, columns, schemas (other than `public` USAGE), the database, or default ACLs.
+  The one exception is V042's exact history-table grants, which keeps a rerun after V042 green.
+
+**What the script never does:**
+
+- grant anything in advance;
+- create a table, function, trigger or placeholder object;
+- transfer ownership;
+- name, alter or revoke any other role;
+- set, read back, request, store or emit a password.
+
+It reads `pg_authid` only to test that the password column is null. The script needs the migration identity or a
+superuser; with anything less, it fails closed.
+
+**Harness coverage:**
+
+- a fresh create, with the exact posture;
+- an idempotent rerun, with the catalog unchanged;
+- each dangerous attribute planted and refused, with the refusal leaving the role unchanged;
+- INHERIT normalized to NOINHERIT;
+- membership in both directions refused;
+- a password refused;
+- a table grant, a column grant, schema CREATE, and unrelated table, sequence or function ownership, each
+  refused;
+- the stand-in `orqentra_api`, `orqentra_ingest` and `orqentra_validate` roles left byte-identical;
+- no V042 object exists afterwards;
+- the contract alone refuses an absent role and an INHERIT role.
+
+**Mutation probes.** 21 probes were run, and every one was caught by the static guards, the harness, or both:
+- the role created LOGIN, INHERIT, or with a password;
+- each of the six attribute refusals removed;
+- the INHERIT normalization removed;
+- the password, membership, ownership and privilege checks each neutralized;
+- a runtime role made a member;
+- a broad table grant added;
+- unrelated ownership transferred;
+- idempotency broken;
+- a V042 object created early by the script;
+- a V042 migration file added.
+
+The first pass surfaced two overlaps that hid single-layer coverage:
+- The `pg_type` arm also caught table ownership, so removing the `pg_class` arm went unnoticed. A sequence-ownership case was added; a sequence has no row type and no ACL.
+- The posture contract also refused memberships. The harness now matches the bootstrap's own refusal text, and the guard pins every ownership and privilege arm together with its connective. All files were restored byte-identically.
+
+**State after F2a:**
+
+- The role exists only as repository operator tooling. **It has NOT been created in real development.** The script
+  was never run against the real cluster.
+- **V042 is NOT CREATED.** No fence column, history table, function or trigger exists.
+- No runtime source changed: API, connector execution, H1b admission, dispatcher, ingest, Kafka headers, validate,
+  declaration PUT, discovery, health and audit are all untouched.
+- The E6 operator order gains one step: **fence-owner bootstrap → V042 → API → ingest → validate**.
+- **Gate carried to F5 — raw-Kafka pre-fence backlog.** Raw events accepted before F4 carry no
+  `event_type_fence_generation` header, and F5 makes that header mandatory. Before F5 is deployed, the raw topic must
+  be drained, or the pre-fence backlog accounted for. Otherwise validate dead-letters those events (fail-closed, but a
+  visible loss). F5 must state and test this gate.
+
+**Next: H1c-F2 — V042 FENCE PERSISTENCE**, under separate explicit authorization. F3, F4, F5, the H1c declaration
+guard, H1d, the H1 closeout and E6 are NOT STARTED or BLOCKED.

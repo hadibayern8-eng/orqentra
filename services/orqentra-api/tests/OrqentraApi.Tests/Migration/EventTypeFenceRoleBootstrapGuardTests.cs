@@ -1,0 +1,179 @@
+using System.Text.RegularExpressions;
+using FluentAssertions;
+
+namespace OrqentraApi.Tests.Migration;
+
+/// <summary>
+/// RUNTIME EVENT-TYPE H1c-F2a — the orqentra_event_type_fence OWNER-ROLE BOOTSTRAP, pinned statically.
+///
+/// <para>
+/// The behaviour (create, idempotency, every drift refused, INHERIT normalized, nothing else touched) is proved on a
+/// real disposable PostgreSQL cluster by <c>scripts/test-event-type-fence-role-harness.ps1</c>. These guards pin what
+/// must stay true of the committed script and the repository in between: the exact attribute set, no password, no grant,
+/// no object creation, the posture contract V042 will embed, and that NO V042 object exists yet — not in the migration
+/// chain and not in any production source.
+/// </para>
+/// </summary>
+public sealed class EventTypeFenceRoleBootstrapGuardTests
+{
+    private const string Role = "orqentra_event_type_fence";
+
+    private static readonly string[] ExactAttributes =
+        ["NOLOGIN", "NOSUPERUSER", "NOBYPASSRLS", "NOCREATEDB", "NOCREATEROLE", "NOREPLICATION", "NOINHERIT"];
+
+    [Fact]
+    public void TheScript_CreatesTheRole_WithExactlyTheApprovedAttributes_AndNoPassword()
+    {
+        var code = Executable();
+
+        var create = Regex.Match(code, @"CREATE\s+ROLE\s+" + Role + @"\s+([A-Z\s]+);");
+        create.Success.Should().BeTrue("the script must create the role when it is absent");
+        create.Groups[1].Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Should().BeEquivalentTo(ExactAttributes, "the role is created with exactly the approved posture, nothing more");
+
+        Regex.IsMatch(code, @"\bPASSWORD\b", RegexOptions.IgnoreCase).Should().BeFalse(
+            "the role never logs in: the script must never set, read back or request a password");
+        Regex.IsMatch(code, @"(?<!NO)\b(LOGIN|SUPERUSER|BYPASSRLS|CREATEDB|CREATEROLE|REPLICATION|INHERIT)\b(?=\s*[;\s])", RegexOptions.None)
+            .Should().BeFalse("no statement may grant a privileged attribute (the checks read rol* catalog columns, never these keywords)");
+        code.Should().Contain("IF NOT FOUND THEN", "creation happens only when the role is absent (idempotent)");
+    }
+
+    [Fact]
+    public void TheScript_RefusesEveryDangerousDrift_AndNormalizesOnlyInherit()
+    {
+        var code = Executable();
+        foreach (var column in new[] { "rolcanlogin", "rolsuper", "rolbypassrls", "rolcreatedb", "rolcreaterole", "rolreplication" })
+        {
+            Regex.IsMatch(code, $@"IF\s+r\.{column}\s+THEN\s+RAISE\s+EXCEPTION").Should().BeTrue(
+                "drift in {0} must be refused, never repaired", column);
+        }
+
+        code.Should().Contain("rolpassword IS NOT NULL", "a password on the role is refused");
+        code.Should().Contain("pg_auth_members WHERE member = fence_oid OR roleid = fence_oid",
+            "a membership in EITHER direction is refused — no runtime role may become a member of the fence owner");
+        // Each arm is pinned with its connective, so neutralizing one (e.g. "IF false AND EXISTS") is caught.
+        foreach (var (arm, why) in new[]
+                 {
+                     (@"IF\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_class\s+WHERE relowner = fence_oid\)", "relation ownership"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_namespace\s+WHERE nspowner = fence_oid\)", "schema ownership"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_database\s+WHERE datdba\s+= fence_oid\)", "database ownership"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_type t\s+WHERE t\.typowner = fence_oid\)", "type ownership"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_proc p", "function ownership"),
+                     (@"IF\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_class c, LATERAL pg_catalog\.aclexplode\(c\.relacl\)", "table privileges"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_attribute att, LATERAL pg_catalog\.aclexplode\(att\.attacl\)", "column privileges"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_namespace n, LATERAL pg_catalog\.aclexplode\(n\.nspacl\)", "schema privileges"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_database d, LATERAL pg_catalog\.aclexplode\(d\.datacl\)", "database privileges"),
+                     (@"OR\s+EXISTS\s*\(SELECT 1 FROM pg_catalog\.pg_default_acl WHERE defaclrole = fence_oid\)", "default ACLs it owns"),
+                 })
+        {
+            Regex.IsMatch(code, arm).Should().BeTrue("the {0} arm must be present and live", why);
+        }
+        Regex.IsMatch(code, @"IF\s+(false|true|NOT\s+true)\b", RegexOptions.IgnoreCase).Should().BeFalse(
+            "no check may be short-circuited by a constant");
+
+        Regex.Matches(code, @"ALTER\s+ROLE\s+" + Role + @"\s+NOINHERIT;").Count.Should().Be(1,
+            "INHERIT -> NOINHERIT is the ONE normalized drift (it only removes privilege)");
+        Regex.Matches(code, @"ALTER\s+ROLE").Count.Should().Be(1, "no other attribute is ever altered — drift is refused instead");
+    }
+
+    [Fact]
+    public void TheScript_GrantsNothing_CreatesNoObject_AndTransfersNoOwnership()
+    {
+        var code = Executable();
+
+        Regex.IsMatch(code, @"\bGRANT\b").Should().BeFalse(
+            "before V042 nothing is granted in advance — V042 grants exactly what its functions need");
+        Regex.IsMatch(code, @"\bREVOKE\b").Should().BeFalse("the script does not touch any other role's privileges");
+        Regex.IsMatch(code, @"CREATE\s+(TABLE|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|VIEW|SEQUENCE|INDEX)\b").Should().BeFalse(
+            "no placeholder object is created: V042 owns its own objects");
+        Regex.IsMatch(code, @"\bOWNER\s+TO\b").Should().BeFalse("ownership is transferred by V042 itself, never here");
+        Regex.IsMatch(code, @"\b(orqentra_api|orqentra_ingest|orqentra_validate|orqentra_iam|orqentra_dev)\b").Should().BeFalse(
+            "the bootstrap names no other role");
+        code.Should().MatchRegex(@"^\s*\\set ON_ERROR_STOP on\s+BEGIN;", "one transaction: a refusal changes nothing");
+        code.TrimEnd().Should().EndWith("COMMIT;");
+    }
+
+    [Fact]
+    public void ThePostureContract_IsDelimited_AndAssertsEveryRequiredProperty()
+    {
+        var contract = Contract();
+
+        contract.Should().Contain("does not exist", "the contract refuses an absent role");
+        foreach (var column in new[] { "rolcanlogin", "rolsuper", "rolbypassrls", "rolcreatedb", "rolcreaterole", "rolreplication", "rolinherit" })
+            contract.Should().Contain("r." + column, "the contract asserts {0}", column);
+        contract.Should().Contain("pg_auth_members WHERE member = r.oid OR roleid = r.oid", "the contract asserts zero memberships");
+        Regex.IsMatch(StripCommentsAndLiterals(contract), @"\b(ALTER|CREATE|GRANT|REVOKE|DROP)\b").Should().BeFalse(
+            "the contract only ASSERTS — V042 must never repair the prerequisite");
+        contract.Should().NotContain("pg_authid",
+            "the contract reads only pg_roles / pg_auth_members, so V042 can assert it under any migration identity");
+    }
+
+    [Fact]
+    public void NoV042ObjectExists_YetInTheMigrationChainOrAnyProductionSource()
+    {
+        var migrations = Path.Combine(RepoRoot(), "migrations", "postgresql");
+        Directory.EnumerateFiles(migrations, "V042__*").Should().BeEmpty("H1c-F2a creates no migration — V042 is the next slice");
+        Directory.EnumerateFiles(migrations, "V04[3-9]__*").Should().BeEmpty();
+
+        var sources = new[] { "services", "tools", "packages", "infra", "migrations" }
+            .Select(d => Path.Combine(RepoRoot(), d))
+            .Where(Directory.Exists)
+            .SelectMany(d => Directory.EnumerateFiles(d, "*.*", SearchOption.AllDirectories))
+            .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}")
+                     && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
+                     && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                     && !f.Contains($"{Path.DirectorySeparatorChar}dist{Path.DirectorySeparatorChar}")
+                     && !f.Contains($"{Path.DirectorySeparatorChar}tests{Path.DirectorySeparatorChar}")
+                     && !f.EndsWith(".md", StringComparison.Ordinal)
+                     && Regex.IsMatch(Path.GetExtension(f), @"^\.(cs|ts|sql|ps1|json|ya?ml)$"))
+            .ToList();
+        sources.Should().NotBeEmpty("anti-vacuity: the scan must see production sources");
+
+        // The bootstrap script may NAME the future history table (its rerun allowance for V042's exact grants), and
+        // does so only inside a string literal; every other production file must not mention either V042 object.
+        foreach (var token in new[] { "event_type_fence_generation", "connector_event_type_declaration_generations" })
+        {
+            sources.Where(f => !f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal))
+                .Where(f => File.ReadAllText(f).Contains(token, StringComparison.Ordinal))
+                .Select(f => Path.GetRelativePath(RepoRoot(), f))
+                .Should().BeEmpty("no production code, tool, schema or migration consumes or creates '{0}' before V042", token);
+        }
+        Executable().Should().NotContain("connector_event_type_declaration_generations",
+            "even the bootstrap names the future table only inside a literal, and creates nothing");
+
+        sources.Where(f => !f.EndsWith("orqentra_event_type_fence_grants.sql", StringComparison.Ordinal)
+                           && File.ReadAllText(f).Contains(Role, StringComparison.Ordinal))
+            .Select(f => Path.GetRelativePath(RepoRoot(), f))
+            .Should().BeEmpty("only the bootstrap script names the fence owner role before V042 (no runtime role is wired to it)");
+    }
+
+    // ── helpers ────────────────────────────────────────────────────────────────
+
+    private static string Raw() => File.ReadAllText(
+        Path.Combine(RepoRoot(), "infra", "docker", "postgres", "operator", $"{Role}_grants.sql"));
+
+    private static string Executable() => StripCommentsAndLiterals(Raw());
+
+    private static string Contract()
+    {
+        var m = Regex.Match(Raw(), @"(?s)-- BEGIN EVENT-TYPE FENCE ROLE POSTURE CONTRACT\r?\n(.*?)-- END EVENT-TYPE FENCE ROLE POSTURE CONTRACT");
+        m.Success.Should().BeTrue("the posture contract must be delimited so V042 can embed it byte-for-byte");
+        return m.Groups[1].Value;
+    }
+
+    private static string StripCommentsAndLiterals(string sql)
+    {
+        var text = Regex.Replace(sql, @"/\*.*?\*/", " ", RegexOptions.Singleline);
+        text = Regex.Replace(text, @"--[^\r\n]*", " ");
+        return Regex.Replace(text, @"'(?:[^']|'')*'", "''", RegexOptions.Singleline);
+    }
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "migrations", "postgresql")))
+            dir = dir.Parent;
+        dir.Should().NotBeNull("the repository root must be locatable from the test output");
+        return dir!.FullName;
+    }
+}

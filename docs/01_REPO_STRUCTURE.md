@@ -77,6 +77,8 @@ orqentra/
 ├── infra/                  Infrastructure-as-code
 │   ├── docker/             Docker Compose for local development (service overlays such as
 │   │                       docker-compose.validate-db.yml are NEVER auto-merged; scripts/*-runtime.ps1 apply them)
+│   │   └── postgres/operator/  Operator-run role/grant scripts (psql, migration identity) — e.g.
+│   │                           orqentra_event_type_fence_grants.sql, the H1c-F2a fence-owner bootstrap that V042 requires
 │   ├── kubernetes/         Kubernetes manifests (EKS production)
 │   └── terraform/          AWS infrastructure (EKS, RDS, MSK, ElastiCache, Route53)
 │

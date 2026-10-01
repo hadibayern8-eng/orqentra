@@ -386,6 +386,23 @@ with the structural `ValidateGrantScriptGuardTests`. What it adds to the rules a
     Stringify each item with `ForEach-Object { "$_" }`.
   - Embedded double quotes in native arguments are stripped. Use `{{json …}}` templates instead of `index`.
 
+### Proving a prerequisite owner role (runtime event-type H1c-F2a)
+
+`scripts/test-event-type-fence-role-harness.ps1` proves the fence-owner bootstrap in a throwaway cluster (V001→V041,
+no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
+
+- **Refuse, then prove nothing changed.** Every dangerous drift (each attribute, a password, membership in either
+  direction, a table / column / schema grant, unrelated table or function ownership) is planted, the script must
+  fail, and the role's catalog posture must be unchanged afterwards — a single transaction makes "refused" mean
+  "nothing landed".
+- **Normalize only what removes privilege.** INHERIT is the one drift repaired; the harness proves the rerun ends
+  NOINHERIT and that a second run is a no-op.
+- **Prove the contract on its own.** The delimited posture contract V042 will embed is executed in isolation against
+  an absent role and an INHERIT role, and must refuse both.
+- **Prove the neighbours.** Stand-in runtime roles' grants and memberships are captured before and compared after.
+- **Do not seed through forbidden paths.** The fixture gate forbids `INSERT INTO connectors` in scripts; the harness
+  needs no connector rows.
+
 ### Proving a component that must NOT be mounted yet (runtime event-type enforcement, E2)
 
 E2 built validate's contract lookup and pure decision core without changing what validate does. That claim needs

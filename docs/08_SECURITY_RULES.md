@@ -812,6 +812,12 @@ rotate-password | verify-role`):
   frozen at run admission, verified by ingest in its tenant-scoped binding read (409, no publish, no cache), and bound by
   validate to the declaration of that generation. No new ingest grant. Validate's E1 grant gains exactly one 4-column read
   on the history table (E1 v2). The fence value is protocol state: never logged, and never accepted from a body.
+- **H1c-F2a (DONE, operator tooling; NOT run in real development):** the fence functions' SECURITY DEFINER owner is
+  `orqentra_event_type_fence` — NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no
+  password, no membership in either direction, no grant, owns nothing before V042. Its bootstrap refuses every
+  dangerous drift instead of repairing it (only INHERIT → NOINHERIT is normalized, as it only removes privilege), and
+  never creates, reads, requests, stores or emits a password. V042 asserts the posture and refuses without it, so the
+  triggers can never run as the SUPERUSER + BYPASSRLS migration identity.
 - **D-H1-3 amendment:** a declaration narrowing must be refused while ANY execution can still emit a removed type;
   the run lease is an acceptable boundary only if H1c proves expired runs are fenced from publishing.
 
@@ -820,6 +826,7 @@ rotate-password | verify-role`):
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |
 | `orqentra_api` | runtime (login) | `orqentra-api` runtime. Non-superuser, no BYPASSRLS. No cross-tenant auth-function execution. |
 | `orqentra_auth` | NOLOGIN owner | Owns the hardened `SECURITY DEFINER` auth functions. |
+| `orqentra_event_type_fence` | NOLOGIN owner (H1c-F2a bootstrap; owns nothing until V042) | Will own only the V042 event-type fence `SECURITY DEFINER` trigger functions. NOINHERIT, no memberships, no password. |
 | `orqentra_migrator` | deployment | Flyway/deployment role only. |
 
 **No service may run with `SUPERUSER` or `BYPASSRLS` in production.** Runtime roles are subject to Row-Level Security; tenant isolation is enforced by RLS, never bypassed.
