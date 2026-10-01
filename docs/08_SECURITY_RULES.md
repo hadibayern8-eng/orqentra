@@ -807,6 +807,11 @@ rotate-password | verify-role`):
   identifiers (five planted canaries — URL, secret, model name, field name, declaration JSON — proven absent). The
   `backfill_started` request-intent audit is intentionally written before eligibility / coverage, so refused requests
   stay audited; no source work precedes coverage.
+- **H1c-F1 (DESIGNED, NOT IMPLEMENTED):** the advisory-lock fence was REJECTED — a dropped lock connection lets a live
+  executor emit after a narrowing. The approved fence is a monotonic generation persisted with the declaration (V042),
+  frozen at run admission, verified by ingest in its tenant-scoped binding read (409, no publish, no cache), and bound by
+  validate to the declaration of that generation. No new ingest grant. Validate's E1 grant gains exactly one 4-column read
+  on the history table (E1 v2). The fence value is protocol state: never logged, and never accepted from a body.
 - **D-H1-3 amendment:** a declaration narrowing must be refused while ANY execution can still emit a removed type;
   the run lease is an acceptable boundary only if H1c proves expired runs are fenced from publishing.
 

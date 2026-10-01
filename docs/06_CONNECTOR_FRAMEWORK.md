@@ -8877,4 +8877,319 @@ while a run is in flight is not prevented yet (H1c: locked, audited replacement,
 H1 is NOT complete and E6 is NOT safe.
 
 **Next: H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY COVERAGE REPORT**, under separate explicit
-authorization. H1d and the H1 closeout are NOT STARTED; E6 remains BLOCKED.
+authorization. H1d and the H1 closeout are NOT STARTED; E6 remains BLOCKED. *(Update: H1c was BLOCKED — no
+cross-process fence existed; Option B, a V042 fencing generation verified by ingest, was approved and designed — see
+"Runtime Event-Type H1c-F1" below. NEXT is H1c-F2.)*
+
+
+## Runtime Event-Type H1c-F1 — event-type fencing protocol (DESIGN DONE; NOT IMPLEMENTED; V042 NOT CREATED)
+
+*Design / audit only, on `4a70f784`. No code, migration, grant or real-development change. **H1c was BLOCKED** under the
+lock architecture (the only per-connector execution lock is an in-process `SemaphoreSlim` on Odoo sync; backfill and
+Business Central have none; claim leases are reclaimable but never stop an old executor from publishing).*
+
+**Decision.** **Option B** — a persisted fencing generation carried by every emitting run and verified by ingest — is
+APPROVED. Option A (a PostgreSQL advisory lock on a pinned connection) is REJECTED: if the lock connection drops while
+the executor lives, events can still be emitted after a narrowing commits.
+
+### Pipeline boundaries (from source)
+
+```
+API run admission ──HTTP POST /v1/events──► ingest ──raw Kafka──► validate ──validated Kafka──►
+ (one ownership-row read)                  (binding SELECT in BEGIN READ ONLY … COMMIT, THEN publish)
+```
+
+- **API dispatcher.** It sends `Authorization` and `X-Request-Id`.
+  - 202 → Accepted.
+  - 400 / 413 → PermanentRejected.
+  - 401 / 403 / 404 → ProtocolFailed.
+  - Anything else, **including 409**, → TransientFailed + PossiblyDelivered.
+- **Ingest.**
+  - It reads only `Authorization` and `X-Request-Id`. Unknown body fields are stripped (`whitelist: true`).
+  - The binding (`SELECT enabled, source_system FROM connectors WHERE id=$1 AND organization_id=$2`, tenant context
+    transaction-local) **commits before** the Kafka publish.
+  - It stamps six headers (the five mandatory ones plus `event_id`) and never returns 409 today.
+- **Validate.**
+  - It verifies exactly the five mandatory headers and ignores others.
+  - It reads the CURRENT declaration (`source_system, event_type_definitions`) per non-duplicate event.
+
+### 1. Fence representation
+
+A **monotonic `BIGINT` generation**, not a secret: a UUID gives no ordering and a token adds nothing that tenant-scoped
+reads do not already give. It is protocol state, not routine user data.
+
+- Initial value 1.
+- `+1` on every declaration replacement that is NOT provably widen-only (any removal, a mixed add+remove, or an
+  unparsable old / new value).
+- Widen-only and equal replacements do NOT advance it.
+- Overflow is not a concern (+1 per narrowing).
+
+### 2. Persistence (proposed V042 — not created)
+
+**`connectors.event_type_fence_generation BIGINT NOT NULL DEFAULT 1 CHECK (… >= 1)`.**
+
+**`connector_event_type_declaration_generations`:**
+
+| column | type / rule |
+|---|---|
+| `organization_id` | UUID NOT NULL |
+| `connector_id` | UUID NOT NULL REFERENCES connectors(id) ON DELETE CASCADE |
+| `fence_generation` | BIGINT NOT NULL CHECK ≥ 1 |
+| `event_type_definitions` | JSONB NOT NULL — the declaration of that generation |
+| `declaration_sha256` | TEXT NOT NULL CHECK `^[0-9a-f]{64}$` — `sha256(event_type_definitions::text)`, the repair tool's canonical jsonb-text hash |
+| `opened_at` | TIMESTAMPTZ NOT NULL DEFAULT now() |
+| `superseded_at` | TIMESTAMPTZ NULL |
+
+- PRIMARY KEY `(organization_id, connector_id, fence_generation)`.
+- ENABLE + FORCE RLS, with `tenant_isolation` keyed on `app.current_organization_id`, exactly like `connectors`.
+
+**History IS required (proof).** In the race "ingest accepts X under G1 → narrowing commits G2 → validate consumes X",
+validate needs G1's declaration. The current row holds only G2's, so X would be DLQ'd although it was legitimately
+accepted.
+
+**Maintained by triggers on `connectors`** — the only way to cover EVERY writer (registration, the whole-row PUT,
+enable / disable, the repair tool, V018 / V041, raw SQL). The functions are SECURITY DEFINER, owned by a NOLOGIN owner,
+with a pinned `search_path`:
+
+- **AFTER INSERT** → history row for generation 1.
+- **BEFORE UPDATE OF `event_type_definitions`:**
+  - equal → nothing;
+  - provably widen-only (old ⊆ new as sets of non-blank string `event_type`, both well-formed) → widen the CURRENT
+    generation's row in place (it only ever grows);
+  - otherwise → set the new generation to `OLD.event_type_fence_generation + 1`, stamp `superseded_at` on the old row,
+    and insert the new row.
+- No role may write the history table directly.
+- A superseded row is immutable. The current row may only grow; the trigger refuses a shrinking in-place write.
+
+### 3. Run admission (H1b, extended)
+
+The single ownership-row statement also selects `event_type_fence_generation`, so the declaration, the generation and
+the connector identity come from ONE row version. The frozen plan's coverage is evaluated against that declaration.
+
+The orchestrator mints an immutable `ConnectorEventTypeFence(generation)` for the admitted run. The dispatcher's
+`DispatchAsync` takes it as a REQUIRED parameter (compile-enforced on all three emitting executors). There is no mid-run
+refresh: every event of the run carries the admission generation.
+
+### 4. Declaration replacement (H1c, after the fence exists)
+
+One transaction:
+
+1. tenant context and `SELECT … FOR UPDATE` of the connector row;
+2. strict-parse the observed and candidate declarations;
+3. catalog / required checks;
+4. candidate coverage against the CURRENT executable plan (snapshot / fallback, or Business Central streams);
+5. `UPDATE … WHERE event_type_definitions = @observed` — the trigger advances the generation on narrowing;
+6. fail-closed `connector.event_type_definitions.updated` audit: old / new generation, hashes, counts, added / removed
+   identifiers;
+7. COMMIT.
+
+**Narrowing no longer waits for runs. It SUPERSEDES them:**
+
+- every later event of a run admitted at the old generation is refused by ingest (409), and the run aborts;
+- events accepted before the commit are judged by validate against their own generation's declaration.
+
+This REPLACES the D-H1-3 "refuse while a run is active" rule; the run lease is no longer part of the safety argument.
+Widening never disturbs running executions.
+
+### 5. Transport
+
+- **API → ingest:** a new request header `X-Orqentra-Event-Type-Fence: <decimal generation>`, from the admitted fence
+  only. Never a body field: the dispatcher's body is fixed and ingest strips unknown fields.
+- **Ingest → raw Kafka:** a new raw-hop header `event_type_fence_generation`, stamped by ingest from the value it
+  VERIFIED — never copied blindly.
+- **Validate:** requires it on the raw topic, as a sixth mandatory raw-ingress header. Downstream hops (validated /
+  resolved / classified) do NOT carry it.
+- **Affected:** ingest producer and its header-set spec; validate `raw-envelope.ts` and its specs; validate
+  structural / delivery / enforcement integration specs and harnesses; `contracts/kafka-message-headers.md`;
+  `packages/shared-events` / `shared-types` raw-hop docs; `scripts/test-pipeline-producer-headers.ps1`,
+  `test-pipeline-dlq-contract.ps1`, `test-validate-runtime-harness.ps1`, `test-validate-enforcement-harness.ps1`.
+
+### 6. Ingest verification
+
+The existing per-event binding SELECT adds `event_type_fence_generation` — no extra query, and the existing table-level
+SELECT covers the column, so there is no grant change. After `enabled` and `source_system`:
+
+| condition | class | result | raw publish |
+|---|---|---|---|
+| header = current | — | publish with the verified generation stamped | yes |
+| header < current (stale) / header > current (unknown) | terminal | **409**, fixed body | no |
+| header missing / malformed / repeated / not a canonical positive decimal | terminal | **409**, fixed body | no |
+| connector missing / foreign / RLS-hidden | existing | 403, byte-identical | no |
+| DB unavailable / timeout | transient | 503 (existing) | no |
+
+There is no DLQ at ingest (nothing was accepted), and no cache: a cached generation could accept a stale run.
+
+The dispatcher maps **409 → a new terminal `FenceRejected` outcome** (DefinitelyNotSent). Odoo sync releases the claim
+and ABORTS the run; backfill aborts; Business Central marks the claim transient and stops the run. Ingest returns 409
+only for the fence.
+
+### 7. Validate semantics
+
+**Architecture A — immutable generation-bound history.** The lookup becomes ONE statement:
+`SELECT c.source_system, h.event_type_definitions::text FROM connectors c JOIN connector_event_type_declaration_generations h ON h.organization_id = c.organization_id AND h.connector_id = c.id WHERE c.id=$1 AND c.organization_id=$2 AND h.fence_generation=$3`,
+with the same transaction-local tenant context and explicit predicate.
+
+- Validate judges each event against the declaration of the generation INGEST VERIFIED, never against "whatever is
+  current now".
+- An unknown generation (no row) → `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract`, with a new closed cause
+  `fence_generation_unknown`.
+- A missing / malformed raw header → the existing `ENVELOPE_HEADER_MISSING` / `ENVELOPE_HEADER_MALFORMED`.
+
+**Defence in depth is preserved.** Validate still parses the declaration strictly and checks membership. It now checks
+it against the contract the event was accepted under, which is strictly more precise.
+
+**Rejected alternatives:**
+
+- B (ingest stamps a hash, validate resolves it) needs the same history plus a second key.
+- C (skip membership for older generations) weakens validate.
+
+### 8. Acceptance boundary (verify → publish race)
+
+**"Accepted" means ingest's binding read observed generation G as current.** That read and the publish are not atomic:
+the transaction commits, then Kafka is published.
+
+Race: verify G1 → narrowing commits G2 → ingest publishes the G1 event. Under Architecture A this is SAFE BY
+CONSTRUCTION:
+
+- the event is stamped G1 and validate judges it against G1's declaration, which declared X;
+- no event whose verification STARTS after the commit can carry G1, because a READ COMMITTED read after the commit
+  sees G2 → 409.
+
+A lock held through the Kafka publish is therefore unnecessary. It would also reintroduce the dropped-connection
+weakness, and a late publish of a G1-verified event is correct under G1 anyway.
+
+The guarantee is: **after a narrowing commits, no event is NEWLY accepted under a superseded generation, and every
+accepted event is judged against the declaration it was accepted under.** It needs nothing beyond V042: no outbox, no
+lock across Kafka.
+
+### 9. Retry / crash
+
+- **Dispatcher retry with the same generation:** accepted while current; refused (409) after a narrowing. Duplicates of
+  an already-accepted event are deduplicated by validate (Redis `dedup:` + `source_idempotency_key`).
+- **Unknown Kafka outcome:** the retry follows the rule above; any copy that was published carries G1 and is judged
+  under G1.
+- **API run crash:** emission stops.
+- **API database connection lost mid-run:** the run keeps its G1; ingest refuses it after a narrowing. This is the case
+  Option A could not close.
+- **Ingest crash after the read, before publish:** nothing published; the retry re-verifies.
+- **Ingest crash after publish:** the dispatcher sees Unknown → retry → dedup.
+- **Declaration transaction crash:** rolled back with its trigger effects.
+- **Validate redelivery:** re-reads the same generation's row (a superseded row is immutable; the current row only
+  grows) → deterministic, or newly covered.
+
+### 10. Grants / RLS
+
+| identity | change |
+|---|---|
+| `orqentra_api` | no direct history privilege; triggers write as the NOLOGIN owner. Its existing connectors UPDATE drives them. The audit insert already exists. |
+| `orqentra_ingest` | **none**: the table-level SELECT on `connectors` covers the new column. Its grant script's "no other table" assertion stays true. |
+| `orqentra_validate` | **E1 v2**: `SELECT (organization_id, connector_id, fence_generation, event_type_definitions)` on the history table. Its connectors column grant is unchanged (4 columns). Requires the posture SQL in validate, the E5 credential tool's expected posture, and the E1 / E5 harnesses to change in lockstep. |
+
+All reads are tenant-scoped (RLS + explicit predicate). A foreign or missing connector, or a missing generation, is
+indistinguishable. With no tenant context, zero rows → fail closed. There is no BYPASSRLS role on any path.
+
+### 11. Fleet initialization (V042)
+
+`DEFAULT 1` gives every existing connector generation 1. One history row per connector copies its current declaration
+(the real-development Odoo connector: generation 1 = its 24 types). Nothing is authorized or invalidated, because
+nothing consumes the fence until F3–F5 deploy.
+
+Fresh databases: the INSERT trigger creates generation 1. Forward-only; the rollback posture is "do not apply" — no
+down-migration.
+
+### 12. Error / audit / observability
+
+- **Run coverage:** `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` (409, API).
+- **Per-event:** `CONNECTOR_UNKNOWN_EVENT_TYPE` (validate DLQ).
+- **Ingest fence refusal:** bare 409 (ingest has no error-code vocabulary), surfaced by the API run as a closed failure
+  "event-type fence superseded".
+- **Audit:** `connector.event_type_definitions.updated` with old / new generation.
+- **Metrics / log fields:** fence refusals, malformed fences, fence DB failures, generation advances — with connector and
+  organization only. Never the declaration.
+
+### 13. Performance
+
+| point | added work |
+|---|---|
+| admission | one column in an existing read |
+| ingest | one column in the existing binding SELECT — no extra round trip, no cache |
+| validate | the existing SELECT becomes a primary-key JOIN — no extra round trip |
+| declaration PUT | trigger work |
+
+A cache of superseded generations would be safe later (H2), because they are immutable. Caching the current generation
+is not: it only grows, so a stale copy could wrongly refuse.
+
+### 14. Permanent test plan (to be built in the slices)
+
+- **Run / declaration:** a run freezes G1; narrowing advances to G2; widening keeps G; mixed add+remove advances; equal
+  is a no-op; an unparsable value advances.
+- **Ingest:** current accepted; stale / future / missing / malformed refused with 409 and no publish; DB unavailable →
+  503; a foreign connector stays 403.
+- **Acceptance race:** deterministic barriers around verification vs the narrowing commit vs the publish; the G1 event
+  is judged under G1.
+- **Already-accepted:** G1 accepted → G2 commits → validate consumes G1 → validated, not DLQ'd.
+- **Crash / retry:** every boundary in §9.
+- **Real-PostgreSQL:** RLS, grants, the trigger under every writer, and E1 v2 posture.
+- **Mutation probes:**
+  - fence check removed;
+  - stale accepted;
+  - body / header-copied generation trusted;
+  - current declaration used instead of the generation's;
+  - narrowing without advance;
+  - widening that advances;
+  - tenant predicate removed;
+  - grant broadened;
+  - fence logged;
+  - fence cached;
+  - publish after a stale verification.
+
+### 15. Slices — every one fail-closed if deployed alone
+
+1. **H1c-F2 — V042 fence persistence:**
+   - the column, the history table, RLS, the NOLOGIN owner and SECURITY DEFINER triggers, the backfill;
+   - migration / RLS / trigger tests.
+
+   Nothing consumes it yet; inert.
+2. **H1c-F3 — API fence propagation:**
+   - the eligibility read returns the generation;
+   - the orchestrator mints the fence;
+   - `DispatchAsync` requires it and sends the header;
+   - 409 → `FenceRejected` + run abort.
+
+   Old ingest ignores the header.
+3. **H1c-F4 — ingest fence enforcement:**
+   - verify, then stamp the raw header;
+   - 409 on mismatch, missing or malformed.
+
+   Requires F3 first: deployed before it, ingest refuses every event (fail-closed — an outage, never an unsafe
+   acceptance).
+4. **H1c-F5 — validate generation-bound enforcement:**
+   - the mandatory raw header and the JOIN lookup;
+   - E1 v2 grants / posture;
+   - E5 tool;
+   - harnesses.
+
+   Requires F4: deployed before it, validate DLQs every event (fail-closed).
+5. **H1c — declaration replacement guard + audit + discovery coverage report** (narrowing now safe).
+6. **H1d — fleet coverage preflight**, then the **H1 closeout**.
+
+The E6 deployment order becomes **V042 → API → ingest → validate**.
+
+**Exact next slice: H1c-F2 — V042 FENCE PERSISTENCE.**
+
+### 16. Open decisions requiring approval
+
+- **DF-1:** trigger-maintained history, owned by a new NOLOGIN owner role (V042 creates it) with SECURITY DEFINER
+  functions (recommended) — vs API-maintained history with a direct API write grant.
+- **DF-2:** widening keeps the generation and grows the current history row in place (recommended) — vs every change
+  advancing the generation, which would abort runs on widening.
+- **DF-3:** ingest answers 409 for every fence defect (mismatch / missing / malformed), with a new dispatcher outcome
+  `FenceRejected` that aborts the run (recommended) — 400 would make Business Central mark claims Permanent.
+- **DF-4:** validate's unknown-generation refusal reuses `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract`, with a
+  new closed cause `fence_generation_unknown` (recommended).
+- **DF-5:** narrowing SUPERSEDES in-flight runs (they abort at ingest) instead of waiting for them. This replaces the
+  D-H1-3 amendment's lease rule.
+- **DF-6:** the raw-hop header name `event_type_fence_generation`, and the request header
+  `X-Orqentra-Event-Type-Fence`.
+
+*H1d and E6 remain BLOCKED. Real-development enforcement is NOT ACTIVE. V042 is NOT CREATED.*

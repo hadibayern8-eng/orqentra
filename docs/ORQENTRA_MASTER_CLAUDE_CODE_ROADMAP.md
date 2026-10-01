@@ -109,8 +109,10 @@ documentation-only commits do not move the functional baseline.
 > - **DONE + PUSHED (ACTIVE IN COMMITTED SOURCE, NOT DEPLOYED):** **H1b — EXECUTION ADMISSION GUARD**: every emitting
 >   run is coverage-checked before source work (409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, configuration fault).
 >   The declaration-replacement / in-flight narrowing race is still OPEN.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY
->   COVERAGE REPORT**. H1d NOT STARTED.
+> - **BLOCKED → REDESIGNED:** H1c needs a cross-process fence. **Option B APPROVED** and designed (H1c-F1, docs-only):
+>   a V042 fencing generation + per-generation declaration history, verified by ingest, with generation-bound validate.
+>   V042 NOT CREATED.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. H1d NOT STARTED.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until H1b, H1c, H1d and the H1
 >   closeout are DONE and verified (D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -257,7 +259,10 @@ Event-type workstream
            Runtime Event-Type H1 design       DONE — documentation-only (coverage guard; V042 NOT required)
            H1a coverage authority             DONE + PUSHED — pure; code-evolution invariants ACTIVE in tests; NOT WIRED
            H1b execution admission guard      DONE + PUSHED — every emitting run coverage-checked before source work
-           H1c declaration guard + audit      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (in-flight narrowing race OPEN)
+           H1c declaration guard + audit      BLOCKED — needs the event-type fence (Option B approved; in-flight race OPEN)
+           H1c-F1 fencing redesign            DONE — documentation-only (V042 generation + history, ingest-verified, validate generation-bound)
+           H1c-F2 V042 fence persistence      NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (V042 NOT CREATED)
+           H1c-F3/F4/F5                       NOT STARTED (API propagation, ingest enforcement, validate generation-bound)
            H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
@@ -4939,8 +4944,22 @@ permissive placeholders.
     exception). Fixtures reconciled to the smallest truthful declarations; contention waits bounded. 26 / 26 mutations
     caught; full API 4442 total / 4022 passed / 0 failed / 420. **The declaration-replacement / in-flight narrowing race is still OPEN (H1c).**
     Not deployed; V041 head; V042 absent.
-28. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY
-    COVERAGE REPORT**. H1d and E6 remain BLOCKED.
+28. **H1c** was NEXT at H1b. *(Superseded by items 29–31.)*
+29. **H1c — BLOCKED (no commit)**: the concurrency audit found no cross-process fence — the only per-connector execution
+    lock is an in-process `SemaphoreSlim` on Odoo sync; backfill and Business Central have none; claim leases never stop an
+    old executor from publishing. Option A (advisory lock) was REJECTED: a dropped lock connection lets a live executor
+    emit after narrowing. **Option B APPROVED**: a persisted fencing generation verified by ingest.
+30. **H1c-F1 — EVENT-TYPE FENCING REDESIGN — DESIGN DONE** (documentation-only, `docs: design event type fencing
+    protocol`). Monotonic `connectors.event_type_fence_generation` + immutable-per-generation history
+    `connector_event_type_declaration_generations` (V042, trigger-maintained by a NOLOGIN SECURITY DEFINER owner;
+    advances on any non-widen-only replacement); runs freeze the generation at admission and send it
+    (`X-Orqentra-Event-Type-Fence`); ingest verifies it in its existing binding read (409 on mismatch / missing /
+    malformed, no publish) and stamps raw header `event_type_fence_generation`; validate judges each event against the
+    declaration of THAT generation (closes the ingest→validate race; the verify→publish race is safe by construction).
+    Narrowing supersedes in-flight runs instead of waiting. Decisions DF-1…DF-6 open. **V042 NOT CREATED; nothing
+    implemented.**
+31. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c-F2 — V042 FENCE PERSISTENCE**. Then F3 (API), F4
+    (ingest), F5 (validate), H1c, H1d, closeout. H1d and E6 remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -278,7 +278,7 @@ contract-database configuration only through `scripts/validate-runtime.ps1` and 
 credential come only from `scripts/validate-db-credential.ps1`. The real-development cutover (E6) is
 BLOCKED until H1. See "Validate credential and runtime tooling (E5)" in `docs/08_SECURITY_RULES.md`.
 
-**Event-type coverage (Runtime Event-Type H1 — Discovery / Declaration Coverage Guard — run admission ACTIVE in committed source since H1b; declaration replacement guard H1c NOT STARTED).** No connector run may begin
+**Event-type coverage (Runtime Event-Type H1 — Discovery / Declaration Coverage Guard — run admission ACTIVE in committed source since H1b; declaration replacement guard H1c BLOCKED pending the designed V042 event-type fence, H1c-F1).** No connector run may begin
 source work (Vault, vendor call, run row, dispatch) unless the event types its FROZEN plan can produce are a subset of
 the stored `event_type_definitions`. The check lives at execution admission — every emitting executor behind
 `ConnectorOperationOrchestrator` — never per event; a coverage defect is a deterministic configuration fault, never

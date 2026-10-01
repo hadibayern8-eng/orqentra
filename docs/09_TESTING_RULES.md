@@ -492,6 +492,11 @@ its own proof, separate from the components' correctness:
 - **Never wait unboundedly for a run to reach a stage.** `TestStageWaits.ReachAsync` (10 s, fails with the run's own
   exception if it ends first). An unbounded `await entered.Task` hung the whole test host when H1b refused the run
   before the source; `TestStageWaitsTests` pins the bound.
+- **A concurrency claim needs a fence that survives every failure, not just a lock (H1c).** Before building narrowing,
+  the audit asked whether an executor could still emit after the guard committed: an in-process lock, a claim lease, a
+  run-row query or a session advisory lock each leaves a path (another instance, an expired lease, a dropped connection).
+  The fencing design is proved by deterministic barriers across verification / commit / publish and by the
+  already-accepted-event case, not by timing.
 - **A probe that leaves the suite green is a finding, not noise.** H1a's first probe pass MISSED case-folded
   declaration membership (case variants collapsed silently); the fix was a new test, then a re-run of every probe.
 - **`.gitignore` is case-insensitive on Windows.** The repository's `coverage/` entry ignores a source folder named
