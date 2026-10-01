@@ -386,6 +386,41 @@ with the structural `ValidateGrantScriptGuardTests`. What it adds to the rules a
     Stringify each item with `ForEach-Object { "$_" }`.
   - Embedded double quotes in native arguments are stripped. Use `{{json …}}` templates instead of `index`.
 
+### Proving a component that must NOT be mounted yet (runtime event-type enforcement, E2)
+
+E2 built validate's contract lookup and pure decision core without changing what validate does. That claim needs
+its own proof, separate from the components' correctness:
+
+- **Guard the import graph, not a file list.** `services/orqentra-validate/src/contract/contract-not-mounted.spec.ts`
+  walks every import reachable from `src/main.ts` and fails if any `src/contract/` file or the `pg` package is
+  reachable, if a runtime file names an E2 component, if a component becomes a Nest provider / builds a pool /
+  reads `process.env` / logs, if `ValidationService` stops using the placeholder, or if the `AppModule` list
+  changes. It first asserts the graph really reaches `validation.service.ts` and the placeholder, so it cannot pass
+  vacuously. E3 inverts it deliberately.
+- **Unchanged expectations are the behavioural proof.** The pre-existing validate suites (and the structural and
+  delivery harnesses) run with their expectations untouched; a test edited to accommodate enforcement would be a
+  regression in disguise.
+- **Infrastructure failure must be provably outside the decision.** Assert a thrown fixed error for connect,
+  BEGIN, statement, row-shape and ROLLBACK failures — and, against real PostgreSQL, for permission denied, a
+  statement timeout, a malformed tenant context, a wrong password and an unreachable server. Then feed the caught
+  error to the decision core and assert it THROWS, never refuses.
+- **Provoke real server errors inside the production transaction.** `connector-contract-lookup.integration.spec.ts`
+  wraps the pool so one statement is rewritten (a forbidden column, `SELECT *`, a `pg_sleep`, a bad context)
+  while the production lookup keeps its own BEGIN / ROLLBACK / release discipline.
+- **Same physical connection, observed.** The context-lifetime test uses a one-connection pool and asserts the
+  next borrower receives the very client the lookup released, with no context and zero visible rows; a control
+  proves a session-level context would leak.
+- **Precedence is a permanent cross product.** The decision spec enumerates every contract state × carrier state ×
+  source match (48 cases) against an independently written expectation, so reordering branches fails tests.
+- **A host-mapped port is a password login.** `scripts/test-validate-contract-lookup-harness.ps1` publishes
+  `127.0.0.1:55435` for Jest on the host; inside the container that connection arrives from the Docker gateway,
+  not loopback, so `scram-sha-256` applies — proved by the spec's wrong-password refusal.
+- **Mutation probes must fail behaviourally.** A mutation that only breaks compilation proves nothing about the
+  tests; rewrite it until it compiles (casts are fine) and confirm the failing tests are the intended ones.
+- **Tooling pitfall:** the editor tool that writes files decoded `\uXXXX` escapes in source text into literal
+  characters (U+2028 broke a regex literal). Keep non-ASCII test data as explicit escapes and re-check with a byte
+  scan after writing.
+
 ### Tenant context on a pooled connection (Item 12, S3b)
 
 `connector-binding.integration.spec.ts` drives the production binder and lookup as the direct

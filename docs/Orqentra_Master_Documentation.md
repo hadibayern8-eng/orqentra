@@ -923,7 +923,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 - the refusal is recorded on the canonical pipeline DLQ with closed operational logging, with no connector sync-log write and no pipeline database write authority;
 - a database failure during the lookup is transient (throw, no commit), never a DLQ refusal.
 
-Its read identity is the column-scoped `orqentra_validate` role (E1: grant script delivered, NOT provisioned in real development). **CURRENT:** the connector-contract lookup is still a permissive placeholder, so this rejection is NOT live; what IS live is structural/envelope verification (five headers, header/body `organization_id` authority, schema) with terminal refusals written to the canonical pipeline DLQ `orqentra.dlq.pipeline`. Scales on `raw.events` consumer lag.
+Its read identity is the column-scoped `orqentra_validate` role (E1: grant script delivered, NOT provisioned in real development). The lookup and the pure decision core that will enforce this exist (E2: `services/orqentra-validate/src/contract/`, tested against real PostgreSQL) but are NOT MOUNTED. **CURRENT:** the connector-contract lookup the running service uses is still a permissive placeholder, so this rejection is NOT live; what IS live is structural/envelope verification (five headers, header/body `organization_id` authority, schema) with terminal refusals written to the canonical pipeline DLQ `orqentra.dlq.pipeline`. Scales on `raw.events` consumer lag.
 
 **orqentra-resolve** — Second normalization stage. Entity resolution using exact match on `(org_id, source_system, source_id)` against the canonical entity registry (Redis-cached, PostgreSQL fallback). On cache miss, runs Jaro-Winkler fuzzy matching against existing aliases — auto-links at similarity >0.92, creates merge proposals at 0.75–0.92, creates new canonical entities below 0.75. Also resolves org routing config (graph engine, Kafka topic mode). Scales on `validated.events` lag.
 
@@ -1899,7 +1899,8 @@ which no health write touches.
 Current state beyond the gate:
 - The enforcement design is approved.
 - E1 delivered the non-activating `orqentra_validate` database authority, which is not provisioned in real development.
-- Runtime enforcement is NOT IMPLEMENTED.
+- E2 delivered validate's contract lookup, strict declaration parser, carrier reader and pure decision core, NOT MOUNTED: the running validate service still uses the permissive placeholder.
+- Runtime enforcement is NOT ACTIVE; mounting it in validate is E3.
 - The real-development cutover stays BLOCKED until a discovery-coverage guard, or an equivalent enforced declaration-update gate, exists (approved D4 amendment).
 5. Every connector must implement a `test_connection` endpoint that validates credentials and returns reachability status without producing events.
 

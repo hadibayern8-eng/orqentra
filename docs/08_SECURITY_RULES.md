@@ -701,6 +701,31 @@ already issued; the harness proves this with a PUBLIC-widening case.
 **No enforcement record is written to the database** (approved D2). A refusal is recorded on the canonical
 pipeline DLQ plus closed logs, so this role never needs a write grant.
 
+#### The connector-contract lookup that will use it (E2 — built, proved, NOT MOUNTED)
+
+E2 added `services/orqentra-validate/src/contract/`: `PgConnectorContractLookup`, the stored-declaration parser,
+the `payload._source_event_type` carrier reader and the pure decision core. **Nothing in the running validate
+service imports them** (a permanent import-graph guard fails if anything does), there is no pool and no
+`POSTGRES_*` configuration, and no role exists in real development, so **no service connects as
+`orqentra_validate` yet**. The security properties E3 inherits:
+
+- **Lookup key:** the VERIFIED organization (header = body, canonical) plus the body `connector_id`. The
+  organization is applied twice: as the transaction-local RLS context (`set_config(…, true)` inside
+  `BEGIN READ ONLY`) and as an explicit `organization_id = $2` predicate. Session-level context is never used,
+  and the client is destroyed when BEGIN or ROLLBACK fails.
+- **Narrow read:** only `source_system` and `event_type_definitions` are selected; `id` / `organization_id`
+  appear only in the predicate. Every column touched is inside the E1 grant, so a regression to a forbidden
+  column or `SELECT *` is a 42501 at runtime — which the lookup throws, never answers.
+- **No enumeration:** missing, foreign-tenant and RLS-hidden connectors are the same frozen `NotFound` value,
+  reached through the same statements. A non-canonical `connector_id` is `NotFound` without a query.
+- **Infrastructure failure is never a decision:** every connect, BEGIN, statement, row-shape and ROLLBACK failure
+  throws `ConnectorContractLookupFailed` (fixed message, closed failure code, driver error neither wrapped nor
+  chained). The closed result union has no error member, and the decision core throws on any input outside it.
+  E3's consumer must let that throw propagate: no DLQ record, no offset commit.
+- **No sensitive outputs:** results, refusals and errors never carry the event-type value, the payload,
+  `source_raw`, the stored declaration, SQL, parameters, connection details or credential fields. Nothing in
+  `src/contract/` logs.
+
 | Role | Type | Purpose |
 |------|------|---------|
 | `orqentra_iam` | runtime (login) | `orqentra-iam` runtime. Non-superuser, no BYPASSRLS. Narrowly allowed to execute IAM auth functions and write identity/session records. |

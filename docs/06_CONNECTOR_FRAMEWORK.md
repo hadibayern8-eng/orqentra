@@ -7066,7 +7066,8 @@ Runtime event-type enforcement is **NOT IMPLEMENTED**; the validate and classify
 placeholders. Declaration data gate: **SATISFIED** (post-repair fleet preflight, 2026-09-30). Enforcement design:
 **DONE** (this section). *(Update: D1–D4 were APPROVED with E1, and D4 was amended — see "E1 — validate
 contract-read database authority" below. E1 is DONE; runtime enforcement is still NOT IMPLEMENTED; NEXT is
-E2.)*
+E2.)* *(Update: E2 is DONE and NOT MOUNTED — see "E2 — validate contract lookup + pure decision core" below.
+Runtime enforcement is still NOT ACTIVE; NEXT is E3.)*
 
 ### Source facts the design rests on
 
@@ -7607,3 +7608,224 @@ reverted. Every one was caught, and the script was restored byte-identically (SH
 - no real-development role, grant or credential.
 
 **Next: E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE (NOT MOUNTED)**, under separate authorization.
+
+## E2 — validate contract lookup + pure decision core (DONE; NOT MOUNTED)
+
+*Implementation slice that changes NO runtime behaviour. It adds, under `services/orqentra-validate/src/contract/`,
+the PostgreSQL contract lookup, the strict stored-declaration parser, the `payload._source_event_type` carrier
+reader and the pure decision core, with unit tests, a real-PostgreSQL integration spec, a new disposable harness and
+a permanent not-mounted guard.*
+
+*Nothing else changed:*
+- *`validation.service.ts`, `ConnectorContractService` (the permissive placeholder), the Nest module graph, Kafka,
+  dedup, offsets and the canonical DLQ envelope are untouched; the placeholder is still the lookup in use;*
+- *no runtime pool, no `POSTGRES_*` configuration, no compose or `.env` change;*
+- *classify is untouched (E4);*
+- *nothing was provisioned or applied in real development: no `orqentra_validate` role, grant or credential exists
+  there, and no real-development database was contacted;*
+- *no migration: V041 stays the head; V042 is absent.*
+
+*Runtime event-type enforcement is **NOT ACTIVE**. The E6 real-development cutover stays BLOCKED by D4 until H1.*
+
+**Components.** Plain TypeScript: no Nest decorator, no pool, no `process.env`, no logging.
+
+| file | role |
+|---|---|
+| `connector-event-contract.ts` | `ConnectorEventContract` (`sourceSystem` + `ReadonlySet` of declared types); the closed `ConnectorContractLookupResult` = `Found` / `Unusable(sourceSystem, defect)` / `NotFound`; the `ConnectorContractLookup` interface E3 injects; `parseStoredDeclaration` |
+| `pg-connector-contract-lookup.ts` | `PgConnectorContractLookup`, the pinned `CONNECTOR_CONTRACT_SQL`, `ConnectorContractLookupFailed` |
+| `source-event-type-carrier.ts` | `readSourceEventTypeCarrier` — the one reader of `payload._source_event_type` |
+| `event-type-contract-decision.ts` | `decideEventTypeContract` — the pure decision; `CONNECTOR_UNKNOWN_EVENT_TYPE` and the three detail categories as internal constants |
+
+`pg` (`^8.12.0`, resolved 8.21.0 — the version ingest already uses) and `@types/pg` were added to
+`orqentra-validate`. The lockfile change is only the validate importer's two entries; there is no second PostgreSQL
+client.
+
+**The lookup.**
+
+- **Key:** the VERIFIED organization (envelope header = body, canonical lowercase UUID) and the body
+  `connector_id`.
+- **Statements**, all pinned by a test, every value a bound parameter:
+  1. `BEGIN READ ONLY`;
+  2. `SELECT set_config('app.current_organization_id', $1, true)` — transaction-local, never session-level;
+  3. `SELECT source_system, event_type_definitions::text AS event_type_definitions FROM connectors WHERE id = $1
+     AND organization_id = $2`;
+  4. `COMMIT` (or `ROLLBACK` on any failure after BEGIN).
+- **Narrow read.** Only the two contract columns are selected; `id` and `organization_id` appear only in the
+  predicate (all four are inside the E1 grant). `credential_ref`, `configuration`, `ues_mapping`, health,
+  revisions and every other column are never named.
+- **`::text` (a refinement of the design's SQL, same columns).** node-postgres' jsonb type parser is
+  process-global and replaceable. Reading the server's canonical JSON text and parsing it in the lookup keeps the
+  declaration parser's input independent of that, and makes "not JSON text" a row-shape fault instead of a
+  declaration fact.
+- **One client, one transaction** — the `PgConnectorBindingLookup` discipline. The client goes back to the pool
+  only after COMMIT or a successful ROLLBACK; a failed BEGIN or ROLLBACK DESTROYS it.
+- **Inputs.** A non-canonical verified organization is a caller defect: it throws before a connection is taken. A
+  `connector_id` that is not a canonical UUID cannot name a connector ingest bound: it is `NotFound` with no round
+  trip, rather than a 22P02 the future consumer would redeliver forever.
+- **Missing row.** Missing, foreign-tenant and RLS-hidden connectors are the same frozen `NotFound` value, reached
+  through the same four statements and also COMMITted. Nothing records which case occurred.
+- **Infrastructure failure throws.** `ConnectorContractLookupFailed` has a fixed message and a closed `failure` code
+  (`organization_not_canonical`, `connect`, `begin`, `statement`, `row_shape`, `rollback`). The driver error is
+  neither wrapped nor chained. Row-shape faults — more than one row, a non-text `source_system`, a missing or SQL
+  NULL `event_type_definitions`, or text that is not JSON — throw too. A failure is never `NotFound`, never
+  `Unusable` and never a declaration refusal: the closed result union has no error member.
+
+**The declaration parser** treats the stored value as untrusted. Usable means a non-empty JSON array whose every
+entry is an object (not null, not an array) with an OWN `event_type` that is a non-blank string. "Blank" is exactly
+.NET `string.IsNullOrWhiteSpace`, the rule of the preflight classifier and of registration (the JS `\s` class
+differs: it counts U+FEFF and omits U+0085). Anything else is `Unusable` with a closed defect — `not_array`,
+`empty`, `entry_not_object`, `event_type_missing`, `event_type_not_string`, `event_type_blank` — and never carries
+the stored JSON. The V007 column default `{}` is `not_array`; an empty array is `empty`. **The historical "empty =
+accept all" is gone.** Identifiers are kept exactly; duplicates collapse into one member.
+
+**The carrier reader** takes the event BODY and reads only `payload._source_event_type` (an own property).
+Statuses: `payload_not_object` (body or payload missing / null / array / scalar), `missing`, `not_string`, `empty`,
+or `present` with the value verbatim. There is no fallback to `source_raw`, any other payload field, headers or
+names. **Pinned:** a whitespace-only string is a present literal — not trimmed, not `empty` — and can never match,
+because a declaration containing a blank identifier is itself unusable.
+
+**The decision core.** Pure: no SQL, Kafka, Redis, logging, DLQ or commit. Inputs: the body `source_system`, the
+carrier read and the lookup result. An input outside those closed types (a caught `Error`, `undefined`, an unknown
+kind, a promise) THROWS `EventTypeContractInputRejected` instead of deciding.
+
+**Permanent precedence** — connector facts before event facts, as approved (connector → source system →
+declaration usable → carrier and membership):
+
+| # | condition | pure result | future canonical code | future detail category | sensitive value included? |
+|---|---|---|---|---|---|
+| 1 | connector `NotFound` under RLS (missing / foreign / hidden) | refused, `connector_not_found` | `CONNECTOR_UNKNOWN_EVENT_TYPE` | `connector_contract` | no |
+| 2 | stored `source_system` ≠ body `source_system` (exact ordinal) | refused, `source_system_mismatch` | `CONNECTOR_UNKNOWN_EVENT_TYPE` | `body.source_system` | no |
+| 3 | stored declaration empty or malformed (`Unusable`) | refused, `declaration_unusable` | `CONNECTOR_UNKNOWN_EVENT_TYPE` | `connector_contract` | no |
+| 4 | payload not an object / carrier missing / not a string / empty | refused, `carrier_*` | `CONNECTOR_UNKNOWN_EVENT_TYPE` | `event_type_contract` | no |
+| 5 | carrier present but not a declared member (including case, whitespace and Unicode near-misses) | refused, `event_type_undeclared` | `CONNECTOR_UNKNOWN_EVENT_TYPE` | `event_type_contract` | no |
+| 6 | found, source matches, usable, declared | `allowed` | — | — | no |
+| — | database / infrastructure failure | **not a result**: the lookup throws `ConnectorContractLookupFailed` | none (E3: no DLQ, no commit) | none | no (fixed message) |
+
+The 48-case cross product (4 contract states × 6 carrier states × 2 source cases) is asserted against an
+independently written expectation, so a reordered branch fails tests. Results carry only `outcome`, `code`, `detail`
+and `cause`: never the event type, payload, `source_raw`, declaration, source systems or identifiers.
+`event_type_contract` exists only as an internal constant; validate's runtime DLQ vocabulary is unchanged until E3.
+
+**Not mounted — and guarded.** `contract-not-mounted.spec.ts` walks the import graph from `src/main.ts`. It first
+proves the walk reaches `app.module.ts`, `validation.service.ts` and the placeholder. It then fails if:
+
+- any `src/contract/` file, or the `pg` package, is reachable from `main.ts`;
+- a runtime file names an E2 component;
+- a component gains a Nest decorator, a `Pool` / `Client`, `process.env`, a logger, Kafka or Redis, or a non-type
+  `pg` import;
+- `ValidationService` stops calling `this.contracts.lookup(event.connector_id, event.organization_id)` on
+  `ConnectorContractService`;
+- the `AppModule` import list or the `ConnectorModule` provider changes;
+- any runtime file or `.env.example` gains `POSTGRES_` / `PGPASSWORD` / `DATABASE_URL`.
+
+E3 inverts this guard deliberately.
+
+**Executed proof — real PostgreSQL.** `scripts/test-validate-contract-lookup-harness.ps1`:
+
+- starts a throwaway `postgres:16-alpine` on its own labelled network, with a per-run random owner password;
+- publishes ONE port, `127.0.0.1:55435`, for Jest on the host. That connection reaches PostgreSQL from the Docker
+  gateway, so `scram-sha-256` applies;
+- **never contacts real development**, and refuses a cluster that is not fresh;
+- runs Flyway V001 → V041 (asserting no V042) and seeds two tenants with four connectors;
+- creates the literal `orqentra_validate` out-of-band and applies the committed E1 grant script **unmodified**
+  (SHA-256 unchanged after the run);
+- runs `connector-contract-lookup.integration.spec.ts` as a direct password login of that role, through the
+  production `PgConnectorContractLookup`.
+
+**25 harness checks and 42 / 42 spec tests, nothing skipped.** The spec proves:
+
+- identity: `session_user = current_user = orqentra_validate`, the E1 posture and zero memberships, FORCE RLS, and
+  exactly the four readable columns with no table-level SELECT;
+- own tenant: Found, the correct source system, parsed membership (both Business Central types, even on a disabled
+  connector — `enabled` is not the contract), duplicates collapsed, and the narrow result shape;
+- an end-to-end pass through the pure core: declared → allowed; undeclared, case variant, `source_raw`-only and
+  source mismatch → refused;
+- a foreign tenant (both directions) is the identical `NotFound` value, through the identical statement sequence, as
+  a missing connector; RLS alone lists only the tenant's rows;
+- no context: the contract SELECT returns zero rows, and a lookup with its context dropped answers `NotFound`;
+- context lifetime: after a Found and after a NotFound lookup, the SAME physical connection (a one-connection pool)
+  has no context and sees zero rows; inside the lookup the transaction is READ ONLY with the verified organization;
+  a control proves a session-level context leaks;
+- denials (42501): `credential_ref`, `configuration`, `ues_mapping`, `enabled`, `connector_type`,
+  `transport_mode`, `SELECT *`, a whole-row reference, INSERT, UPDATE (including of a contract column), DELETE,
+  TRUNCATE and another table; the fixture is byte-identical afterwards;
+- failures THROW and never decide: a forbidden column or `SELECT *` slipped into the SELECT, a statement timeout
+  (57014), a malformed tenant context (22P02), a wrong password and an unreachable server all throw
+  `ConnectorContractLookupFailed`. Each caught error fed to the decision core throws, and afterwards the pool answers
+  correctly with no leaked context on any connection.
+
+The harness seeds connector rows, so it is registered in `EventTypeDeclarationPreflightTests`'s fixture gate
+(4 rows, each declaration VALID for its adapter, one deliberately duplicated entry).
+
+**Tests.**
+
+- **New validate unit tests:** 212 across five suites (parser, carrier, decision, lookup against a scripted client,
+  not-mounted guard).
+- **Full validate Jest:** 485 total / 432 passed / 0 failed / 53 skipped. The 220 pre-existing tests pass with
+  **unchanged expectations**. The 53 skips are the 11 pre-existing harness-gated cases plus the 42 real-PostgreSQL
+  cases, which ran in the harness.
+- **Harnesses:** `test-validate-contract-lookup-harness.ps1` 25 / 25 (spec 42 / 42);
+  `test-validate-structural-harness.ps1` 8 / 8 (spec 7 / 7) and `test-validate-delivery-harness.ps1` 8 / 8 (spec
+  4 / 4), both unchanged and green — the behavioural proof that the runtime path did not move;
+  `test-validate-contract-rls-harness.ps1` (E1) 100 / 100.
+- **Fixture gate:** `EventTypeDeclarationPreflightTests` 54 / 54, including the new harness's four rows.
+- **Full API (`OrqentraApi.Tests`):** 4298 total / 3879 passed / 0 failed / 419 skipped, run in 16 namespace shards
+  against a disposable loopback Kafka. The skips are the infrastructure-gated cases (real-PostgreSQL / RLS against
+  `orqentra_rls_test` in the shared development cluster — deliberately not contacted in this slice — plus the
+  established Vault-gated and end-to-end cases). A single-process run is aborted by a PRE-EXISTING native crash
+  (`AccessViolationException` in librdkafka `rd_kafka_metadata`, reached from `KafkaTelemetryWarmup` racing test-host
+  disposal); it reproduces identically on the unmodified E1 baseline `a437d03`, and is recorded as debt, not fixed
+  here.
+
+**Non-vacuity.** Each mutation was applied to production code, the suites were run, and the file was restored and
+verified byte-identical (SHA-256). Two precedence mutations first "failed" only by not compiling; they were
+rewritten until they compiled, and then failed on the precedence matrix. One mutation (an empty `Found` set treated
+as accept-all) first SURVIVED; a test now pins that a directly constructed empty contract refuses everything.
+
+| mutation | catching test(s) | result |
+|---|---|---|
+| bypass lookup (permissive contract, no query) | lookup statement sequence, NotFound and failure tests (21) | CAUGHT |
+| decision allows `NotFound` | outcomes + precedence matrix (14) | CAUGHT |
+| lookup answers zero rows with a permissive contract | "zero rows → the one NotFound value" | CAUGHT |
+| parser: empty declaration usable (accept all) | parser `empty` + `contractFromRow` Unusable (5) | CAUGHT |
+| decision: empty declared set accepts all | "a Found contract with an EMPTY declared set refuses every event" (added after it survived) | CAUGHT |
+| case-fold event types (decision / parser) | ordinal membership (2) / case-distinct identifiers (1) | CAUGHT |
+| trim event types (carrier / parser) | never-normalized + whitespace pin (2) / preserved-exactly + BOM (3) | CAUGHT |
+| whitespace-only carrier treated as empty | whitespace pin | CAUGHT |
+| `source_raw` fallback | carrier no-fallback tests (13) | CAUGHT |
+| remove the source-system comparison | outcomes + matrix (26) | CAUGHT |
+| case-insensitive / trimmed source comparison | exact-equality tests (3) | CAUGHT |
+| precedence: carrier judged before connector facts | precedence matrix (31) | CAUGHT |
+| precedence: unusable before source mismatch | precedence matrix (13) | CAUGHT |
+| foreign tenant distinguishable (`NotFound` with detail) | "zero rows → the one NotFound value" | CAUGHT |
+| DB exception → `NotFound` | failure tests (12) | CAUGHT |
+| connect failure → `NotFound` | connect-failure test | CAUGHT |
+| row-shape fault → `Unusable` | row-shape tests | CAUGHT |
+| DB exception → terminal refusal (decision accepts unknown input) | infrastructure-cannot-decide tests (6) | CAUGHT |
+| driver error text leaks into the thrown error | fixed-error tests (11) | CAUGHT |
+| session-level tenant context | SQL pins (2) | CAUGHT |
+| query a forbidden column | SQL pins (2) | CAUGHT |
+| `SELECT *` | SQL pins (2) | CAUGHT |
+| drop the explicit `organization_id` predicate | SQL pins (2) | CAUGHT |
+| offending event type in the result | outcomes + ordinal + leak tests (14) | CAUGHT |
+| raw declaration in a parse failure | parser unusable + leak tests (7) | CAUGHT |
+| read an inherited carrier | own-property test | CAUGHT |
+| blank rule uses the JS `\s` class | BOM test | CAUGHT |
+| mount: import the lookup into `validation.service.ts` | not-mounted guard (3) | CAUGHT |
+| mount: reference the core from `connector.module.ts` | not-mounted guard (2) | CAUGHT |
+| mount: a `pg` Pool in `app.module.ts` | not-mounted guard | CAUGHT |
+| mount: make a component an `@Injectable` provider | not-mounted guard | CAUGHT |
+
+Re-run against real PostgreSQL (the harness, integration spec only):
+
+| mutation | real-PostgreSQL result |
+|---|---|
+| session-level tenant context | CAUGHT — no-context and context-lifetime tests (5) |
+| forbidden column in the SELECT | CAUGHT — 42501 makes every own-tenant read throw (16) |
+| `SELECT *` | CAUGHT (16) |
+| DB exception → `NotFound` | CAUGHT — permission, timeout and context failures (4) |
+| no tenant context at all | CAUGHT — own-tenant reads return NotFound (10) |
+| drop the explicit `organization_id` predicate | **SURVIVED by design** — RLS still hides foreign rows, so defence in depth is invisible while the policy holds; the unit SQL pin catches it |
+
+**Next: E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**, under separate explicit authorization. The real-development
+cutover (E6) remains BLOCKED by the D4 discovery / declaration coverage dependency (H1).

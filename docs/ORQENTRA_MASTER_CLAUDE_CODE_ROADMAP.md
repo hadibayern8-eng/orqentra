@@ -5,8 +5,9 @@
 **Project:** Orqentra\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
-**Current functional implementation baseline:** the E1 commit `feat: add validate contract read authority` (on
-`6663ca5`), preceded by `0523356 fix: repair event type declaration seed state`
+**Current functional implementation baseline:** the E2 commit `feat: add validate event contract core` (on
+`a437d03`, the E1 commit `feat: add validate contract read authority`, on `6663ca5`), preceded by
+`0523356 fix: repair event type declaration seed state`
 (repair tool + V041, pushed), on `5cd03bf` (documentation-only reconciliation) on `ec07849` (declaration
 preflight). Later documentation-only commits do not move it; the 2026-09-30 live repair and V041 application
 were runtime operations with no commit.\
@@ -33,8 +34,9 @@ stale textual status silently overrides an explicitly approved phase decision.
 
 ## CURRENT ROADMAP POSITION
 
-**Current functional implementation baseline: the E1 commit** (`feat: add validate contract read authority`,
-parent `6663ca5`; a commit cannot name its own SHA — read it from `git log`). Previous functional baseline:
+**Current functional implementation baseline: the E2 commit** (`feat: add validate event contract core`,
+parent `a437d038e97c0ad5bd12c06eaac9bc75302ccc09` — the E1 commit `feat: add validate contract read authority`;
+a commit cannot name its own SHA — read it from `git log`). Earlier functional baseline:
 `052335620a0f88ac0912c8acb03d6921d4b640fd` (`fix: repair event type declaration seed state`). Documentation baseline before the post-repair preflight result:
 `22ee9edbcd9b6de20ffcc615b4e5f66963faef58` (`docs: record event type repair and v041 rollout`); later
 documentation-only commits do not move the functional baseline.
@@ -65,10 +67,16 @@ documentation-only commits do not move the functional baseline.
 > - **DONE + PUSHED (NON-ACTIVATING):** **E1 — VALIDATE CONTRACT-READ DATABASE AUTHORITY**: the operator grant
 >   script, its guard tests and the disposable-cluster harness. **The real-development `orqentra_validate` role
 >   is NOT PROVISIONED.** V041 head; V042 absent.
-> - **NOT IMPLEMENTED:** runtime event-type enforcement — the validate and classify lookups are still permissive
->   placeholders.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE
->   (NOT MOUNTED)**.
+> - **DONE + PUSHED (NOT MOUNTED):** **E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE**:
+>   `PgConnectorContractLookup`, the strict declaration parser, the `payload._source_event_type` carrier reader and
+>   the pure decision core in `services/orqentra-validate/src/contract/`, proved by unit tests, a real-PostgreSQL
+>   harness as the direct `orqentra_validate` login (disposable cluster) and mutation probes. **The E2 components are
+>   NOT MOUNTED:** the active validate runtime still uses the permissive placeholder, with no pool and no database
+>   configuration; a permanent import-graph guard fails if they are wired early.
+> - **NOT ACTIVE:** runtime event-type enforcement — the validate and classify lookups in the running services are
+>   still permissive placeholders. The real-development `orqentra_validate` role is still NOT PROVISIONED; V041
+>   head; V042 absent.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E3 — MOUNT EVENT-TYPE ENFORCEMENT IN VALIDATE**.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It waits for a discovery-coverage guard or an
 >   equivalent enforced declaration-update gate (H1, D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -201,8 +209,10 @@ Event-type workstream
            E1 validate contract-read DB auth. DONE + PUSHED — orqentra_validate grant script (4-column SELECT),
                                                      guard tests, disposable-cluster harness; NON-ACTIVATING
            real-dev orqentra_validate role    NOT PROVISIONED — no role, grant or credential there
-           runtime declaration enforcement    NOT IMPLEMENTED — validate/classify lookups still placeholders
-           E2 lookup + pure decision core     NEXT — NOT MOUNTED — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           E2 lookup + pure decision core     DONE + PUSHED — NOT MOUNTED: src/contract/ lookup, parser, carrier
+                                                     reader, pure decision; placeholder still active
+           runtime declaration enforcement    NOT ACTIVE — running validate/classify lookups still placeholders
+           E3 mount enforcement in validate   NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
            E6 real-development cutover        BLOCKED — until discovery-coverage guard H1 exists (D4)
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -4783,8 +4793,26 @@ permissive placeholders.
     **The real-development `orqentra_validate` role is NOT PROVISIONED**; no grant, credential, migration or
     service change. V041 stays the head; V042 is absent. See docs/06 → "E1 — validate contract-read database
     authority".
-13. **Runtime enforcement — NOT IMPLEMENTED.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E2 —
-    VALIDATE CONTRACT LOOKUP + PURE DECISION CORE (NOT MOUNTED)**.
+13. **Runtime enforcement — NOT IMPLEMENTED** (at E1). *(Superseded by items 14–15.)*
+14. **E2 — VALIDATE CONTRACT LOOKUP + PURE DECISION CORE — DONE + PUSHED, NOT MOUNTED** (`feat: add validate
+    event contract core`):
+    - `services/orqentra-validate/src/contract/`: `PgConnectorContractLookup` (verified organization + connector
+      id; `BEGIN READ ONLY`, transaction-local tenant context, explicit `organization_id` predicate; selects only
+      `source_system` and `event_type_definitions`; every database failure throws a fixed error), the strict
+      stored-declaration parser (empty or malformed → `Unusable`; "empty = accept all" removed), the
+      `payload._source_event_type` carrier reader (no `source_raw` fallback, no normalization) and the pure decision
+      core (closed results; precedence connector → source system → declaration usable → carrier / membership);
+    - `pg` / `@types/pg` added to validate; no pool, no configuration, no Nest wiring;
+    - 212 new unit tests, a permanent import-graph not-mounted guard, and
+      `scripts/test-validate-contract-lookup-harness.ps1` (disposable cluster, the committed E1 grant script,
+      25 checks, 42 / 42 real-PostgreSQL tests as the direct `orqentra_validate` login), plus mutation probes.
+
+    **The E2 components are NOT MOUNTED; the active validate runtime still uses the permissive placeholder.** No
+    real-development role, grant, credential or database access; no Kafka, DLQ or classify change. V041 stays the
+    head; V042 is absent. See docs/06 → "E2 — validate contract lookup + pure decision core".
+15. **Runtime enforcement — NOT ACTIVE.** **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E3 — MOUNT
+    EVENT-TYPE ENFORCEMENT IN VALIDATE**. The real-development cutover (E6) remains BLOCKED by the D4 discovery /
+    declaration coverage dependency (H1).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream
