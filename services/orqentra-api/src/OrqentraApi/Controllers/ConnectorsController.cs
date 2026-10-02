@@ -99,7 +99,11 @@ public sealed class ConnectorsController(
     public async Task<IActionResult> Update(Guid id, [FromBody] UpdateConnectorRequest req)
     {
         var orgId = RequireOrgId();
-        var record = await connectors.UpdateAsync(id, orgId, req);
+        var record = await connectors.UpdateAsync(id, orgId, req,
+            new OrqentraApi.Connectors.Framework.EventTypeCoverage.ConnectorDeclarationActor(
+                HttpContext.User.FindFirst("sub")?.Value,
+                HttpContext.Items[RequestIdMiddlewareKeys.RequestId] as string ?? string.Empty),
+            HttpContext.RequestAborted);
         return Ok(ResponseHelper.Ok(ConnectorResponse.From(record), HttpContext));
     }
 

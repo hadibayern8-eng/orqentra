@@ -373,7 +373,7 @@ public sealed class BusinessCentralSyncRlsTests
         var syncState = new PostgresConnectorSyncStateRepository(config);
         var ingest = new RecordingRawEventDispatcher();
 
-        var registration = new ConnectorService(repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance);
+        var registration = new ConnectorService(repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance, OrqentraApi.Tests.Connectors.EventTypeCoverage.DeclarationReplacementTestWiring.ForPostgres(repo, config));
         var configuration = new ConnectorConfigurationService(
             repo, repo, BcData.Providers(), vault,
             new StubCoordinationStore(), new StubConfigurationAudit(),

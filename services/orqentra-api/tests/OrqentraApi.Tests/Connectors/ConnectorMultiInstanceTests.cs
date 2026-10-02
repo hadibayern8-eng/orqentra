@@ -69,7 +69,7 @@ public sealed class ConnectorMultiInstanceTests(ApiWebApplicationFactory factory
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, MultiAdapterResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, MultiAdapterResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance, new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(repo));
     }
 
     private ConnectorRecord SeedInstance(string orgId, string sourceSystem, string label)

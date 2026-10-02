@@ -123,7 +123,12 @@ holds the run-admission `ConnectorEventTypeCoverageAdmission` the generic orches
 PostgreSQL by `scripts/test-ingest-fence-harness.ps1`; since H1c-F5 `orqentra-validate` requires that header
 (`src/validation/raw-envelope.ts`) and reads the generation's declaration history (`src/contract/pg-connector-contract-lookup.ts`),
 and `services/orqentra-validate/tools/raw-backlog-barrier/` — operator tooling excluded from the image — holds the
-pre-F4 raw-backlog activation barrier, proved by `scripts/test-validate-fence-harness.ps1`.) Directory name and source
+pre-F4 raw-backlog activation barrier, proved by `scripts/test-validate-fence-harness.ps1`; since H1c
+`Connectors/Framework/EventTypeCoverage/` also holds the declaration replacement guard (`ConnectorDeclarationReplacement.cs`)
+and the current-plan source contract (`ConnectorCurrentPlanCoverage.cs`), with one source per adapter
+(`Odoo/OdooCurrentPlanCoverageSource.cs`, `Dynamics365BusinessCentral/BusinessCentralCurrentPlanCoverageSource.cs`), and
+`Connectors/Framework/Execution/IConnectorNextRunPlanReporter.cs` lets a discovery executor report its next-run plan,
+proved on real PostgreSQL by `scripts/test-declaration-replacement-harness.ps1`.) Directory name and source
 identity are therefore allowed to differ; `connectors.source_system` is the authority. See
 `docs/06_CONNECTOR_FRAMEWORK.md`.
 

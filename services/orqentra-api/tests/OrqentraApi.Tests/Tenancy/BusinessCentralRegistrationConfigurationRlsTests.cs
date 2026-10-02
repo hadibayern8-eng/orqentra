@@ -179,7 +179,7 @@ public sealed class BusinessCentralRegistrationConfigurationRlsTests
 
         var repo = new PostgresConnectorRepository(config);
         var registration = new ConnectorService(
-            repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance);
+            repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance, OrqentraApi.Tests.Connectors.EventTypeCoverage.DeclarationReplacementTestWiring.ForPostgres(repo, config));
         var configuration = new ConnectorConfigurationService(
             repo, repo, BcData.Providers(),
             new InMemorySecretStore(), new StubCoordinationStore(), new StubConfigurationAudit(),

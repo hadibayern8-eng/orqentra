@@ -123,8 +123,10 @@ public sealed class BusinessCentralStructureTests
             "BusinessCentralValue",
             "BusinessCentralValueKind",
             "IBusinessCentralDelay",
-            // Runtime Event-Type H1a — the pure producible-set calculation (enabled streams), NOT WIRED
-            "BusinessCentralProducibleEventTypes");
+            // Runtime Event-Type H1a — the pure producible-set calculation (enabled streams)
+            "BusinessCentralProducibleEventTypes",
+            // Runtime Event-Type H1c — the current-plan source for declaration replacement (stored toggles; no network)
+            "BusinessCentralCurrentPlanCoverageSource");
     }
 
     // ── The runtime path carries no secret ───────────────────────────────────
@@ -373,8 +375,8 @@ public sealed class BusinessCentralStructureTests
     public void NetworkTypes_AppearOnlyInTheFourApprovedS2Files()
     {
         var files = BusinessCentralFiles();
-        files.Should().HaveCount(23,
-            "anti-vacuity: the guard must actually find every S1, S2, S4, S5-prerequisite, S5 and H1a file");
+        files.Should().HaveCount(24,
+            "anti-vacuity: the guard must actually find every S1, S2, S4, S5-prerequisite, S5, H1a and H1c file");
 
         var networkTokens = new[]
         {
@@ -741,7 +743,10 @@ public sealed class BusinessCentralStructureTests
                 typeof(IConnectorRepository),
                 typeof(IConnectorAdapterResolver),
                 typeof(IConfiguration),
-                typeof(ILogger<ConnectorService>));
+                typeof(ILogger<ConnectorService>),
+                // Runtime Event-Type H1c — the source-neutral declaration replacement guard. Not a Business Central
+                // dependency: registration validation itself acquired nothing.
+                typeof(OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorDeclarationReplacement));
     }
 
     [Fact]

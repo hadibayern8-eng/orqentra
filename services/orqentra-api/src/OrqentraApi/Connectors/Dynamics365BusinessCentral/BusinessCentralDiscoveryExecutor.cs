@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Framework.Persistence;
 using OrqentraApi.Secrets;
@@ -41,7 +42,8 @@ public sealed class BusinessCentralDiscoveryExecutor(
     BusinessCentralApiClient apiClient,
     IConnectorDiscoverySnapshotRepository snapshots,
     ILogger<BusinessCentralDiscoveryExecutor> logger)
-    : IConnectorOperationExecutor<BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>
+    : IConnectorOperationExecutor<BusinessCentralRuntimeConfiguration, BusinessCentralDiscoveryRequest, ConnectorDiscoveryOutcome>,
+      IConnectorNextRunPlanReporter<BusinessCentralRuntimeConfiguration, ConnectorDiscoveryOutcome>
 {
     /// <summary>
     /// The field count of an ACCESSIBLE entity: the probe's <c>$select=id</c> was evaluated successfully,
@@ -65,6 +67,21 @@ public sealed class BusinessCentralDiscoveryExecutor(
         BusinessCentralDiscoveryRequest request,
         CancellationToken ct = default)
         => Task.FromResult(ConnectorRunPlan<BusinessCentralDiscoveryRequest>.NonEmitting(request));
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — Business Central discovery does NOT redefine the run plan: the next normal sync runs the
+    /// streams the approved configuration enables, so that is what is reported (H1a semantics). A failed discovery
+    /// reports nothing.
+    /// </summary>
+    public ProducibleEventTypes? NextNormalRunPlan(
+        BusinessCentralRuntimeConfiguration configuration, ConnectorDiscoveryOutcome result)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(result);
+        return result.Status == ConnectorOperationStatus.Failed
+            ? null
+            : BusinessCentralProducibleEventTypes.ForConfiguration(configuration);
+    }
 
     public async Task<ConnectorDiscoveryOutcome> ExecuteAsync(
         ConnectorExecutionContext context,

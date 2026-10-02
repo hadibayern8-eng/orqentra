@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 
 namespace OrqentraApi.Connectors.Odoo;
 
@@ -32,5 +33,17 @@ public interface IOdooDiscoveryService
     Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
         ConnectorExecutionContext context, CancellationToken ct = default);
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — the same discovery, plus the OBSERVATIONAL coverage of the plan the new snapshot gives
+    /// the next normal sync, judged against the declaration the gate read for this run. The generic discovery route
+    /// uses this. The default (for doubles that only model the snapshot) reports no coverage.
+    /// </summary>
+    async Task<OdooDiscoveryRunOutcome> RunDiscoveryWithCoverageAsync(
+        ConnectorExecutionContext context, CancellationToken ct = default)
+        => new(await RunDiscoveryAsync(context, ct), null);
+
     // GetLatestSnapshotAsync and GetSyncPlanAsync WERE HERE AND ARE RETIRED (C+1) — see the type note.
 }
+
+/// <summary>A discovery's snapshot and its observational next-run coverage (null when none applies).</summary>
+public sealed record OdooDiscoveryRunOutcome(OdooDiscoverySnapshot Snapshot, EventTypeCoverageResult? EventTypeCoverage);

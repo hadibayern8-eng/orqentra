@@ -436,6 +436,22 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Every activation refusal path asserts what did NOT happen**: no compose up, no credential load, no verify-role
   call, no secret in the barrier CLI's environment.
 
+### Proving a guarded, audited declaration replacement (runtime event-type H1c)
+
+- **Transactions and triggers are proved on real PostgreSQL only**, in a disposable cluster as the literal
+  `orqentra_api` role under its unmodified grant script (`scripts/test-declaration-replacement-harness.ps1`); an
+  in-memory double cannot show a lock, a CAS, a trigger or a rollback. The in-memory
+  `InMemoryConnectorDeclarationReplacement` exists only so pre-H1c suites can keep editing declarations.
+- **Force the audit to fail** with a scoped `BEFORE INSERT` trigger and assert the declaration, generation, history,
+  other fields and `updated_at` are all unchanged afterwards.
+- **Make races deterministic**: freeze one writer's observation (a replaying ownership reader), commit another
+  writer, then run the stale one; hold the row lock from a second session to prove a writer waits and then
+  conflicts; include the ABA case (same text, newer generation).
+- **Prove the absence of false conflicts** with a positive control (the health write really moved `updated_at`).
+- **Read back as the admin identity** what was committed (history, audit) — the API role cannot read either — and
+  assert the audit JSON carries no metadata canary.
+- **Seed a fresh connector id per test**, catalog-valid, through the fixture gate.
+
 ### Proving a frozen protocol value (runtime event-type H1c-F3)
 
 - **Freeze with a barrier, never a race.** The mid-run declaration change is committed INSIDE the first dispatch

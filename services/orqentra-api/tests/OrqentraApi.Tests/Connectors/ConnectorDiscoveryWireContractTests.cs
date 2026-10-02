@@ -46,6 +46,8 @@ public sealed class ConnectorDiscoveryWireContractTests
         "connector_id", "source_system", "operation", "status", "started_at", "completed_at",
         "message", "warnings", "entities", "entities_discovered",
         "entities_recommended_for_sync", "source_version",
+        // Runtime Event-Type H1c — the additive, observational next-run coverage report (null when none applies).
+        "event_type_coverage",
     ];
 
     [Fact]

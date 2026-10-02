@@ -159,7 +159,18 @@ public sealed class ConnectorOperationOrchestrator<TConfiguration, TRequest, TRe
         // FROZEN one coverage was decided on — never the caller's original, so the plan cannot be re-derived.
         var result = await executor.ExecuteAsync(context, resolution.Configuration, plan.Request, resolution.EventTypeFence!, ct);
 
+        // ── OBSERVATIONAL COVERAGE OF THE NEXT RUN (Runtime Event-Type H1c) ──────────────────────────────────────
+        // An executor whose result defines the NEXT normal run's plan (discovery) reports that plan; it is judged here,
+        // PURELY, against the declaration this gate already read — no second read, no write, no health, no fence. It
+        // never changes what this operation returns or whether it succeeded.
+        EventTypeCoverageResult? nextRunCoverage = null;
+        if (executor is IConnectorNextRunPlanReporter<TConfiguration, TResult> reporter
+            && reporter.NextNormalRunPlan(resolution.Configuration, result) is { } nextPlan)
+        {
+            nextRunCoverage = EventTypeCoverageAuthority.Evaluate(resolution.Declaration!, nextPlan);
+        }
+
         // No re-read. No post-execution compare-and-set. See the start-time admission note.
-        return ConnectorOperationalRun<TResult>.Executed(result);
+        return ConnectorOperationalRun<TResult>.Executed(result, nextRunCoverage);
     }
 }

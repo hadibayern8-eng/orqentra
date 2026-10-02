@@ -215,6 +215,33 @@ public sealed class ProductionCompositionTests
     /// resolves, and its adapter, provider and builder all name the SAME identity — resolved from the
     /// production composition, so it is the actual registrations being compared.
     /// </summary>
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c. Every registered adapter has exactly one CURRENT-PLAN coverage source, so a supplied
+    /// declaration is always coverage-checked; the production declaration guard (never the in-memory test double) and
+    /// the PostgreSQL store are what the PUT path resolves.
+    /// </summary>
+    [Fact]
+    public void EveryRegisteredAdapter_HasACurrentPlanCoverageSource_AndTheRealDeclarationGuardIsComposed()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        var adapters = services.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>();
+        var planSources = services.GetRequiredService<
+            OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorCurrentPlanCoverageSourceResolver>();
+
+        planSources.Should().BeOfType<OrqentraApi.Connectors.Framework.EventTypeCoverage.ConnectorCurrentPlanCoverageSourceResolver>()
+            .Which.RegisteredIdentities.Should().BeEquivalentTo(adapters.RegisteredIdentities);
+        foreach (var identity in adapters.RegisteredIdentities)
+            planSources.TryResolve(identity, out var source).Should().BeTrue("{0} must have a current-plan source", identity);
+
+        services.GetRequiredService<OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorDeclarationReplacement>()
+            .Should().BeOfType<OrqentraApi.Connectors.Framework.EventTypeCoverage.ConnectorDeclarationReplacementService>();
+        services.GetRequiredService<OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorDeclarationStore>()
+            .Should().BeOfType<OrqentraApi.Connectors.PostgresConnectorRepository>();
+    }
+
     [Fact]
     public void BusinessCentral_IsComposedAsASecondAdapter_UnderOneIdentity()
     {

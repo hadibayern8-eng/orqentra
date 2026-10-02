@@ -156,7 +156,7 @@ internal static class BusinessCentralTestData
     {
         repo = new InMemoryConnectorRepository();
         return new ConnectorService(repo, Adapters(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(),
-            NullLogger<ConnectorService>.Instance);
+            NullLogger<ConnectorService>.Instance, new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(repo));
     }
 
     /// <summary>What a valid CREATE sends: the four identifiers. Toggles and lookback take defaults.</summary>

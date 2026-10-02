@@ -592,8 +592,9 @@ public sealed class ConnectorContractSafetyTests
             .NotContain(["GetSyncHistoryAsync", "TryResolveSoleConnectorIdAsync"]);
 
         Members(typeof(IOdooDiscoveryService)).Should().BeEquivalentTo(
-            [nameof(IOdooDiscoveryService.RunDiscoveryAsync)],
-            "discovery's service contract is execution only; persisted discovery is read by id");
+            [nameof(IOdooDiscoveryService.RunDiscoveryAsync), nameof(IOdooDiscoveryService.RunDiscoveryWithCoverageAsync)],
+            "discovery's service contract is execution only (H1c adds the same run with its observational coverage); "
+            + "persisted discovery is read by id");
         Members(typeof(OdooDiscoveryService)).Should()
             .NotContain(["GetLatestSnapshotAsync", "GetSyncPlanAsync"]);
         typeof(OdooDiscoveryService).GetConstructors().Should().ContainSingle()

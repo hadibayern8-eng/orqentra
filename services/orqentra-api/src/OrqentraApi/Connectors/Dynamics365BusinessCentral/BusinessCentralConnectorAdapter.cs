@@ -120,7 +120,7 @@ public sealed class BusinessCentralConnectorAdapter(
             };
         }
 
-        return run.Result! with { StartedAt = startedAt };
+        return run.Result! with { StartedAt = startedAt, EventTypeCoverage = run.EventTypeCoverage };
     }
 
     /// <summary>

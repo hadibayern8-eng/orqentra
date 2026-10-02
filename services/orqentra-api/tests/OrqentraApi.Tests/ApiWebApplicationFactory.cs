@@ -296,6 +296,14 @@ public sealed class ApiWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IConnectorService>();
             services.AddScoped<IConnectorService, ConnectorService>();
 
+            // Runtime Event-Type H1c: the declaration replacement reaches PostgreSQL in production (row lock, CAS,
+            // audit). This host has none, so ordinary HTTP tests apply declarations to the in-memory store; the guard
+            // itself is proved by its own unit tests and on real PostgreSQL.
+            services.RemoveAll<OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorDeclarationReplacement>();
+            services.AddScoped<OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorDeclarationReplacement>(sp =>
+                new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(
+                    sp.GetRequiredService<IConnectorRepository>()));
+
             // Swap out ClickHouseEventRepository with InMemoryEventRepository.
             // Singleton so seeded data is visible across requests within a test.
             services.RemoveAll<IEventRepository>();

@@ -65,14 +65,23 @@ public sealed record ConnectorOperationalRun<TResult>
     public bool Ran => Eligibility == ConnectorExecutionEligibility.Eligible;
 
     /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — the observational coverage of the NEXT normal run's plan, for an executor that reports
+    /// one (<see cref="IConnectorNextRunPlanReporter{TConfiguration, TResult}"/>), judged against the declaration the
+    /// gate read for THIS run. Null when the executor reports nothing.
+    /// </summary>
+    public global::OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageResult? EventTypeCoverage { get; private init; }
+
+    /// <summary>
     /// Minted only by the orchestrator, after the source executor returned. Internal so no consumer
     /// can fabricate a "ran" outcome for a connector the generic layer would have refused.
     /// </summary>
-    internal static ConnectorOperationalRun<TResult> Executed(TResult result) =>
+    internal static ConnectorOperationalRun<TResult> Executed(
+        TResult result, global::OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageResult? eventTypeCoverage = null) =>
         new()
         {
             Eligibility = ConnectorExecutionEligibility.Eligible,
             Result = result,
+            EventTypeCoverage = eventTypeCoverage,
         };
 
     internal static ConnectorOperationalRun<TResult> Blocked(

@@ -9961,3 +9961,106 @@ to real development; no live barrier was captured.
 
 **Next: H1c — declaration replacement guard + audit + discovery coverage report**, under separate explicit
 authorization.
+
+## Runtime Event-Type H1c — declaration replacement guard + audit + discovery coverage report (DONE IN COMMITTED SOURCE; NOT DEPLOYED)
+
+H1b refuses a RUN whose frozen plan the stored declaration does not cover. F1–F5 make an in-flight run safe against a
+declaration that narrows under it. H1c closes the remaining door: the EDIT itself. A `PUT /v1/connectors/{id}` that
+supplies `event_type_definitions` can no longer leave the connector's current plan uncovered, lose a concurrent edit, or
+change the declaration without an audit record.
+
+### 1. The order of checks
+
+1. **The existing 422 validation, first and unchanged** — request shape, catalog membership, required types, metadata.
+2. **Strict parse** of the candidate (`StrictEventTypeDeclaration`, the H1a parser).
+3. **Coverage against the CURRENT NORMAL plan** — `Producible ⊆ Candidate` through `EventTypeCoverageAuthority`, the
+   same authority H1b admits runs with. Under-cover → **409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`** (closed reason +
+   ordinal-sorted missing identifiers). Nothing is written: no field, no generation, no history, no audit, and no health
+   write (`RecordConfigurationFaultAsync` is a RUN fault; a refused edit is not a run).
+4. **One PostgreSQL transaction** (`PostgresConnectorRepository.TryReplaceDeclarationAsync`): transaction-local tenant
+   context → tenant-scoped `SELECT … FOR UPDATE` → CAS (the locked `event_type_definitions::text` AND
+   `event_type_fence_generation` must be what the operation observed) → ONE `UPDATE` of the declaration plus only the
+   supplied descriptive fields, guarded by the same CAS predicates → V042's triggers → the resulting generation READ
+   BACK and verified against the change's classification → `connector.event_type_definitions.updated` audit on the same
+   connection → COMMIT. Any failure, including the audit insert, rolls back everything.
+
+### 2. The current normal plan
+
+Each adapter registers one `IConnectorCurrentPlanCoverageSource`; the generic service resolves it by the persisted
+`source_system` and never names a source (a composition test pins one source per registered adapter).
+
+| Source | Current normal plan | Read |
+|---|---|---|
+| Odoo | `OdooSyncPlan.FromSnapshot(latest snapshot)` — recommended ∧ accessible models, or the `sale.order` fallback when no snapshot exists or the latest failed — then `OdooProducibleEventTypes` (models without an adapter contribute nothing) | one `GetLatestSnapshotAsync`; no Odoo, Vault or discovery call |
+| Business Central | the streams the STORED configuration enables (`sync_sales_orders`, `sync_inventory_ledger_entries`, server defaults when omitted) → `BusinessCentralProducibleEventTypes` | none beyond the ownership row; no Microsoft, Entra or Vault call |
+
+This is the plan H1b would freeze for the next normal sync. Explicit future backfill entities are not part of it
+(D-H1-4): a backfill is coverage-checked when it is admitted. The plan is observed once, before the transaction; a
+discovery snapshot committed in between changes the NEXT run, which H1b admits — the backstop.
+
+### 3. Widen / same set / no-op / narrow
+
+| Change | V042 | Audit |
+|---|---|---|
+| exact no-op (stored text identical) | nothing | none |
+| same effective set (metadata, order, duplicates) | generation kept; current history row rewritten in place (new hash) | yes, `added_count = removed_count = 0` |
+| widening (usable superset) | generation kept; current history row rewritten in place | yes |
+| narrowing, mixed, or an unusable old declaration | generation + 1; old history row superseded, new current row | yes |
+
+The C# classification exists only to VERIFY the trigger; the generation is never written by application code.
+
+### 4. Concurrency
+
+- **Stale writer:** a writer whose observed declaration/generation is no longer current gets the existing **409
+  `CONFLICT`** (`ConnectorDeclarationConflictException`) and writes nothing — including an ABA revert (identical text
+  under a newer generation) and a writer that waited on the row lock while another committed.
+- **No false conflicts:** `updated_at`, health, `configuration_revision` and every other column are outside the CAS, so a
+  concurrent health write never fails an edit and survives it.
+- **The whole stale record is never written.** The declaration statement names only the declaration and the supplied
+  fields; server-owned `ues_mapping` entries are carried from the LOCKED row. The whole-row `UpdateAsync` (a
+  declaration-free PUT, enable, disable) no longer names `event_type_definitions`, so it can never carry an older
+  declaration back over a committed replacement.
+- **No run coordination.** No sync-run query, lease-age check, run wait, advisory lock, scheduler check or "no active
+  run" rule. A safe narrowing commits immediately; a run admitted under the old generation is refused by ingest at its
+  next dispatch (F4), and events ingest already accepted are judged under their own generation (F5).
+
+### 5. The audit
+
+`connector.event_type_definitions.updated`, `resource_type = 'connector'`, `actor_user_id` from the `sub` claim, in the
+connector's tenant. `changes` holds ONLY `old_fence_generation`, `new_fence_generation`, `old_declaration_sha256`,
+`new_declaration_sha256`, `old_event_type_count`, `new_event_type_count`, `added_count`, `removed_count`,
+`added_event_types`, `removed_event_types` (ordinal-sorted catalog identifiers) and `request_id` — never the
+declaration JSON, `default_*` metadata, configuration, URLs, credentials, `source_raw` or discovery model fields.
+
+### 6. Discovery coverage report
+
+`POST /v1/connectors/{id}/discovery` returns `event_type_coverage`: `covered` | `incomplete` (+ ordinal-sorted
+`missing_event_types`) | `declaration_unusable` | `undeterminable`, or `null` when the discovery was refused or failed.
+A discovery executor implements `IConnectorNextRunPlanReporter` (Odoo: the plan its new snapshot gives the next sync;
+Business Central: the enabled streams); the orchestrator judges it against the declaration its gate ALREADY read — no
+second read, no write. Discovery never widens the declaration, advances the fence, disables the connector or writes
+health because of it, and an `incomplete` report does not fail the discovery. The legacy
+`POST /v1/connectors/odoo/discovery/run` route is unchanged and carries no report.
+
+### 7. Proofs
+
+- Unit: `ConnectorDeclarationReplacementServiceTests` (classification, refusals, routing, plan sources, wire mapping,
+  leak canaries), `DeclarationReplacementHttpTests` (the real HTTP pipeline: actor = JWT `sub` + echoed request id,
+  422 first and not echoed, both 409 envelopes), `DiscoveryCoverageReportTests`, adapter-level reports in `OdooDiscoveryCutoverTests` and
+  `BusinessCentralDiscoveryOrchestrationTests`, the composition test, and the wiring guards.
+- Real PostgreSQL, disposable V042 cluster, as the literal `orqentra_api` role under its UNMODIFIED grant script:
+  `scripts/test-declaration-replacement-harness.ps1` → `DeclarationReplacementRlsTests` **18/18** (widen,
+  same-set, no-op, narrow + supersession + next ownership read, mixed, under-cover, audit-failure rollback, stale
+  writer, ABA, row-lock wait, concurrent health write, stale whole-row write, reserved metadata, tenant isolation,
+  discovery persistence vs the fence, the PUT end to end). With `-FullTenancy` every real-PostgreSQL Tenancy suite on
+  the same V042 database: **392/392 (0 skipped)**.
+- Mutation probes: **21 mutation probes, all caught on valid runs (12 unit/guard, 9 on real PostgreSQL; L09 first SURVIVED — RLS masked the lock read's explicit tenant predicate — until an RLS-bypassing test was added)**, each restored byte-identically.
+- API aggregate: **4188 passed / 0 failed / 440 env-gated skipped (validate 688, ingest 455 unchanged)**.
+
+### 8. Not done by H1c
+
+H1d (fleet coverage preflight), the H1 closeout and E6. V042 unchanged (`5eca2401…5225`); V043 does not exist; no grant
+changed. Nothing was deployed or applied to real development; no live barrier was captured. F3/F4/F5 and H1c are
+committed source only.
+
+**Next: H1d — fleet coverage preflight**, under separate explicit authorization.

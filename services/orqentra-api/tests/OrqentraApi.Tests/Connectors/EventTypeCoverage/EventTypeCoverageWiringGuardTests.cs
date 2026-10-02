@@ -175,8 +175,10 @@ public sealed class EventTypeCoverageWiringGuardTests
     // ── where coverage must NOT be, and no bypass ─────────────────────────────
 
     [Fact]
-    public void CoverageAppearsOnlyAtTheAdmissionPoint_NeverPerRecord_NeverInDiscovery_OrDeclarationWriters()
+    public void CoverageAppearsOnlyAtTheAdmissionPoint_TheDeclarationGuard_AndTheDiscoveryReport_NeverPerRecord()
     {
+        // H1b: run admission. H1c: the declaration replacement guard (+ its per-source current-plan sources) and the
+        // OBSERVATIONAL discovery report (each discovery executor reports its next plan; the orchestrator evaluates it).
         var allowed = new Dictionary<string, string[]>(StringComparer.Ordinal)
         {
             [@"\bAdmitAsync\("] =
@@ -184,13 +186,31 @@ public sealed class EventTypeCoverageWiringGuardTests
                 "Connectors/Framework/Execution/ConnectorOperationOrchestrator.cs",
                 "Connectors/Framework/EventTypeCoverage/ConnectorEventTypeCoverageAdmission.cs",
             ],
-            [@"\bEventTypeCoverageAuthority\.Evaluate\("] = ["Connectors/Framework/EventTypeCoverage/ConnectorEventTypeCoverageAdmission.cs"],
+            [@"\bEventTypeCoverageAuthority\.Evaluate\("] =
+            [
+                "Connectors/Framework/EventTypeCoverage/ConnectorDeclarationReplacement.cs",
+                "Connectors/Framework/EventTypeCoverage/ConnectorEventTypeCoverageAdmission.cs",
+                "Connectors/Framework/Execution/ConnectorOperationOrchestrator.cs",
+            ],
             [@"\bOdooProducibleEventTypes\.ForFrozenPlan\("] =
-                ["Connectors/Odoo/OdooSyncExecutor.cs", "Connectors/Odoo/OdooBackfillExecutor.cs"],
-            [@"\bBusinessCentralProducibleEventTypes\.For"] = ["Connectors/Dynamics365BusinessCentral/BusinessCentralSyncExecutor.cs"],
+            [
+                "Connectors/Odoo/OdooBackfillExecutor.cs", "Connectors/Odoo/OdooCurrentPlanCoverageSource.cs",
+                "Connectors/Odoo/OdooDiscoveryExecutor.cs", "Connectors/Odoo/OdooSyncExecutor.cs",
+            ],
+            [@"\bBusinessCentralProducibleEventTypes\.For"] =
+            [
+                "Connectors/Dynamics365BusinessCentral/BusinessCentralCurrentPlanCoverageSource.cs",
+                "Connectors/Dynamics365BusinessCentral/BusinessCentralDiscoveryExecutor.cs",
+                "Connectors/Dynamics365BusinessCentral/BusinessCentralSyncExecutor.cs",
+            ],
             [@"\bConnectorEventTypeCoverageIncompleteException\b"] =
             [
                 "Connectors/Framework/EventTypeCoverage/ConnectorEventTypeCoverageAdmission.cs",
+                "Filters/GlobalExceptionFilter.cs",
+            ],
+            [@"\bConnectorDeclarationCoverageIncompleteException\b"] =
+            [
+                "Connectors/Framework/EventTypeCoverage/ConnectorDeclarationReplacement.cs",
                 "Filters/GlobalExceptionFilter.cs",
             ],
             ["CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE"] = ["Connectors/Framework/EventTypeCoverage/EventTypeCoverageAuthority.cs"],
@@ -204,17 +224,29 @@ public sealed class EventTypeCoverageWiringGuardTests
             users.Should().BeEquivalentTo(files, "'{0}' is allowed exactly there (anti-vacuity: it must exist there too)", pattern);
         }
 
-        // Explicitly NOT wired: per-record mapping/dispatch, discovery, and the declaration writers (H1c).
+        // Explicitly NOT a coverage decision point: per-record mapping/dispatch, the discovery facade, the generic
+        // connector service and its controller (they DELEGATE to the declaration guard and never compare sets).
         foreach (var file in new[]
                  {
                      "Connectors/Odoo/OdooModelSyncOrchestrator.cs", "Connectors/Odoo/Adapters/OdooModelAdapters.cs",
                      "Connectors/Framework/Dispatch/ConnectorRawEventDispatcher.cs",
-                     "Connectors/Odoo/OdooDiscoveryExecutor.cs", "Connectors/Odoo/OdooDiscoveryService.cs",
+                     "Connectors/Odoo/OdooDiscoveryService.cs",
                      "Connectors/ConnectorService.cs", "Controllers/ConnectorsController.cs",
                  })
         {
             Read(file).Should().NotMatchRegex(@"\bAdmitAsync\(|EventTypeCoverageAuthority|ProducibleEventTypes\.For|StrictEventTypeDeclaration",
-                "{0} must not decide coverage: per-record checks, discovery and declaration replacement (H1c) are out of H1b", file);
+                "{0} must not decide coverage itself", file);
+        }
+
+        // A discovery executor REPORTS a plan; it never admits, refuses or parses a declaration.
+        foreach (var file in new[]
+                 {
+                     "Connectors/Odoo/OdooDiscoveryExecutor.cs",
+                     "Connectors/Dynamics365BusinessCentral/BusinessCentralDiscoveryExecutor.cs",
+                 })
+        {
+            Read(file).Should().NotMatchRegex(@"\bAdmitAsync\(|EventTypeCoverageAuthority|StrictEventTypeDeclaration|RecordConfigurationFaultAsync",
+                "{0} only reports its next plan (observational)", file);
         }
     }
 
@@ -230,7 +262,76 @@ public sealed class EventTypeCoverageWiringGuardTests
             "the production admission is the one composed — never a permissive substitute");
     }
 
+    // ── Runtime Event-Type H1c: the declaration replacement guard ────────────
+
+    [Fact]
+    public void TheDeclarationGuard_NeverCoordinatesWithRuns_NeverWritesHealth_AndNamesNoSource()
+    {
+        var h1cFiles = new[]
+        {
+            "Connectors/Framework/EventTypeCoverage/ConnectorDeclarationReplacement.cs",
+            "Connectors/Framework/EventTypeCoverage/ConnectorCurrentPlanCoverage.cs",
+            "Connectors/Odoo/OdooCurrentPlanCoverageSource.cs",
+            "Connectors/Dynamics365BusinessCentral/BusinessCentralCurrentPlanCoverageSource.cs",
+        };
+        var store = Region(Read("Connectors/PostgresConnectorRepository.cs"),
+            "DeclarationUpdatedAuditAction", "RecordSourceReachableAsync(");
+        store.Should().Contain("\"event_type_definitions = @candidate::jsonb\"").And.Contain("INSERT INTO audit_log",
+            "anti-vacuity: the scanned region is the declaration transaction");
+
+        // The guarded replacement is the ONLY declaration writer: the whole-row UPDATE never names the column.
+        var repository = Read("Connectors/PostgresConnectorRepository.cs");
+        var wholeRow = Region(repository, "UPDATE connectors SET\n                connector_type", "RETURNING updated_at");
+        wholeRow.Should().Contain("ues_mapping               = @ues_mapping", "anti-vacuity: this is the whole-row UPDATE");
+        wholeRow.Should().NotContain("event_type_definitions",
+            "a stale whole-row write would otherwise revert a committed declaration unaudited");
+        Regex.Matches(repository, @"event_type_definitions\s*=\s*@").Count.Should().Be(1,
+            "exactly one UPDATE assigns the declaration: the guarded replacement");
+
+        // No active-run query, lease-age check, run wait, advisory lock, scheduler check or "no active run" rule:
+        // V042 + the F3/F4/F5 fence is the concurrency answer for in-flight runs.
+        var runCoordination = new Regex(
+            @"(?i)sync_run|SyncHistory|SyncRun|lease|advisory|pg_try_advisory|scheduler|ActiveRun|WaitFor|IsRunning|running");
+        using (new FluentAssertions.Execution.AssertionScope())
+        {
+            foreach (var file in h1cFiles)
+            {
+                var code = Read(file);
+                code.Should().NotMatchRegex(runCoordination.ToString(), "{0} must not coordinate with runs", file);
+                code.Should().NotContain("RecordConfigurationFaultAsync", "{0}: a refused edit is not a run fault", file);
+                code.Should().NotContain("IConnectorHealthWriter", "{0} must hold no health writer", file);
+            }
+
+            store.Should().NotMatchRegex(runCoordination.ToString(), "the declaration transaction must not coordinate with runs");
+            store.Should().NotMatchRegex(@"(?i)health_status|last_error|enabled\s*=|credential_ref\s*=|configuration\s*=",
+                "the declaration statement never writes health, enabled, credentials or configuration");
+        }
+
+        // The generic pieces never name a source system: the plan source is resolved by the persisted identity.
+        foreach (var file in new[]
+                 {
+                     "Connectors/Framework/EventTypeCoverage/ConnectorDeclarationReplacement.cs",
+                     "Connectors/Framework/EventTypeCoverage/ConnectorCurrentPlanCoverage.cs",
+                 })
+        {
+            Read(file).Should().NotMatchRegex(@"(?i)""odoo""|business_central|OdooSourceSystem|BusinessCentralSourceIdentity",
+                "{0} is source-neutral", file);
+        }
+
+        Read("Connectors/ConnectorService.cs").Should().NotMatchRegex(
+            @"SourceSystem\s*==|OdooSourceSystem|BusinessCentralSourceIdentity",
+            "the PUT routes a supplied declaration through the guard for every source, never by source branching");
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    private static string Region(string code, string start, string end)
+    {
+        var s = Index(code, start);
+        var e = code.IndexOf(end, s, StringComparison.Ordinal);
+        e.Should().BeGreaterThan(s, "'{0}' must follow '{1}'", end, start);
+        return code[s..e];
+    }
 
     private static string Read(string relative) => StripComments(File.ReadAllText(Path.Combine(RepoRoot(), Src, relative)));
 

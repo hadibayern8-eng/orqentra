@@ -163,6 +163,12 @@ public sealed class BusinessCentralDiscoveryOrchestrationTests
         rig.Http.CallCount.Should().Be(4);
         rig.Snapshots.Appends.Should().ContainSingle().Which.ConfigurationRevision.Should().Be(3);
         AssertHealthUntouched(rig);
+
+        // Runtime Event-Type H1c: the observational report of the NEXT normal run's coverage reaches the outcome (the
+        // required declaration covers both enabled streams), and the wire DTO carries it.
+        outcome.EventTypeCoverage!.IsCovered.Should().BeTrue();
+        OrqentraApi.Connectors.Dto.ConnectorDiscoveryResponse.From(Connector, BusinessCentralSourceIdentity.SourceSystem, outcome)
+            .EventTypeCoverage!.Status.Should().Be("covered");
     }
 
     // ── Refused by the OPERATIONAL gate: nothing external happens ─────────────
@@ -190,6 +196,7 @@ public sealed class BusinessCentralDiscoveryOrchestrationTests
         outcome.Status.Should().Be(ConnectorOperationStatus.Failed, "{0} is refused by operational eligibility", state);
         outcome.Message.Should().NotBeNullOrWhiteSpace("the gate's own safe reason is carried");
         outcome.Entities.Should().BeEmpty();
+        outcome.EventTypeCoverage.Should().BeNull("{0}: a refused discovery fabricates no coverage report", state);
 
         rig.Secrets.Reads.Should().Be(0, "{0}: no Vault read for a connector nobody may act on", state);
         rig.Http.CallCount.Should().Be(0, "{0}: no Microsoft call", state);

@@ -86,7 +86,7 @@ Neither application service connects as the schema owner.
 
 | Service | Role | SUPERUSER | BYPASSRLS | Notes |
 |---------|------|-----------|-----------|-------|
-| `orqentra-api` | `orqentra_api` | false | false | Resource API. Grants in `infra/docker/postgres/operator/orqentra_api_grants.sql` |
+| `orqentra-api` | `orqentra_api` | false | false | Resource API. Grants in `infra/docker/postgres/operator/orqentra_api_grants.sql`. H1c's declaration replacement needs no grant change: it updates `connectors` and inserts `audit_log` under the existing grants, and holds NO privilege on `connector_event_type_declaration_generations` (V042's definer triggers maintain it) |
 | `orqentra-iam` | `orqentra_iam` | false | false | Identity. Grants in `infra/docker/postgres/operator/orqentra_iam_grants.sql` |
 | `orqentra-ingest` | `orqentra_ingest` | false | false | Connector-binding read only. Grants in `infra/docker/postgres/operator/orqentra_ingest_grants.sql`. **Provisioned in real development by the Item 12 S5 cutover (2026-09-29)**; the S2 script is the only grant authority and no migration owns the role |
 | `orqentra-validate` (E1 grants → F5 posture; E3/F5 source; E5 tooling) | `orqentra_validate` | false | false | Connector-**contract** read only, generation-bound since H1c-F5: `SELECT (id, organization_id, source_system)` on `connectors` + `SELECT (organization_id, connector_id, fence_generation, event_type_definitions)` on `connector_event_type_declaration_generations` (V042 required; the E1 `connectors.event_type_definitions` grant is REVOKED; never `event_type_fence_generation`, the hash or the timestamps). Grants in `infra/docker/postgres/operator/orqentra_validate_grants.sql` — the only grant authority. Created only by `scripts/validate-db-credential.ps1 -Action provision-role` (E5: `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`, then that committed script byte-for-byte; an existing role is refused, never altered). **NOT PROVISIONED in real development**: no role, grant or credential there, and no real-development service connects as it (E3 not deployed); the tooling has been exercised only in disposable infrastructure. No migration owns the role |
@@ -437,7 +437,7 @@ Not implemented: stale `running` run cleanup after a hard crash.
 | `action` | TEXT | e.g., `connector.created`, `user.invited`, `event.resolved` |
 | `resource_type` | TEXT | |
 | `resource_id` | TEXT | |
-| `changes` | JSONB NULL | Before/after for mutations |
+| `changes` | JSONB NULL | Before/after for mutations. `connector.event_type_definitions.updated` (Runtime Event-Type H1c) records only `old_fence_generation`, `new_fence_generation`, `old_declaration_sha256`, `new_declaration_sha256` (SHA-256 of the canonical `event_type_definitions::text`), `old_event_type_count`, `new_event_type_count`, `added_count`, `removed_count`, the ordinal-sorted `added_event_types` / `removed_event_types` catalog identifiers and `request_id` — never the declaration JSON, `default_*` metadata, configuration, URLs or credentials. Written by `orqentra_api` under its existing INSERT-only grant, in the same transaction as the declaration change |
 | `ip_address` | TEXT NULL | |
 | `created_at` | TIMESTAMPTZ | Immutable — no update or delete |
 

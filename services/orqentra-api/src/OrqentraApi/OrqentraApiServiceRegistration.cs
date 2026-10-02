@@ -188,6 +188,18 @@ public static class OrqentraApiServiceRegistration
             sp => sp.GetRequiredService<PostgresConnectorRepository>());
         services.AddScoped<IConnectorService, ConnectorService>();
 
+        // ── Runtime Event-Type H1c: the declaration replacement guard ─────────
+        // The transactional declaration write is a fourth SEPARATE contract over the same repository (one locked row,
+        // one transaction, the audit insert on the same connection). Each source contributes its own current-plan
+        // source; the generic replacement service resolves it by the persisted identity and names no source.
+        services.AddScoped<IConnectorDeclarationStore>(
+            sp => sp.GetRequiredService<PostgresConnectorRepository>());
+        services.AddScoped<IConnectorCurrentPlanCoverageSource, OrqentraApi.Connectors.Odoo.OdooCurrentPlanCoverageSource>();
+        services.AddScoped<IConnectorCurrentPlanCoverageSource,
+            OrqentraApi.Connectors.Dynamics365BusinessCentral.BusinessCentralCurrentPlanCoverageSource>();
+        services.AddScoped<IConnectorCurrentPlanCoverageSourceResolver, ConnectorCurrentPlanCoverageSourceResolver>();
+        services.AddScoped<IConnectorDeclarationReplacement, ConnectorDeclarationReplacementService>();
+
         // ── Generic (source-neutral) execution persistence, V038 ──────────────
         //
         // THE DISCOVERY STORE IS LIVE (Business Central S4): BusinessCentralDiscoveryExecutor appends to

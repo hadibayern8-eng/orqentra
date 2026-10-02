@@ -157,6 +157,14 @@ public sealed class ConnectorDiscoveryResponse : ConnectorOperationResponse
     [JsonPropertyName("source_version")]
     public string? SourceVersion { get; init; }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — OBSERVATIONAL: is the plan this discovery establishes for the next normal run covered
+    /// by the connector's declaration? Null when no report applies (a failed discovery). Carries only a closed status and
+    /// approved catalog identifiers — never a model, field, configuration, credential or fence generation.
+    /// </summary>
+    [JsonPropertyName("event_type_coverage")]
+    public ConnectorEventTypeCoverageResponse? EventTypeCoverage { get; init; }
+
     public static ConnectorDiscoveryResponse From(
         Guid connectorId, string sourceSystem, ConnectorDiscoveryOutcome outcome) => new()
     {
@@ -171,6 +179,7 @@ public sealed class ConnectorDiscoveryResponse : ConnectorOperationResponse
         EntitiesDiscovered = outcome.EntitiesDiscovered,
         EntitiesRecommendedForSync = outcome.EntitiesRecommendedForSync,
         SourceVersion = outcome.SourceVersion,
+        EventTypeCoverage = ConnectorEventTypeCoverageResponse.From(outcome.EventTypeCoverage),
         Entities = outcome.Entities.Select(e => new ConnectorDiscoveredEntityResponse
         {
             Name = e.Name,
@@ -293,4 +302,43 @@ public sealed class ConnectorBackfillResponse : ConnectorOperationResponse
         FailedRecords = outcome.FailedRecords,
         ItemResults = [.. outcome.ItemResults.Select(ConnectorOperationItemResultDto.From)],
     };
+}
+
+/// <summary>
+/// RUNTIME EVENT-TYPE H1c — the discovery route's observational coverage report.
+///
+/// <c>status</c>: <c>covered</c> | <c>incomplete</c> (some producible type is not declared; the next sync will be
+/// refused until the declaration is widened) | <c>declaration_unusable</c> | <c>undeterminable</c> (the plan could not be
+/// derived from the discovered facts). <c>missing_event_types</c> is the ordinal-sorted list for <c>incomplete</c> and
+/// empty otherwise. Discovery never widens the declaration on the operator's behalf.
+/// </summary>
+public sealed class ConnectorEventTypeCoverageResponse
+{
+    public const string Covered = "covered";
+    public const string Incomplete = "incomplete";
+    public const string DeclarationUnusable = "declaration_unusable";
+    public const string Undeterminable = "undeterminable";
+
+    [JsonPropertyName("status")]
+    public string Status { get; init; } = "";
+
+    [JsonPropertyName("missing_event_types")]
+    public IReadOnlyList<string> MissingEventTypes { get; init; } = [];
+
+    public static ConnectorEventTypeCoverageResponse? From(
+        OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageResult? result) => result is null
+        ? null
+        : new ConnectorEventTypeCoverageResponse
+        {
+            Status = result.Outcome switch
+            {
+                OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageOutcome.Covered => Covered,
+                OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageOutcome.MissingDeclarationTypes => Incomplete,
+                OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageOutcome.UnusableDeclaration => DeclarationUnusable,
+                OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageOutcome.UnableToDetermineCoverage => Undeterminable,
+                _ => throw new ArgumentOutOfRangeException(nameof(result)),
+            },
+            // Already ordinal-sorted by the H1a authority; re-sorted here so the wire order is a property of the DTO.
+            MissingEventTypes = result.MissingEventTypes.Order(StringComparer.Ordinal).ToArray(),
+        };
 }

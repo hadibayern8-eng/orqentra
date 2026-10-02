@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Models;
 using OrqentraApi.Secrets;
 
@@ -10,7 +11,8 @@ public sealed class ConnectorService(
     IConnectorRepository repository,
     IConnectorAdapterResolver adapters,
     IConfiguration configuration,
-    ILogger<ConnectorService> logger) : IConnectorService
+    ILogger<ConnectorService> logger,
+    IConnectorDeclarationReplacement declarations) : IConnectorService
 {
     /// <summary>
     /// The shared registration contract vocabulary for <c>auth_method</c>. Identical — pinned by a
@@ -112,6 +114,11 @@ public sealed class ConnectorService(
 
     public async Task<ConnectorRecord> UpdateAsync(
         Guid connectorId, string organizationId, UpdateConnectorRequest req, CancellationToken ct = default)
+        => await UpdateAsync(connectorId, organizationId, req, new ConnectorDeclarationActor(null, string.Empty), ct);
+
+    public async Task<ConnectorRecord> UpdateAsync(
+        Guid connectorId, string organizationId, UpdateConnectorRequest req,
+        ConnectorDeclarationActor actor, CancellationToken ct = default)
     {
         var record = await RequireOwnedAsync(connectorId, organizationId, ct);
 
@@ -193,10 +200,41 @@ public sealed class ConnectorService(
         if (req.UesMapping is not null)
             AssertNoReservedMetadataKeys(req.UesMapping);
 
+        // ── RUNTIME EVENT-TYPE H1c: A SUPPLIED DECLARATION TAKES THE GUARDED PATH ─────────────────────────────
+        // Everything above (vocabulary, adapter consistency, catalog, required types, shape) has already refused
+        // with 422. What remains is what only the current plan and the database can decide: does the candidate still
+        // cover what the connector's CURRENT NORMAL plan can emit (409 CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE), and
+        // is the replacement lost-update safe and audited in one transaction (409 CONFLICT on a race). The other
+        // supplied fields are written in that same statement — never through the whole-row UpdateAsync, which would
+        // carry this request's stale health, enabled and reserved-mapping values over concurrent writers.
+        if (req.EventTypeDefinitions is not null)
+        {
+            await declarations.ReplaceAsync(organizationId, connectorId, req.EventTypeDefinitions, new ConnectorSuppliedFieldUpdate
+            {
+                AuthMethod = req.AuthMethod,
+                TransportMode = req.TransportMode,
+                PollingIntervalSec = req.PollingIntervalSec,
+                UesMapping = req.UesMapping,
+                RetryPolicy = req.RetryPolicy,
+                RateLimitPolicy = req.RateLimitPolicy,
+                Version = req.Version,
+                BackfillSupported = req.BackfillSupported,
+                IncrementalSyncSupported = req.IncrementalSyncSupported,
+                DataRetentionPolicy = req.DataRetentionPolicy,
+                SyncLogRetentionDays = req.SyncLogRetentionDays,
+            }, actor, ct);
+
+            logger.LogInformation(
+                "Connector updated connector_id={ConnectorId} org={OrganizationId}", connectorId, organizationId);
+
+            return await RequireOwnedAsync(connectorId, organizationId, ct);
+        }
+
+        // Below: event_type_definitions was NOT supplied (the guarded path returned above), so the stored declaration is
+        // untouched — no coverage check, no fence effect, no declaration audit. Unchanged pre-H1c behaviour.
         if (req.AuthMethod           is not null) record.AuthMethod           = req.AuthMethod;
         if (req.TransportMode        is not null) record.TransportMode        = req.TransportMode;
         if (req.PollingIntervalSec   is not null) record.PollingIntervalSec   = req.PollingIntervalSec;
-        if (req.EventTypeDefinitions is not null) record.EventTypeDefinitions = req.EventTypeDefinitions;
         // ues_mapping keeps its documented semantics — null means "no change", and a supplied map
         // fully REPLACES the previous one (so {} clears the event mappings). The only change here
         // is that server-owned reserved entries survive that replacement: they are not UES

@@ -97,6 +97,11 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
             ConnectorEventTypeCoverageIncompleteException cov => (StatusCodes.Status409Conflict,
                 [new ApiError(cov.ErrorCode, cov.Message)]),
 
+            // RUNTIME EVENT-TYPE H1c. A PUT whose event_type_definitions would no longer cover what the connector's
+            // CURRENT NORMAL plan can emit. The same code and status as the run refusal (D-H1-2); nothing was written.
+            ConnectorDeclarationCoverageIncompleteException dcov => (StatusCodes.Status409Conflict,
+                [new ApiError(dcov.ErrorCode, dcov.Message)]),
+
             ValidationException ve => (StatusCodes.Status422UnprocessableEntity,
                 [new ApiError("VALIDATION_ERROR", ve.Message)]),
 

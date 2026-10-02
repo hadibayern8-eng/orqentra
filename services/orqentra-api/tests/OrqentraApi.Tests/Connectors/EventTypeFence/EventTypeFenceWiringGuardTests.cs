@@ -63,7 +63,21 @@ public sealed class EventTypeFenceWiringGuardTests
         Regex.IsMatch(repository,
                 @"c\.event_type_fence_generation\s+AS event_type_fence_generation,\s+c\.event_type_definitions::text\s+AS event_type_definitions\s+FROM connectors c\s+WHERE c\.id = @id AND c\.organization_id = @org_id")
             .Should().BeTrue("the generation and the declaration are ONE row observation");
-        Regex.Matches(repository, @"event_type_fence_generation\s+AS").Count.Should().Be(1, "no second generation read");
+        // H1c: the declaration replacement reads the generation ONLY as its compare-and-set token, inside its own locked
+        // transaction (the lock read and the trigger's RETURNING) - it never makes a fence and never writes it.
+        var h1cStart = repository.IndexOf("// -- Event-type declaration replacement (IConnectorDeclarationStore", StringComparison.Ordinal);
+        var h1cEnd = repository.IndexOf("// -- Runtime health (IConnectorHealthWriter)", StringComparison.Ordinal);
+        h1cStart.Should().BeGreaterThan(0);
+        h1cEnd.Should().BeGreaterThan(h1cStart);
+        var h1c = repository[h1cStart..h1cEnd];
+        var outside = repository[..h1cStart] + repository[h1cEnd..];
+        Regex.Matches(outside, @"event_type_fence_generation\s+AS").Count.Should().Be(1, "no second generation read outside H1c");
+        Regex.Matches(h1c, @"event_type_fence_generation\s+AS").Count.Should().Be(2, "H1c: the locked read and the RETURNING of V042's result");
+        // A SET-list assignment is unqualified (PostgreSQL forbids an alias there); the only legal use is the
+        // alias-qualified WHERE comparison.
+        Regex.IsMatch(h1c, @"(?<!c\.)\bevent_type_fence_generation\s*=").Should().BeFalse(
+            "only V042 writes the generation; H1c compares it in WHERE and reads it back");
+        h1c.Should().NotContain("connector_event_type_declaration_generations", "only V042 writes the history");
 
         var eligibility = Src("Connectors", "Framework", "Execution", "ConnectorExecutionEligibilityService.cs");
         Regex.Matches(eligibility, @"GetOwnershipRowAsync\(").Count.Should().Be(1);

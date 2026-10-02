@@ -130,6 +130,13 @@ public sealed record ConnectorDiscoveryOutcome : ConnectorOperationOutcome
     public int EntitiesDiscovered { get; init; }
     public int EntitiesRecommendedForSync { get; init; }
     public string? SourceVersion { get; init; }
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — OBSERVATIONAL: does the connector's declaration cover the plan this discovery
+    /// establishes for the next normal execution? Null when no report applies (a failed or refused discovery — no
+    /// coverage result is ever fabricated). Never mutates the declaration, the fence, the connector or its health.
+    /// </summary>
+    public global::OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageResult? EventTypeCoverage { get; init; }
 }
 
 public sealed record ConnectorSyncRequest

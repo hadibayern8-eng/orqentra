@@ -3,6 +3,7 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 using OrqentraApi.Connectors.Framework.Configuration;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Models;
 
 namespace OrqentraApi.Connectors;
@@ -21,7 +22,7 @@ namespace OrqentraApi.Connectors;
 /// the UPDATE below name their columns explicitly and none of them names a configuration column.
 /// </summary>
 public sealed class PostgresConnectorRepository(IConfiguration config)
-    : IConnectorRepository, IConnectorConfigurationRepository, IConnectorHealthWriter
+    : IConnectorRepository, IConnectorConfigurationRepository, IConnectorHealthWriter, IConnectorDeclarationStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new();
 
@@ -87,6 +88,10 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         await SetOrgContextAsync(conn, orgGuid, ct);
         using var cmd = conn.CreateCommand();
 
+        // event_type_definitions is DELIBERATELY ABSENT (Runtime Event-Type H1c). The declaration is written only by
+        // TryReplaceDeclarationAsync — coverage-checked, CAS-guarded and audited. Naming it here would let any whole-row
+        // write (a declaration-free PUT, enable, disable) carry its earlier read back over a committed replacement:
+        // V042 would see the revert as a widening, keep the generation, and nothing would be audited.
         cmd.CommandText = @"
             UPDATE connectors SET
                 connector_type            = @connector_type,
@@ -95,7 +100,6 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                 auth_method               = @auth_method,
                 transport_mode            = @transport_mode,
                 polling_interval_sec      = @polling_interval_sec,
-                event_type_definitions    = @event_type_defs,
                 ues_mapping               = @ues_mapping,
                 retry_policy              = @retry_policy,
                 rate_limit_policy         = @rate_limit_policy,
@@ -1054,6 +1058,238 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         // out of date in exactly the same way.
         return ConnectorConfigurationWriteOutcome.Conflict(observed);
     }
+
+    // -- Event-type declaration replacement (IConnectorDeclarationStore, Runtime Event-Type H1c) ------------
+    //
+    // ONE CONNECTION, ONE TRANSACTION, ONE ROW LOCK. The declaration, every V042 trigger effect it causes and the
+    // success audit commit together or not at all.
+    //
+    // THE CAS IS THE DECLARATION AND THE FENCE, NOTHING ELSE. The locked row's event_type_definitions::text and
+    // event_type_fence_generation must still be what the operation observed; otherwise a concurrent declaration writer
+    // won and this one is a Conflict. updated_at, health, configuration_revision and every other column are NOT part
+    // of the token, so a health observation or a configuration write never makes a declaration edit fail.
+    //
+    // SUPPLIED FIELDS ONLY. The UPDATE names the declaration plus exactly the descriptive fields the request carried.
+    // It never names a health column, enabled, credential_ref, configuration, verification, pending-mutation or sync
+    // timestamp column, so it cannot carry a stale value over a concurrent writer of those. Server-owned ues_mapping
+    // entries are carried forward from the LOCKED row, not from an earlier read.
+    //
+    // V042 OWNS THE FENCE. Nothing here writes event_type_fence_generation or the history table (this role holds no
+    // history privilege at all). The resulting generation is READ BACK and checked against the change's
+    // classification; a disagreement rolls everything back.
+
+    /// <summary>The audit action of a successful, persisted declaration change.</summary>
+    public const string DeclarationUpdatedAuditAction = "connector.event_type_definitions.updated";
+
+    private const string DeclarationLockSql = @"
+        SELECT c.event_type_definitions::text                                                    AS declaration,
+               c.event_type_fence_generation                                                     AS generation,
+               encode(sha256(convert_to(c.event_type_definitions::text, 'UTF8')), 'hex')         AS declaration_sha256,
+               (@candidate::jsonb)::text = c.event_type_definitions::text                          AS unchanged
+          FROM connectors c
+         WHERE c.id = @id AND c.organization_id = @org_id
+           FOR UPDATE";
+
+    private static readonly string[] ReservedUesMappingKeys = [.. ReservedConnectorMetadataKeys.All.Order(StringComparer.Ordinal)];
+
+    public async Task<ConnectorDeclarationReplacementOutcome> TryReplaceDeclarationAsync(
+        ConnectorDeclarationReplacementCommand command, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        if (!Guid.TryParse(command.OrganizationId, out var orgGuid))
+            return ConnectorDeclarationReplacementOutcome.NotFound();
+
+        await using var conn = CreateConnection();
+        await conn.OpenAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        // Transaction-local tenant context: V042's record trigger inherits it and refuses a mismatch.
+        await using (var ctx = new NpgsqlCommand("SELECT set_config('app.current_organization_id', @org, true)", conn, tx))
+        {
+            ctx.Parameters.AddWithValue("@org", NpgsqlDbType.Text, orgGuid.ToString());
+            await ctx.ExecuteNonQueryAsync(ct);
+        }
+
+        // ── 1. LOCK AND OBSERVE ────────────────────────────────────────────────────────────────────────────────
+        string? lockedDeclaration;
+        long lockedGeneration;
+        string oldSha;
+        bool unchanged;
+        await using (var lockCmd = new NpgsqlCommand(DeclarationLockSql, conn, tx))
+        {
+            lockCmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, command.ConnectorId);
+            lockCmd.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+            lockCmd.Parameters.AddWithValue("@candidate", NpgsqlDbType.Text, command.CandidateDeclarationJson);
+            await using var reader = await lockCmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+                return ConnectorDeclarationReplacementOutcome.NotFound(); // the transaction rolls back on dispose
+
+            lockedDeclaration = reader.IsDBNull(0) ? null : reader.GetString(0);
+            lockedGeneration = reader.GetInt64(1);
+            oldSha = reader.GetString(2);
+            unchanged = reader.GetBoolean(3);
+        }
+
+        // ── 2. CAS: still the declaration and fence this operation observed? ────────────────────────────────────
+        if (!string.Equals(lockedDeclaration, command.ObservedDeclarationJson, StringComparison.Ordinal)
+            || lockedGeneration != command.ObservedGeneration)
+        {
+            return ConnectorDeclarationReplacementOutcome.Conflicted();
+        }
+
+        // ── 3. THE SUPPLIED-FIELD UPDATE (V042's triggers fire here) ────────────────────────────────────────────
+        long newGeneration;
+        string newSha;
+        await using (var update = new NpgsqlCommand { Connection = conn, Transaction = tx })
+        {
+            var sets = new List<string> { "event_type_definitions = @candidate::jsonb" };
+            BindSuppliedFields(update, command.OtherFields, sets);
+
+            update.CommandText = $@"
+                UPDATE connectors c SET
+                    {string.Join(",\n                    ", sets)}
+                 WHERE c.id = @id AND c.organization_id = @org_id
+                   AND c.event_type_definitions::text = @observed
+                   AND c.event_type_fence_generation  = @observed_generation
+                RETURNING c.event_type_fence_generation                                             AS generation,
+                          encode(sha256(convert_to(c.event_type_definitions::text, 'UTF8')), 'hex') AS declaration_sha256";
+            update.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, command.ConnectorId);
+            update.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+            update.Parameters.AddWithValue("@candidate", NpgsqlDbType.Text, command.CandidateDeclarationJson);
+            update.Parameters.AddWithValue("@observed", NpgsqlDbType.Text, (object?)lockedDeclaration ?? DBNull.Value);
+            update.Parameters.AddWithValue("@observed_generation", NpgsqlDbType.Bigint, lockedGeneration);
+
+            await using var reader = await update.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+                return ConnectorDeclarationReplacementOutcome.Conflicted();
+            newGeneration = reader.GetInt64(0);
+            newSha = reader.GetString(1);
+        }
+
+        // ── 4. VERIFY WHAT V042 DID ─────────────────────────────────────────────────────────────────────────────
+        var expected = unchanged
+            ? lockedGeneration
+            : lockedGeneration + (command.ExpectGenerationAdvance ? 1 : 0);
+        if (newGeneration != expected)
+            throw new ConnectorDeclarationFenceInvariantException(); // disposal rolls back every effect
+
+        if (unchanged)
+        {
+            // The exact stored declaration: no history change, no generation change, no audit. Other supplied fields
+            // (if any) still apply, exactly as a PUT without a declaration would.
+            await tx.CommitAsync(ct);
+            return new ConnectorDeclarationReplacementOutcome(
+                ConnectorDeclarationReplacementStatus.DeclarationUnchanged, lockedGeneration, newGeneration);
+        }
+
+        // ── 5. THE SUCCESS AUDIT, SAME CONNECTION, SAME TRANSACTION ─────────────────────────────────────────────
+        // Safe facts only: generations, canonical-text hashes, counts and the approved catalog identifiers. Never the
+        // declaration JSON, its default_* metadata, configuration, URLs or credentials.
+        var audit = command.Audit;
+        var changes = JsonSerializer.Serialize(new
+        {
+            old_fence_generation = lockedGeneration,
+            new_fence_generation = newGeneration,
+            old_declaration_sha256 = oldSha,
+            new_declaration_sha256 = newSha,
+            old_event_type_count = audit.OldEventTypeCount,
+            new_event_type_count = audit.NewEventTypeCount,
+            added_count = audit.AddedEventTypes.Count,
+            removed_count = audit.RemovedEventTypes.Count,
+            added_event_types = audit.AddedEventTypes,
+            removed_event_types = audit.RemovedEventTypes,
+            request_id = audit.Actor.RequestId,
+        });
+
+        await using (var insert = new NpgsqlCommand(@"
+                INSERT INTO audit_log
+                    (organization_id, actor_user_id, action, resource_type, resource_id, changes)
+                VALUES
+                    (@org_id, @actor, @action, 'connector', @resource_id, @changes::jsonb)", conn, tx))
+        {
+            insert.Parameters.AddWithValue("@org_id", NpgsqlDbType.Uuid, orgGuid);
+            insert.Parameters.Add(new NpgsqlParameter("@actor", NpgsqlDbType.Uuid)
+            {
+                Value = Guid.TryParse(audit.Actor.UserId, out var actorGuid) ? actorGuid : DBNull.Value,
+            });
+            insert.Parameters.AddWithValue("@action", NpgsqlDbType.Text, DeclarationUpdatedAuditAction);
+            insert.Parameters.AddWithValue("@resource_id", NpgsqlDbType.Text, command.ConnectorId.ToString());
+            insert.Parameters.AddWithValue("@changes", NpgsqlDbType.Text, changes);
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
+        return new ConnectorDeclarationReplacementOutcome(
+            ConnectorDeclarationReplacementStatus.Replaced, lockedGeneration, newGeneration);
+    }
+
+    /// <summary>
+    /// Appends a SET clause for each SUPPLIED descriptive field. Column names are fixed literals here; every value is a
+    /// bound parameter. ues_mapping keeps the PUT's documented semantics — the caller's map replaces the previous one —
+    /// while the server-owned reserved entries are carried forward from the locked row.
+    /// </summary>
+    private static void BindSuppliedFields(NpgsqlCommand cmd, ConnectorSuppliedFieldUpdate f, List<string> sets)
+    {
+        if (f.AuthMethod is not null)
+        {
+            sets.Add("auth_method = @auth_method");
+            cmd.Parameters.AddWithValue("@auth_method", NpgsqlDbType.Text, f.AuthMethod);
+        }
+        if (f.TransportMode is not null)
+        {
+            sets.Add("transport_mode = @transport_mode");
+            cmd.Parameters.AddWithValue("@transport_mode", NpgsqlDbType.Text, f.TransportMode);
+        }
+        if (f.PollingIntervalSec is not null)
+        {
+            sets.Add("polling_interval_sec = @polling_interval_sec");
+            cmd.Parameters.AddWithValue("@polling_interval_sec", NpgsqlDbType.Integer, f.PollingIntervalSec.Value);
+        }
+        if (f.UesMapping is not null)
+        {
+            sets.Add(@"ues_mapping = (@ues_mapping::jsonb) || COALESCE(
+                        (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(c.ues_mapping) e
+                          WHERE e.key = ANY(@reserved_keys)), '{}'::jsonb)");
+            cmd.Parameters.AddWithValue("@ues_mapping", NpgsqlDbType.Text, JsonSerializer.Serialize(f.UesMapping, JsonOpts));
+            cmd.Parameters.AddWithValue("@reserved_keys", NpgsqlDbType.Array | NpgsqlDbType.Text, ReservedUesMappingKeys);
+        }
+        if (f.RetryPolicy is not null)
+        {
+            sets.Add("retry_policy = @retry_policy::jsonb");
+            cmd.Parameters.AddWithValue("@retry_policy", NpgsqlDbType.Text, JsonSerializer.Serialize(f.RetryPolicy, JsonOpts));
+        }
+        if (f.RateLimitPolicy is not null)
+        {
+            sets.Add("rate_limit_policy = @rate_limit_policy::jsonb");
+            cmd.Parameters.AddWithValue("@rate_limit_policy", NpgsqlDbType.Text, JsonSerializer.Serialize(f.RateLimitPolicy, JsonOpts));
+        }
+        if (f.Version is not null)
+        {
+            sets.Add("version = @version");
+            cmd.Parameters.AddWithValue("@version", NpgsqlDbType.Text, f.Version);
+        }
+        if (f.BackfillSupported is not null)
+        {
+            sets.Add("backfill_supported = @backfill_supported");
+            cmd.Parameters.AddWithValue("@backfill_supported", NpgsqlDbType.Boolean, f.BackfillSupported.Value);
+        }
+        if (f.IncrementalSyncSupported is not null)
+        {
+            sets.Add("incremental_sync_supported = @incremental_sync_supported");
+            cmd.Parameters.AddWithValue("@incremental_sync_supported", NpgsqlDbType.Boolean, f.IncrementalSyncSupported.Value);
+        }
+        if (f.DataRetentionPolicy is not null)
+        {
+            sets.Add("data_retention_policy = @data_retention_policy");
+            cmd.Parameters.AddWithValue("@data_retention_policy", NpgsqlDbType.Text, f.DataRetentionPolicy);
+        }
+        if (f.SyncLogRetentionDays is not null)
+        {
+            sets.Add("sync_log_retention_days = @sync_log_retention_days");
+            cmd.Parameters.AddWithValue("@sync_log_retention_days", NpgsqlDbType.Integer, f.SyncLogRetentionDays.Value);
+        }
+    }
+
 // -- Runtime health (IConnectorHealthWriter) --------------------------------
     //
     // FIVE COLUMNS, NAMED EXPLICITLY, AND NEVER A SIXTH. Each statement below writes only from
@@ -1204,4 +1440,5 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
 
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
+
 }

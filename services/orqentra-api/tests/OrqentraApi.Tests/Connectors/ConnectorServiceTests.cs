@@ -25,7 +25,7 @@ public sealed class ConnectorServiceTests
     private static ConnectorService BuildService(out InMemoryConnectorRepository repo)
     {
         repo = new InMemoryConnectorRepository();
-        return new ConnectorService(repo, BuildResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance);
+        return new ConnectorService(repo, BuildResolver(), OrqentraApi.Tests.Secrets.TestVaultConfig.Build(), NullLogger<ConnectorService>.Instance, new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(repo));
     }
 
     /// <summary>

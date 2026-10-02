@@ -260,6 +260,28 @@ public sealed class OdooDiscoveryCutoverTests
         rig.Snapshots.SnapshotCount.Should().Be(1);
     }
 
+    /// <summary>
+    /// Runtime Event-Type H1c: the real chain reports the NEXT normal run's coverage, judged against the declaration the
+    /// gate read (this rig's connector declares nothing, so the report says so) — and a refused run reports none.
+    /// Discovery itself still succeeds: the report is observational.
+    /// </summary>
+    [Fact]
+    public async Task Discovery_ReportsTheNextRunsCoverage_Observationally_AndARefusedRunReportsNone()
+    {
+        var rig = Build();
+
+        var run = await rig.Discovery.RunDiscoveryWithCoverageAsync(rig.Context());
+
+        run.Snapshot.Status.Should().Be("success");
+        run.EventTypeCoverage!.Outcome.Should().Be(
+            OrqentraApi.Connectors.Framework.EventTypeCoverage.EventTypeCoverageOutcome.UnusableDeclaration);
+
+        var blocked = Build(revision: 6, verified: 5);
+        var refused = await blocked.Discovery.RunDiscoveryWithCoverageAsync(blocked.Context());
+        refused.Snapshot.Status.Should().Be("failed");
+        refused.EventTypeCoverage.Should().BeNull();
+    }
+
     // ── 2. BLOCKED: NOTHING IS REACHED ────────────────────────────────────────
 
     public static TheoryData<string, long, long?, bool, bool, int?, string?, string> BlockedShapes() => new()

@@ -472,7 +472,7 @@ public sealed class BusinessCentralDiscoveryRlsTests
         var clientFactory = new BusinessCentralClientFactory(http);
         var snapshots = new CountingSnapshotStore(new PostgresConnectorDiscoverySnapshotRepository(config));
 
-        var registration = new ConnectorService(repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance);
+        var registration = new ConnectorService(repo, BcData.Adapters(), config, NullLogger<ConnectorService>.Instance, OrqentraApi.Tests.Connectors.EventTypeCoverage.DeclarationReplacementTestWiring.ForPostgres(repo, config));
         var configuration = new ConnectorConfigurationService(
             repo, repo, BcData.Providers(), vault,
             new StubCoordinationStore(), new StubConfigurationAudit(),

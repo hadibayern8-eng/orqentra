@@ -59,7 +59,7 @@ public sealed class ReservedConnectorMetadataTests(ApiWebApplicationFactory fact
         repo = new InMemoryConnectorRepository();
         return new ConnectorService(repo, Resolver(),
             OrqentraApi.Tests.Secrets.TestVaultConfig.Build(),
-            NullLogger<ConnectorService>.Instance);
+            NullLogger<ConnectorService>.Instance, new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(repo));
     }
 
     /// <summary>Registers a connector and gives it a server-owned config entry, as Odoo configure would.</summary>

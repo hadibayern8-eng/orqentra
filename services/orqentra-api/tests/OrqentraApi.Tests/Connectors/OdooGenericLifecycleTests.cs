@@ -45,7 +45,7 @@ public sealed class OdooGenericLifecycleTests
             [new OdooConnectorAdapter(null!, null!, null!, null!)]);
 
         return new Rig(
-            new ConnectorService(repo, adapters, cfg, NullLogger<ConnectorService>.Instance),
+            new ConnectorService(repo, adapters, cfg, NullLogger<ConnectorService>.Instance, new OrqentraApi.Tests.Connectors.EventTypeCoverage.InMemoryConnectorDeclarationReplacement(repo)),
             config, repo, resolver, new InMemorySecretStore());
     }
 

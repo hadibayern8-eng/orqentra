@@ -844,6 +844,17 @@ rotate-password | verify-role`):
   group's committed Kafka offsets (exact BigInt; cluster id, topic set, partition set and group must match the
   artifact; corrupt artifacts, missing offsets and Kafka errors refuse). There is no force, skip or environment
   bypass. The artifact holds no secret (no broker address or credential).
+- **H1c (DONE in committed source; NOT DEPLOYED):** a declaration replacement is tenant-bound end to end (RLS +
+  explicit `organization_id` predicates + transaction-local context, which V042's history trigger also checks); a
+  foreign connector is the same 404 as a missing one. Its refusal message carries only the closed reason and catalog
+  identifiers — never model names, configuration, URLs, credentials, the submitted or stored declaration, a fence
+  generation or a hash — and submitted unsafe values are not echoed (422 stays 422). The success audit
+  (`connector.event_type_definitions.updated`) holds only generations, canonical-text hashes, counts, the added/removed
+  catalog identifiers and the request id, is written in the same transaction (an audit failure rolls back the change),
+  and is the only record of the change; no response, log or audit ever includes the raw declaration, `default_*`
+  metadata, configuration, credentials, `source_raw` or discovery model fields. The API role gains no privilege: it
+  never reads or writes the declaration history. The discovery `event_type_coverage` report exposes only the same
+  closed status and catalog identifiers.
 - **H1c-F3 (DONE in committed source; NOT DEPLOYED):** the fence is protocol state derived ONLY from the persisted
   connector row, in the same tenant-scoped ownership statement as the declaration. No request header, body field,
   query parameter or configuration value can produce or override it (a forged header and body canary are proved

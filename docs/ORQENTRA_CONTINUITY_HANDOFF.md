@@ -156,15 +156,22 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > Kafka offset barrier (`scripts/validate-runtime.ps1 -Action barrier-capture` / `barrier-status`) is proven drained;
 > **no live barrier has been captured.** F3/F4/F5 are NOT DEPLOYED.
 >
-> **WHAT IS NEXT?** **H1c — declaration replacement guard + audit + discovery coverage report**. **It requires
-> separate, explicit authorization**, which nothing here grants.
+> Then **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY COVERAGE REPORT — DONE + PUSHED in committed source,
+> NOT DEPLOYED**: a PUT that supplies `event_type_definitions` must still cover the connector's current normal plan
+> (else 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, nothing written) and is written, fenced by V042 and audited
+> (`connector.event_type_definitions.updated`) in one transaction with a declaration+generation CAS (stale writer →
+> 409 `CONFLICT`). Discovery reports `event_type_coverage` without changing anything. F3/F4/F5/H1c are NOT DEPLOYED;
+> V042 is not applied to real development.
+>
+> **WHAT IS NEXT?** **H1d — FLEET COVERAGE PREFLIGHT**. **It requires separate, explicit authorization**, which
+> nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
 > never been run against real development. H1a and H1b are DONE (run admission guarded in committed source); H1c
-> (declaration replacement / in-flight narrowing — the F1–F5 fence is DONE in committed source; the guarded replacement
-> PUT, its audit and the discovery coverage report are NEXT), H1d and the H1
-> closeout are NOT STARTED. The E6
+> (declaration replacement / in-flight narrowing — the F1–F5 fence, the guarded replacement PUT, its audit and the
+> discovery coverage report are DONE in committed source, NOT DEPLOYED); H1d is NEXT and the H1
+> closeout is NOT STARTED. The E6
 > real-development cutover is BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified (D4).
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
@@ -329,8 +336,9 @@ Event-type workstream
            H1c-F3 API fence propagation       DONE + PUSHED — committed source only, NOT DEPLOYED (never activate alone)
            H1c-F4 ingest fence enforcement    DONE + PUSHED — committed source only, NOT DEPLOYED (never activate without F5)
            H1c-F5 validate generation-bound   DONE + PUSHED — committed source only, NOT DEPLOYED (activation gated on the drained pre-F4 raw barrier)
-           H1c declaration replacement        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (row lock + CAS + audit + discovery coverage report)
-           H1d / H1e                          NOT STARTED (fleet coverage preflight, closeout)
+           H1c declaration replacement        DONE + PUSHED — committed source only, NOT DEPLOYED (coverage + lock + CAS + audit + discovery report)
+           H1d fleet coverage preflight       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1e closeout                       NOT STARTED
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -8390,8 +8398,26 @@ permissive placeholders.
     contacted.** E6 OPERATIONAL REQUIREMENT: legacy ingest quiesced → barrier captured → F4 ingest authoritative → old
     validate drains → F5 activates; never a rolling old+F4 ingest state after capture; never reset the validate group
     offsets in between.
-37. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1c — declaration replacement guard + audit + discovery
-    coverage report** (row lock, CAS replacement, `event_type_definitions.updated` audit). H1d, the H1 closeout and E6
+37. **H1c — DECLARATION REPLACEMENT GUARD + AUDIT + DISCOVERY COVERAGE REPORT — DONE + PUSHED, NOT DEPLOYED**
+    (`feat: guard event type declaration replacement`). A PUT that supplies `event_type_definitions` runs the existing
+    422 validation, a strict parse, then coverage against the connector's CURRENT NORMAL plan (per-adapter
+    `IConnectorCurrentPlanCoverageSource`: Odoo = the latest snapshot's plan or the `sale.order` fallback; Business
+    Central = the stored stream toggles) — under-cover is 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` with nothing
+    written and no health write — then ONE transaction: tenant-scoped row lock, CAS on the observed declaration text
+    AND fence generation, an UPDATE of the declaration plus only the supplied fields (reserved `ues_mapping` carried
+    from the locked row), V042's triggers (widen / same set keep the generation, narrow / mixed advance it by one,
+    exact no-op changes nothing), the resulting generation verified, the `connector.event_type_definitions.updated`
+    audit (generations, hashes, counts, added/removed identifiers, request id — never the declaration or its
+    metadata), COMMIT; an audit failure rolls back everything. A stale writer (including ABA and a row-lock waiter) →
+    409 `CONFLICT`; health writes never conflict. The whole-row `UpdateAsync` no longer writes
+    `event_type_definitions`, so a declaration-free PUT / enable / disable cannot revert a replacement. Discovery
+    returns an observational `event_type_coverage` (`covered` | `incomplete` | `declaration_unusable` |
+    `undeterminable`) for the next normal run, judged against the declaration the gate already read; it never
+    mutates anything. No run coordination of any kind. Proofs: disposable V042 cluster as the literal
+    `orqentra_api` role — H1c live suite 18/18, every Tenancy real-PostgreSQL suite 392/392 (0 skipped); 21 mutation probes, all caught on valid runs (12 unit/guard, 9 on real PostgreSQL; L09 first SURVIVED — RLS masked the lock read's explicit tenant predicate — until an RLS-bypassing test was added);
+    API aggregate 4188 passed / 0 failed / 440 env-gated skipped (validate 688, ingest 455 unchanged). V042 unchanged; no V043; no grant change. **Nothing deployed; real development
+    not contacted; no live barrier captured.**
+38. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1d — FLEET COVERAGE PREFLIGHT**. The H1 closeout and E6
     remain BLOCKED.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector

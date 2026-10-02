@@ -206,7 +206,8 @@ public sealed class OdooConnectorAdapter(
         // both. RequireConnectorId still runs so an id-less context fails at this boundary with the
         // adapter's own message rather than deeper in the generic layer.
         RequireConnectorId(context);
-        var snapshot = await discoveryService.RunDiscoveryAsync(context, ct);
+        var discovered = await discoveryService.RunDiscoveryWithCoverageAsync(context, ct);
+        var snapshot = discovered.Snapshot;
 
         // Odoo groups models by functional domain. Flattened to generic entities, keeping the
         // domain as the generic Group so the grouping is not lost. The mapping itself lives in
@@ -228,6 +229,7 @@ public sealed class OdooConnectorAdapter(
             EntitiesDiscovered = entities.Count,
             EntitiesRecommendedForSync = entities.Count(e => e.RecommendedForSync),
             SourceVersion = snapshot.OdooVersion,
+            EventTypeCoverage = discovered.EventTypeCoverage,
         };
     }
 

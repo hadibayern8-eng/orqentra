@@ -1,4 +1,5 @@
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
 using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Outbound;
 using OrqentraApi.Secrets;
@@ -34,7 +35,8 @@ public sealed class OdooDiscoveryExecutor(
     IOdooDiscoveryRepository discoveryRepo,
     ILogger<OdooDiscoveryExecutor> logger,
     OdooHttpDeadlines? httpDeadlines = null)
-    : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>
+    : IConnectorOperationExecutor<OdooRuntimeConfiguration, OdooDiscoveryRequest, OdooDiscoverySnapshot>,
+      IConnectorNextRunPlanReporter<OdooRuntimeConfiguration, OdooDiscoverySnapshot>
 {
     /// <summary>The transport bounds (Item 11, O2b). Injected so a test can drive millisecond budgets.</summary>
     private readonly OdooHttpDeadlines _deadlines = httpDeadlines ?? OdooHttpDeadlines.Default;
@@ -201,6 +203,18 @@ public sealed class OdooDiscoveryExecutor(
         OdooDiscoveryRequest request,
         CancellationToken ct = default)
         => Task.FromResult(ConnectorRunPlan<OdooDiscoveryRequest>.NonEmitting(request));
+
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1c — the plan THIS snapshot gives the next normal sync: exactly what H1b will freeze from it
+    /// (<see cref="OdooSyncPlan.FromSnapshot"/>), and its producible set (models without an adapter contribute nothing).
+    /// A FAILED discovery reports nothing: no coverage result is fabricated from an unsuccessful refresh.
+    /// </summary>
+    public ProducibleEventTypes? NextNormalRunPlan(OdooRuntimeConfiguration configuration, OdooDiscoverySnapshot result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (string.Equals(result.Status, "failed", StringComparison.Ordinal)) return null;
+        return OdooProducibleEventTypes.ForFrozenPlan(OdooSyncPlan.FromSnapshot(result).TargetModels).Producible;
+    }
 
     public async Task<OdooDiscoverySnapshot> ExecuteAsync(
         ConnectorExecutionContext context,

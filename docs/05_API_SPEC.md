@@ -279,6 +279,27 @@ declaration. Both backfill routes answer 409 (the legacy route's 400 `BACKFILL_F
 only). A refused backfill's `backfill_started` request audit is still written, before eligibility. Distinct from
 `CONNECTOR_UNKNOWN_EVENT_TYPE`, which is validate's per-event pipeline refusal. Registered in `contracts/error-codes.md`.
 
+**Declaration replacement guard (Runtime Event-Type H1c — committed source, NOT DEPLOYED).** `PUT /v1/connectors/{id}`
+without `event_type_definitions` is unchanged (no coverage check, no fence effect, no declaration audit). With it, in
+order: the existing 422 validation (shape, catalog, required types) — still 422; then coverage against the connector's
+CURRENT NORMAL plan (Odoo: the latest discovery snapshot's recommended and accessible models, or the `sale.order`
+fallback; Business Central: the streams the stored configuration enables) — a candidate that does not cover it is
+**409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`** with the closed reason and the missing identifiers, ordinal-sorted,
+and NOTHING is written (no field, generation, history, audit or health change); then one transaction that writes the
+declaration and the other supplied fields, lets V042 keep (widening, same set) or advance (narrowing, mixed) the fence
+generation, and audits `connector.event_type_definitions.updated`. An exact no-op changes nothing and is not audited.
+A writer whose observed declaration/generation was changed first by another request gets the existing **409 `CONFLICT`**
+and writes nothing; health writes never cause it. The update never waits for, queries or blocks on a running sync: a
+run admitted under the old generation is refused by ingest at its next dispatch. The response is the connector as
+before; no generation, hash or history is ever exposed.
+
+**Discovery coverage report (H1c).** `POST /v1/connectors/{id}/discovery` responses gain `event_type_coverage`
+(`null` when the discovery was refused or failed): `{"status": "covered" | "incomplete" | "declaration_unusable" |
+"undeterminable", "missing_event_types": [...]}` — whether the stored declaration covers the plan the NEXT normal sync
+would run. Purely observational: discovery never changes the declaration, the fence, `enabled` or health because of it,
+and an `incomplete` report does not fail the discovery. The legacy `POST /v1/connectors/odoo/discovery/run` route is
+unchanged and carries no report.
+
 **Event-type fence (Runtime Event-Type H1c-F1 design; V042 persistence H1c-F2; API propagation H1c-F3, ingest enforcement H1c-F4 and validate generation-bound enforcement H1c-F5 DONE in committed source, NOT DEPLOYED).** No public route or response changes for F5: validate is a Kafka consumer, and an event refused for an unknown generation surfaces only as the existing pipeline DLQ code `CONNECTOR_UNKNOWN_EVENT_TYPE` (detail `connector_contract`). orqentra-ingest's internal `POST /v1/events` now REQUIRES exactly one `X-Orqentra-Event-Type-Fence` and answers every fence defect (missing, repeated, malformed, stale, future) with one fixed `409 {"statusCode":409,"message":"Conflict","error":"event_type_fence_rejected"}` — only after authentication (401) and binding (403/400/503) succeed, and before any Kafka publish; 409 is reserved for this on that endpoint. No public route, request or response changed: a caller cannot supply, select or see a fence — an inbound `X-Orqentra-Event-Type-Fence` header or fence-like body field is ignored (proved by test). Internally, every API → ingest `POST /v1/events` now carries exactly one `X-Orqentra-Event-Type-Fence: <base-10 generation>` from the run's admission, and the API treats ingest 409 as the fence refusal (`FenceRejected`, definitely not sent: the run stops with `event_type_fence_superseded`). V042 changes no route and no response: the generation is database-maintained, and a PUT that would set it is impossible (no API field maps to it). The API → ingest raw-event request would
 carry `X-Orqentra-Event-Type-Fence: <generation>` from the run's admission; ingest would answer 409 (fixed body, no raw
 publish) to a stale, unknown, missing or malformed fence, and the API would end that run with a closed "event-type fence

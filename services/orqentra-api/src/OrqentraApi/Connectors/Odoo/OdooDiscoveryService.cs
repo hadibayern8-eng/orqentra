@@ -46,6 +46,14 @@ public sealed class OdooDiscoveryService(
     /// </summary>
     public async Task<OdooDiscoverySnapshot> RunDiscoveryAsync(
         ConnectorExecutionContext context, CancellationToken ct = default)
+        => (await RunDiscoveryWithCoverageAsync(context, ct)).Snapshot;
+
+    /// <summary>
+    /// The one orchestrated discovery run, carrying the orchestrator's OBSERVATIONAL next-run coverage (Runtime
+    /// Event-Type H1c). A refused run reports none: no coverage result is fabricated for a discovery that did not run.
+    /// </summary>
+    public async Task<OdooDiscoveryRunOutcome> RunDiscoveryWithCoverageAsync(
+        ConnectorExecutionContext context, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(context);
 
@@ -72,11 +80,11 @@ public sealed class OdooDiscoveryService(
         // reason is the generic layer's own bounded diagnostic, which carries the same wording the
         // previous resolver produced for every reachable state.
         if (!run.Ran)
-            return OdooDiscoverySnapshotFactory.Failed(
+            return new(OdooDiscoverySnapshotFactory.Failed(
                 context.OrganizationId, connectorId,
-                run.Reason ?? "Configuration is not eligible for execution.");
+                run.Reason ?? "Configuration is not eligible for execution."), null);
 
-        return run.Result!;
+        return new(run.Result!, run.EventTypeCoverage);
     }
 
     // The persisted READS (GetLatestSnapshotAsync, GetSyncPlanAsync) served only the source-wide GET
