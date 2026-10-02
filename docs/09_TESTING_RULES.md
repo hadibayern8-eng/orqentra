@@ -452,6 +452,16 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   assert the audit JSON carries no metadata canary.
 - **Seed a fresh connector id per test**, catalog-valid, through the fixture gate.
 
+### Closing a multi-slice program (runtime event-type H1 closeout)
+
+- **A closeout is a fresh, sequential gate from a clean baseline**: every committed harness, every service suite, the
+  focused suites per slice, and the full API aggregate TWICE from a clean bin/obj rebuild — nothing else running.
+  Any assertion failure blocks the closeout; it is never rerun alone and called green. The H1 closeout's first
+  attempt was blocked exactly this way and closed only after a separate tests-only remediation and a full rerun.
+- **Account for every skip** by naming the dedicated harness that exercised it.
+- **Generated gate drivers are code too**: a driver line that never launched its harness (e.g. a path mangled into
+  an escape sequence) is NOT a result — rerun that harness from a verified command and record both facts.
+
 ### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
 
 - **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**

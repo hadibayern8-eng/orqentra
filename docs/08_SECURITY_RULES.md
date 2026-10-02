@@ -844,7 +844,12 @@ rotate-password | verify-role`):
   group's committed Kafka offsets (exact BigInt; cluster id, topic set, partition set and group must match the
   artifact; corrupt artifacts, missing offsets and Kafka errors refuse). There is no force, skip or environment
   bypass. The artifact holds no secret (no broker address or credential).
-- **H1d (DONE in committed source; the real-development fleet scan has NOT been run):** the fleet coverage
+- **Runtime Event-Type H1 — DONE + VERIFIED (2026-10-03), NOT DEPLOYED.** The closeout re-verified: no credential,
+  declaration, configuration or fence-generation logging; no caller-controlled fence; no cross-tenant generation
+  oracle; no BYPASSRLS runtime role; validate history access column-scoped (no table-level SELECT, no write); no
+  runtime history writer; no allow-all declaration; no barrier bypass. Live provisioning (fence owner, V042, validate
+  F5 grants and credential) and activation are E6 only.
+- **H1d (DONE in committed source; the real-development fleet scan has since PASSED, 2026-10-02):** the fleet coverage
   preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
   READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —
   it would see zero rows and report a false pass), no new role or grant, and no Vault, vendor, discovery, run,
