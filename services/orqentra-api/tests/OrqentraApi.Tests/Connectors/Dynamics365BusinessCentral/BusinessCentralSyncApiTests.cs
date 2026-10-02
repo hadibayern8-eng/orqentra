@@ -25,6 +25,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// and the ingest boundary. The capability gate, admission, claims, checkpoints and the status policy are
 /// all the real ones.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralSyncApiTests
 {
     private const string OrgA = "0bcd0000-0000-4000-8000-0000000000a1";

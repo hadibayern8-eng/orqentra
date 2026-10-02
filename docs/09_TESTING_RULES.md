@@ -452,6 +452,23 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   assert the audit JSON carries no metadata canary.
 - **Seed a fresh connector id per test**, catalog-valid, through the fixture gate.
 
+### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
+
+- **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**
+  (`Connectors/WallClockTimingCollection.cs`). Membership is derived, not listed: any test class that constructs a
+  production Business Central or Odoo HTTP client (real `CancelAfter` deadlines against a scripted handler) or waits
+  through `TestStageWaits.ReachAsync` must carry `[Collection(WallClockTimingCollection.Name)]` —
+  `WallClockTimingCollectionGuardTests` fails otherwise. Under the parallel aggregate a starved scheduler can delay a
+  200 ms timer by seconds; serializing the race keeps every deadline and assertion exactly as written. Never widen
+  a deadline, add a retry or skip on slow machines instead, and never disable parallelism assembly-wide.
+- **A spec against a freshly started Kafka broker waits for the resource it is about to measure**: before any
+  refusal test, wait — through the spec's own admin client, on a real signal (an OffsetFetch for every group the
+  test uses succeeds) — for the group coordinator. Never a sleep; never relax the production client's retry budget;
+  never accept "either error or refusal". `barrier.fixture-readiness.spec.ts` pins this for the barrier spec.
+- **Prove a determinism fix the way it failed**: genuinely cold starts (a new broker per run, consecutive, none
+  retried), a stress loop of the affected classes under parallel load reporting every iteration, and full
+  aggregates from clean binaries — never an assertion failure rerun alone and called green.
+
 ### Proving a fleet coverage preflight (runtime event-type H1d)
 
 - **A fleet gate's exit code is only meaningful when the test owns the whole fleet.** The real-PostgreSQL suite

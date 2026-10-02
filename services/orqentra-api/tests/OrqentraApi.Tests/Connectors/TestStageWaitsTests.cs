@@ -11,6 +11,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// progress. Each case is itself bounded, so a regression to an unbounded wait fails this test instead of hanging the
 /// test host.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class TestStageWaitsTests
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(5);

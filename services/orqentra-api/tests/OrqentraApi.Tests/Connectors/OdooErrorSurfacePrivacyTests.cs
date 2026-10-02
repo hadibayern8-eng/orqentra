@@ -33,6 +33,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// exception even when the template itself is spotless. A test that only reads the formatter's output would
 /// pass while the worst leak in the file went straight to the log store.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class OdooErrorSurfacePrivacyTests
 {
     // ── The sentinels ─────────────────────────────────────────────────────────

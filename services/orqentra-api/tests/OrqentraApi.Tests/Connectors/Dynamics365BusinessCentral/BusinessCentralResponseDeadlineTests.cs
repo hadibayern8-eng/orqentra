@@ -26,6 +26,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// production <see cref="BusinessCentralHttpDeadlines"/> seam, so the real code path is exercised and no
 /// test waits ten or fifteen real seconds.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralResponseDeadlineTests
 {
     /// <summary>Short enough to keep the suite fast, long enough not to be flaky.</summary>

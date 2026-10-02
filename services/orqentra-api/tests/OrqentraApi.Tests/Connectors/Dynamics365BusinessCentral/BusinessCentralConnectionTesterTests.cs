@@ -19,6 +19,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// (streak +1), a Vault outage writes NOTHING, and a test connection never advances
 /// last_successful_sync_at.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralConnectionTesterTests
 {
     private const string Org = "0bc30000-0000-4000-8000-0000000000a1";

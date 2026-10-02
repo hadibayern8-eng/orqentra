@@ -30,6 +30,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// lock under real concurrency, tenant isolation under RLS, or persistence — which is why
 /// <c>Tenancy/SyncCutoverLiveRlsTests</c> exists and is mandatory.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class OdooSyncCutoverTests
 {
     private const string OrgId = "5c000000-0000-4000-8000-0000000000a1";

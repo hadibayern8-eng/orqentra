@@ -11,6 +11,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// ITEM 11, O1b — THE PAGING PRIMITIVES ON THEIR OWN: the raw write_date cursor format, the closed terminal prefix,
 /// the scanner's refusal of a source that ignores what it was asked, and each client's handling of an explicit order.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class OdooPagedExtractionTests
 {
     // ══ The source cursor format ═══════════════════════════════════════════════

@@ -11,6 +11,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// Business Central S2 — the company probe: the one Business Central read a connection test performs.
 /// Driven through the production guard pipeline against a scripted handler.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralApiClientTests
 {
     private static (BusinessCentralApiClient Client, RecordingHttpHandler Handler) Build()

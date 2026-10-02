@@ -15,6 +15,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// is another timeout signal with no cool-off guidance. Retrying either would only burn the tenant's
 /// request budget while the same call fails again.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralSyncRetryTests
 {
     private static (BusinessCentralApiClient Client, RecordingHttpHandler Http, RecordingDelay Delay) Build(

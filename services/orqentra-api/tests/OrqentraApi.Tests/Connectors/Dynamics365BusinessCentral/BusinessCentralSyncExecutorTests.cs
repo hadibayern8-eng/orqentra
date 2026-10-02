@@ -20,6 +20,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// and only to an OBSERVED row's timestamp; zero rows moving nothing; and a run status chosen by one
 /// policy rather than by whichever branch ran last.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralSyncExecutorTests
 {
     private const string Org = "0bc90000-0000-4000-8000-0000000000a1";

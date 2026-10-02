@@ -22,6 +22,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// REFERENCE: Microsoft (the HTTP client factory, beneath the real guard), Vault, the configuration store,
 /// the discovery snapshot store, and a health writer that must never be called.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralDiscoveryApiTests
 {
     private const string OrgA = "0bcb0000-0000-4000-8000-0000000000a1";

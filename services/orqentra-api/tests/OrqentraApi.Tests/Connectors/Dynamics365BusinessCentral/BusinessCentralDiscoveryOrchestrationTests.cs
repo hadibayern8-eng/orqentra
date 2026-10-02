@@ -22,6 +22,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// Connection must be allowed to test, and exactly what Discovery must be refused — so the same fixture
 /// state that passes the verification gate is asserted to block discovery before Vault or Microsoft.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralDiscoveryOrchestrationTests
 {
     private const string Org = "0bca0000-0000-4000-8000-0000000000a1";

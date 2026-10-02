@@ -11,6 +11,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// Business Central S2 — the Microsoft Entra client-credentials token request, driven through the
 /// PRODUCTION guard pipeline against a scripted handler. No test here can reach Microsoft.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralTokenClientTests
 {
     private static (BusinessCentralTokenClient Client, RecordingHttpHandler Handler) Build()

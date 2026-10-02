@@ -21,6 +21,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// purpose: no test can mint "this epoch was tested", so the mapping is proven by producing each real
 /// outcome rather than by fabricating one.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralTestConnectionTests
 {
     private const string Org = "0bc40000-0000-4000-8000-0000000000a1";

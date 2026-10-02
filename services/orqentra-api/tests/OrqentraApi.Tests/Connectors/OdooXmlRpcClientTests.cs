@@ -10,6 +10,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// Tests for OdooXmlRpcClient using fake HTTP handlers that return canned XML-RPC responses.
 /// No real Odoo instance required.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class OdooXmlRpcClientTests
 {
     private const string BaseUrl = "https://odoo.example.com";

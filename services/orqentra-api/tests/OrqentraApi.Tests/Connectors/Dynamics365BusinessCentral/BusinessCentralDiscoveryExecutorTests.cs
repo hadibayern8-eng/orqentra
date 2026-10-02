@@ -19,6 +19,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// still complete the discovery; the snapshot records the ADMITTED revision; nothing from a vendor payload
 /// escapes; and discovery writes no health (the executor has no way to).
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralDiscoveryExecutorTests
 {
     private const string Org = "0bc80000-0000-4000-8000-0000000000a1";

@@ -22,6 +22,7 @@ namespace OrqentraApi.Tests.Connectors;
 /// over-length body is refused before a byte is read, and a body that declares nothing is refused by what
 /// actually arrives.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class OdooTransportBoundsTests
 {
     private const string BaseUrl = "https://odoo.example.com";

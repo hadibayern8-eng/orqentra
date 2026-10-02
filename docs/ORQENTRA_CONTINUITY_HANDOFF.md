@@ -173,15 +173,21 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > identical before and after. V042 is still NOT APPLIED to real development; F3/F4/F5 are still NOT DEPLOYED; no
 > live Kafka barrier has been captured.
 >
-> **WHAT IS NEXT?** **H1 CLOSEOUT**. **It requires separate, explicit authorization**, which nothing here grants.
-> E6 remains BLOCKED.
+> Then the **first H1 FINAL CLOSEOUT — BLOCKED** (2026-10-02, nothing committed): two test-determinism failures, no
+> product defect. Then the **H1 TEST-DETERMINISM REMEDIATION — DONE + PUSHED** (tests / fixtures / docs only):
+> the barrier spec waits for real group-coordinator readiness; real-timer test classes run in the derived
+> non-parallel `WallClockTiming` collection. Production, timeouts and the barrier CLI's retry policy are unchanged.
+>
+> **WHAT IS NEXT?** **H1 FINAL CLOSEOUT RERUN**. **It requires separate, explicit authorization**, which nothing
+> here grants. H1 is NOT DONE until it passes with zero assertion failures. E6 remains BLOCKED.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
 > never been run against real development. H1a and H1b are DONE (run admission guarded in committed source); H1c
 > (declaration replacement / in-flight narrowing — the F1–F5 fence, the guarded replacement PUT, its audit and the
 > discovery coverage report are DONE in committed source, NOT DEPLOYED); H1d is implemented and its real-data
-> scan PASSED (2026-10-02); the H1 closeout is NEXT (separate authorization). The E6
+> scan PASSED (2026-10-02); the first H1 closeout was BLOCKED by two test-determinism failures, now remediated; the
+> H1 closeout RERUN is NEXT (separate authorization). The E6
 > real-development cutover is BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified (D4).
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
@@ -349,7 +355,7 @@ Event-type workstream
            H1c declaration replacement        DONE + PUSHED — committed source only, NOT DEPLOYED (coverage + lock + CAS + audit + discovery report)
            H1d fleet coverage preflight       DONE + PUSHED — committed source (`ce3d51ab`)
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
-           H1e closeout                       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1e closeout                       first attempt BLOCKED (2 test-determinism failures); remediation DONE; RERUN NEXT
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -8442,8 +8448,10 @@ permissive placeholders.
     role or grant, no migration. Proofs: disposable V042 harness 32/32 checks, FleetCoveragePreflightRlsTests 11/11, every Tenancy real-PostgreSQL suite 392 passed with the H1c harness; 30 mutation probes, all caught on valid runs (M10 first did not compile and was rewritten; M19 first SURVIVED — the bad-invocation test was vacuous — until it was made to require a usage refusal); API aggregate 4229 passed / 0 failed / 451 env-gated skipped (transport-deadline timing flakes rerun alone).
     **The real-development fleet scan has NOT been run.** source H1d implementation DONE → ONE separately authorized REAL-DATA READ-ONLY `fleet-coverage` scan against real development → it must exit `0` → only then may the H1 closeout be authorized. Exit `1`: the H1 closeout stays BLOCKED until every failing connector is fixed through the audited declaration PUT (never by the tool) and a new authorized scan exits `0`. Exit `2`: no trustworthy result; the H1 closeout stays BLOCKED.
 39. **H1d REAL-DATA READ-ONLY FLEET COVERAGE GATE — PASSED** (separately authorized; 2026-10-02 14:46:53–14:46:54 UTC; operational, read only, no source change). The Release build of `tools/OrqentraEventTypeDeclarationPreflight` from commit `ce3d51ab` (`ce3d51abde42205a1948ae41a47e5f924b958ed5`, built from the clean tree) ran `fleet-coverage` exactly once against real development (`orqentra-postgres`, database `orqentra`, Flyway head `041`, no V042 artifact) as the fleet operator identity (SUPERUSER), inside the tool's `REPEATABLE READ` + `SET TRANSACTION READ ONLY` transaction with the session also defaulted to read only. **Exit `0`; `rows_examined=1`; `COVERED=1`, `COVERAGE_INCOMPLETE=0`, `DECLARATION_UNUSABLE=0`, `PLAN_UNDETERMINABLE=0`, `UNKNOWN_ADAPTER=0`.** The only connector (the live Odoo connector in organization `…0001`, enabled, `VALID`, 24 declared entries) covers its current normal plan (24 producible types, 0 missing). A safe aggregate fingerprint (connector rows, discovery snapshots, audit rows, Flyway history) was identical before and after. No connector, declaration, discovery or credential changed; no Vault, vendor or Kafka contact; V042 still NOT APPLIED; F3/F4/F5 still NOT DEPLOYED; no live Kafka barrier captured.
-40. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1 CLOSEOUT**. E6 remains BLOCKED; F3/F4/F5 NOT DEPLOYED;
-    V042 not applied to real development; no live Kafka barrier captured.
+40. **H1 FINAL CLOSEOUT (first attempt, 2026-10-02, at `7bc3d62`) — BLOCKED, nothing committed.** The full closeout gate (16 disposable harnesses, ingest / validate / classify / store jest, H1a / H1b / F3 / H1c / H1d / Odoo / Business Central / migration suites, Tenancy on disposable V042, the full API aggregate) found exactly two assertion failures, both test-determinism defects and neither a product defect: (A) the raw-backlog barrier real-Kafka spec's test 3 ("NO group offset at all") got `BARRIER_ERROR kafka_or_io` (exit 1) instead of `BARRIER_REFUSED group_offset_missing` (exit 2) — the first-ever OffsetFetch on a freshly started broker met COORDINATOR_NOT_AVAILABLE while `__consumer_offsets` was created, and the CLI's deliberately tight `retries: 2` budget correctly failed closed; (B) one API-aggregate wall-clock deadline test failed under load and passed alone (the session had seen five such classes do the same: real `CancelAfter` deadlines and `Task.Delay` safety windows losing to a starved scheduler).
+41. **H1 TEST-DETERMINISM REMEDIATION — DONE + PUSHED** (`test: stabilize runtime event type closeout gates`; test, fixture and documentation only). (A) The barrier spec's `beforeAll` now waits, through its own admin client, until an OffsetFetch for EVERY group it asks the CLI about succeeds — a real coordinator-readiness signal, read-only (it commits nothing, so test 3's premise holds), paced by KafkaJS's own backoff, test-only bound, no sleep; the assertion stays exact. A source guard (`barrier.fixture-readiness.spec.ts`) pins the warmup's place before the first test, its coverage of every group, the absence of any sleep or commit, the exact refusal assertion and the CLI's unchanged budget (retries 2, connection 5 s, request 15 s). (B) The real-timer test classes run in a new non-parallel xUnit collection, `WallClockTiming` (DisableParallelization — xUnit runs it after the parallel collections, alone); membership is DERIVED by `WallClockTimingCollectionGuardTests` (exactly the test classes that construct a production Business Central or Odoo HTTP client or wait through `TestStageWaits.ReachAsync` — 18 classes; the five observed in the closeout plus the same family, two of which failed the same way during this remediation), assembly-wide parallelism stays on. No production source, timeout, deadline, retry policy or assertion changed; no test retry. Proofs: 5/5 consecutive cold-start barrier harness runs on a fresh broker each (23/23 each; test 3 reached `group_offset_missing` every time); 10/10 stress iterations of all real-timer classes together with the Odoo and Business Central namespaces (1696 passed / 0 failed each); two full API aggregates from clean binaries, 4232 passed / 0 failed / 451 env-gated skipped each; guard probes caught and restored byte-identically. **H1 remains OPEN** until one fresh final-closeout run passes with zero assertion failures.
+42. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1 FINAL CLOSEOUT RERUN**. E6 remains BLOCKED; F3/F4/F5
+    NOT DEPLOYED; V042 not applied to real development; no live Kafka barrier captured.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

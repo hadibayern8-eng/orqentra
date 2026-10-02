@@ -35,6 +35,35 @@ function cli(...args: string[]) {
   return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
 }
 
+/**
+ * FIXTURE READINESS — the group coordinator of every group this spec reads must ANSWER before any test does.
+ *
+ * On a freshly started broker the first OffsetFetch for a group triggers creation of `__consumer_offsets` and the
+ * election of that group's coordinator; until then FindCoordinator answers COORDINATOR_NOT_AVAILABLE. The production
+ * CLI's deliberately tight retry budget (retries: 2 — unchanged) may exhaust during that window and correctly report
+ * `BARRIER_ERROR kafka_or_io`, which would make a refusal test measure broker start-up instead of the refusal.
+ *
+ * The readiness signal is REAL, never a sleep: an OffsetFetch for the group succeeds through this spec's own admin
+ * client. OffsetFetch is read-only — it commits nothing — so a group warmed here still has NO committed offset, which
+ * is exactly test 3's premise. Each failed attempt is paced by KafkaJS's own retry backoff; the bound is test-only.
+ */
+async function awaitGroupCoordinators(admin: Admin, groups: string[], topic: string, boundMs = 120_000): Promise<void> {
+  const deadline = Date.now() + boundMs;
+  for (const groupId of groups) {
+    for (;;) {
+      try {
+        const offsets = await admin.fetchOffsets({ groupId, topics: [topic] });
+        if (offsets.some((t) => t.partitions.some((p) => p.offset !== '-1')))
+          throw new Error(`fixture: group ${groupId} unexpectedly has a committed offset before the tests`);
+        break;
+      } catch (error) {
+        if ((error as Error).message.startsWith('fixture:')) throw error;
+        if (Date.now() > deadline) throw new Error(`fixture: the coordinator for ${groupId} never answered: ${(error as Error).message}`);
+      }
+    }
+  }
+}
+
 suite('H1c-F5 raw-backlog barrier — real disposable Kafka, real CLI', () => {
   jest.setTimeout(600_000);
 
@@ -69,6 +98,8 @@ suite('H1c-F5 raw-backlog barrier — real disposable Kafka, real CLI', () => {
     await admin.createTopics({ waitForLeaders: true, topics: [{ topic: T, numPartitions: 2 }] });
     await produce(0, 5); // B0 = 5
     await produce(1, 3); // B1 = 3
+    // Every group the CLI is asked about below — its coordinator answers BEFORE test 1 (see awaitGroupCoordinators).
+    await awaitGroupCoordinators(admin, [GROUP, `${GROUP}-real`, `${GROUP}-other`], T);
   });
 
   afterAll(async () => {

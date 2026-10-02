@@ -17,6 +17,7 @@ namespace OrqentraApi.Tests.Connectors.Dynamics365BusinessCentral;
 /// NotAvailable, and everything else — transient, protocol or response-contract failure — is Failed,
 /// which is not an entity fact.
 /// </summary>
+[Collection(OrqentraApi.Tests.Connectors.WallClockTimingCollection.Name)]
 public sealed class BusinessCentralEntityProbeTests
 {
     public static TheoryData<BusinessCentralDiscoveryEntity> Entities => new()
