@@ -468,6 +468,12 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   plant model and field canaries that must never reach the output.
 - **Run the built binary too**: covered fleet → 0, under-covered → 1, the historical `fleet` gate unchanged on the
   same fleet, restricted identity / missing variable → 2, nothing written (fingerprint).
+- **A real-data operational gate is an observation, not a test run**: build the tool from the clean, commit-pinned
+  tree; prove the environment from safe metadata (container, database, Flyway head, absence of unapplied
+  migrations' objects) through read-only sessions; take a safe aggregate fingerprint (counts and a composite md5 —
+  never stored values) before and after; run the mode exactly once with the session also defaulted to read only;
+  never run write probes against real data (the disposable harness proves refusal). Recorded example: the H1d
+  real-data scan of 2026-10-02 (docs/06 → "Runtime Event-Type H1d" → 9).
 
 ### Proving a frozen protocol value (runtime event-type H1c-F3)
 

@@ -10157,3 +10157,10 @@ The real-development scan (NOT RUN), the H1 closeout and E6. F3/F4/F5 remain NOT
 development; no live Kafka barrier has been captured; V043 does not exist; no role or grant changed.
 
 **Next: ONE separately authorized REAL-DATA READ-ONLY H1d fleet coverage scan.**
+
+### 9. Real-data gate result
+
+**H1d REAL-DATA READ-ONLY FLEET COVERAGE GATE — PASSED** (separately authorized; 2026-10-02 14:46:53–14:46:54 UTC; operational, read only, no source change). The Release build of `tools/OrqentraEventTypeDeclarationPreflight` from commit `ce3d51ab` (`ce3d51abde42205a1948ae41a47e5f924b958ed5`, built from the clean tree) ran `fleet-coverage` exactly once against real development (`orqentra-postgres`, database `orqentra`, Flyway head `041`, no V042 artifact) as the fleet operator identity (SUPERUSER), inside the tool's `REPEATABLE READ` + `SET TRANSACTION READ ONLY` transaction with the session also defaulted to read only. **Exit `0`; `rows_examined=1`; `COVERED=1`, `COVERAGE_INCOMPLETE=0`, `DECLARATION_UNUSABLE=0`, `PLAN_UNDETERMINABLE=0`, `UNKNOWN_ADAPTER=0`.** The only connector (the live Odoo connector in organization `…0001`, enabled, `VALID`, 24 declared entries) covers its current normal plan (24 producible types, 0 missing). A safe aggregate fingerprint (connector rows, discovery snapshots, audit rows, Flyway history) was identical before and after. No connector, declaration, discovery or credential changed; no Vault, vendor or Kafka contact; V042 still NOT APPLIED; F3/F4/F5 still NOT DEPLOYED; no live Kafka barrier captured.
+
+**H1d is complete: implementation DONE and the real-data gate PASSED. Next: H1 CLOSEOUT**, under separate explicit
+authorization. E6 remains BLOCKED.

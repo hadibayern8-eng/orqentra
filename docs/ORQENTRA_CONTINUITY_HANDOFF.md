@@ -168,16 +168,20 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > normal plan is covered by its stored declaration. Verified only in disposable infrastructure; **the
 > real-development scan has NOT been run.**
 >
-> **WHAT IS NEXT?** **One REAL-DATA READ-ONLY H1d fleet coverage scan** against real development. **It requires
-> separate, explicit authorization**, which nothing here grants. It must exit `0` before the H1 closeout may be
-> authorized; exit `1` or `2` keeps the H1 closeout BLOCKED.
+> Then the **REAL-DATA READ-ONLY H1d fleet coverage scan — PASSED** (2026-10-02, separately authorized, read only,
+> source `ce3d51ab`): exit `0`, `rows_examined=1`, `COVERED=1`, every other status `0`; a safe fingerprint was
+> identical before and after. V042 is still NOT APPLIED to real development; F3/F4/F5 are still NOT DEPLOYED; no
+> live Kafka barrier has been captured.
+>
+> **WHAT IS NEXT?** **H1 CLOSEOUT**. **It requires separate, explicit authorization**, which nothing here grants.
+> E6 remains BLOCKED.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
 > never been run against real development. H1a and H1b are DONE (run admission guarded in committed source); H1c
 > (declaration replacement / in-flight narrowing — the F1–F5 fence, the guarded replacement PUT, its audit and the
-> discovery coverage report are DONE in committed source, NOT DEPLOYED); H1d is implemented (real-data scan NOT
-> RUN) and the H1 closeout is BLOCKED until that scan exits 0. The E6
+> discovery coverage report are DONE in committed source, NOT DEPLOYED); H1d is implemented and its real-data
+> scan PASSED (2026-10-02); the H1 closeout is NEXT (separate authorization). The E6
 > real-development cutover is BLOCKED until H1b, H1c, H1d and the H1 closeout are DONE and verified (D4).
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
@@ -343,9 +347,9 @@ Event-type workstream
            H1c-F4 ingest fence enforcement    DONE + PUSHED — committed source only, NOT DEPLOYED (never activate without F5)
            H1c-F5 validate generation-bound   DONE + PUSHED — committed source only, NOT DEPLOYED (activation gated on the drained pre-F4 raw barrier)
            H1c declaration replacement        DONE + PUSHED — committed source only, NOT DEPLOYED (coverage + lock + CAS + audit + discovery report)
-           H1d fleet coverage preflight       DONE + PUSHED — committed source only; real-development scan NOT RUN
-           H1d real-data fleet scan           NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (must exit 0)
-           H1e closeout                       NOT STARTED
+           H1d fleet coverage preflight       DONE + PUSHED — committed source (`ce3d51ab`)
+           H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
+           H1e closeout                       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
@@ -8437,8 +8441,9 @@ permissive placeholders.
     2 on failure. No Vault / vendor / discovery / run / dispatch / Kafka path, no write, no repair option, no new
     role or grant, no migration. Proofs: disposable V042 harness 32/32 checks, FleetCoveragePreflightRlsTests 11/11, every Tenancy real-PostgreSQL suite 392 passed with the H1c harness; 30 mutation probes, all caught on valid runs (M10 first did not compile and was rewritten; M19 first SURVIVED — the bad-invocation test was vacuous — until it was made to require a usage refusal); API aggregate 4229 passed / 0 failed / 451 env-gated skipped (transport-deadline timing flakes rerun alone).
     **The real-development fleet scan has NOT been run.** source H1d implementation DONE → ONE separately authorized REAL-DATA READ-ONLY `fleet-coverage` scan against real development → it must exit `0` → only then may the H1 closeout be authorized. Exit `1`: the H1 closeout stays BLOCKED until every failing connector is fixed through the audited declaration PUT (never by the tool) and a new authorized scan exits `0`. Exit `2`: no trustworthy result; the H1 closeout stays BLOCKED.
-39. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **REAL-DATA READ-ONLY H1d fleet coverage scan** (it must
-    exit 0). The H1 closeout and E6 remain BLOCKED; F3/F4/F5 NOT DEPLOYED; V042 not applied to real development.
+39. **H1d REAL-DATA READ-ONLY FLEET COVERAGE GATE — PASSED** (separately authorized; 2026-10-02 14:46:53–14:46:54 UTC; operational, read only, no source change). The Release build of `tools/OrqentraEventTypeDeclarationPreflight` from commit `ce3d51ab` (`ce3d51abde42205a1948ae41a47e5f924b958ed5`, built from the clean tree) ran `fleet-coverage` exactly once against real development (`orqentra-postgres`, database `orqentra`, Flyway head `041`, no V042 artifact) as the fleet operator identity (SUPERUSER), inside the tool's `REPEATABLE READ` + `SET TRANSACTION READ ONLY` transaction with the session also defaulted to read only. **Exit `0`; `rows_examined=1`; `COVERED=1`, `COVERAGE_INCOMPLETE=0`, `DECLARATION_UNUSABLE=0`, `PLAN_UNDETERMINABLE=0`, `UNKNOWN_ADAPTER=0`.** The only connector (the live Odoo connector in organization `…0001`, enabled, `VALID`, 24 declared entries) covers its current normal plan (24 producible types, 0 missing). A safe aggregate fingerprint (connector rows, discovery snapshots, audit rows, Flyway history) was identical before and after. No connector, declaration, discovery or credential changed; no Vault, vendor or Kafka contact; V042 still NOT APPLIED; F3/F4/F5 still NOT DEPLOYED; no live Kafka barrier captured.
+40. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1 CLOSEOUT**. E6 remains BLOCKED; F3/F4/F5 NOT DEPLOYED;
+    V042 not applied to real development; no live Kafka barrier captured.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream
