@@ -242,6 +242,34 @@ public sealed class ProductionCompositionTests
             .Should().BeOfType<OrqentraApi.Connectors.PostgresConnectorRepository>();
     }
 
+    /// <summary>
+    /// RUNTIME EVENT-TYPE H1d. The fleet coverage preflight's read-only scan composition is the host's: the same
+    /// identities, each served by the same plan-source TYPE, and exactly one per registered connector adapter — so the
+    /// preflight can never judge a connector by a plan the runtime would not run.
+    /// </summary>
+    [Fact]
+    public void TheFleetCoverageScanComposition_IsTheHostsPlanSources_OnePerRegisteredAdapter()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        var adapters = services.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>();
+        var hostSources = services.GetServices<OrqentraApi.Connectors.Framework.EventTypeCoverage.IConnectorCurrentPlanCoverageSource>()
+            .ToList();
+        var scan = OrqentraApi.Connectors.ConnectorCurrentPlanReadOnlyScan.Compose(
+            new OrqentraApi.Tests.Connectors.InMemoryOdooDiscoveryRepository());
+
+        hostSources.Select(s => s.SourceSystem).Should().OnlyHaveUniqueItems()
+            .And.BeEquivalentTo(adapters.RegisteredIdentities, "exactly one plan source per registered adapter");
+        scan.RegisteredIdentities.Should().BeEquivalentTo(adapters.RegisteredIdentities);
+        foreach (var host in hostSources)
+        {
+            scan.TryResolve(host.SourceSystem, out var scanned).Should().BeTrue();
+            scanned!.GetType().Should().Be(host.GetType(), "{0}: the scan uses the production plan source", host.SourceSystem);
+        }
+    }
+
     [Fact]
     public void BusinessCentral_IsComposedAsASecondAdapter_UnderOneIdentity()
     {

@@ -6868,6 +6868,7 @@ registers, and a source guard proves no catalog identifier is written into the t
 |---|---|---|---|
 | Tenant | `--org <organization-uuid>` | the restricted API role from `ConnectionStrings__Postgres` (must be NOSUPERUSER, NOBYPASSRLS — a privileged identity is refused) | one tenant, through the transaction-local `app.current_organization_id` context under forced Row-Level Security; a row from any other tenant fails the scan |
 | Fleet | `fleet` | a separately supplied operator identity from `ORQENTRA_PREFLIGHT_DB_CONNSTRING` (must bypass RLS — a restricted identity is refused, because it would see zero rows and report a false all-VALID) | every tenant |
+| Fleet coverage (H1d) | `fleet-coverage` | the same operator identity (fleet only — no tenant coverage mode) | every tenant, judged on CURRENT-PLAN COVERAGE, not declaration validity — see "Runtime Event-Type H1d" below |
 
 No role is created, `orqentra_api` gains nothing, and no connection string is ever printed.
 
@@ -10064,3 +10065,95 @@ changed. Nothing was deployed or applied to real development; no live barrier wa
 committed source only.
 
 **Next: H1d — fleet coverage preflight**, under separate explicit authorization.
+
+## Runtime Event-Type H1d — fleet coverage preflight (DONE IN COMMITTED SOURCE; REAL-DATA SCAN NOT RUN)
+
+H1b refuses an under-covered run at admission and H1c refuses an under-covering edit. Neither looks at the connectors
+nobody is touching — and code changes (an adapter that learns a new event type, a discovered Odoo model that becomes
+adapter-backed), configuration changes (a Business Central stream toggled on) and discovery refreshes can leave a stored
+declaration behind the plan the next run would execute. H1d is the operator's read-only proof, across the fleet, that
+`ProducibleEventTypes(current normal plan) ⊆ DeclaredEventTypes` holds for every connector right now.
+
+### 1. Invocation and authority
+
+`orqentra-event-type-declaration-preflight fleet-coverage`, with the operator identity in
+`ORQENTRA_PREFLIGHT_DB_CONNSTRING` (SUPERUSER or BYPASSRLS; a restricted identity is refused — exit `2`). It is a
+SEPARATE gate: `fleet` keeps its declaration-validity meaning and output unchanged. There is no tenant coverage mode
+(the restricted API role cannot read discovery snapshots, and no grant is added for a tool).
+
+### 2. One snapshot, read only
+
+One connection, one `REPEATABLE READ` transaction made `READ ONLY` (the existing reader's
+`BeginReadOnlyTransactionAsync`, confirmed `transaction_read_only = on`). The connector rows AND every plan input are
+read inside it, so a declaration and its plan are one database instant. Rows: every connector — disabled ones included
+(a disabled connector can be re-enabled) — ordered by `organization_id, id`. Columns: `id, organization_id,
+source_system, enabled, event_type_definitions, configuration` (configuration only because a plan source may need it;
+never printed). The history, the fence, `credential_ref`, `ues_mapping`, health and sync state are never read.
+
+### 3. The plan is the production plan
+
+The generic tool code names no source. It resolves the PRODUCTION `IConnectorCurrentPlanCoverageSource` for the
+persisted `source_system` from `ConnectorCurrentPlanReadOnlyScan` — the host's plan sources, with their persisted inputs
+bound to the scan transaction (a composition test pins the same identities, the same types, one per adapter):
+
+- **Odoo** — `OdooCurrentPlanCoverageSource` over `OdooDiscoveryReadOnlyScanReader`: the latest snapshot by the SHARED
+  production filter (`PostgresOdooDiscoveryRepository.LatestSnapshotFilter`), then `OdooSyncPlan.FromSnapshot` (no
+  snapshot or a failed latest → the `sale.order` fallback, exactly `sale_order_created`, `_confirmed`, `_cancelled`;
+  otherwise recommended ∧ accessible models) and `OdooProducibleEventTypes` (models without an adapter contribute
+  nothing). Only `model`, `accessible` and `sync_enabled_recommended` are loaded from the snapshot.
+- **Business Central** — `BusinessCentralCurrentPlanCoverageSource` over the stored stream toggles (server defaults
+  when absent). The producible set is toggle-specific (1 or 2 types). Because Business Central REQUIRES both families
+  in a VALID declaration, a VALID Business Central row covers every toggle combination; a declaration missing an
+  enabled stream's type is already `LEGACY_MISSING_REQUIRED` → `DECLARATION_UNUSABLE`.
+
+No Vault, vendor, discovery, sync, backfill, run row, dispatch or Kafka call exists on this path.
+
+### 4. Statuses and precedence
+
+The existing declaration classification is kept per row (`declaration_status`); coverage is evaluated only for a
+`VALID` declaration, through `StrictEventTypeDeclaration` and `EventTypeCoverageAuthority`.
+
+| `coverage_status` | Meaning | Gate |
+|---|---|---|
+| `UNKNOWN_ADAPTER` | no registered adapter for `source_system` | fail |
+| `DECLARATION_UNUSABLE` | the declaration is not `VALID` (malformed, empty, catalog-invalid, missing required) or not strictly usable — never evaluated, never covered | fail |
+| `PLAN_UNDETERMINABLE` | no plan can be derived safely from persisted state (unreadable stored configuration; a plan the adapter cannot interpret). Never used for a missing or failed Odoo snapshot (that is the fallback) or for an unsupported model | fail |
+| `COVERAGE_INCOMPLETE` | a type the current plan can emit is not declared; the missing catalog identifiers are printed, ordinal-sorted | fail |
+| `COVERED` | the current plan is covered | pass |
+
+(The H1 design called the incomplete case `UNDER_COVERED`; it ships as `COVERAGE_INCOMPLETE`, matching the run-refusal
+code `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`.)
+
+### 5. Output and exit codes
+
+Per row: `connector_id, organization_id, source_system, enabled, declaration_status, coverage_status,
+declared_entry_count, producible_event_type_count, missing_event_type_count, missing_event_types` (`n/a` when not
+applicable). Then `summary rows_examined=… COVERED=… COVERAGE_INCOMPLETE=… DECLARATION_UNUSABLE=… PLAN_UNDETERMINABLE=…
+UNKNOWN_ADAPTER=…` and a result line. Exit `0` only if every row is `COVERED` (zero rows: `0`, the tool's existing
+policy); `1` if a completed scan found any other status; `2` on usage, configuration or database failure. Never printed:
+the declaration, configuration, URLs, credentials, discovery model or field names, snapshot JSON, fence generation,
+history or the connection string. No repair option exists.
+
+### 6. Proofs
+
+- Unit (`FleetCoveragePreflightTests`): fallback, failed snapshot, discovered plan, unsupported model, the
+  recommended/accessible filter, Business Central toggles and defaults, every unusable declaration, unknown adapter,
+  undeterminable plan, code evolution (an adapter gaining an emittable type; a discovered model becoming adapter-backed),
+  the report, exit codes, the CLI and structural guards; the composition test in `ProductionCompositionTests`.
+- Real PostgreSQL, disposable V042 cluster (`scripts/test-fleet-coverage-preflight-harness.ps1`): the
+  `FleetCoveragePreflightRlsTests` suite against a dedicated `fleet_coverage_rls_test` database, then the BUILT tool
+  binary (covered → 0, under-covered → 1 while `fleet` still → 0, restricted identity / missing variable → 2, nothing
+  written) — **disposable V042 harness 32/32 checks, FleetCoveragePreflightRlsTests 11/11, every Tenancy real-PostgreSQL suite 392 passed with the H1c harness**.
+- Mutation probes: **30 mutation probes, all caught on valid runs (M10 first did not compile and was rewritten; M19 first SURVIVED — the bad-invocation test was vacuous — until it was made to require a usage refusal)**, each restored byte-identically.
+- API aggregate: **4229 passed / 0 failed / 451 env-gated skipped (transport-deadline timing flakes rerun alone)**.
+
+### 7. Operational sequence (documentation only — nothing here was run against real development)
+
+source H1d implementation DONE → ONE separately authorized REAL-DATA READ-ONLY `fleet-coverage` scan against real development → it must exit `0` → only then may the H1 closeout be authorized. Exit `1`: the H1 closeout stays BLOCKED until every failing connector is fixed through the audited declaration PUT (never by the tool) and a new authorized scan exits `0`. Exit `2`: no trustworthy result; the H1 closeout stays BLOCKED.
+
+### 8. Not done by H1d
+
+The real-development scan (NOT RUN), the H1 closeout and E6. F3/F4/F5 remain NOT DEPLOYED; V042 is not applied to real
+development; no live Kafka barrier has been captured; V043 does not exist; no role or grant changed.
+
+**Next: ONE separately authorized REAL-DATA READ-ONLY H1d fleet coverage scan.**

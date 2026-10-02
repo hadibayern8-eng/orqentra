@@ -87,8 +87,8 @@ orqentra/
 │   │                       each references orqentra-api only for its domain authority; tested in OrqentraApi.Tests
 │   ├── OrqentraConnectorSecretMigration/        Legacy connector-secret → Vault migration / retirement
 │   ├── OrqentraLegacySnapshotCleanup/           Removes the retained legacy Odoo configuration snapshot
-│   ├── OrqentraEventTypeDeclarationPreflight/   READ-ONLY event-type declaration preflight (--org / fleet; a coverage
-│   │                                            mode is planned by Runtime Event-Type H1d, not implemented)
+│   ├── OrqentraEventTypeDeclarationPreflight/   READ-ONLY event-type preflight: declaration validity (--org / fleet)
+│   │                                            and, since H1d, current-plan coverage (fleet-coverage)
 │   └── OrqentraEventTypeDeclarationRepair/      Guarded one-row declaration repair (dry-run default, repair --yes)
 │
 ├── CLAUDE.md               Claude implementation rules (checked into repo)

@@ -13,10 +13,13 @@ internal static class Program
 ///       one tenant, as the restricted API identity from ConnectionStrings__Postgres
 ///   orqentra-event-type-declaration-preflight fleet
 ///       every tenant, as the operator identity from ORQENTRA_PREFLIGHT_DB_CONNSTRING
+///   orqentra-event-type-declaration-preflight fleet-coverage
+///       every tenant, same operator identity: is each connector's CURRENT NORMAL plan covered by its stored
+///       declaration (Runtime Event-Type H1d)? A separate gate — `fleet` keeps its declaration-validity meaning.
 ///
-/// EXIT CODES: 0 = the scan completed and every row is VALID (including zero rows); 1 = the scan completed
-/// and at least one row is not VALID; 2 = usage, configuration, database or execution failure — no
-/// trustworthy scan exists.
+/// EXIT CODES: 0 = the scan completed and every row passes the requested gate — VALID, or for fleet-coverage
+/// COVERED (including zero rows); 1 = the scan completed and at least one row fails it; 2 = usage, configuration,
+/// database or execution failure — no trustworthy scan exists.
 ///
 /// There is no other mode. Connection strings are read from the environment and never printed.
 /// </summary>
@@ -30,12 +33,15 @@ public static class PreflightCommand
     public const int ExitFailure = 2;
 
     private const string Usage =
-        "usage: orqentra-event-type-declaration-preflight --org <organization-uuid> | fleet";
+        "usage: orqentra-event-type-declaration-preflight --org <organization-uuid> | fleet | fleet-coverage";
 
     public static async Task<int> RunAsync(
         string[] args, Func<string, string?> environment, TextWriter stdout, TextWriter stderr,
         CancellationToken ct = default)
     {
+        if (args is ["fleet-coverage"])
+            return await RunFleetCoverageAsync(environment, stdout, stderr, ct);
+
         Guid? organizationId = null;
         if (args is ["--org", var org])
         {
@@ -89,6 +95,43 @@ public static class PreflightCommand
 
         WriteReport(stdout, organizationId is null ? "fleet" : "tenant", rows);
         return ExitCodeFor(rows);
+    }
+
+    /// <summary>
+    /// H1d: one read-only REPEATABLE READ scan of every connector as the fleet operator identity, judged by the
+    /// production plan sources and the H1a authority. Same refusal and failure reporting as the declaration modes.
+    /// </summary>
+    private static async Task<int> RunFleetCoverageAsync(
+        Func<string, string?> environment, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        var connectionString = environment(FleetConnectionVariable);
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            stderr.WriteLine($"{FleetConnectionVariable} is not set. It is read from the environment and never printed.");
+            return ExitFailure;
+        }
+
+        IReadOnlyList<CoverageRow> rows;
+        try
+        {
+            rows = await FleetCoveragePreflight.ScanFleetAsync(
+                connectionString, DeclarationClassifier.ForRegisteredAdapters(),
+                FleetCoveragePreflight.ProductionPlanSources, ct);
+        }
+        catch (PreflightConfigurationException ex)
+        {
+            stderr.WriteLine($"preflight refused: {ex.Message}");
+            return ExitFailure;
+        }
+        catch (Exception ex)
+        {
+            var sqlState = ex is Npgsql.PostgresException pg ? $" (SQLSTATE {pg.SqlState})" : "";
+            stderr.WriteLine($"preflight failed: {ex.GetType().Name}{sqlState}. No trustworthy scan was completed.");
+            return ExitFailure;
+        }
+
+        FleetCoveragePreflight.WriteReport(stdout, rows);
+        return FleetCoveragePreflight.ExitCodeFor(rows);
     }
 
     /// <summary>Any row that is not VALID fails the rollout criterion; zero rows do not.</summary>

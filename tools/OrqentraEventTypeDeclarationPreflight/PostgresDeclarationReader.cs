@@ -101,7 +101,7 @@ public static class PostgresDeclarationReader
         return await ReadRowsAsync(connection, transaction, ct);
     }
 
-    private static async Task<bool> IsPrivilegedAsync(
+    internal static async Task<bool> IsPrivilegedAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(

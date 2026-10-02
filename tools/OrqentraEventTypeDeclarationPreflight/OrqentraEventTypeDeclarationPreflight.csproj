@@ -12,7 +12,12 @@
     through the real ConnectorAdapterResolver, so the tool can never hold a second vocabulary that
     drifts from the one registration enforces.
 
-    It performs no repair. Both modes run inside an explicitly READ ONLY PostgreSQL transaction.
+    Since Runtime Event-Type H1d it answers a second, separate question in `fleet-coverage` mode: is each connector's
+    CURRENT NORMAL plan covered by its stored declaration? The plan comes from the API's production plan sources
+    (ConnectorCurrentPlanReadOnlyScan) bound to the scan's one REPEATABLE READ READ ONLY transaction; coverage is the
+    H1a authority. Still no vocabulary of its own, no vendor / Vault / Kafka path.
+
+    It performs no repair. Every mode runs inside an explicitly READ ONLY PostgreSQL transaction.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>

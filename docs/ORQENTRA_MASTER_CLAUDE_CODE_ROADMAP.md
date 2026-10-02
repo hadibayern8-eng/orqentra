@@ -133,8 +133,12 @@ documentation-only commits do not move the functional baseline.
 >   NORMAL plan (409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, nothing written), then written, fenced by V042 and
 >   audited in ONE transaction with a declaration+generation CAS (stale writer → 409 `CONFLICT`); discovery reports
 >   `event_type_coverage` observationally. No run coordination; V042 unchanged; no V043; no grant change.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1d — FLEET COVERAGE PREFLIGHT**. The H1 closeout
->   BLOCKED.
+> - **DONE + PUSHED (COMMITTED SOURCE ONLY):** **H1d — FLEET COVERAGE PREFLIGHT**: `fleet-coverage` mode of
+>   `tools/OrqentraEventTypeDeclarationPreflight` — one REPEATABLE READ READ ONLY scan, fleet identity only, the
+>   production plan sources and the H1a authority; exit 0 only if every connector is COVERED. **The real-development
+>   scan has NOT been run.**
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **REAL-DATA READ-ONLY H1d fleet coverage scan** against
+>   real development; it must exit 0. The H1 closeout BLOCKED until it does.
 > - **BLOCKED:** E6, the real-development enforcement cutover. It stays BLOCKED until H1b, H1c, H1d and the H1
 >   closeout are DONE and verified (D4).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
@@ -290,7 +294,8 @@ Event-type workstream
            H1c-F4 ingest fence enforcement    DONE + PUSHED — committed source only, NOT DEPLOYED (never activate without F5)
            H1c-F5 validate generation-bound   DONE + PUSHED — committed source only, NOT DEPLOYED (activation gated on the drained pre-F4 raw barrier)
            H1c declaration replacement        DONE + PUSHED — committed source only, NOT DEPLOYED (coverage + lock + CAS + audit + discovery report)
-           H1d fleet coverage preflight       NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+           H1d fleet coverage preflight       DONE + PUSHED — committed source only; real-development scan NOT RUN
+           H1d real-data fleet scan           NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION (must exit 0)
            H1e closeout                       NOT STARTED
            E6 real-development cutover        BLOCKED — until H1b, H1c, H1d and the H1 closeout are DONE and verified
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
@@ -5094,8 +5099,21 @@ permissive placeholders.
     `orqentra_api` role — H1c live suite 18/18, every Tenancy real-PostgreSQL suite 392/392 (0 skipped); 21 mutation probes, all caught on valid runs (12 unit/guard, 9 on real PostgreSQL; L09 first SURVIVED — RLS masked the lock read's explicit tenant predicate — until an RLS-bypassing test was added);
     API aggregate 4188 passed / 0 failed / 440 env-gated skipped (validate 688, ingest 455 unchanged). V042 unchanged; no V043; no grant change. **Nothing deployed; real development
     not contacted; no live barrier captured.**
-38. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **H1d — FLEET COVERAGE PREFLIGHT**. The H1 closeout and E6
-    remain BLOCKED.
+38. **H1d — FLEET COVERAGE PREFLIGHT — IMPLEMENTATION DONE + PUSHED; REAL-DATA SCAN NOT RUN** (`feat: add fleet event
+    type coverage preflight`). `orqentra-event-type-declaration-preflight fleet-coverage` (fleet operator identity
+    only; `fleet` and `--org` unchanged): ONE `REPEATABLE READ READ ONLY` transaction reads every connector —
+    disabled included, ordered by organization then connector — and, inside the same snapshot, each Odoo
+    connector's latest discovery snapshot (shared production "latest" filter; only the `model`, `accessible`,
+    `sync_enabled_recommended` keys). The PRODUCTION plan sources (`ConnectorCurrentPlanReadOnlyScan`; Odoo
+    `sale.order` fallback for no / failed snapshot, recommended ∧ accessible, unsupported models contribute
+    nothing; Business Central stored stream toggles) and the H1a authority decide `COVERED`,
+    `COVERAGE_INCOMPLETE` (missing identifiers, ordinal-sorted), `DECLARATION_UNUSABLE`, `PLAN_UNDETERMINABLE` or
+    `UNKNOWN_ADAPTER`; the declaration status is kept beside it. Exit 0 only if every row is COVERED; 1 otherwise;
+    2 on failure. No Vault / vendor / discovery / run / dispatch / Kafka path, no write, no repair option, no new
+    role or grant, no migration. Proofs: disposable V042 harness 32/32 checks, FleetCoveragePreflightRlsTests 11/11, every Tenancy real-PostgreSQL suite 392 passed with the H1c harness; 30 mutation probes, all caught on valid runs (M10 first did not compile and was rewritten; M19 first SURVIVED — the bad-invocation test was vacuous — until it was made to require a usage refusal); API aggregate 4229 passed / 0 failed / 451 env-gated skipped (transport-deadline timing flakes rerun alone).
+    **The real-development fleet scan has NOT been run.** source H1d implementation DONE → ONE separately authorized REAL-DATA READ-ONLY `fleet-coverage` scan against real development → it must exit `0` → only then may the H1 closeout be authorized. Exit `1`: the H1 closeout stays BLOCKED until every failing connector is fixed through the audited declaration PUT (never by the tool) and a new authorized scan exits `0`. Exit `2`: no trustworthy result; the H1 closeout stays BLOCKED.
+39. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **REAL-DATA READ-ONLY H1d fleet coverage scan** (it must
+    exit 0). The H1 closeout and E6 remain BLOCKED; F3/F4/F5 NOT DEPLOYED; V042 not applied to real development.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

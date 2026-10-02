@@ -844,6 +844,15 @@ rotate-password | verify-role`):
   group's committed Kafka offsets (exact BigInt; cluster id, topic set, partition set and group must match the
   artifact; corrupt artifacts, missing offsets and Kafka errors refuse). There is no force, skip or environment
   bypass. The artifact holds no secret (no broker address or credential).
+- **H1d (DONE in committed source; the real-development fleet scan has NOT been run):** the fleet coverage
+  preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
+  READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —
+  it would see zero rows and report a false pass), no new role or grant, and no Vault, vendor, discovery, run,
+  dispatch or Kafka path. Its output is identifiers, flags, closed statuses, counts and — for
+  `COVERAGE_INCOMPLETE` only — the ordinal-sorted missing catalog identifiers; never the declaration, configuration,
+  URLs, credentials, discovery model or field names, snapshot JSON, fence generation, history or the connection
+  string. There is no repair, fix, apply, widen or refresh option; a failing connector is fixed through the audited
+  declaration PUT.
 - **H1c (DONE in committed source; NOT DEPLOYED):** a declaration replacement is tenant-bound end to end (RLS +
   explicit `organization_id` predicates + transaction-local context, which V042's history trigger also checks); a
   foreign connector is the same 404 as a missing one. Its refusal message carries only the closed reason and catalog

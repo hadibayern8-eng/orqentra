@@ -89,3 +89,72 @@ public sealed record PreflightRow(
 /// reported by exception type only, because a driver message can carry host or role detail.
 /// </summary>
 public sealed class PreflightConfigurationException(string message) : Exception(message);
+
+/// <summary>
+/// RUNTIME EVENT-TYPE H1d — the ONE coverage status a connector row receives in <c>fleet-coverage</c> mode: would a
+/// normal run admitted NOW be covered by the stored declaration? Only <see cref="Covered"/> passes the gate.
+///
+/// PRECEDENCE, FROZEN: UnknownAdapter, DeclarationUnusable, PlanUndeterminable, CoverageIncomplete, Covered.
+/// </summary>
+public enum CoverageStatus
+{
+    /// <summary>The current normal plan's producible set is a subset of the stored declaration.</summary>
+    Covered,
+
+    /// <summary>Some type the current normal plan can emit is not declared. The missing identifiers are reported.</summary>
+    CoverageIncomplete,
+
+    /// <summary>The declaration is not VALID (malformed, empty, catalog-invalid, missing required) or not strictly usable.</summary>
+    DeclarationUnusable,
+
+    /// <summary>No current executable plan can be derived safely from persisted state.</summary>
+    PlanUndeterminable,
+
+    /// <summary><c>source_system</c> resolves to no registered adapter.</summary>
+    UnknownAdapter,
+}
+
+public static class CoverageStatusNames
+{
+    public static string ToWireName(this CoverageStatus status) => status switch
+    {
+        CoverageStatus.Covered             => "COVERED",
+        CoverageStatus.CoverageIncomplete  => "COVERAGE_INCOMPLETE",
+        CoverageStatus.DeclarationUnusable => "DECLARATION_UNUSABLE",
+        CoverageStatus.PlanUndeterminable  => "PLAN_UNDETERMINABLE",
+        CoverageStatus.UnknownAdapter      => "UNKNOWN_ADAPTER",
+        _ => throw new ArgumentOutOfRangeException(nameof(status), status, null),
+    };
+}
+
+/// <summary>
+/// One stored row's coverage inputs exactly as read. A CLASS, not a record, so nothing formats the stored declaration
+/// or configuration by accident. Neither is ever printed, logged or echoed.
+/// </summary>
+public sealed class StoredCoverageInput(
+    Guid connectorId, Guid organizationId, string sourceSystem, bool enabled,
+    string? eventTypeDefinitionsJson, string? configurationJson)
+{
+    public Guid ConnectorId { get; } = connectorId;
+    public Guid OrganizationId { get; } = organizationId;
+    public string SourceSystem { get; } = sourceSystem;
+    public bool Enabled { get; } = enabled;
+    public string? EventTypeDefinitionsJson { get; } = eventTypeDefinitionsJson;
+    public string? ConfigurationJson { get; } = configurationJson;
+}
+
+/// <summary>
+/// A coverage row: the safe output fields only. <see cref="MissingEventTypes"/> holds approved catalog identifiers,
+/// ordinal-sorted, and is non-empty only for <see cref="CoverageStatus.CoverageIncomplete"/>. Null counts mean "not
+/// evaluated", never zero.
+/// </summary>
+public sealed record CoverageRow(
+    Guid ConnectorId,
+    Guid OrganizationId,
+    string SourceSystem,
+    bool Enabled,
+    DeclarationStatus DeclarationStatus,
+    int? DeclaredEntryCount,
+    CoverageStatus CoverageStatus,
+    int? ProducibleEventTypeCount,
+    IReadOnlyList<string> MissingEventTypes);

@@ -12,7 +12,17 @@ namespace OrqentraApi.Connectors.Odoo;
 public sealed class PostgresOdooDiscoveryRepository(IConfiguration config)
     : IOdooDiscoveryRepository
 {
-    private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+    internal static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
+    /// THE definition of "latest" for a connector's discovery snapshot: newest <c>discovered_at</c>, tenant- and
+    /// connector-bound. Shared with <see cref="OdooDiscoveryReadOnlyScanReader"/> so the fleet coverage preflight (H1d)
+    /// and every run's plan freeze can never disagree about which snapshot is current.
+    /// </summary>
+    internal const string LatestSnapshotFilter = @"
+            WHERE organization_id = @org_id AND connector_id = @connector_id
+            ORDER BY discovered_at DESC
+            LIMIT 1";
 
     private NpgsqlConnection CreateConnection()
     {
@@ -95,10 +105,7 @@ public sealed class PostgresOdooDiscoveryRepository(IConfiguration config)
             SELECT snapshot_id, organization_id, connector_id,
                    odoo_version, api_mode, timezone, date_format,
                    modules, sync_plan, status, error, discovered_at
-            FROM odoo_discovery_snapshots
-            WHERE organization_id = @org_id AND connector_id = @connector_id
-            ORDER BY discovered_at DESC
-            LIMIT 1";
+            FROM odoo_discovery_snapshots" + LatestSnapshotFilter;
         cmd.Parameters.AddWithValue("@org_id",       NpgsqlDbType.Uuid, orgGuid);
         cmd.Parameters.AddWithValue("@connector_id", NpgsqlDbType.Uuid, connectorId);
 

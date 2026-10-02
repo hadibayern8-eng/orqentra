@@ -452,6 +452,23 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   assert the audit JSON carries no metadata canary.
 - **Seed a fresh connector id per test**, catalog-valid, through the fixture gate.
 
+### Proving a fleet coverage preflight (runtime event-type H1d)
+
+- **A fleet gate's exit code is only meaningful when the test owns the whole fleet.** The real-PostgreSQL suite
+  (`FleetCoveragePreflightRlsTests`) runs only in a database ending in `fleet_coverage_rls_test`
+  (`scripts/test-fleet-coverage-preflight-harness.ps1`) and resets the fleet itself; it never runs in the shared
+  `orqentra_rls_test`.
+- **Prove snapshot coherence with an interleaved commit**: commit a plan-changing discovery from another session
+  after the scan has read the declarations and before it reads the plan input; the scan must not see it, and a new
+  scan must (positive control).
+- **Prove code evolution without touching the catalog**: substitute the Odoo plan source's adapter registry (an
+  adapter that gains an emittable type; a discovered model that becomes adapter-backed) and show the SAME stored
+  declaration now fails.
+- **Seed snapshots through the production repository**, so the projection reads the real serialized shape, and
+  plant model and field canaries that must never reach the output.
+- **Run the built binary too**: covered fleet → 0, under-covered → 1, the historical `fleet` gate unchanged on the
+  same fleet, restricted identity / missing variable → 2, nothing written (fingerprint).
+
 ### Proving a frozen protocol value (runtime event-type H1c-F3)
 
 - **Freeze with a barrier, never a race.** The mid-run declaration change is committed INSIDE the first dispatch
