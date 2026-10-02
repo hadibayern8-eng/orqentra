@@ -2,12 +2,14 @@ import type { IHeaders } from 'kafkajs';
 import { verifyRawEnvelope } from './raw-envelope';
 
 /**
- * RUNTIME EVENT-TYPE H1c-F4 COMPATIBILITY — the PRE-F5 validate parser accepts a raw message produced by F4 ingest.
+ * RUNTIME EVENT-TYPE H1c-F4 → H1c-F5 COMPATIBILITY — validate consumes EXACTLY the raw inventory F4 ingest publishes.
  *
- * F4 adds exactly one raw-hop header, `event_type_fence_generation` (canonical decimal, possibly above
- * Number.MAX_SAFE_INTEGER). Validate does NOT consume it until H1c-F5: it verifies only its five mandatory headers
- * and ignores extras, so the additional header alone can never send a valid event to the DLQ. This spec is the only
- * validate change in F4; production validate source is untouched.
+ * F4 ingest stamps one raw-hop header, `event_type_fence_generation` (canonical decimal, possibly above
+ * Number.MAX_SAFE_INTEGER). Since H1c-F5 validate REQUIRES it and carries it into the generation-bound contract lookup
+ * as the exact decimal string. A PRE-F4 (unfenced) raw record is a structural refusal by design: there is no dual-mode
+ * parsing, no "missing means generation 1" and no "missing means the current declaration" — both would reopen the race
+ * the generation history closes. Deployment keeps such records away from F5 validate with the raw-backlog barrier
+ * (services/orqentra-validate/tools/raw-backlog-barrier), not with a parser fallback.
  */
 
 const buf = (s: string) => Buffer.from(s, 'utf8');
@@ -26,14 +28,28 @@ function f4Headers(generation: string): IHeaders {
   };
 }
 
-describe('pre-F5 validate ignores the F4 fence header', () => {
-  it.each(['1', '9007199254740993', '9223372036854775807'])('a fenced raw message (generation %s) verifies exactly as an unfenced one', (generation) => {
-    const fenced = verifyRawEnvelope(f4Headers(generation));
-    const { event_type_fence_generation: _dropped, ...withoutFence } = f4Headers(generation) as Record<string, Buffer>;
-    const unfenced = verifyRawEnvelope(withoutFence as IHeaders);
+describe('F5 validate consumes the F4 fence header', () => {
+  it.each(['1', '9007199254740993', '9223372036854775807'])('a fenced F4 raw message (generation %s) verifies and carries the exact generation', (generation) => {
+    const verdict = verifyRawEnvelope(f4Headers(generation));
+    expect(verdict.ok).toBe(true);
+    expect(verdict.ok && verdict.envelope.fenceGeneration).toBe(generation);
+  });
 
-    expect(fenced.ok).toBe(true);
-    expect(fenced).toEqual(unfenced);
-    if (generation.length > 3) expect(JSON.stringify(fenced)).not.toContain(generation); // the fence is not envelope data
+  it('the same message WITHOUT the fence (a pre-F4 record) is the normal structural missing-header refusal', () => {
+    const { event_type_fence_generation: _dropped, ...unfenced } = f4Headers('1') as Record<string, Buffer>;
+    expect(verifyRawEnvelope(unfenced as IHeaders)).toEqual({
+      ok: false,
+      reason: 'ENVELOPE_HEADER_MISSING',
+      header: 'event_type_fence_generation',
+    });
+  });
+
+  it('the source carries no fallback for a missing fence (no default generation, no current-declaration read)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const source: string = require('fs').readFileSync(require('path').join(__dirname, 'raw-envelope.ts'), 'utf8');
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    expect(code).not.toMatch(/fenceGeneration\s*[:=]\s*['"`]?1\b/);
+    expect(code).not.toMatch(/event_type_fence_generation[^;\n]*\?\?/);
+    expect(code).not.toMatch(/event_type_definitions|current_generation|currentGeneration/);
   });
 });

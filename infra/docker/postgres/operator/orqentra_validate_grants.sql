@@ -24,14 +24,32 @@
 -- role, never changes ownership, never grants ALL, never touches PUBLIC, and
 -- never grants BYPASSRLS or SUPERUSER.
 --
--- WHAT THIS ROLE IS FOR (runtime event-type enforcement, E1). orqentra_validate
--- is the future connector-contract READ identity of orqentra-validate: given a
--- verified organization, it reads one connector's source_system and its
--- event_type_definitions, under Row-Level Security. That is the whole job, so
--- the grant is COLUMN-LEVEL: four columns of one table, read only. It is
--- deliberately narrower than orqentra_ingest (table-level SELECT on connectors):
--- credential_ref, configuration, ues_mapping and every other connector column
--- stay unreadable, and a column added to connectors later arrives unreadable.
+-- WHAT THIS ROLE IS FOR (runtime event-type enforcement; F5 posture since
+-- H1c-F5). orqentra_validate is the connector-contract READ identity of
+-- orqentra-validate: given a verified organization, a connector id and the
+-- raw event's fencing generation, it reads that connector's source_system and
+-- the IMMUTABLE declaration recorded for exactly that generation, under
+-- Row-Level Security on both tables. That is the whole job, so the grant is
+-- COLUMN-LEVEL and read only:
+--
+--   connectors                                      id, organization_id, source_system
+--   connector_event_type_declaration_generations    organization_id, connector_id,
+--                                                   fence_generation, event_type_definitions
+--
+-- The E1 grant of connectors.event_type_definitions (the CURRENT declaration)
+-- is gone: validate no longer reads it, and re-running this script revokes it.
+-- connectors.event_type_fence_generation (the CURRENT generation) is never
+-- granted: validate deliberately accepts superseded generations and never
+-- compares an event's generation with the current one.
+--
+-- It is deliberately narrower than orqentra_ingest (table-level SELECT on
+-- connectors): credential_ref, configuration, ues_mapping, every other
+-- connector column, and the history's hash and timestamps stay unreadable, and
+-- a column added to either table later arrives unreadable.
+--
+-- PREREQUISITE: V042 (the declaration history). Against a database without it
+-- (V041 or earlier) this script REFUSES before any privilege changes, so it can
+-- never leave a partial authority behind.
 --
 -- Creating the role, and its credential, is a separate out-of-band operator
 -- step. This script refuses a role that does not already exist.
@@ -131,6 +149,42 @@ BEGIN
 END
 $$;
 
+-- ── PRE-GRANT SCHEMA GUARD: the F5 authority needs V042 ──────────────────────
+--
+-- The generation-bound read has no meaning without the immutable declaration
+-- history. Refused BEFORE any privilege changes, so running this script against
+-- V041 cannot strip the old grant and leave validate with nothing - or with
+-- half of the new authority.
+DO $$
+DECLARE
+    h regclass := to_regclass('public.connector_event_type_declaration_generations');
+    missing text;
+BEGIN
+    IF h IS NULL THEN
+        RAISE EXCEPTION 'Refusing to grant: public.connector_event_type_declaration_generations does not exist. '
+                        'Apply V042 (event-type fence persistence) first; this script never creates schema.';
+    END IF;
+
+    SELECT string_agg(col, ', ' ORDER BY col) INTO missing
+    FROM unnest(ARRAY['organization_id', 'connector_id', 'fence_generation', 'event_type_definitions']) AS col
+    WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a
+                      WHERE a.attrelid = h AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped);
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'Refusing to grant: the declaration history lacks column(s): %', missing;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute a
+                   WHERE a.attrelid = 'public.connectors'::regclass AND a.attname = 'event_type_fence_generation'
+                     AND a.attnum > 0 AND NOT a.attisdropped) THEN
+        RAISE EXCEPTION 'Refusing to grant: connectors.event_type_fence_generation does not exist. Apply V042 first.';
+    END IF;
+
+    IF NOT (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = h) THEN
+        RAISE EXCEPTION 'Refusing to grant: the declaration history does not ENABLE and FORCE row level security.';
+    END IF;
+END
+$$;
+
 -- ── Connect + schema ─────────────────────────────────────────────────────────
 -- current_database() rather than a literal: the same file is applied to the
 -- disposable proof database and to each real database.
@@ -149,23 +203,39 @@ REVOKE CREATE ON SCHEMA public FROM orqentra_validate;
 REVOKE ALL PRIVILEGES ON ALL TABLES    IN SCHEMA public FROM orqentra_validate;
 REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM orqentra_validate;
 
--- ── Approved privilege matrix — FOUR COLUMNS OF ONE TABLE, READ ONLY ─────────
+-- ── Approved privilege matrix — SEVEN COLUMNS OF TWO TABLES, READ ONLY ───────
 --
--- The contract read needs the key (id, organization_id) and the contract
--- (source_system, event_type_definitions). organization_id is also the column
--- the tenant_isolation policy reads. connectors carries ENABLE + FORCE ROW LEVEL
--- SECURITY: this grant decides which COLUMNS the role may read, the policy
--- decides which ROWS.
-GRANT SELECT (id, organization_id, source_system, event_type_definitions)
+-- connectors: the key (id, organization_id) and the authoritative
+-- source_system. organization_id is also the column the tenant_isolation policy
+-- reads.
+GRANT SELECT (id, organization_id, source_system)
     ON TABLE public.connectors TO orqentra_validate;
+
+-- The declaration history: the key of one generation (organization_id,
+-- connector_id, fence_generation) and that generation's declaration. Both
+-- tables carry ENABLE + FORCE ROW LEVEL SECURITY: these grants decide which
+-- COLUMNS the role may read, the tenant policies decide which ROWS.
+GRANT SELECT (organization_id, connector_id, fence_generation, event_type_definitions)
+    ON TABLE public.connector_event_type_declaration_generations TO orqentra_validate;
 
 -- ── Deliberately NOT granted ─────────────────────────────────────────────────
 --   table-level SELECT        would expose every current and future column.
+--   connectors.event_type_definitions
+--                             the CURRENT declaration (the E1 grant). F5 reads
+--                             the generation's history row instead.
+--   connectors.event_type_fence_generation
+--                             the CURRENT generation. A superseded generation is
+--                             valid for an already-accepted event; validate never
+--                             compares the two.
 --   other connectors columns  credential_ref, configuration, ues_mapping and the
 --                             rest: the contract read never needs them.
+--   history declaration_sha256, opened_at, superseded_at
+--                             evidence and chronology; no decision reads them.
 --   write access              no INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES
---                             or TRIGGER. The enforcement record is the pipeline
---                             DLQ plus closed logs, never a database write.
+--                             or TRIGGER on either table. The enforcement record
+--                             is the pipeline DLQ plus closed logs, never a
+--                             database write; the history is written only by
+--                             V042's triggers.
 --   every other table         the REVOKE ALL above keeps them absent.
 --   sequences, functions      none.
 --   PUBLIC                    untouched.
@@ -183,7 +253,13 @@ GRANT SELECT (id, organization_id, source_system, event_type_definitions)
 DO $$
 DECLARE
     r           pg_roles%ROWTYPE;
-    approved    CONSTANT text[] := ARRAY['id', 'organization_id', 'source_system', 'event_type_definitions'];
+    -- relation -> its EXACT approved readable columns. Nothing else, anywhere in public.
+    matrix      CONSTANT jsonb := jsonb_build_object(
+                    'connectors', ARRAY['id', 'organization_id', 'source_system'],
+                    'connector_event_type_declaration_generations',
+                        ARRAY['organization_id', 'connector_id', 'fence_generation', 'event_type_definitions']);
+    rel         text;
+    approved    text[];
     unexpected  text;
 BEGIN
     SELECT * INTO r FROM pg_roles WHERE rolname = 'orqentra_validate';
@@ -210,43 +286,52 @@ BEGIN
         RAISE EXCEPTION 'orqentra_validate must not hold CREATE on schema public.';
     END IF;
 
-    -- No TABLE-level privilege of any kind on connectors.
-    IF has_table_privilege('orqentra_validate', 'public.connectors', 'SELECT')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'INSERT')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'UPDATE')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'DELETE')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'TRUNCATE')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'REFERENCES')
-       OR has_table_privilege('orqentra_validate', 'public.connectors', 'TRIGGER') THEN
-        RAISE EXCEPTION 'orqentra_validate must hold no table-level privilege on public.connectors.';
-    END IF;
+    FOR rel IN SELECT jsonb_object_keys(matrix) LOOP
+        approved := ARRAY(SELECT jsonb_array_elements_text(matrix -> rel));
 
-    -- Every approved column exists and is readable.
-    SELECT string_agg(col, ', ' ORDER BY col) INTO unexpected
-    FROM unnest(approved) AS col
-    WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a
-                      WHERE a.attrelid = 'public.connectors'::regclass
-                        AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped)
-       OR NOT has_column_privilege('orqentra_validate', 'public.connectors', col, 'SELECT');
+        -- No TABLE-level privilege of any kind.
+        IF has_table_privilege('orqentra_validate', 'public.' || rel, 'SELECT')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'INSERT')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'UPDATE')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'DELETE')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'TRUNCATE')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'REFERENCES')
+           OR has_table_privilege('orqentra_validate', 'public.' || rel, 'TRIGGER') THEN
+            RAISE EXCEPTION 'orqentra_validate must hold no table-level privilege on public.%.', rel;
+        END IF;
 
-    IF unexpected IS NOT NULL THEN
-        RAISE EXCEPTION 'orqentra_validate must hold SELECT on connectors columns: %', unexpected;
-    END IF;
+        -- Every approved column exists and is readable.
+        SELECT string_agg(col, ', ' ORDER BY col) INTO unexpected
+        FROM unnest(approved) AS col
+        WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a
+                          WHERE a.attrelid = ('public.' || rel)::regclass
+                            AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped)
+           OR NOT has_column_privilege('orqentra_validate', 'public.' || rel, col, 'SELECT');
 
-    -- EXACTLY those columns are readable, and no column is writable or referenceable.
-    SELECT string_agg(a.attname, ', ' ORDER BY a.attname) INTO unexpected
-    FROM pg_attribute a
-    WHERE a.attrelid = 'public.connectors'::regclass
-      AND a.attnum > 0 AND NOT a.attisdropped
-      AND ((a.attname <> ALL (approved)
-            AND has_column_privilege('orqentra_validate', 'public.connectors', a.attname, 'SELECT'))
-           OR has_column_privilege('orqentra_validate', 'public.connectors', a.attname, 'INSERT')
-           OR has_column_privilege('orqentra_validate', 'public.connectors', a.attname, 'UPDATE')
-           OR has_column_privilege('orqentra_validate', 'public.connectors', a.attname, 'REFERENCES'));
+        IF unexpected IS NOT NULL THEN
+            RAISE EXCEPTION 'orqentra_validate must hold SELECT on % columns: %', rel, unexpected;
+        END IF;
 
-    IF unexpected IS NOT NULL THEN
-        RAISE EXCEPTION 'orqentra_validate holds unexpected connectors column privileges: %', unexpected;
-    END IF;
+        -- EXACTLY those columns are readable, and no column is writable or referenceable.
+        SELECT string_agg(a.attname, ', ' ORDER BY a.attname) INTO unexpected
+        FROM pg_attribute a
+        WHERE a.attrelid = ('public.' || rel)::regclass
+          AND a.attnum > 0 AND NOT a.attisdropped
+          AND ((a.attname <> ALL (approved)
+                AND has_column_privilege('orqentra_validate', 'public.' || rel, a.attname, 'SELECT'))
+               OR has_column_privilege('orqentra_validate', 'public.' || rel, a.attname, 'INSERT')
+               OR has_column_privilege('orqentra_validate', 'public.' || rel, a.attname, 'UPDATE')
+               OR has_column_privilege('orqentra_validate', 'public.' || rel, a.attname, 'REFERENCES'));
+
+        IF unexpected IS NOT NULL THEN
+            RAISE EXCEPTION 'orqentra_validate holds unexpected % column privileges: %', rel, unexpected;
+        END IF;
+
+        -- The ROW boundary the column grant relies on.
+        IF NOT (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = ('public.' || rel)::regclass) THEN
+            RAISE EXCEPTION 'public.% must ENABLE and FORCE row level security.', rel;
+        END IF;
+    END LOOP;
 
     -- Effective privilege on every other relation in public, at table OR column level.
     SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO unexpected
@@ -254,7 +339,7 @@ BEGIN
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public'
       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-      AND c.relname <> 'connectors'
+      AND NOT (matrix ? c.relname::text)
       AND (has_any_column_privilege('orqentra_validate', c.oid, 'SELECT')
            OR has_any_column_privilege('orqentra_validate', c.oid, 'INSERT')
            OR has_any_column_privilege('orqentra_validate', c.oid, 'UPDATE')
@@ -291,7 +376,7 @@ SELECT rolcanlogin, rolsuper, rolbypassrls, rolreplication,
 FROM pg_roles WHERE rolname = 'orqentra_validate';
 
 \echo ''
-\echo '=== column privileges (must be connectors: 4 columns, SELECT only) ==='
+\echo '=== column privileges (must be connectors: 3 columns + declaration history: 4 columns, SELECT only) ==='
 SELECT table_name, column_name, privilege_type
 FROM information_schema.column_privileges
 WHERE grantee = 'orqentra_validate' AND table_schema = 'public'

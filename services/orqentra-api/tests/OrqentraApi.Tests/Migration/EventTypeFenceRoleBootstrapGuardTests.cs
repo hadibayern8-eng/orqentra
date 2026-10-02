@@ -118,7 +118,11 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
         var migrations = Path.Combine(RepoRoot(), "migrations", "postgresql");
         Directory.EnumerateFiles(migrations, "V042__*").Select(Path.GetFileName)
             .Should().Equal(["V042__event_type_fence_persistence.sql"], "H1c-F2 is the one fence migration");
-        Directory.EnumerateFiles(migrations, "V04[3-9]__*").Should().BeEmpty();
+        // A .NET search pattern has no character classes ("V04[3-9]__*" matched nothing), so parse every version.
+        Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
+            .Select(n => Regex.Match(n!, @"^V(\d+)__"))
+            .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
+            .Max().Should().Be(42, "V042 is the highest migration: no V043 exists");
 
         var sources = new[] { "services", "tools", "packages", "infra", "migrations" }
             .Select(d => Path.Combine(RepoRoot(), d))
@@ -153,21 +157,34 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
         static bool IngestFence(string f) =>
             f.Contains(Path.Combine("services", "orqentra-ingest", "src") + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
+        // H1c-F5: validate consumes the raw fence header and reads the HISTORY row of that generation (never the current
+        // generation column); its operator grant script grants exactly those history columns, and its raw-backlog
+        // barrier tool names the header. It never names the owner role.
+        static bool ValidateFence(string f) =>
+            f.Contains(Path.Combine("services", "orqentra-validate", "src") + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || f.Contains(Path.Combine("services", "orqentra-validate", "tools") + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || f.EndsWith("orqentra_validate_grants.sql", StringComparison.Ordinal);
+
         foreach (var (token, alsoAllowed) in new (string, Func<string, bool>)[]
                  {
-                     ("event_type_fence_generation", f => ApiOwnershipRead(f) || IngestFence(f)),
+                     ("event_type_fence_generation", f => ApiOwnershipRead(f) || IngestFence(f) || ValidateFence(f)),
                      // ...and the closed run-failure reason code 'event_type_fence_superseded', in the fence's own messages.
-                     ("event_type_fence_", f => ApiOwnershipRead(f) || IngestFence(f)
+                     ("event_type_fence_", f => ApiOwnershipRead(f) || IngestFence(f) || ValidateFence(f)
                          || f.EndsWith(Path.Combine("EventTypeFence", "ConnectorEventTypeFence.cs"), StringComparison.Ordinal)),
-                     ("connector_event_type_declaration_generations", _ => false),
+                     ("connector_event_type_declaration_generations", ValidateFence),
                      (Role, _ => false),
                  })
         {
             sources.Where(f => !Authorized(f) && !alsoAllowed(f))
                 .Where(f => File.ReadAllText(f).Contains(token, StringComparison.Ordinal))
                 .Select(f => Path.GetRelativePath(RepoRoot(), f))
-                .Should().BeEmpty("no other production code, tool or grant script consumes '{0}' before F4/F5", token);
+                .Should().BeEmpty("no other production code, tool or grant script consumes '{0}'", token);
         }
+
+        // Validate's own grant script never grants the CURRENT generation column (old generations are valid by design).
+        var validateGrants = StripCommentsAndLiterals(File.ReadAllText(sources.Single(f => f.EndsWith("orqentra_validate_grants.sql", StringComparison.Ordinal))));
+        Regex.IsMatch(validateGrants, @"(?is)\bGRANT\s+SELECT\s*\([^)]*\bevent_type_fence_generation\b").Should().BeFalse(
+            "validate never reads connectors.event_type_fence_generation");
 
         // The API repository names the generation exactly in its ownership statement and its materialization, nowhere else.
         var repository = File.ReadAllText(sources.Single(ApiOwnershipRead));

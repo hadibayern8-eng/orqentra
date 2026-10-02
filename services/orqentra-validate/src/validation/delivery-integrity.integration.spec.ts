@@ -117,13 +117,15 @@ describeReal('validate delivery integrity against REAL Kafka and Redis (disposab
       messages: [{
         key: `${ev.organization_id}:${ev.connector_id}`,
         value: JSON.stringify(ev),
-        // The approved five-header raw envelope: validate now verifies it before any body work.
+        // The approved raw envelope (five pipeline headers + the H1c-F5 raw-hop fence): validate verifies it before any
+        // body work.
         headers: {
           schema_version: '1',
           organization_id: ev.organization_id,
           request_id: randomUUID(),
           service_name: 'orqentra-ingest',
           produced_at: new Date().toISOString(),
+          event_type_fence_generation: '1',
         },
       }],
     });

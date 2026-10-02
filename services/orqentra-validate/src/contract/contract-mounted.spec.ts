@@ -142,12 +142,21 @@ describe('E3 event-type enforcement is MOUNTED in the running validate service',
     ]);
   });
 
-  it('ValidationService injects the token and looks up with (verified organization, connector id) — no bypass', () => {
+  it('ValidationService injects the token and looks up with (verified organization, connector id, raw fence) — no bypass', () => {
     const text = service();
     expect(text).toContain('@Inject(CONNECTOR_CONTRACT_LOOKUP) private readonly contracts: ConnectorContractLookup,');
     expect(text.match(/this\.contracts\.lookup\(/g)).toHaveLength(1);
-    expect(text).toContain('return await this.contracts.lookup(event.organization_id, event.connector_id);');
-    expect(text.match(/await this\.lookupContract\(event, requestId\)/g)).toHaveLength(1);
+    expect(text).toContain('return await this.contracts.lookup(event.organization_id, event.connector_id, fenceGeneration);');
+    expect(text.match(/await this\.lookupContract\(event, requestId, envelope\.fenceGeneration\)/g)).toHaveLength(1);
+  });
+
+  it('H1c-F5: the raw fence generation is a lookup INPUT only — never compared, defaulted, logged or forwarded', () => {
+    const body = code(service());
+    // Exactly: the call argument, the parameter declaration and the pass-through to the lookup.
+    expect(body.match(/fenceGeneration/g)).toHaveLength(3);
+    expect(body).not.toMatch(/fenceGeneration\s*(===|!==|==|!=|<|>|\?\?|\|\|)/);
+    expect(body).not.toMatch(/(===|!==|<|>)\s*[\w.]*fenceGeneration/);
+    expect(body).not.toMatch(/event_type_fence_generation|current_generation|currentGeneration|BigInt\(|Number\(/);
   });
 
   it('ValidationService delegates the decision to the E2 core (carrier reader + pure decision), not its own logic', () => {

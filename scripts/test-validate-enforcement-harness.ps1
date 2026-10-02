@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    End-to-end proof of E3 — runtime event-type enforcement MOUNTED in orqentra-validate — against a THROWAWAY
+    End-to-end proof of E3 / H1c-F5 — generation-bound event-type enforcement MOUNTED in orqentra-validate — against a THROWAWAY
     PostgreSQL, a DISPOSABLE Kafka and a DISPOSABLE Redis.
 
 .DESCRIPTION
@@ -9,9 +9,10 @@
     binds only to 127.0.0.1 on ports no real service or other harness uses, and is destroyed afterwards.
 
     WHAT RUNS, AND WHAT IS REAL:
-      * postgres:16-alpine with a per-run random owner password; Flyway V001 -> V041 (no V042);
+      * postgres:16-alpine with a per-run random owner password; the committed F2a fence-owner bootstrap, then
+        Flyway V001 -> V042 (frozen bytes);
       * `CREATE ROLE orqentra_validate ...` - the out-of-band operator step (E5 owns it for real) - with a per-run
-        random password piped on STDIN, then the committed E1 grant script, byte-for-byte UNMODIFIED;
+        random password piped on STDIN, then the committed F5 grant script, byte-for-byte UNMODIFIED;
       * a two-tenant fixture seeded as the owner (every declaration VALID for its adapter: this file is a gated
         connector fixture; the spec makes two of them unusable at test time), with canaries planted in
         credential_ref and configuration;
@@ -52,9 +53,12 @@ $Owner          = 'orqentra_dev'                    # V020 addresses the migrati
 $Db             = 'orqentra_validate_enforcement_test'
 $Role           = 'orqentra_validate'               # the REAL name - safe only because this cluster is disposable
 $GrantFile      = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_validate_grants.sql'
+$Bootstrap      = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_event_type_fence_grants.sql'
+$V042           = Join-Path $RepoRoot 'migrations\postgresql\V042__event_type_fence_persistence.sql'
+$V042Sha        = '5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225'
 $InitDir        = Join-Path $RepoRoot 'infra\docker\postgres\init'
 $Spec           = 'src/validation/event-type-enforcement.integration.spec.ts'
-$TargetVer      = '041'
+$TargetVer      = '042'
 
 $OrgA = 'e3a10000-0000-4000-8000-0000000000a1'
 $OrgB = 'e3b20000-0000-4000-8000-0000000000b2'
@@ -124,7 +128,9 @@ $GrantSha = $null
 try {
     Write-Host ''
     Write-Host '=== 0. Pre-flight (real development is never contacted) ===' -ForegroundColor Cyan
-    Check 'committed E1 grant script is present' (Test-Path -LiteralPath $GrantFile)
+    Check 'committed F5 grant script is present' (Test-Path -LiteralPath $GrantFile)
+    Check 'committed F2a fence-owner bootstrap is present' (Test-Path -LiteralPath $Bootstrap)
+    Check 'V042 is the frozen bytes' ((Get-FileHash -LiteralPath $V042 -Algorithm SHA256).Hash.ToLowerInvariant() -eq $V042Sha)
     Check 'E3 enforcement spec is present' (Test-Path -LiteralPath (Join-Path $ValidateDir $Spec))
     $GrantSha = (Get-FileHash -LiteralPath $GrantFile -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "  grant script SHA-256: $GrantSha"
@@ -183,17 +189,19 @@ try {
     if ($script:Failures -gt 0) { throw 'Refusing to continue: the services are not provably disposable.' }
 
     Write-Host ''
-    Write-Host "=== 2. Flyway V001 -> V$TargetVer ===" -ForegroundColor Cyan
+    Write-Host "=== 2. F2a fence owner, then Flyway V001 -> V$TargetVer ===" -ForegroundColor Cyan
+    $boot = OwnerStdin ([IO.File]::ReadAllText($Bootstrap))
+    Check 'the committed F2a bootstrap created the fence owner' ($boot.ExitCode -eq 0)
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flywayArgs = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                     '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
-                    "-url=jdbc:postgresql://${PgContainer}:5432/$Db", "-user=$Owner", '-connectRetries=10', "-target=$TargetVer", 'migrate')   # pinned: V042 needs the fence-owner prerequisite
+                    "-url=jdbc:postgresql://${PgContainer}:5432/$Db", "-user=$Owner", '-connectRetries=10', "-target=$TargetVer", 'migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')
     $head = OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success'
     Check "disposable head is V$TargetVer (found $head)" ($head -eq $TargetVer)
-    Check 'no V042 exists' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '042'") -eq '0')
+    Check 'no migration beyond V042 exists (no V043)' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version > '042'") -eq '0')
 
     Write-Host ''
     Write-Host '=== 3. Two-tenant fixture (owner), canaries in credential_ref and configuration ===' -ForegroundColor Cyan
@@ -216,22 +224,22 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     if ($seed.ExitCode -ne 0) { Write-Host $seed.Output }
 
     Write-Host ''
-    Write-Host "=== 4. Operator step: CREATE ROLE $Role, then the committed E1 grant script, unmodified ===" -ForegroundColor Cyan
+    Write-Host "=== 4. Operator step: CREATE ROLE $Role, then the committed F5 grant script, unmodified ===" -ForegroundColor Cyan
     $create = OwnerStdin "CREATE ROLE $Role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '$RolePw';"
     Check "$Role created out-of-band in the disposable cluster" ($create.ExitCode -eq 0)
     $grant = OwnerStdin (Get-Content -LiteralPath $GrantFile -Raw)
     Check 'committed grant script accepted the compliant role' ($grant.ExitCode -eq 0 -and $grant.Output -notmatch 'Refusing to grant')
     if ($grant.ExitCode -ne 0) { Write-Host $grant.Output }
-    $approved = 'event_type_definitions:SELECT,id:SELECT,organization_id:SELECT,source_system:SELECT'
-    $colPrivsSql = "SELECT string_agg(column_name || ':' || privilege_type, ',' ORDER BY column_name) FROM information_schema.column_privileges WHERE grantee = '$Role'"
-    Check 'catalog: exactly the four E1 column SELECTs' ((OwnerSql $colPrivsSql) -eq $approved)
+    $approved = 'connector_event_type_declaration_generations.connector_id:SELECT,connector_event_type_declaration_generations.event_type_definitions:SELECT,connector_event_type_declaration_generations.fence_generation:SELECT,connector_event_type_declaration_generations.organization_id:SELECT,connectors.id:SELECT,connectors.organization_id:SELECT,connectors.source_system:SELECT'
+    $colPrivsSql = "SELECT string_agg(table_name || '.' || column_name || ':' || privilege_type, ',' ORDER BY table_name, column_name) FROM information_schema.column_privileges WHERE grantee = '$Role'"
+    Check 'catalog: exactly the F5 column SELECTs (3 connectors + 4 history)' ((OwnerSql $colPrivsSql) -eq $approved)
     if ($Probe -eq 'permissive-policy') {
         OwnerSql 'CREATE POLICY harness_probe_open ON connectors AS PERMISSIVE FOR SELECT USING (true)' | Out-Null
         Write-Host "  PROBE permissive-policy injected: RLS no longer isolates tenants on connectors" -ForegroundColor Yellow
     }
 
     Write-Host ''
-    Write-Host "=== 5. E3 enforcement spec: production startup + AppModule, as a DIRECT LOGIN of $Role ===" -ForegroundColor Cyan
+    Write-Host "=== 5. E3 / F5 enforcement spec: production startup + AppModule, as a DIRECT LOGIN of $Role ===" -ForegroundColor Cyan
     $env:VALIDATE_ENFORCEMENT_PG_HOST        = '127.0.0.1'
     $env:VALIDATE_ENFORCEMENT_PG_PORT        = "$PgPort"
     $env:VALIDATE_ENFORCEMENT_PG_DATABASE    = $Db
@@ -256,7 +264,9 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     Check 'enforcement spec actually RAN (nothing skipped)' (($summary -match '\d+ passed') -and ($summary -notmatch 'skipped'))
     if ($specExit -ne 0) { Write-Host $specOut }
 
-    Check 'the E1 privilege matrix is back to exactly the approved four columns after every fault' ((OwnerSql $colPrivsSql) -eq $approved)
+    Check 'the F5 privilege matrix is back to exactly the approved seven columns after every fault' ((OwnerSql $colPrivsSql) -eq $approved)
+    Check 'the declaration history table is back under its own name after the V041-shape fault' `
+        ((OwnerSql "SELECT to_regclass('public.connector_event_type_declaration_generations') IS NOT NULL") -eq 't')
     Check 'no fault-injection policy or function is left behind' `
         ((OwnerSql "SELECT count(*) FROM pg_policies WHERE policyname LIKE 'enftest%'") -eq '0')
 }

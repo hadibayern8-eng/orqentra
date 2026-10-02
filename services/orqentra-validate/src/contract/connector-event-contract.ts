@@ -1,11 +1,13 @@
 /**
- * RUNTIME EVENT-TYPE ENFORCEMENT, E2 — the connector event contract and its stored-declaration parser.
+ * RUNTIME EVENT-TYPE ENFORCEMENT, E2 / H1c-F5 — the connector event contract and its stored-declaration parser.
  *
- * NOT MOUNTED. Nothing in the active validate runtime imports this directory yet (pinned by
- * contract-not-mounted.spec.ts); the permissive placeholder in src/connector/ is still the one in use. E3 mounts it.
+ * Validate enforces the connector INSTANCE's declaration, never an adapter's global catalog: no adapter catalog is
+ * imported here, and nothing in this file knows any source system.
  *
- * Validate enforces the connector INSTANCE's stored declaration (`connectors.event_type_definitions`), never an
- * adapter's global catalog: no adapter catalog is imported here, and nothing in this file knows any source system.
+ * Since H1c-F5 the declaration is the IMMUTABLE history row of the event's own fencing generation
+ * (`connector_event_type_declaration_generations.event_type_definitions`, V042) — never the connector's CURRENT
+ * declaration and never its current generation. An event ingest accepted under generation G stays judged under G
+ * however the declaration has moved since. The parser below is the one strict parser for either source.
  */
 
 /** A usable contract: the connector's stored source system and its declared event types, verbatim. */
@@ -34,20 +36,29 @@ export type DeclarationParseResult =
  * The closed answer of a contract lookup. Infrastructure failure is deliberately NOT a member: a lookup that could
  * not ask the database THROWS (see ConnectorContractLookupFailed), so it can never be mistaken for a refusal.
  *
- * - `Found`    — the connector is visible in the verified organization and its declaration is usable.
- * - `Unusable` — the connector is visible, but its stored declaration is empty or malformed. The source system is
- *                kept because the decision checks it first (see event-type-contract-decision.ts).
- * - `NotFound` — zero rows. "Does not exist", "belongs to another tenant" and "hidden by RLS" are this one value,
- *                with no detail, so a caller cannot enumerate another tenant's connectors.
+ * - `Found`             — the connector is visible in the verified organization, it has a history row for the
+ *                         event's generation, and that row's declaration is usable.
+ * - `Unusable`          — the connector and its generation row are visible, but that declaration is empty or
+ *                         malformed. The source system is kept because the decision checks it first.
+ * - `GenerationUnknown` — the connector is visible in the verified organization, but it has NO history row for the
+ *                         event's generation. Old, future and corrupt are one value: no chronology, no generation
+ *                         number and no declaration is carried. The source system is kept for the same reason.
+ * - `NotFound`          — zero rows. "Does not exist", "belongs to another tenant" and "hidden by RLS" are this one
+ *                         value, with no detail, so a caller cannot enumerate another tenant's connectors — or ask
+ *                         whether a foreign connector has some generation.
  */
 export type ConnectorContractLookupResult =
   | { readonly kind: 'Found'; readonly contract: ConnectorEventContract }
   | { readonly kind: 'Unusable'; readonly sourceSystem: string; readonly defect: DeclarationDefect }
+  | { readonly kind: 'GenerationUnknown'; readonly sourceSystem: string }
   | { readonly kind: 'NotFound' };
 
-/** The lookup boundary E3 will inject: verified organization + body connector id → tenant-scoped contract. */
+/**
+ * The lookup boundary: verified organization + body connector id + the raw event's VERIFIED fencing generation (its
+ * canonical decimal text) → the tenant-scoped contract of exactly that generation.
+ */
 export interface ConnectorContractLookup {
-  lookup(verifiedOrganizationId: string, connectorId: string): Promise<ConnectorContractLookupResult>;
+  lookup(verifiedOrganizationId: string, connectorId: string, fenceGeneration: string): Promise<ConnectorContractLookupResult>;
 }
 
 /** The one NotFound value — frozen, so every NotFound is the same object with the same (empty) detail. */
@@ -96,7 +107,12 @@ function unusable(defect: DeclarationDefect): DeclarationParseResult {
   return Object.freeze({ usable: false as const, defect });
 }
 
-/** Builds the lookup result for a VISIBLE connector row from its two contract columns. */
+/** Builds the GenerationUnknown result: a visible connector with no history row for the requested generation. */
+export function generationUnknown(sourceSystem: string): ConnectorContractLookupResult {
+  return Object.freeze({ kind: 'GenerationUnknown' as const, sourceSystem });
+}
+
+/** Builds the lookup result for a VISIBLE connector and generation row from its two contract values. */
 export function contractFromRow(sourceSystem: string, storedDeclaration: unknown): ConnectorContractLookupResult {
   const parsed = parseStoredDeclaration(storedDeclaration);
   if (!parsed.usable) return Object.freeze({ kind: 'Unusable' as const, sourceSystem, defect: parsed.defect });

@@ -120,7 +120,10 @@ framework lives in `Connectors/Framework/`; the H1a event-type coverage authorit
 holds the run-admission `ConnectorEventTypeCoverageAdmission` the generic orchestrator consults; since H1c-F3
 `Connectors/Framework/EventTypeFence/` holds the run's immutable `ConnectorEventTypeFence`; since H1c-F4 `orqentra-ingest`'s
 `src/events/event-type-fence.ts` verifies it and names the raw `event_type_fence_generation` header, proved on real
-PostgreSQL by `scripts/test-ingest-fence-harness.ps1`.) Directory name and source
+PostgreSQL by `scripts/test-ingest-fence-harness.ps1`; since H1c-F5 `orqentra-validate` requires that header
+(`src/validation/raw-envelope.ts`) and reads the generation's declaration history (`src/contract/pg-connector-contract-lookup.ts`),
+and `services/orqentra-validate/tools/raw-backlog-barrier/` — operator tooling excluded from the image — holds the
+pre-F4 raw-backlog activation barrier, proved by `scripts/test-validate-fence-harness.ps1`.) Directory name and source
 identity are therefore allowed to differ; `connectors.source_system` is the authority. See
 `docs/06_CONNECTOR_FRAMEWORK.md`.
 

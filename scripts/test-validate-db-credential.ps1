@@ -24,7 +24,7 @@ function Check {
 }
 function Sha([byte[]]$b) { $s = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($s.ComputeHash($b)) -replace '-', '').ToLower() } finally { $s.Dispose() } }
 
-$Exact = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
+$Exact = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t'
 $OwnerSentinel = 'SENTINEL-OWNER-PASSWORD-5e2a90c1'
 
 function New-Scenario {
@@ -64,7 +64,7 @@ try {
     Check 'provision-role succeeds' ($r.Exit -eq 0) $r.Out
     $create = @($log | Where-Object Kind -eq 'create-role')
     Check '1a. exactly one CREATE ROLE was issued' ($create.Count -eq 1)
-    Check '1b. role attributes are EXACTLY the E1 set, for the literal orqentra_validate' ($create.Count -eq 1 -and $create[0].Sql -match 'CREATE ROLE orqentra_validate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD') $create[0].Sql
+    Check '1b. role attributes are EXACTLY the required set, for the literal orqentra_validate' ($create.Count -eq 1 -and $create[0].Sql -match 'CREATE ROLE orqentra_validate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD') $create[0].Sql
     Check '1c. no INHERIT/BYPASSRLS/SUPERUSER/CREATEDB/CREATEROLE/REPLICATION grant' ($create.Count -eq 1 -and $create[0].Sql -notmatch '(?<!NO)(INHERIT|BYPASSRLS|SUPERUSER|CREATEDB|CREATEROLE|REPLICATION)\b')
     Check '1d. no IN ROLE / membership / ADMIN clause' ($create.Count -eq 1 -and $create[0].Sql -notmatch 'IN ROLE|\bROLE\s+\w+\s*,|ADMIN')
     Check '1e. statement and error logging suppressed for that session' ($create.Count -eq 1 -and $create[0].Sql -match "log_statement = 'none'" -and $create[0].Sql -match "log_min_error_statement = 'panic'")
@@ -83,7 +83,7 @@ try {
 
     $grant = @($log | Where-Object Kind -eq 'grant-script')
     $committedSha = Sha ([IO.File]::ReadAllBytes($GrantFile))
-    Check '3a. the committed E1 grant script was sent exactly once' ($grant.Count -eq 1)
+    Check '3a. the committed F5 grant script was sent exactly once' ($grant.Count -eq 1)
     Check '3b. psql received the committed grant script BYTE-FOR-BYTE' ($grant.Count -eq 1 -and $grant[0].StdinSha256 -eq $committedSha)
     Check '3c. no other call carried a GRANT or REVOKE' (@($log | Where-Object { $_.Kind -ne 'grant-script' -and $_.Sql -match '\bGRANT\b|\bREVOKE\b' }).Count -eq 0)
     Check '3d. grants ran AFTER the role was created' ([array]::IndexOf(@($log.Kind), 'grant-script') -gt [array]::IndexOf(@($log.Kind), 'create-role'))
@@ -98,10 +98,12 @@ try {
     Check '4g. passwords come from the CSPRNG (RandomNumberGenerator), 48 bytes' ($code -match 'RandomNumberGenerator\]::Create\(\)' -and $code -match '\[byte\[\]\]::new\(48\)' -and $code -notmatch 'Get-Random')
     Check '4h. no credential literal is embedded (no PASSWORD ''literal'')' ($code -notmatch "PASSWORD '[^`$']")
 
-    Check '5a. posture verified after grants (full E1 contract)' ($r.Out -match 'posture after grants : exact E1')
-    Check '5b. direct login proven over scram with the stored password' ($r.Out -match 'direct login \(scram, container network address\): session_user = current_user = orqentra_validate')
+    Check '5a. posture verified after grants (full F5 contract)' ($r.Out -match 'posture after grants : exact F5')
+    Check '5b. direct login proven over scram with the stored password; zero connectors AND zero history rows without context' ($r.Out -match 'direct login \(scram, container network address\): session_user = current_user = orqentra_validate; 0 connectors and 0 declaration history rows')
     Check '5c. wrong password refused' ($r.Out -match 'wrong password: refused')
-    foreach ($d in 'forbidden column credential_ref', 'SELECT \* on connectors', 'write to connectors', 'read organizations', 'role escalation') {
+    foreach ($d in 'forbidden column credential_ref', 'current declaration column', 'current fence generation', 'SELECT \* on connectors',
+                   'SELECT \* on declaration history', 'declaration history hash', 'write to connectors', 'write to declaration history',
+                   'read organizations', 'role escalation') {
         Check "5d. denied: $d" ($r.Out -match "denied as expected: $d")
     }
     $env:ORQ_STUB_PSQL_STATE = $s.State
@@ -141,23 +143,36 @@ try {
     Check '9d. no grant script ran' (@(Read-Log $s9 | Where-Object Kind -eq 'grant-script').Count -eq 0)
 
     Write-Host '=== 10: a non-exact posture after grants is refused ===' -ForegroundColor Cyan
+    # Positional: login|super|createdb|createrole|replication|bypassrls|inherit|memberships|owned|connect|usage|create|
+    # table-privilege|readable-columns|column-writes|history-present|history-table-privilege|history-readable-columns|
+    # history-column-writes|other-relations|sequences|rls-forced|history-rls-forced
+    function Posture { param([hashtable]$At) $f = $Exact -split '\|'; foreach ($k in $At.Keys) { $f[$k] = $At[$k] }; $f -join '|' }
     $cases = [ordered]@{
-        'BYPASSRLS'                      = 't|f|f|f|f|t|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'SUPERUSER'                      = 't|t|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'a role membership'              = 't|f|f|f|f|f|f|1|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'unexpected ownership'           = 't|f|f|f|f|f|f|0|1|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'a forbidden column readable'    = 't|f|f|f|f|f|f|0|0|t|t|f|f|credential_ref,event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'a missing approved column'      = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|0|0|t'
-        'table-level SELECT'             = 't|f|f|f|f|f|f|0|0|t|t|f|t|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'a column write'                 = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|1|0|0|t'
-        'another relation readable'      = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|1|0|t'
-        'CREATE on public'               = 't|f|f|f|f|f|f|0|0|t|t|t|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-        'RLS not forced'                 = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|f'
+        'BYPASSRLS'                                = Posture @{ 5 = 't' }
+        'SUPERUSER'                                = Posture @{ 1 = 't' }
+        'a role membership'                        = Posture @{ 7 = '1' }
+        'unexpected ownership'                     = Posture @{ 8 = '1' }
+        'a forbidden column readable'              = Posture @{ 13 = 'credential_ref,id,organization_id,source_system' }
+        'the OLD E1 current-declaration grant'     = Posture @{ 13 = 'event_type_definitions,id,organization_id,source_system' }
+        'the current fence generation readable'    = Posture @{ 13 = 'event_type_fence_generation,id,organization_id,source_system' }
+        'a missing approved column'                = Posture @{ 13 = 'id,organization_id' }
+        'table-level SELECT'                       = Posture @{ 12 = 't' }
+        'a column write'                           = Posture @{ 14 = '1' }
+        'V041: no declaration history'             = Posture @{ 15 = 'f'; 17 = ''; 22 = 'f' }
+        'table-level SELECT on the history'        = Posture @{ 16 = 't' }
+        'the history hash readable'                = Posture @{ 17 = 'connector_id,declaration_sha256,event_type_definitions,fence_generation,organization_id' }
+        'a missing history column'                 = Posture @{ 17 = 'connector_id,fence_generation,organization_id' }
+        'a history column write'                   = Posture @{ 18 = '1' }
+        'another relation readable'                = Posture @{ 19 = '1' }
+        'CREATE on public'                         = Posture @{ 11 = 't' }
+        'connectors RLS not forced'                = Posture @{ 21 = 'f' }
+        'history RLS not forced'                   = Posture @{ 22 = 'f' }
+        'the whole E1-era posture (old grant, no V042)' = $Exact.Replace('id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t', 'event_type_definitions,id,organization_id,source_system|0|f|f||0|0|0|t|f')
     }
     foreach ($c in $cases.GetEnumerator()) {
         $sx = New-Scenario -Posture $c.Value
         $rx = Invoke-Tool $sx @('-Action', 'provision-role')
-        Check "10. $($c.Key) after grants stops provisioning; no login proof attempted" ($rx.Exit -ne 0 -and $rx.Out -match 'does not have the E1 posture' -and @(Read-Log $sx | Where-Object Kind -eq 'login-proof').Count -eq 0)
+        Check "10. $($c.Key) after grants stops provisioning; no login proof attempted" ($rx.Exit -ne 0 -and $rx.Out -match 'does not have the F5 posture' -and @(Read-Log $sx | Where-Object Kind -eq 'login-proof').Count -eq 0)
     }
 
     Write-Host '=== 11: rotate-password ===' -ForegroundColor Cyan
@@ -172,12 +187,12 @@ try {
     Check '11e. neither password printed' ($r11.Out -notmatch [regex]::Escape($before) -and $r11.Out -notmatch [regex]::Escape($after))
     Check '11f. rotation never re-ran the grant script or CREATE ROLE' (@($log11 | Where-Object { $_.Kind -in 'grant-script', 'create-role' }).Count -eq 0)
     Check '11g. no pending artifact is left behind' (-not (Test-Path ((StorePath $s) + '.pending')))
-    Check '11h. posture checked before AND after' ($r11.Out -match 'posture before rotation : exact E1' -and $r11.Out -match 'posture after rotation : exact E1')
+    Check '11h. posture checked before AND after' ($r11.Out -match 'posture before rotation : exact F5' -and $r11.Out -match 'posture after rotation : exact F5')
 
     Write-Host '=== 12: rotate refuses a non-exact role BEFORE changing it; a failed ALTER changes nothing ===' -ForegroundColor Cyan
     $s12 = New-Scenario -RoleExists $true -Posture $cases['a role membership']
     $r12 = Invoke-Tool $s12 @('-Action', 'rotate-password')
-    Check '12a. a membership role is refused before rotation' ($r12.Exit -ne 0 -and $r12.Out -match 'E1 posture before rotation')
+    Check '12a. a membership role is refused before rotation' ($r12.Exit -ne 0 -and $r12.Out -match 'F5 posture before rotation')
     Check '12b. no ALTER ROLE was issued' (@(Read-Log $s12 | Where-Object Kind -eq 'alter-password').Count -eq 0)
     $s12b = New-Scenario
     $null = Invoke-Tool $s12b @('-Action', 'provision-role')

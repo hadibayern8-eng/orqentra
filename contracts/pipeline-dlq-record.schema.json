@@ -146,6 +146,7 @@
               "request_id",
               "service_name",
               "produced_at",
+              "event_type_fence_generation",
               "body",
               "body.event_id",
               "body.source_idempotency_key",

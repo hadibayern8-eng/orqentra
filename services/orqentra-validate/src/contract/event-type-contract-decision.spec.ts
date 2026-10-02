@@ -2,6 +2,7 @@ import {
   CONTRACT_NOT_FOUND,
   ConnectorContractLookupResult,
   contractFromRow,
+  generationUnknown,
 } from './connector-event-contract';
 import { readSourceEventTypeCarrier, SourceEventTypeCarrier } from './source-event-type-carrier';
 import {
@@ -14,7 +15,7 @@ import {
 import { ConnectorContractLookupFailed } from './pg-connector-contract-lookup';
 
 /**
- * E2 — the pure declaration decision: closed results, ordinal semantics, and PERMANENT precedence.
+ * E2 / H1c-F5 — the pure declaration decision: closed results, ordinal semantics, and PERMANENT precedence.
  */
 
 const DECLARED = 'sale_order_created';
@@ -54,6 +55,19 @@ describe('decideEventTypeContract — the closed outcomes', () => {
 
   it('connector NotFound under RLS → refused / connector_contract', () => {
     expect(decide(CONTRACT_NOT_FOUND, present(DECLARED))).toEqual(refused('connector_contract', 'connector_not_found'));
+  });
+
+  it('H1c-F5: no history row for the event generation → refused / connector_contract (fence_generation_unknown)', () => {
+    expect(decide(generationUnknown('odoo'), present(DECLARED))).toEqual(
+      refused('connector_contract', 'fence_generation_unknown'),
+    );
+  });
+
+  it('H1c-F5: an unknown generation is the canonical code, never a synonym, and carries no generation', () => {
+    const d = decide(generationUnknown('odoo'), present(DECLARED));
+    expect(d).toMatchObject({ code: 'CONNECTOR_UNKNOWN_EVENT_TYPE' });
+    expect(Object.keys(d).sort()).toEqual(['cause', 'code', 'detail', 'outcome']);
+    expect(JSON.stringify(d)).not.toMatch(/[0-9]/);
   });
 
   it.each([
@@ -172,6 +186,7 @@ describe('decideEventTypeContract — PERMANENT PRECEDENCE', () => {
 
   const contracts: ContractCase[] = [
     { name: 'NotFound', contract: CONTRACT_NOT_FOUND },
+    { name: 'GenerationUnknown', contract: generationUnknown('odoo') },
     { name: 'Unusable(empty)', contract: unusableEmpty() },
     { name: 'Unusable(malformed)', contract: unusableMalformed() },
     { name: 'Found', contract: found() },
@@ -192,6 +207,7 @@ describe('decideEventTypeContract — PERMANENT PRECEDENCE', () => {
   const expected = (c: ContractCase, k: CarrierCase, matches: boolean): EventTypeContractDecision => {
     if (c.contract.kind === 'NotFound') return refused('connector_contract', 'connector_not_found') as EventTypeContractDecision;
     if (!matches) return refused('body.source_system', 'source_system_mismatch') as EventTypeContractDecision;
+    if (c.contract.kind === 'GenerationUnknown') return refused('connector_contract', 'fence_generation_unknown') as EventTypeContractDecision;
     if (c.contract.kind === 'Unusable') return refused('connector_contract', 'declaration_unusable') as EventTypeContractDecision;
     const causes: Record<string, string> = {
       payload_not_object: 'carrier_payload_not_object',
@@ -205,8 +221,8 @@ describe('decideEventTypeContract — PERMANENT PRECEDENCE', () => {
 
   const matrix = contracts.flatMap((c) => carriers.flatMap((k) => sources.map((s) => [c, k, s] as const)));
 
-  it('covers the full cross product (4 contracts × 6 carriers × 2 sources)', () => {
-    expect(matrix).toHaveLength(48);
+  it('covers the full cross product (5 contracts × 6 carriers × 2 sources)', () => {
+    expect(matrix).toHaveLength(60);
   });
 
   it.each(matrix.map(([c, k, s]) => [`${c.name} × ${k.name} × ${s.name}`, c, k, s] as const))(
@@ -219,6 +235,8 @@ describe('decideEventTypeContract — PERMANENT PRECEDENCE', () => {
   it.each([
     ['NotFound beats a source mismatch and a broken carrier', CONTRACT_NOT_FOUND, { status: 'missing' }, 'x', 'connector_contract', 'connector_not_found'],
     ['source mismatch beats an unusable declaration', unusableEmpty(), present(DECLARED), 'x', 'body.source_system', 'source_system_mismatch'],
+    ['source mismatch beats an unknown generation', generationUnknown('odoo'), present(DECLARED), 'x', 'body.source_system', 'source_system_mismatch'],
+    ['an unknown generation beats a broken carrier', generationUnknown('odoo'), { status: 'missing' }, 'odoo', 'connector_contract', 'fence_generation_unknown'],
     ['source mismatch beats a broken carrier', found(), { status: 'payload_not_object' }, 'x', 'body.source_system', 'source_system_mismatch'],
     ['unusable declaration beats a broken carrier', unusableMalformed(), { status: 'empty' }, 'odoo', 'connector_contract', 'declaration_unusable'],
     ['a broken carrier is judged only against a usable contract', found(), { status: 'not_string' }, 'odoo', 'event_type_contract', 'carrier_not_string'],
@@ -238,6 +256,7 @@ describe('decideEventTypeContract — no sensitive outputs', () => {
       decide(found(CANARY_SOURCE, CANARY_TYPE), present(CANARY_TYPE), 'odoo'),
       decide(contractFromRow(CANARY_SOURCE, [{ event_type: CANARY_TYPE }, 'x']), present(CANARY_TYPE), CANARY_SOURCE),
       decide(CONTRACT_NOT_FOUND, present(CANARY_TYPE), CANARY_SOURCE),
+      decide(generationUnknown(CANARY_SOURCE), present(CANARY_TYPE), CANARY_SOURCE),
     ];
     for (const d of decisions) {
       const text = JSON.stringify(d);

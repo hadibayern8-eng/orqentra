@@ -20,7 +20,8 @@ export type DlqFailureReason = (typeof VALIDATE_FAILURE_REASONS)[number];
 /**
  * validate's CLOSED `failure_detail_code` vocabulary: the header or body field a refusal concerns, never a
  * submitted value. `body` is a body that is not a JSON object; `connector_contract` is a connector with no
- * usable registered contract (not found under RLS, or an empty / malformed stored declaration); `event_type_contract`
+ * usable registered contract (not found under RLS, no declaration history for the event's fencing generation, or an
+ * empty / malformed declaration); `event_type_contract`
  * is an event whose carried type is absent, malformed or undeclared.
  */
 export const VALIDATE_FAILURE_DETAIL_CODES = [
@@ -29,6 +30,9 @@ export const VALIDATE_FAILURE_DETAIL_CODES = [
   'request_id',
   'service_name',
   'produced_at',
+  // Runtime event-type H1c-F5: the raw-hop fence header is missing, repeated or not a canonical BIGINT. Names the
+  // header only, never its value. Additive; dlq_schema_version unchanged.
+  'event_type_fence_generation',
   'body',
   'body.event_id',
   'body.source_idempotency_key',

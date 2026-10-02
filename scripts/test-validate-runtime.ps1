@@ -15,6 +15,7 @@ $Tool      = Join-Path $PSScriptRoot 'validate-runtime.ps1'
 $CredTool  = Join-Path $PSScriptRoot 'validate-db-credential.ps1'
 $StubDock  = Join-Path $PSScriptRoot 'test-support\stub-docker-validate-runtime.ps1'
 $StubPsql  = Join-Path $PSScriptRoot 'test-support\stub-docker-psql-validate.ps1'
+$StubNode  = Join-Path $PSScriptRoot 'test-support\stub-barrier-node.ps1'
 $RepoRoot  = Split-Path -Parent $PSScriptRoot
 $Compose   = Join-Path $RepoRoot 'infra\docker'
 $Fixture   = Join-Path ([IO.Path]::GetTempPath()) "orq-validate-rt-$([guid]::NewGuid().ToString('N'))"
@@ -38,19 +39,22 @@ $Foreign = @('IamServiceToken__ClientSecret', 'SERVICE_PRINCIPAL_SECRET_HASH', '
              'PGPASSWORD', 'POSTGRES_PASSWORD', 'FLYWAY_PASSWORD')
 $Bypass = @('VALIDATE_ENFORCEMENT_DISABLED', 'DISABLE_EVENT_TYPE_ENFORCEMENT', 'EVENT_TYPE_ENFORCEMENT_DISABLED',
             'EVENT_TYPE_ENFORCEMENT_OPTIONAL', 'ALLOW_PERMISSIVE_CONTRACT', 'VALIDATE_PERMISSIVE_MODE',
-            'SKIP_CONTRACT_POSTURE_CHECK', 'SKIP_DB_POSTURE_CHECK', 'CONTRACT_LOOKUP_DISABLED')
+            'SKIP_CONTRACT_POSTURE_CHECK', 'SKIP_DB_POSTURE_CHECK', 'CONTRACT_LOOKUP_DISABLED',
+            'SKIP_RAW_BACKLOG_BARRIER', 'RAW_BACKLOG_BARRIER_DISABLED', 'VALIDATE_SKIP_BACKLOG', 'FORCE_F5_ACTIVATION')
 $Managed = $Foreign + $Bypass + @('ORQENTRA_PG_VALIDATE_PASSWORD', 'POSTGRES_USER', 'ORQ_STUB_VRT_LOG', 'ORQ_STUB_VRT_IMAGES',
             'ORQ_STUB_VRT_IMAGE', 'ORQ_STUB_VRT_CONTAINER_ID', 'ORQ_STUB_VRT_CONTAINER_ENV', 'ORQ_STUB_VRT_UP_FAIL',
-            'ORQ_STUB_PSQL_STATE', 'ORQ_STUB_PSQL_LOG')
+            'ORQ_STUB_PSQL_STATE', 'ORQ_STUB_PSQL_LOG', 'ORQ_STUB_BARRIER_LOG', 'ORQ_STUB_BARRIER_CAPTURE_OUT',
+            'ORQ_STUB_BARRIER_NO_WRITE', 'ORQ_STUB_BARRIER_CAPTURE_EXIT', 'ORQ_STUB_BARRIER_VERIFY_OUT', 'ORQ_STUB_BARRIER_VERIFY_EXIT',
+            'ORQ_STUB_VRT_INGEST_ID', 'ORQ_STUB_VRT_INGEST_STATES', 'ORQ_STUB_VRT_INGEST_COUNTER', 'ORQ_STUB_VRT_GROUP', 'ORQ_STUB_VRT_PS_FAIL')
 $Saved = @{}; foreach ($n in $Managed) { $Saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process'); [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
 
 # A provisioned (stub) role + its DPAPI store: the credential tool itself creates both.
 function New-Provisioned {
-    param([string]$Posture = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t')
+    param([string]$Posture = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t')
     $dir = Join-Path $Fixture ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $state = Join-Path $dir 'state.json'
-    [pscustomobject]@{ roleExists = $false; posture = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'; passwordSha256 = ''; failCreate = $false; failAlter = $false } |
+    [pscustomobject]@{ roleExists = $false; posture = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t'; passwordSha256 = ''; failCreate = $false; failAlter = $false } |
         ConvertTo-Json | Set-Content $state -Encoding utf8
     $store = Join-Path $dir 'store'
     $env:ORQ_STUB_PSQL_STATE = $state; $env:PGPASSWORD = 'stub-owner'
@@ -60,6 +64,7 @@ function New-Provisioned {
     $x = Import-Clixml -LiteralPath (Join-Path $store '.orqentra-pg-validate.xml')
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($x.Password)
     try { $pw = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+    [IO.File]::WriteAllText((Join-Path $store '.orqentra-validate-raw-barrier.json'), "{`"stub`":true}`n")
     return [pscustomobject]@{ Store = $store; State = $state; PsqlLog = (Join-Path $dir 'psql.log'); Password = $pw }
 }
 
@@ -74,7 +79,7 @@ function Invoke-Rt {
     if ($ComposeDir) { $extra += @('-ComposeDir', $ComposeDir) }
     try {
         $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File $ToolPath @ToolArgs @extra -EnvFile $EnvFile -DockerCommand $DockerCommand `
-                   -CredentialDockerCommand $StubPsql -HealthTimeoutSeconds 6 2>&1 | Out-String
+                   -CredentialDockerCommand $StubPsql -NodeCommand $StubNode -HealthTimeoutSeconds 6 2>&1 | Out-String
         return [pscustomobject]@{ Out = ($raw -replace '\s+', ' '); Exit = $LASTEXITCODE }
     }
     finally { foreach ($k in $set.Keys) { [Environment]::SetEnvironmentVariable($k, $null, 'Process') } }
@@ -197,7 +202,7 @@ try {
     Check '10a. activate without a pre-E3 snapshot is refused' ($o10.Exit -ne 0 -and $o10.Out -match 'No pre-E3 snapshot')
     Check '10b. no compose up was made' (@(Read-Log $log10 | Where-Object { ($_.Args -join ' ') -match ' up ' }).Count -eq 0)
 
-    $drift = New-Provisioned -Posture 't|f|f|f|f|t|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
+    $drift = New-Provisioned -Posture 't|f|f|f|f|t|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t'
     $log10c = Join-Path $Fixture 'rt10c.log'
     $o10c = Invoke-Rt @('-Action', 'activate') -P $drift -Env @{ ORQ_STUB_VRT_LOG = $log10c; ORQ_STUB_VRT_IMAGES = 'orqentra-validate:local,orqentra-validate:pre-e3' }
     Check '10c. a role that fails verify-role (BYPASSRLS) refuses activation' ($o10c.Exit -ne 0 -and $o10c.Out -match 'did not verify')
@@ -220,8 +225,15 @@ try {
     Remove-Item $P.PsqlLog -ErrorAction SilentlyContinue
     $o10s = Invoke-Rt @('-Action', 'activate') -P $P -ToolPath (Join-Path (Join-Path $scratch 'scripts') 'validate-runtime.ps1') -ComposeDir (Join-Path $scratch 'infra\docker') `
               -Env @{ ORQ_STUB_VRT_LOG = $log10s; ORQ_STUB_VRT_IMAGES = 'orqentra-validate:local,orqentra-validate:pre-e3' }
-    Check '10s. a MODIFIED (uncommitted) E1 grant script refuses activation' ($o10s.Exit -ne 0 -and $o10s.Out -match 'differs from the committed version') $o10s.Out
+    Check '10s. a MODIFIED (uncommitted) F5 grant script refuses activation' ($o10s.Exit -ne 0 -and $o10s.Out -match 'differs from the committed version') $o10s.Out
     Check '10t. ... before verify-role or any compose up' (@(Read-Log $log10s | Where-Object { ($_.Args -join ' ') -match ' up ' }).Count -eq 0 -and @(Read-Log $P.PsqlLog).Count -eq 0)
+    # The same scratch repository with its grant script restored to the committed blob, but WITHOUT the barrier tool.
+    & git -C $scratch checkout -- ($grantRel.Replace('\', '/')) 2>&1 | Out-Null
+    $log10u = Join-Path $Fixture 'rt10u.log'
+    $o10u = Invoke-Rt @('-Action', 'activate') -P $P -ToolPath (Join-Path (Join-Path $scratch 'scripts') 'validate-runtime.ps1') -ComposeDir (Join-Path $scratch 'infra\docker') `
+              -Env @{ ORQ_STUB_VRT_LOG = $log10u; ORQ_STUB_VRT_IMAGES = 'orqentra-validate:local,orqentra-validate:pre-e3' }
+    Check '10u. a MISSING raw-backlog barrier tool refuses activation (fail closed), before any compose up' (
+        $o10u.Exit -ne 0 -and $o10u.Out -match 'raw-backlog barrier tool is missing' -and @(Read-Log $log10u | Where-Object { ($_.Args -join ' ') -match ' up ' }).Count -eq 0) $o10u.Out
 
     $stub = Start-StubValidate -Mode ready
     try {
@@ -266,7 +278,7 @@ try {
         $o15 = Invoke-Rt @('-Action', 'status', '-ValidateUrl', $stub.Url) -P $P -Env @{ ORQ_STUB_VRT_LOG = $log15; ORQ_STUB_VRT_CONTAINER_ID = 'c0ffee'; ORQ_STUB_VRT_CONTAINER_ENV = $EnforcingEnv }
     } finally { Stop-StubValidate $stub }
     Check '11a. status succeeds' ($o15.Exit -eq 0) $o15.Out
-    Check '11b. reports the artifact, container, role, overlay and readiness' ($o15.Out -match 'credential artifact : present' -and $o15.Out -match 'database role : orqentra_validate' -and $o15.Out -match 'contract-db overlay : active' -and $o15.Out -match 'readiness : ready=True contract_database_verified=True')
+    Check '11b. reports the artifact, barrier, container, role, overlay and readiness' ($o15.Out -match 'credential artifact : present' -and $o15.Out -match 'raw-backlog barrier : captured' -and $o15.Out -match 'database role : orqentra_validate' -and $o15.Out -match 'contract-db overlay : active' -and $o15.Out -match 'readiness : ready=True contract_database_verified=True')
     $mut = @(Read-Log $log15 | Where-Object { $a = $_.Args -join ' '; $a -match ' up | build | down | rm |^tag |^rm |^stop |^start |^restart ' })
     Check '11c. status issued NO mutating docker call' ($mut.Count -eq 0) (($mut | ForEach-Object { $_.Args -join ' ' }) -join ' ; ')
     Check '11d. status never loads the credential (no validate password in any docker child)' (@(Read-Log $log15 | Where-Object { $null -ne $_.EnvSha.ORQENTRA_PG_VALIDATE_PASSWORD }).Count -eq 0)
@@ -309,10 +321,118 @@ try {
     $scope = @(':(glob)services/*/src/**', 'infra', 'scripts')
     $hits = @(& git -C $RepoRoot grep -l -E ($Bypass -join '|') -- @scope 2>$null | Where-Object { $_ -notin 'scripts/validate-runtime.ps1', 'scripts/test-validate-runtime.ps1' })
     Check '13i. no service, infra or script file defines a validate enforcement-bypass switch' ($hits.Count -eq 0) ($hits -join ',')
-    $listed = if ($toolCode -match '(?s)\$BypassNames = @\((.*?)\)') { @([regex]::Matches($Matches[1], "'([A-Z_]+)'") | ForEach-Object { $_.Groups[1].Value }) } else { @() }
+    $listed = if ($toolCode -match '(?s)\$BypassNames = @\((.*?)\)') { @([regex]::Matches($Matches[1], "'([A-Z0-9_]+)'") | ForEach-Object { $_.Groups[1].Value }) } else { @() }
     Check '13j. the tool refuses every name this suite treats as a bypass' (@($Bypass | Where-Object { $_ -cnotin $listed }).Count -eq 0) ($listed -join ',')
     Check '13k. the tool never writes a file with the secret (no Set-Content/Out-File/Add-Content/.env write)' ($toolCode -notmatch 'Set-Content|Out-File|Add-Content|WriteAllText|Export-Clixml')
     Check '13l. after every action above, the compose env file is byte-identical (the tool never writes to it)' ((Get-FileHash -LiteralPath $FixtureEnv).Hash -eq $FixtureEnvHash)
+
+    Write-Host '=== 14: H1c-F5 raw-backlog activation barrier ===' -ForegroundColor Cyan
+    $Images = 'orqentra-validate:local,orqentra-validate:pre-e3'
+    function New-Bare {
+        # A provisioned store WITHOUT a barrier artifact.
+        $b = New-Provisioned
+        Remove-Item (Join-Path $b.Store '.orqentra-validate-raw-barrier.json')
+        return $b
+    }
+    function Barrier-Calls { param([string]$Log) @(Read-Log $Log) }
+
+    # 14a. No barrier artifact: refused BEFORE any credential load, verify-role, build or compose up.
+    $nb = New-Bare
+    $l14a = Join-Path $Fixture 'rt14a.log'; $b14a = Join-Path $Fixture 'b14a.log'
+    $o14a = Invoke-Rt @('-Action', 'activate') -P $nb -Env @{ ORQ_STUB_VRT_LOG = $l14a; ORQ_STUB_VRT_IMAGES = $Images; ORQ_STUB_BARRIER_LOG = $b14a }
+    Check '14a. activate WITHOUT a captured barrier is refused (F5 needs the drained-backlog proof)' ($o14a.Exit -ne 0 -and $o14a.Out -match 'No pre-F4 raw-backlog barrier') $o14a.Out
+    Check '14a. ... before any compose up, credential load or verify-role' (
+        @(Read-Log $l14a | Where-Object { ($_.Args -join ' ') -match ' up ' }).Count -eq 0 -and @(Read-Log $nb.PsqlLog).Count -eq 0 -and
+        @(Read-Log $l14a | Where-Object { $null -ne $_.EnvSha.ORQENTRA_PG_VALIDATE_PASSWORD }).Count -eq 0)
+
+    # 14b-d. The CLI does not report DRAINED: refused, nothing built.
+    foreach ($case in @(
+        @{ Name = 'a partition below its barrier'; Out = 'BARRIER_REFUSED group_offset_below_barrier orqentra.raw.events.erp/0'; Exit = '2' },
+        @{ Name = 'a missing group offset';        Out = 'BARRIER_REFUSED group_offset_missing orqentra.raw.events.erp/1'; Exit = '2' },
+        @{ Name = 'a new partition';               Out = 'BARRIER_REFUSED partition_set_changed orqentra.raw.events.erp/3'; Exit = '2' },
+        @{ Name = 'the wrong cluster';             Out = 'BARRIER_REFUSED cluster_mismatch'; Exit = '2' },
+        @{ Name = 'a corrupt artifact';            Out = 'BARRIER_REFUSED artifact_integrity_mismatch'; Exit = '2' },
+        @{ Name = 'Kafka unreachable';             Out = 'BARRIER_ERROR kafka_or_io'; Exit = '1' },
+        @{ Name = 'exit 0 without a DRAINED line'; Out = 'BARRIER_REFUSED group_offset_missing x/0'; Exit = '0' },
+        @{ Name = 'a DRAINED line with a failing exit'; Out = 'BARRIER_DRAINED partitions=15 vacuous=12'; Exit = '2' },
+        @{ Name = 'no verdict at all';             Out = 'something else'; Exit = '0' })) {
+        $l = Join-Path $Fixture "rt14-$([guid]::NewGuid().ToString('N')).log"
+        Remove-Item $P.PsqlLog -ErrorAction SilentlyContinue
+        $o = Invoke-Rt @('-Action', 'activate') -P $P -Env @{ ORQ_STUB_VRT_LOG = $l; ORQ_STUB_VRT_IMAGES = $Images
+            ORQ_STUB_BARRIER_VERIFY_OUT = $case.Out; ORQ_STUB_BARRIER_VERIFY_EXIT = $case.Exit }
+        Check "14b. $($case.Name) -> activation refused, nothing built or recreated, no credential used" (
+            $o.Exit -ne 0 -and $o.Out -match 'NOT proven drained' -and @(Read-Log $l | Where-Object { ($_.Args -join ' ') -match ' up ' }).Count -eq 0 -and
+            @(Read-Log $P.PsqlLog).Count -eq 0) $o.Out
+    }
+
+    # 14e. The composed consumer group must be the literal the barrier is measured for.
+    $o14e = Invoke-Rt @('-Action', 'activate') -P $P -Env @{ ORQ_STUB_VRT_IMAGES = $Images; ORQ_STUB_VRT_GROUP = 'orqentra-validate-other' }
+    Check '14e. a composed consumer group other than orqentra-validate refuses activation' ($o14e.Exit -ne 0 -and $o14e.Out -match 'consumer group is not orqentra-validate')
+
+    # 14f. A drained barrier lets activation proceed, and the CLI call is exactly the committed tool, the literal group,
+    #      the artifact beside validate's credential, the host Kafka listener - with no secret in its environment.
+    $stub = Start-StubValidate -Mode ready
+    try {
+        $b14f = Join-Path $Fixture 'b14f.log'; $l14f = Join-Path $Fixture 'rt14f.log'
+        $o14f = Invoke-Rt @('-Action', 'activate', '-ValidateUrl', $stub.Url) -P $P -Env @{ ORQ_STUB_VRT_LOG = $l14f; ORQ_STUB_BARRIER_LOG = $b14f
+            ORQ_STUB_VRT_IMAGES = $Images; ORQ_STUB_VRT_CONTAINER_ID = 'c0ffee'; ORQ_STUB_VRT_CONTAINER_ENV = $EnforcingEnv }
+    } finally { Stop-StubValidate $stub }
+    Check '14f. a DRAINED barrier: activation proceeds and reports it' ($o14f.Exit -eq 0 -and $o14f.Out -match 'raw-backlog barrier: BARRIER_DRAINED partitions=15 vacuous=12') $o14f.Out
+    $calls = @(Barrier-Calls $b14f)
+    Check '14f. exactly one barrier verification' ($calls.Count -eq 1)
+    if ($calls.Count -eq 1) {
+        $a = $calls[0].Args -join ' '
+        Check '14g. the committed CLI, verify, the literal group, the default host listener and the store artifact' (
+            $a -match [regex]::Escape('-r ts-node/register/transpile-only') -and $a -match 'tools\\raw-backlog-barrier\\cli\.ts verify' -and
+            $a -match '--brokers localhost:29092' -and $a -match '--group orqentra-validate ' -and
+            $a -match [regex]::Escape("--artifact $(Join-Path $P.Store '.orqentra-validate-raw-barrier.json')")) $a
+        Check '14h. the barrier CLI runs in services/orqentra-validate' ($calls[0].Cwd -like '*services\orqentra-validate')
+        Check '14i. the barrier CLI inherits NO secret (it runs before the credential is loaded)' (
+            @($calls[0].EnvSha.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count -eq 0)
+    }
+    $order = @(Read-Log $l14f | ForEach-Object { $_.Args -join ' ' })
+    Check '14j. the barrier is verified BEFORE the compose up' (@($order | Where-Object { $_ -match ' up ' }).Count -eq 1)
+
+    # 14k-o. barrier-capture: legacy ingest must be quiesced before AND after; never overwrites; docker errors fail closed.
+    $cap = New-Bare
+    $barrierFile = Join-Path $cap.Store '.orqentra-validate-raw-barrier.json'
+    $b14k = Join-Path $Fixture 'b14k.log'
+    $o14k = Invoke-Rt @('-Action', 'barrier-capture') -P $cap -Env @{ ORQ_STUB_VRT_INGEST_ID = 'ingest1'; ORQ_STUB_VRT_INGEST_STATES = 'true'; ORQ_STUB_BARRIER_LOG = $b14k }
+    Check '14k. barrier-capture while orqentra-ingest RUNS is refused; the CLI is never called; nothing written' (
+        $o14k.Exit -ne 0 -and $o14k.Out -match 'orqentra-ingest is RUNNING' -and (Barrier-Calls $b14k).Count -eq 0 -and -not (Test-Path $barrierFile)) $o14k.Out
+    $cnt = Join-Path $Fixture 'ingest-counter.txt'
+    $o14l = Invoke-Rt @('-Action', 'barrier-capture') -P $cap -Env @{ ORQ_STUB_VRT_INGEST_ID = 'ingest1'; ORQ_STUB_VRT_INGEST_STATES = 'false,true'; ORQ_STUB_VRT_INGEST_COUNTER = $cnt }
+    Check '14l. ingest STARTED during the capture: the capture is DISCARDED and refused' (
+        $o14l.Exit -ne 0 -and $o14l.Out -match 'started while the barrier was being captured' -and -not (Test-Path $barrierFile)) $o14l.Out
+    $o14m = Invoke-Rt @('-Action', 'barrier-capture') -P $cap -Env @{ ORQ_STUB_VRT_PS_FAIL = '1' }
+    Check '14m. a docker failure listing ingest is NOT read as "stopped"' ($o14m.Exit -ne 0 -and $o14m.Out -match 'refusing to assume it is stopped' -and -not (Test-Path $barrierFile))
+    $b14n = Join-Path $Fixture 'b14n.log'
+    $o14n = Invoke-Rt @('-Action', 'barrier-capture') -P $cap -Env @{ ORQ_STUB_VRT_INGEST_ID = 'ingest1'; ORQ_STUB_VRT_INGEST_STATES = 'false'; ORQ_STUB_BARRIER_LOG = $b14n }
+    Check '14n. ingest STOPPED before and after: the barrier is captured' ($o14n.Exit -eq 0 -and $o14n.Out -match 'BARRIER_CAPTURED partitions=15' -and (Test-Path $barrierFile)) $o14n.Out
+    Check '14n. ... through the committed CLI capture into the store artifact' (
+        @(Barrier-Calls $b14n | Where-Object { ($_.Args -join ' ') -match 'cli\.ts capture .*--group orqentra-validate --out ' }).Count -eq 1)
+    $hash = (Get-FileHash $barrierFile).Hash
+    $o14o = Invoke-Rt @('-Action', 'barrier-capture') -P $cap -Env @{ ORQ_STUB_VRT_INGEST_STATES = 'false' }
+    Check '14o. an existing barrier is NEVER overwritten' ($o14o.Exit -ne 0 -and $o14o.Out -match 'never overwritten' -and (Get-FileHash $barrierFile).Hash -eq $hash)
+    $o14p = Invoke-Rt @('-Action', 'barrier-capture') -P (New-Bare) -Env @{ ORQ_STUB_BARRIER_CAPTURE_OUT = 'BARRIER_REFUSED no_raw_partitions'; ORQ_STUB_BARRIER_CAPTURE_EXIT = '2'; ORQ_STUB_BARRIER_NO_WRITE = '1' }
+    Check '14p. a capture the CLI refuses is reported, not accepted' ($o14p.Exit -ne 0 -and $o14p.Out -match 'NOT captured \(BARRIER_REFUSED no_raw_partitions\)')
+
+    # 14q. barrier-status is read-only and reflects the verdict.
+    $o14q = Invoke-Rt @('-Action', 'barrier-status') -P $P -Env @{ ORQ_STUB_BARRIER_VERIFY_OUT = 'BARRIER_REFUSED group_offset_below_barrier orqentra.raw.events.erp/0'; ORQ_STUB_BARRIER_VERIFY_EXIT = '2' }
+    Check '14q. barrier-status prints the refusal and exits non-zero' ($o14q.Exit -ne 0 -and $o14q.Out -match 'BARRIER_REFUSED group_offset_below_barrier')
+    $o14r = Invoke-Rt @('-Action', 'barrier-status') -P $P
+    Check '14r. barrier-status prints DRAINED and exits 0' ($o14r.Exit -eq 0 -and $o14r.Out -match 'BARRIER_DRAINED')
+
+    # 14s. No bypass of any kind.
+    foreach ($n in 'SKIP_RAW_BACKLOG_BARRIER', 'RAW_BACKLOG_BARRIER_DISABLED', 'VALIDATE_SKIP_BACKLOG', 'FORCE_F5_ACTIVATION') {
+        $ob = Invoke-Rt @('-Action', 'activate') -P $P -Env @{ $n = 'true'; ORQ_STUB_VRT_IMAGES = $Images }
+        Check "14s. an environment bypass ($n) is refused, not honoured" ($ob.Exit -ne 0 -and $ob.Out -match [regex]::Escape($n))
+    }
+    $code14 = ($toolCode -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    Check '14t. the tool has no force / skip / override parameter and no -Confirm path around the barrier' (
+        $code14 -notmatch '\[switch\]\$(Force|Skip|Override|Ignore|Bypass)' -and $code14 -notmatch 'SkipBacklog|SkipBarrier|ForceActivat')
+    Check '14u. activate calls the barrier gate before loading the credential' (
+        $code14 -match "(?s)'activate' \{.*?Assert-BarrierDrained\s+\`$inj = Resolve-InjectedEnvironment")
 }
 finally {
     foreach ($n in $Managed) { [Environment]::SetEnvironmentVariable($n, $Saved[$n], 'Process') }

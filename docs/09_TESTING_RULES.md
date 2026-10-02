@@ -419,6 +419,23 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **A disposable harness need not read real development to prove it is disposable**: a fresh cluster (no `orqentra`
   database, no runtime roles), its own label and a non-development port are enough.
 
+### Proving a generation-bound decision and a backlog barrier (runtime event-type H1c-F5)
+
+- **Race deterministically, at the real boundary.** Let the production consumer TAKE the record, hold its lookup on a
+  one-shot gate, commit the narrowing through V042's real trigger from an owner session, then release — and assert the
+  single lookup carried the event's generation, not the current one (`event-type-enforcement.integration.spec.ts` F2).
+- **Pin both directions of "no rescue".** A type the OLD generation declared validates after it is removed; a type
+  only the NEW generation declares is refused for an old-generation event.
+- **Malformed raw headers are structural, and before dedup.** Prove a duplicate idempotency key with a missing,
+  malformed or repeated fence is refused, not skipped; prove the repeated case with the client library's own record
+  codec AND a real broker.
+- **Barrier offsets above 2^53.** The comparison must refuse committed 9007199254740992 against barrier
+  9007199254740993 — a Number compare passes it.
+- **Prove commit semantics with a real consumer group**, not only `setOffsets`: the barrier is DRAINED only after a
+  KafkaJS consumer has processed and committed every record.
+- **Every activation refusal path asserts what did NOT happen**: no compose up, no credential load, no verify-role
+  call, no secret in the barrier CLI's environment.
+
 ### Proving a frozen protocol value (runtime event-type H1c-F3)
 
 - **Freeze with a barrier, never a race.** The mid-run declaration change is committed INSIDE the first dispatch

@@ -60,7 +60,8 @@ export class ValidationService {
   /**
    * THE RAW-INGRESS BOUNDARY: one Kafka record, verified STRUCTURALLY before anything reads its body.
    *
-   * A null value, a value that is not UTF-8 JSON, or an envelope that fails the five-header contract is REFUSED:
+   * A null value, a value that is not UTF-8 JSON, or an envelope that fails the six-header raw contract (including
+   * the H1c-F5 fencing generation — missing, repeated or not a canonical BIGINT) is REFUSED:
    * published to the DLQ with a closed reason, awaited, and only then does this return — so the offset commits
    * only once the refusal is durable. If that DLQ publish fails it THROWS, the offset stays uncommitted and
    * Kafka redelivers: a refusal is never a silent loss. A refused record reaches no dedup check, no contract
@@ -183,11 +184,13 @@ export class ValidationService {
       return;
     }
 
-    // ── 3. Event-type contract enforcement (runtime event-type enforcement, E3) ──
-    // The ONE declaration decision point. The lookup reads the connector's stored contract under the VERIFIED
-    // organization's RLS context; it THROWS on any database failure, which propagates: no validated publish, no
-    // DLQ record, no dedup mark, no offset commit — the record is redelivered. Only a terminal decision is refused.
-    const contract = await this.lookupContract(event, requestId);
+    // ── 3. Event-type contract enforcement (runtime event-type enforcement, E3 / H1c-F5) ──
+    // The ONE declaration decision point. The lookup reads, under the VERIFIED organization's RLS context, the
+    // connector's source system and the immutable declaration of EXACTLY the generation ingest stamped on this record
+    // (never the current declaration, never a comparison with the current generation). It THROWS on any database
+    // failure, which propagates: no validated publish, no DLQ record, no dedup mark, no offset commit — the record is
+    // redelivered. Only a terminal decision is refused.
+    const contract = await this.lookupContract(event, requestId, envelope.fenceGeneration);
     const decision = decideEventTypeContract({
       eventSourceSystem: event.source_system,
       carrier: readSourceEventTypeCarrier(event),
@@ -225,7 +228,8 @@ export class ValidationService {
       topic: this.validatedTopic,
       key: `${event.organization_id}:${event.connector_id}`,
       value: validatedEvent,
-      // The five-header pipeline envelope (contracts/kafka-message-headers.md): this service, this record.
+      // The five-header pipeline envelope (contracts/kafka-message-headers.md): this service, this record. The raw-hop
+      // event_type_fence_generation was consumed by the contract check above and is deliberately NOT forwarded.
       headers: {
         schema_version: '1',
         organization_id: event.organization_id,
@@ -257,9 +261,14 @@ export class ValidationService {
    * The contract lookup, with ONE closed log line on failure. The error is RETHROWN unchanged — never converted to a
    * NotFound, a refusal or a successful return. The log carries a closed failure code, never the driver's text.
    */
-  private async lookupContract(event: RawEvent, requestId: string): Promise<ConnectorContractLookupResult> {
+  private async lookupContract(
+    event: RawEvent,
+    requestId: string,
+    fenceGeneration: string,
+  ): Promise<ConnectorContractLookupResult> {
     try {
-      return await this.contracts.lookup(event.organization_id, event.connector_id);
+      // The generation is a lookup INPUT only: it is never logged, put in a DLQ record or forwarded downstream.
+      return await this.contracts.lookup(event.organization_id, event.connector_id, fenceGeneration);
     } catch (error) {
       this.logger.error(
         JSON.stringify({

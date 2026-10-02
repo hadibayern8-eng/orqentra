@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Kafka, Consumer } from 'kafkajs';
 import { ValidationService } from '../validation/validation.service';
+import { RAW_EVENTS_TOPIC_PATTERN } from './raw-topics';
 
 @Injectable()
 export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
@@ -35,9 +36,9 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     await this.consumer.connect();
 
-    // Subscribe to all raw event category topics using a regex pattern
+    // Subscribe to all raw event category topics using a regex pattern (shared with the raw-backlog barrier tool)
     await this.consumer.subscribe({
-      topics: [/^orqentra\.raw\.events\./],
+      topics: [RAW_EVENTS_TOPIC_PATTERN],
       fromBeginning: false,
     });
 

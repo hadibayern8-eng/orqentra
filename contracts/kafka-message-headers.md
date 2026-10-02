@@ -22,7 +22,7 @@ The five normalization-pipeline producers emit all five required headers on thei
 
 | Hop | Producer (`service_name`) | Service-specific optional headers |
 |-----|---------------------------|-----------------------------------|
-| raw | `orqentra-ingest` | `event_id`, `event_type_fence_generation` (H1c-F4 — committed source, not deployed) |
+| raw | `orqentra-ingest` | `event_id`, `event_type_fence_generation` (H1c-F4 stamps it; H1c-F5 validate requires it — committed source, not deployed) |
 | validated | `orqentra-validate` | `event_id` |
 | resolved | `orqentra-resolve` | `event_id`, `entity_resolution_status` |
 | classified | `orqentra-classify` | `event_id`, `preliminary_severity`, `classified_route` |
@@ -135,11 +135,21 @@ Pinned by `scripts/test-pipeline-dlq-contract.ps1`, the schema's contract vector
 - **Header inventory.** Raw messages produced by F4 carry seven headers: the five mandatory ones, `event_id`, and
   `event_type_fence_generation`. The body is unchanged.
 - **Refusal.** A missing, repeated, malformed, stale or future fence is one fixed HTTP 409 and nothing is published.
-- **Validate before F5.** Validate does not consume the header yet. It verifies its five mandatory headers and ignores
-  extras.
-- **F5 rollout gate (mandatory).** H1c-F5 will make the header mandatory and judge each event against that
-  generation's declaration. Raw messages accepted before F4 activation do not carry it, so the pre-F4 raw backlog must
-  be drained or safely transitioned before F5 is activated.
+- **Validate (H1c-F5 — committed source, NOT DEPLOYED).** `event_type_fence_generation` is validate's SIXTH mandatory
+  raw-hop header. Missing → `ENVELOPE_HEADER_MISSING`; repeated (KafkaJS decodes two record headers of one key as an
+  array), empty or not a canonical positive BIGINT decimal → `ENVELOPE_HEADER_MALFORMED`; both carry detail code
+  `event_type_fence_generation` and are refused before dedup and before any contract lookup. The value is kept as
+  its exact decimal string and selects the IMMUTABLE declaration history row of that generation; a generation with no
+  row is `CONNECTOR_UNKNOWN_EVENT_TYPE` / `connector_contract` (closed cause `fence_generation_unknown`). The value is
+  never logged, never written to a DLQ record and never forwarded: validated, classify and store hops keep their
+  existing header inventories (the five mandatory headers + `event_id`).
+- **F5 activation gate (mandatory, fail-closed).** Raw messages accepted before F4 activation carry no fence, and F5
+  validate refuses them structurally by design (no "missing means generation 1", no current-declaration fallback).
+  The pre-F4 backlog is therefore drained BEFORE F5 activates, proved from Kafka offsets: with legacy ingest quiesced,
+  `scripts/validate-runtime.ps1 -Action barrier-capture` records every raw partition's log-end offset; F4 ingest then
+  becomes authoritative; the pre-F5 validate keeps consuming; `-Action activate` is refused until the
+  `orqentra-validate` group's committed offset is ≥ that barrier on every raw partition (exact BigInt comparison; a
+  partition with no record below its barrier needs none).
 
 ## Optional Headers
 

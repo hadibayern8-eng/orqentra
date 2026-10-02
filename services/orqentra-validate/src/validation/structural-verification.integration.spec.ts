@@ -138,6 +138,7 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
       request_id: randomUUID(),
       service_name: 'orqentra-ingest',
       produced_at: new Date().toISOString(),
+      event_type_fence_generation: '1', // H1c-F5: the raw-hop fence F4 ingest stamps
       ...overrides,
     };
     for (const k of omit) delete h[k];
@@ -161,7 +162,7 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     const [before] = (await admin.fetchTopicOffsets(rawTopic)).filter((p) => p.partition === 0);
     const headers = [
       'schema_version=1', `organization_id=${ORG_A}`, `request_id=${randomUUID()}`,
-      'service_name=orqentra-ingest', 'produced_at=NULLMARKER',
+      'service_name=orqentra-ingest', 'produced_at=NULLMARKER', 'event_type_fence_generation=1',
     ].join(',');
     const port = env.brokers!.split(',')[0].split(':').pop();
     execFileSync('docker', [
@@ -351,6 +352,9 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
   add('invalid request_id', 'ENVELOPE_HEADER_MALFORMED', () => envelope({ request_id: 'bad id, with spaces' }));
   add('wrong service_name', 'ENVELOPE_PRODUCER_UNEXPECTED', () => envelope({ service_name: 'orqentra-validate' }));
   add('malformed produced_at', 'ENVELOPE_HEADER_MALFORMED', () => envelope({ produced_at: '2026-09-29T10:00:00Z' }));
+  add('missing fence (a pre-F4 record)', 'ENVELOPE_HEADER_MISSING', () => envelope({}, ['event_type_fence_generation']));
+  add('repeated fence header', 'ENVELOPE_HEADER_MALFORMED', () => envelope({ event_type_fence_generation: ['1', '1'] }));
+  add('fence above BIGINT', 'ENVELOPE_HEADER_MALFORMED', () => envelope({ event_type_fence_generation: '9223372036854775808' }));
   add('header Org A / body Org B', 'ENVELOPE_ORGANIZATION_MISMATCH', () => envelope(),
     (id) => JSON.stringify(body(id, { organization_id: ORG_B })));
   add('null Kafka value', 'MESSAGE_VALUE_MISSING', () => envelope(), () => null);
@@ -388,6 +392,10 @@ describeReal('validate structural verification against REAL Kafka (disposable)',
     expect(shapesAt('null produced_at header').shapes.produced_at).toBe('null');
     expect(shapesAt('empty organization_id header').shapes.organization_id).toBe('empty-buffer');
     expect(shapesAt('repeated service_name header').shapes.service_name).toBe('array:buffer,buffer');
+    // H1c-F5: a repeated fence is genuinely encoded as two record headers and decoded by KafkaJS as an array.
+    expect(shapesAt('repeated fence header').shapes.event_type_fence_generation).toBe('array:buffer,buffer');
+    expect(shapesAt('missing fence (a pre-F4 record)').shapes).not.toHaveProperty('event_type_fence_generation');
+    expect(valid.event_type_fence_generation).toBe('buffer');
     expect(shapesAt('missing request_id header').shapes).not.toHaveProperty('request_id');
     expect(shapesAt('null Kafka value').valueIsNull).toBe(true);
   });

@@ -5,30 +5,34 @@
     its state and loads the credential. Never prints the password.
 
 .DESCRIPTION
-    orqentra-validate (E3) connects as a DIRECT LOGIN of the literal role orqentra_validate and refuses to
-    start unless PostgreSQL itself reports the E1 posture:
+    orqentra-validate (E3, generation-bound since H1c-F5) connects as a DIRECT LOGIN of the literal role
+    orqentra_validate and refuses to start unless PostgreSQL itself reports the F5 posture:
 
         LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT, no memberships, owns
         nothing, CONNECT, USAGE (not CREATE) on public, SELECT on EXACTLY connectors(id, organization_id,
-        source_system, event_type_definitions), no table-level privilege, no write, no other relation or
-        sequence, connectors RLS enabled and forced.
+        source_system) and connector_event_type_declaration_generations(organization_id, connector_id,
+        fence_generation, event_type_definitions) - V042 must exist - no table-level privilege, no write, no
+        other relation or sequence, RLS enabled and forced on both tables. The old E1 grant of
+        connectors.event_type_definitions (the current declaration) is POSTURE DRIFT since F5.
 
     This tool is the validate counterpart of scripts/ingest-db-credential.ps1 and follows the same rules.
     It is narrower: one PostgreSQL login, one DPAPI password - no service principal, no JWT material.
 
     PROVISIONING IS ONE-WAY AND REFUSES TO REPAIR. -Action provision-role:
-        1. refuses unless the committed E1 grant script is tracked and UNMODIFIED (blob == HEAD)
+        1. refuses unless the committed F5 grant script is tracked and UNMODIFIED (blob == HEAD)
         2. refuses if a stored credential (or a pending rotation artifact) already exists - never overwrites
         3. refuses if orqentra_validate already exists - it NEVER alters an existing role into compliance
         4. generates a fresh 48-character CSPRNG password and stores it DPAPI-encrypted FIRST, so the database
            can never hold a password nobody has (if that write fails, nothing in the database changes)
         5. creates the exact role with that password, piped on STDIN (never argv), with statement/error
            logging suppressed for that one session; if CREATE ROLE fails, the stored credential is REMOVED
-        6. runs the committed E1 grant script, byte-for-byte, as the only privilege source - this tool contains
-           no grant matrix of its own
+        6. runs the committed F5 grant script, byte-for-byte, as the only privilege source - this tool contains
+           no grant matrix of its own (the script itself refuses a database without V042)
         7. verifies the posture read-only, then proves a DIRECT LOGIN over the container's network address
-           (scram-sha-256, never trusted loopback): session/current user, zero connectors without tenant
-           context, denials (forbidden column, SELECT *, write, other table, SET ROLE) and a wrong password
+           (scram-sha-256, never trusted loopback): session/current user, zero connectors and zero history rows
+           without tenant context, denials (forbidden column, the current declaration, the current generation,
+           SELECT * on either table, the history hash, writes to either table, other table, SET ROLE) and a
+           wrong password
 
     ROTATION STAGES THE NEW SECRET BEFORE THE DATABASE CHANGES. -Action rotate-password:
         posture must be exact first; the new password is written to a PENDING DPAPI file, then ALTER ROLE ...
@@ -80,7 +84,7 @@ $EnvVarName  = 'ORQENTRA_PG_VALIDATE_PASSWORD'
 # The runtime identity is a LITERAL, never a parameter: no operator input can make this tool create,
 # rotate or verify any other role.
 $Role        = 'orqentra_validate'
-# The committed E1 grant script. A fixed path, not a parameter.
+# The committed F5 grant script. A fixed path, not a parameter.
 $GrantRelPath = 'infra/docker/postgres/operator/orqentra_validate_grants.sql'
 $GrantPath    = Join-Path $RepoRoot ($GrantRelPath -replace '/', '\')
 
@@ -175,18 +179,20 @@ function Assert-Target {
 }
 
 function Assert-GrantScriptCommitted {
-    if (-not (Test-Path -LiteralPath $GrantPath)) { Stop-ValidateTool "The committed E1 grant script is missing: $GrantRelPath" }
+    if (-not (Test-Path -LiteralPath $GrantPath)) { Stop-ValidateTool "The committed F5 grant script is missing: $GrantRelPath" }
     $headBlob = (& git -C $RepoRoot rev-parse "HEAD:$GrantRelPath" 2>$null)
     $fileBlob = (& git -C $RepoRoot hash-object -- $GrantPath 2>$null)
     if (-not $headBlob -or $headBlob.Trim() -ne ([string]$fileBlob).Trim()) {
-        Stop-ValidateTool "The E1 grant script differs from the committed version (or is not committed). It is frozen input: refusing to apply a modified privilege list."
+        Stop-ValidateTool "The F5 grant script differs from the committed version (or is not committed). It is frozen input: refusing to apply a modified privilege list."
     }
 }
 
 <#
-    The E1 posture, read from the catalog by the owner, for the literal role. The same properties the E1 grant
+    The F5 posture, read from the catalog by the owner, for the literal role. The same properties the F5 grant
     script's own verification block asserts and orqentra-validate's startup check (CONTRACT_POSTURE_SQL)
-    requires - this is not a weaker reading of it. One row, pipe-separated, no secret in it.
+    requires - this is not a weaker reading of it. One row, pipe-separated, no secret in it. The declaration
+    history is resolved with to_regclass, so a database without V042 reports 'history absent' (f) instead of
+    failing the query.
 #>
 $PostureSql = @"
 SELECT r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolreplication, r.rolbypassrls, r.rolinherit,
@@ -207,8 +213,19 @@ SELECT r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolreplicati
            AND (has_column_privilege(r.oid, 'public.connectors', a.attname, 'INSERT')
                 OR has_column_privilege(r.oid, 'public.connectors', a.attname, 'UPDATE')
                 OR has_column_privilege(r.oid, 'public.connectors', a.attname, 'REFERENCES'))),
+       h.oid IS NOT NULL,
+       coalesce(has_table_privilege(r.oid, h.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), false),
+       (SELECT coalesce(string_agg(a.attname, ',' ORDER BY a.attname), '') FROM pg_attribute a
+         WHERE a.attrelid = h.oid AND a.attnum > 0 AND NOT a.attisdropped
+           AND has_column_privilege(r.oid, h.oid, a.attnum, 'SELECT')),
+       (SELECT count(*) FROM pg_attribute a
+         WHERE a.attrelid = h.oid AND a.attnum > 0 AND NOT a.attisdropped
+           AND (has_column_privilege(r.oid, h.oid, a.attnum, 'INSERT')
+                OR has_column_privilege(r.oid, h.oid, a.attnum, 'UPDATE')
+                OR has_column_privilege(r.oid, h.oid, a.attnum, 'REFERENCES'))),
        (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relname <> 'connectors'
+         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND c.oid <> 'public.connectors'::regclass AND c.oid IS DISTINCT FROM h.oid
            AND (has_any_column_privilege(r.oid, c.oid, 'SELECT') OR has_any_column_privilege(r.oid, c.oid, 'INSERT')
                 OR has_any_column_privilege(r.oid, c.oid, 'UPDATE') OR has_any_column_privilege(r.oid, c.oid, 'REFERENCES')
                 OR has_table_privilege(r.oid, c.oid, 'DELETE') OR has_table_privilege(r.oid, c.oid, 'TRUNCATE')
@@ -217,11 +234,13 @@ SELECT r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolreplicati
          WHERE n.nspname = 'public' AND c.relkind = 'S'
            AND (has_sequence_privilege(r.oid, c.oid, 'USAGE') OR has_sequence_privilege(r.oid, c.oid, 'SELECT')
                 OR has_sequence_privilege(r.oid, c.oid, 'UPDATE'))),
-       (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'public.connectors'::regclass)
-FROM pg_roles r WHERE r.rolname = '$Role';
+       (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'public.connectors'::regclass),
+       coalesce((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = h.oid), false)
+FROM pg_roles r, (SELECT to_regclass('public.connector_event_type_declaration_generations') AS oid) h
+WHERE r.rolname = '$Role';
 "@
-$ExpectedPosture = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
-$PostureFields = 'login|super|createdb|createrole|replication|bypassrls|inherit|memberships|owned|connect|usage|create|table-privilege|readable-columns|column-writes|other-relations|sequences|rls-forced'
+$ExpectedPosture = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t'
+$PostureFields = 'login|super|createdb|createrole|replication|bypassrls|inherit|memberships|owned|connect|usage|create|table-privilege|readable-columns|column-writes|history-present|history-table-privilege|history-readable-columns|history-column-writes|other-relations|sequences|rls-forced|history-rls-forced'
 
 function Test-Posture { return ((Invoke-OwnerQuery $PostureSql) -eq $ExpectedPosture) }
 
@@ -229,9 +248,9 @@ function Assert-Posture {
     param([string]$When)
     $got = Invoke-OwnerQuery $PostureSql
     if ($got -ne $ExpectedPosture) {
-        Stop-ValidateTool "orqentra_validate does not have the E1 posture $When (catalog: $got; expected $ExpectedPosture as $PostureFields). Nothing was altered."
+        Stop-ValidateTool "orqentra_validate does not have the F5 posture $When (catalog: $got; expected $ExpectedPosture as $PostureFields). Nothing was altered."
     }
-    Write-Host "  posture $When : exact E1 (LOGIN, no super/createdb/createrole/replication/bypassrls/inherit, no memberships, owns nothing, CONNECT, USAGE not CREATE, exactly the four connectors columns, no write / other relation / sequence, RLS forced)"
+    Write-Host "  posture $When : exact F5 (LOGIN, no super/createdb/createrole/replication/bypassrls/inherit, no memberships, owns nothing, CONNECT, USAGE not CREATE, exactly 3 connectors columns + 4 declaration history columns (V042), no write / other relation / sequence, RLS forced on both)"
 }
 
 function Test-Login {
@@ -247,16 +266,21 @@ function Test-Login {
 function Assert-DirectLogin {
     param([string]$Password)
     $ok = Invoke-Psql -User $Role -Password $Password -TuplesOnly -OverNetwork -SqlBytes ([Text.Encoding]::UTF8.GetBytes(
-        "SELECT session_user || '|' || current_user || '|' || (SELECT count(id) FROM public.connectors);"))
-    if ($ok.ExitCode -ne 0 -or $ok.StdOut.Trim() -ne "$Role|$Role|0") {
-        Stop-ValidateTool "Direct login as orqentra_validate did not prove out (expected session and current user orqentra_validate and zero connectors without tenant context)."
+        "SELECT session_user || '|' || current_user || '|' || (SELECT count(id) FROM public.connectors) || '|' || (SELECT count(fence_generation) FROM public.connector_event_type_declaration_generations);"))
+    if ($ok.ExitCode -ne 0 -or $ok.StdOut.Trim() -ne "$Role|$Role|0|0") {
+        Stop-ValidateTool "Direct login as orqentra_validate did not prove out (expected session and current user orqentra_validate, and zero connectors and zero declaration history rows without tenant context)."
     }
-    Write-Host '  direct login (scram, container network address): session_user = current_user = orqentra_validate; 0 connectors visible without tenant context (RLS)'
+    Write-Host '  direct login (scram, container network address): session_user = current_user = orqentra_validate; 0 connectors and 0 declaration history rows visible without tenant context (RLS)'
 
     foreach ($probe in @(
         @{ Name = 'forbidden column credential_ref'; Sql = 'SELECT credential_ref FROM public.connectors LIMIT 0;' },
+        @{ Name = 'current declaration column';     Sql = 'SELECT event_type_definitions FROM public.connectors LIMIT 0;' },
+        @{ Name = 'current fence generation';       Sql = 'SELECT event_type_fence_generation FROM public.connectors LIMIT 0;' },
         @{ Name = 'SELECT * on connectors';         Sql = 'SELECT * FROM public.connectors LIMIT 0;' },
+        @{ Name = 'SELECT * on declaration history'; Sql = 'SELECT * FROM public.connector_event_type_declaration_generations LIMIT 0;' },
+        @{ Name = 'declaration history hash';       Sql = 'SELECT declaration_sha256 FROM public.connector_event_type_declaration_generations LIMIT 0;' },
         @{ Name = 'write to connectors';            Sql = 'DELETE FROM public.connectors WHERE false;' },
+        @{ Name = 'write to declaration history';   Sql = 'DELETE FROM public.connector_event_type_declaration_generations WHERE false;' },
         @{ Name = 'read organizations';             Sql = 'SELECT 1 FROM public.organizations LIMIT 1;' },
         @{ Name = 'role escalation';                Sql = 'SET ROLE orqentra_dev;' })) {
         $denied = Invoke-Psql -User $Role -Password $Password -TuplesOnly -OverNetwork -SqlBytes ([Text.Encoding]::UTF8.GetBytes($probe.Sql))
@@ -292,7 +316,7 @@ switch ($Action) {
             $state = if (-not $exists -and -not $stored) { 'absent (nothing provisioned)' }
                      elseif (-not $exists) { 'MISMATCH - a stored credential exists but the role does not' }
                      elseif (-not $stored) { 'MISMATCH - the role exists but no credential is stored (recover with rotate-password)' }
-                     elseif (-not (Test-Posture)) { 'POSTURE DRIFT - the role is not the E1 posture' }
+                     elseif (-not (Test-Posture)) { 'POSTURE DRIFT - the role is not the F5 posture (an old E1 grant, a missing V042 history, or widening)' }
                      elseif (-not (Test-Login $stored)) { 'MISMATCH - the stored password does not authenticate (recover with rotate-password)' }
                      else { 'consistent (role exact, stored password authenticates over scram)' }
             Write-Host "  state            : $state"
@@ -344,9 +368,9 @@ switch ($Action) {
 
         $grant = Invoke-Psql -User $OwnerUser -Password (Get-OwnerPassword) -SqlBytes ([IO.File]::ReadAllBytes($GrantPath))
         if ($grant.ExitCode -ne 0) {
-            Stop-ValidateTool ("The committed E1 grant script refused: " + (($grant.StdErr -split "`r?`n") | Where-Object { $_ -match 'ERROR' } | Select-Object -First 1))
+            Stop-ValidateTool ("The committed F5 grant script refused: " + (($grant.StdErr -split "`r?`n") | Where-Object { $_ -match 'ERROR' } | Select-Object -First 1))
         }
-        Write-Host "  committed E1 grant script applied unmodified ($GrantRelPath)"
+        Write-Host "  committed F5 grant script applied unmodified ($GrantRelPath)"
 
         Assert-Posture -When 'after grants'
         Assert-DirectLogin -Password $pw

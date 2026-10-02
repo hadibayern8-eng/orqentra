@@ -4,9 +4,9 @@ using FluentAssertions;
 namespace OrqentraApi.Tests.Migration;
 
 /// <summary>
-/// File-level guards for the E1 operator script
+/// File-level guards for the operator script
 /// <c>infra/docker/postgres/operator/orqentra_validate_grants.sql</c> — the contract-read authority of the
-/// future runtime event-type enforcement in <c>orqentra-validate</c>.
+/// runtime event-type enforcement in <c>orqentra-validate</c>, in its H1c-F5 (generation-bound) posture.
 ///
 /// <para>
 /// WHY STRUCTURAL, AND WHERE THE EXECUTED PROOF LIVES. <c>scripts/test-validate-contract-rls-harness.ps1</c>
@@ -15,7 +15,7 @@ namespace OrqentraApi.Tests.Migration;
 /// refusals, drift normalization). A harness cannot run inside this suite: roles are cluster-wide, and the
 /// only PostgreSQL this suite reaches shares its cluster with real development, where E1 creates nothing.
 /// What a live run cannot prove is what the file must never CONTAIN — a quietly created role, a verb no probe
-/// happened to try, a fifth column. These assertions are that half, and they widen-proof the grant itself.
+/// happened to try, an extra column. These assertions are that half, and they widen-proof the grant itself.
 /// </para>
 ///
 /// <para>
@@ -28,12 +28,21 @@ public sealed class ValidateGrantScriptGuardTests
 {
     private const string Role = "orqentra_validate";
 
-    /// <summary>The approved contract-read surface (D3): exactly these four columns of connectors.</summary>
-    private static readonly string[] ApprovedColumns =
-        ["id", "organization_id", "source_system", "event_type_definitions"];
+    private const string History = "connector_event_type_declaration_generations";
+
+    /// <summary>
+    /// The approved connectors surface since H1c-F5: the key and the authoritative source system. The E1 grant of
+    /// <c>event_type_definitions</c> (the CURRENT declaration) is gone — validate reads the generation history instead.
+    /// </summary>
+    private static readonly string[] ApprovedConnectorColumns = ["id", "organization_id", "source_system"];
+
+    /// <summary>The approved declaration-history surface (V042): one generation's key and its declaration.</summary>
+    private static readonly string[] ApprovedHistoryColumns =
+        ["organization_id", "connector_id", "fence_generation", "event_type_definitions"];
 
     /// <summary>Columns that carry secrets or configuration and must never be granted.</summary>
-    private static readonly string[] ForbiddenColumns = ["credential_ref", "configuration", "ues_mapping"];
+    private static readonly string[] ForbiddenColumns =
+        ["credential_ref", "configuration", "ues_mapping", "event_type_fence_generation", "declaration_sha256", "opened_at", "superseded_at"];
 
     private static readonly string[] ForbiddenTableVerbs =
         ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
@@ -41,7 +50,7 @@ public sealed class ValidateGrantScriptGuardTests
     [Fact]
     public void GrantScript_Exists()
         => File.Exists(GrantScriptPath()).Should().BeTrue(
-            "the E1 authority lives at infra/docker/postgres/operator/{0}_grants.sql", Role);
+            "the validate authority lives at infra/docker/postgres/operator/{0}_grants.sql", Role);
 
     [Fact]
     public void GrantScript_StopsOnFirstError_AndRunsAsOneTransaction()
@@ -110,22 +119,60 @@ public sealed class ValidateGrantScriptGuardTests
     // ── Nothing beyond the approved matrix ───────────────────────────────────────────────────────
 
     [Fact]
-    public void GrantScript_GrantsExactlyTheFourApprovedConnectorColumns_NeverTableLevel()
+    public void GrantScript_GrantsExactlyTheF5ColumnMatrix_NeverTableLevel()
     {
         var tableGrants = Grants()
             .Where(g => !Regex.IsMatch(g.Target, @"(?i)\b(SCHEMA|DATABASE|SEQUENCE|FUNCTION)\b"))
             .ToArray();
 
-        tableGrants.Should().HaveCount(1, "the contract read needs one table; every other target is unjustified");
-        tableGrants[0].Target.Should().MatchRegex(@"(?i)^\s*(TABLE\s+)?public\.connectors\s*$");
+        tableGrants.Should().HaveCount(2,
+            "the generation-bound read needs connectors and the declaration history; every other target is unjustified");
 
-        var privilege = Regex.Match(tableGrants[0].Privileges, @"(?is)^\s*SELECT\s*\((?<cols>[^)]*)\)\s*$");
-        privilege.Success.Should().BeTrue(
-            "the grant must be COLUMN-level SELECT; a bare SELECT would expose every current and future column " +
-            "(found '{0}')", tableGrants[0].Privileges.Trim());
+        var expected = new Dictionary<string, string[]>
+        {
+            ["connectors"] = ApprovedConnectorColumns,
+            [History] = ApprovedHistoryColumns,
+        };
+        foreach (var grant in tableGrants)
+        {
+            var target = Regex.Match(grant.Target, @"(?i)^\s*(TABLE\s+)?public\.(?<rel>\w+)\s*$");
+            target.Success.Should().BeTrue("a table grant must name one public relation (found '{0}')", grant.Target.Trim());
+            expected.Should().ContainKey(target.Groups["rel"].Value);
 
-        ColumnList(privilege.Groups["cols"].Value).Should().BeEquivalentTo(ApprovedColumns,
-            "D3 approves exactly id, organization_id, source_system and event_type_definitions");
+            var privilege = Regex.Match(grant.Privileges, @"(?is)^\s*SELECT\s*\((?<cols>[^)]*)\)\s*$");
+            privilege.Success.Should().BeTrue(
+                "every grant must be COLUMN-level SELECT; a bare SELECT would expose every current and future column " +
+                "(found '{0}')", grant.Privileges.Trim());
+            ColumnList(privilege.Groups["cols"].Value).Should().BeEquivalentTo(expected[target.Groups["rel"].Value],
+                "F5 approves exactly connectors(id, organization_id, source_system) and " +
+                "history(organization_id, connector_id, fence_generation, event_type_definitions)");
+            expected.Remove(target.Groups["rel"].Value);
+        }
+
+        expected.Should().BeEmpty("both approved relations must be granted exactly once");
+    }
+
+    [Fact]
+    public void GrantScript_NoLongerGrantsTheCurrentDeclaration_OrTheCurrentGeneration()
+    {
+        var connectors = Grants().Single(g => Regex.IsMatch(g.Target, @"(?i)\bpublic\.connectors\b"));
+        connectors.Privileges.Should().NotMatchRegex(@"(?i)\bevent_type_definitions\b",
+            "F5 reads the declaration of the event's generation from the history; the E1 grant of the CURRENT " +
+            "declaration is obsolete authority");
+        connectors.Privileges.Should().NotMatchRegex(@"(?i)\bevent_type_fence_generation\b",
+            "an old generation is valid for an already-accepted event; validate never reads the current one");
+    }
+
+    [Fact]
+    public void GrantScript_RefusesADatabaseWithoutV042_BeforeAnyChange()
+    {
+        var sql = Executable();
+        var firstChange = FirstPrivilegeChange(sql);
+        var guard = Regex.Match(Raw(), @"(?i)to_regclass\('public\." + History + @"'\)");
+        guard.Success.Should().BeTrue("the script must resolve the history table without failing on its absence");
+        Regex.Match(sql, @"(?i)\bto_regclass\b").Index.Should().BeLessThan(firstChange.Index,
+            "the V042 precondition must be checked before the first GRANT or REVOKE, so V041 keeps nothing partial");
+        Raw().Should().Contain("Apply V042", "the refusal must name the missing prerequisite");
     }
 
     [Fact]
@@ -185,9 +232,11 @@ public sealed class ValidateGrantScriptGuardTests
         Regex.IsMatch(sql, $@"(?i)\bREVOKE\s+ALL\s+PRIVILEGES\s+ON\s+ALL\s+SEQUENCES\s+IN\s+SCHEMA\s+public\s+FROM\s+{Role}\b")
             .Should().BeTrue("sequence drift must be removed the same way");
 
-        var connectorsGrant = Regex.Match(sql, @"(?i)\bGRANT\s+SELECT\s*\(");
-        tables.Index.Should().BeLessThan(connectorsGrant.Index,
-            "the reset must precede the grant, or it would revoke the approved columns too");
+        foreach (Match columnGrant in Regex.Matches(sql, @"(?i)\bGRANT\s+SELECT\s*\("))
+        {
+            tables.Index.Should().BeLessThan(columnGrant.Index,
+                "the reset must precede every grant, or it would revoke the approved columns too");
+        }
     }
 
     // ── The guard must run BEFORE anything is granted, and the verification must be exact ─────────
@@ -221,11 +270,18 @@ public sealed class ValidateGrantScriptGuardTests
         sql.Should().MatchRegex(@"(?i)\bhas_any_column_privilege\b",
             "a column-level grant on ANOTHER table is still access; table-level checks alone would miss it");
 
-        // The verification's approved list is a literal, so it is read from the raw file.
-        var array = Regex.Match(Raw(), @"(?is)approved\s+CONSTANT\s+text\[\]\s*:=\s*ARRAY\[(?<cols>[^\]]*)\]");
-        array.Success.Should().BeTrue("the verification must name its approved column set explicitly");
-        ColumnList(array.Groups["cols"].Value.Replace("'", string.Empty)).Should().BeEquivalentTo(ApprovedColumns,
-            "the grant and its verification must agree; a widened grant with a widened check would pass silently");
+        // The verification's approved matrix is a literal, so it is read from the raw file.
+        var matrix = Regex.Match(Raw(), @"(?is)matrix\s+CONSTANT\s+jsonb\s*:=\s*jsonb_build_object\((?<body>.*?)\);");
+        matrix.Success.Should().BeTrue("the verification must name its approved column matrix explicitly");
+        foreach (var (relation, columns) in new[] { ("connectors", ApprovedConnectorColumns), (History, ApprovedHistoryColumns) })
+        {
+            var array = Regex.Match(matrix.Groups["body"].Value, @"(?is)'" + relation + @"'\s*,\s*ARRAY\[(?<cols>[^\]]*)\]");
+            array.Success.Should().BeTrue("the verification matrix must name {0}", relation);
+            ColumnList(array.Groups["cols"].Value.Replace("'", string.Empty)).Should().BeEquivalentTo(columns,
+                "the grant and its verification must agree; a widened grant with a widened check would pass silently");
+        }
+        Regex.Matches(matrix.Groups["body"].Value, @"ARRAY\[").Count.Should().Be(2,
+            "the verification matrix names exactly the two approved relations");
     }
 
     // ── Privilege ownership stays out of Flyway ──────────────────────────────────────────────────
@@ -241,7 +297,7 @@ public sealed class ValidateGrantScriptGuardTests
 
         offenders.Should().BeEmpty(
             "runtime roles and their privileges are applied out-of-band; a migration naming {0} would make " +
-            "Flyway the owner of a grant (E1 needs no V042)", Role);
+            "Flyway the owner of a grant (V042 grants this role nothing; the F5 grant is out-of-band)", Role);
     }
 
     // ── The executed proof exists and can never reach real development ───────────────────────────

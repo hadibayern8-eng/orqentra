@@ -20,11 +20,13 @@ import { RedisService } from '../redis/redis.service';
 import { ValidationService } from './validation.service';
 
 /**
- * E3 — runtime event-type enforcement, MOUNTED, end to end at the validate CONSUMER boundary.
+ * E3 / H1c-F5 — runtime event-type enforcement, MOUNTED, end to end at the validate CONSUMER boundary, judged against
+ * the immutable declaration history of each record's own fencing generation.
  *
- * Runs only under scripts/test-validate-enforcement-harness.ps1, which starts a THROWAWAY PostgreSQL (Flyway
- * V001 → V041, the literal orqentra_validate created out-of-band, the committed E1 grant script applied unmodified, a
- * two-tenant fixture), a DISPOSABLE Kafka (per-run cluster id, auto topic creation OFF) and a DISPOSABLE Redis. Without
+ * Runs only under scripts/test-validate-enforcement-harness.ps1, which starts a THROWAWAY PostgreSQL (the F2a fence
+ * owner, Flyway V001 → V042, the literal orqentra_validate created out-of-band, the committed F5 grant script applied
+ * unmodified, a two-tenant fixture at generation 1), a DISPOSABLE Kafka (per-run cluster id, auto topic creation OFF)
+ * and a DISPOSABLE Redis. Without
  * that environment the suite is skipped; it refuses any target that is not unmistakably disposable, so it never
  * touches real development.
  *
@@ -34,7 +36,8 @@ import { ValidationService } from './validation.service';
  * eachMessage resolves, so "commit-eligible" is the committed offset moving and "not committed" is it standing still.
  *
  * The disposable OWNER connection is used ONLY to inject faults the runtime role cannot cause itself (a narrowed or
- * widened grant, a table lock, a canary policy, unusable stored declarations). Every lookup runs as orqentra_validate.
+ * widened grant, a table lock, a canary policy, unusable declarations) and to move declarations through V042's own
+ * triggers (a narrowing that opens a new generation, a widening in place). Every lookup runs as orqentra_validate.
  */
 
 const env = {
@@ -60,9 +63,9 @@ const ROLE = 'orqentra_validate';
 // ── Fixture — seeded by the harness (owner), every declaration VALID; two are made unusable here ─────────────────
 const ORG_A = 'e3a10000-0000-4000-8000-0000000000a1';
 const ORG_B = 'e3b20000-0000-4000-8000-0000000000b2';
-const A_ODOO = 'e3a1c000-0000-4000-8000-0000000000a1'; // odoo: sale_order_created, invoice_paid
-const A_EMPTY = 'e3a1c000-0000-4000-8000-0000000000a2'; // made '[]' in beforeAll
-const A_MALFORMED = 'e3a1c000-0000-4000-8000-0000000000a3'; // made malformed in beforeAll
+const A_ODOO = 'e3a1c000-0000-4000-8000-0000000000a1'; // G1 odoo: sale_order_created, invoice_paid (narrowed in F)
+const A_EMPTY = 'e3a1c000-0000-4000-8000-0000000000a2'; // G1 valid; made '[]' in beforeAll → G2 unusable
+const A_MALFORMED = 'e3a1c000-0000-4000-8000-0000000000a3'; // G1 valid; made malformed in beforeAll → G2 unusable
 const B_ODOO = 'e3b2c000-0000-4000-8000-0000000000b1'; // org B
 const MISSING = 'e3f9c000-0000-4000-8000-0000000000ff'; // exists nowhere
 
@@ -75,6 +78,8 @@ const CANARY = {
   configuration: 'CANARY_CONFIGURATION_e3', // seeded by the harness in configuration
   declaration: 'CANARY_DECLARATION_e3', // planted in a malformed stored declaration
   pgError: 'CANARY_PG_ERROR_e3', // raised by a canary RLS policy function
+  // H1c-F5: an unknown fencing generation above 2^53 — it must never be echoed anywhere.
+  fenceGeneration: '9007199254740993',
 };
 
 const VALIDATED = 'orqentra.pipeline.validated';
@@ -120,6 +125,11 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
   const logs: string[] = [];
   const thrown: unknown[] = [];
   const validated = new Map<string, Record<string, unknown>>();
+  const validatedHeaders = new Map<string, string[]>();
+  const lookups: Array<{ org: string; conn: string; generation: string }> = [];
+  // A one-shot gate the lookup recorder waits on: lets a record be CONSUMED, then its lookup held while the owner
+  // moves the declaration, then released — the already-accepted race, deterministically.
+  let gate: { armed: boolean; reached: () => void; release: Promise<void> } | null = null;
   const dlq = new Map<string, Record<string, unknown>>();
   const allDlq: Array<Record<string, unknown>> = [];
 
@@ -159,31 +169,42 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
   });
   type RawEvent = ReturnType<typeof rawEvent>;
 
-  const produce = async (ev: RawEvent) => {
-    await rawProducer.send({
+  /** The raw-hop fence F4 ingest stamps. `null` omits the header (a pre-F4 record); an array repeats it. */
+  type Fence = string | string[] | null;
+  const produce = async (ev: RawEvent, fence: Fence = '1') => {
+    const headers: Record<string, string | string[]> = {
+      schema_version: '1',
+      organization_id: String(ev.organization_id),
+      request_id: randomUUID(),
+      service_name: 'orqentra-ingest',
+      produced_at: new Date().toISOString(),
+    };
+    if (fence !== null) headers.event_type_fence_generation = fence;
+    const [meta] = await rawProducer.send({
       topic: rawTopic,
-      messages: [{
-        key: `${ev.organization_id}:${ev.connector_id}`,
-        value: JSON.stringify(ev),
-        headers: {
-          schema_version: '1',
-          organization_id: String(ev.organization_id),
-          request_id: randomUUID(),
-          service_name: 'orqentra-ingest',
-          produced_at: new Date().toISOString(),
-        },
-      }],
+      messages: [{ key: `${ev.organization_id}:${ev.connector_id}`, value: JSON.stringify(ev), headers }],
     });
+    return meta.baseOffset!;
   };
 
   /** Produce ONE record and wait until the group commits past it; returns what the service did for it. */
-  const deliver = async (ev: RawEvent, expect: 'validated' | 'dlq') => {
+  const deliver = async (ev: RawEvent, expect: 'validated' | 'dlq', fence: Fence = '1') => {
     const before = await committedOffset();
     timeline.length = 0;
-    await produce(ev);
+    await produce(ev, fence);
     await waitFor('the record committed', async () => ((await committedOffset()) === before + 1 ? true : undefined), 180_000);
     const map = expect === 'validated' ? validated : dlq;
     const out = await waitFor(`the ${expect} output`, async () => map.get(ev.event_id), 60_000);
+    return { out, timeline: [...timeline] };
+  };
+
+  /** Produce ONE structurally broken record; wait for its commit; return its DLQ record, found by source offset. */
+  const deliverStructural = async (ev: RawEvent, fence: Fence) => {
+    const before = await committedOffset();
+    timeline.length = 0;
+    const offset = await produce(ev, fence);
+    await waitFor('the record committed', async () => ((await committedOffset()) === before + 1 ? true : undefined), 180_000);
+    const out = await waitFor('its DLQ record', async () => allDlq.find((d) => d.source_topic === rawTopic && d.source_offset === offset), 60_000);
     return { out, timeline: [...timeline] };
   };
 
@@ -215,6 +236,7 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
     await c.run({
       eachMessage: async ({ topic, message }) => {
         const value = JSON.parse(message.value!.toString()) as Record<string, unknown>;
+        if (topic === VALIDATED) validatedHeaders.set(String(value.event_id), Object.keys(message.headers ?? {}).sort());
         if (topic === VALIDATED) validated.set(String(value.event_id), value);
         if (topic === DLQ) {
           allDlq.push(value);
@@ -275,7 +297,7 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
   });
 
   // ── A. Startup: the production prepareValidateRuntime against the real role ──────────────────────────────────
-  describe('A. startup fails closed unless configuration AND the E1 posture hold', () => {
+  describe('A. startup fails closed unless configuration AND the F5 posture hold', () => {
     const refusal = async (e: NodeJS.ProcessEnv) =>
       prepareValidateRuntime(e).then(
         async (r) => {
@@ -304,9 +326,16 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
     });
 
     it.each([
-      ['a forbidden column grant (credential_ref)', `GRANT SELECT (credential_ref) ON connectors TO ${ROLE}`, `REVOKE SELECT (credential_ref) ON connectors FROM ${ROLE}`, 'SELECT on exactly the four approved connectors columns'],
-      ['table-level SELECT', `GRANT SELECT ON connectors TO ${ROLE}`, `REVOKE SELECT ON connectors FROM ${ROLE}; GRANT SELECT (id, organization_id, source_system, event_type_definitions) ON connectors TO ${ROLE}`, 'no table-level privilege on connectors'],
-      ['a narrowed grant (event_type_definitions revoked)', `REVOKE SELECT (event_type_definitions) ON connectors FROM ${ROLE}`, `GRANT SELECT (event_type_definitions) ON connectors TO ${ROLE}`, 'SELECT on exactly the four approved connectors columns'],
+      ['a forbidden column grant (credential_ref)', `GRANT SELECT (credential_ref) ON connectors TO ${ROLE}`, `REVOKE SELECT (credential_ref) ON connectors FROM ${ROLE}`, 'SELECT on exactly the three approved connectors columns'],
+      ['the OLD E1 grant (current declaration readable)', `GRANT SELECT (event_type_definitions) ON connectors TO ${ROLE}`, `REVOKE SELECT (event_type_definitions) ON connectors FROM ${ROLE}`, 'SELECT on exactly the three approved connectors columns'],
+      ['the current generation readable', `GRANT SELECT (event_type_fence_generation) ON connectors TO ${ROLE}`, `REVOKE SELECT (event_type_fence_generation) ON connectors FROM ${ROLE}`, 'SELECT on exactly the three approved connectors columns'],
+      ['table-level SELECT', `GRANT SELECT ON connectors TO ${ROLE}`, `REVOKE SELECT ON connectors FROM ${ROLE}; GRANT SELECT (id, organization_id, source_system) ON connectors TO ${ROLE}`, 'no table-level privilege on connectors'],
+      ['a narrowed history grant (declaration revoked)', `REVOKE SELECT (event_type_definitions) ON connector_event_type_declaration_generations FROM ${ROLE}`, `GRANT SELECT (event_type_definitions) ON connector_event_type_declaration_generations TO ${ROLE}`, 'SELECT on exactly the four approved declaration history columns'],
+      ['the history hash readable', `GRANT SELECT (declaration_sha256) ON connector_event_type_declaration_generations TO ${ROLE}`, `REVOKE SELECT (declaration_sha256) ON connector_event_type_declaration_generations FROM ${ROLE}`, 'SELECT on exactly the four approved declaration history columns'],
+      ['table-level SELECT on the history', `GRANT SELECT ON connector_event_type_declaration_generations TO ${ROLE}`, `REVOKE SELECT ON connector_event_type_declaration_generations FROM ${ROLE}; GRANT SELECT (organization_id, connector_id, fence_generation, event_type_definitions) ON connector_event_type_declaration_generations TO ${ROLE}`, 'no table-level privilege on the declaration history'],
+      ['a history write grant', `GRANT INSERT ON connector_event_type_declaration_generations TO ${ROLE}`, `REVOKE INSERT ON connector_event_type_declaration_generations FROM ${ROLE}`, 'no table-level privilege on the declaration history'],
+      ['RLS not forced on the history', 'ALTER TABLE connector_event_type_declaration_generations NO FORCE ROW LEVEL SECURITY', 'ALTER TABLE connector_event_type_declaration_generations FORCE ROW LEVEL SECURITY', 'declaration history RLS enabled and forced'],
+      ['the history table missing (a V041 schema)', 'ALTER TABLE connector_event_type_declaration_generations RENAME TO enftest_history_hidden', 'ALTER TABLE enftest_history_hidden RENAME TO connector_event_type_declaration_generations', 'declaration history table present (V042)'],
       ['a column write grant', `GRANT UPDATE (source_system) ON connectors TO ${ROLE}`, `REVOKE UPDATE (source_system) ON connectors FROM ${ROLE}`, 'no column write on connectors'],
       ['another table readable', `GRANT SELECT ON users TO ${ROLE}`, `REVOKE SELECT ON users FROM ${ROLE}`, 'no privilege on any other relation'],
       ['BYPASSRLS', `ALTER ROLE ${ROLE} BYPASSRLS`, `ALTER ROLE ${ROLE} NOBYPASSRLS`, 'NOBYPASSRLS'],
@@ -326,7 +355,7 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
       }
     });
 
-    it('A5. the compliant E1 posture → a verified runtime', async () => {
+    it('A5. the compliant F5 posture → a verified runtime', async () => {
       const runtime = await prepareValidateRuntime(runtimeEnv());
       expect(runtime.status).toEqual({ verified: true });
       await runtime.pool.end();
@@ -353,9 +382,16 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
       // Pass-through recorders: the REAL lookup, publish and mark run; only their order and outcome are noted.
       const lookup = moduleRef.get(CONNECTOR_CONTRACT_LOOKUP) as PgConnectorContractLookup;
       const realLookup = lookup.lookup.bind(lookup);
-      jest.spyOn(lookup, 'lookup').mockImplementation(async (org: string, conn: string) => {
+      jest.spyOn(lookup, 'lookup').mockImplementation(async (org: string, conn: string, generation: string) => {
+        lookups.push({ org, conn, generation });
+        if (gate?.armed) {
+          const g = gate;
+          g.armed = false;
+          g.reached();
+          await g.release;
+        }
         try {
-          const result = await realLookup(org, conn);
+          const result = await realLookup(org, conn, generation);
           timeline.push(`lookup:${result.kind}`);
           return result;
         } catch (e) {
@@ -484,12 +520,20 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
     });
 
     it.each([
-      ['an EMPTY stored declaration', A_EMPTY],
-      ['a MALFORMED stored declaration', A_MALFORMED],
-    ])('B5. %s → DLQ connector_contract (never "accept all")', async (_l, connector) => {
-      const { out, timeline: t } = await deliver(rawEvent({ connector_id: connector }), 'dlq');
+      ['an EMPTY generation declaration', A_EMPTY],
+      ['a MALFORMED generation declaration', A_MALFORMED],
+    ])('B5. %s (G2) → DLQ connector_contract (never "accept all")', async (_l, connector) => {
+      const { out, timeline: t } = await deliver(rawEvent({ connector_id: connector }), 'dlq', '2');
       expect(t[0]).toBe('lookup:Unusable');
       expect(out.failure_detail_code).toBe('connector_contract');
+    });
+
+    it.each([
+      ['an EMPTY', A_EMPTY],
+      ['a MALFORMED', A_MALFORMED],
+    ])('B5b. %s CURRENT declaration does not touch an event of the earlier, usable G1 — it validates under G1', async (_l, connector) => {
+      const { timeline: t } = await deliver(rawEvent({ connector_id: connector }), 'validated', '1');
+      expect(t[0]).toBe('lookup:Found');
     });
 
     it('B6. a source-system mismatch → DLQ body.source_system', async () => {
@@ -499,13 +543,13 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
 
     it('B7. PERMISSION fault (grant narrowed) → throw; no publish, no DLQ, no mark, NOT committed; recovers', async () => {
       const ev = rawEvent();
-      await ownerSql(`REVOKE SELECT (event_type_definitions) ON connectors FROM ${ROLE}`);
+      await ownerSql(`REVOKE SELECT (event_type_definitions) ON connector_event_type_declaration_generations FROM ${ROLE}`);
       let before: number;
       try {
         before = await deliverDuringFault(ev, 8_000);
         expect(logs.join('\n')).toContain('"lookup_failure":"statement"');
       } finally {
-        await ownerSql(`GRANT SELECT (event_type_definitions) ON connectors TO ${ROLE}`);
+        await ownerSql(`GRANT SELECT (event_type_definitions) ON connector_event_type_declaration_generations TO ${ROLE}`);
       }
       await awaitRecovery(ev, before!, 'validated');
     });
@@ -516,7 +560,7 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
       let before: number;
       try {
         await locker.query('BEGIN');
-        await locker.query('LOCK TABLE connectors IN ACCESS EXCLUSIVE MODE');
+        await locker.query('LOCK TABLE connector_event_type_declaration_generations IN ACCESS EXCLUSIVE MODE');
         before = await deliverDuringFault(ev, 8_000);
       } finally {
         await locker.query('COMMIT').catch(() => undefined);
@@ -569,6 +613,123 @@ suite('E3 mounted event-type enforcement — real PostgreSQL + Kafka + Redis (di
       const out = await awaitRecovery(ev, before!, 'dlq');
       expect(out.failure_detail_code).toBe('event_type_contract');
       expect(await redisProbe.exists(`dedup:${ev.source_idempotency_key}`)).toBe(1);
+    });
+
+    // ── F. H1c-F5: the generation decides WHICH declaration ─────────────────────────────────────────────────────
+    const entry = (eventType: string) => ({ event_type: eventType, default_category: 'commercial', default_subcategory: 'sales', default_severity: 'info' });
+    const generationOf = async (conn: string) =>
+      (await ownerSql('SELECT event_type_fence_generation::text AS g FROM connectors WHERE id = $1', [conn])).rows[0].g as string;
+
+    it('F1. CURRENT generation: connector G1, history G1 current, event G1, declared → validated', async () => {
+      expect(await generationOf(A_ODOO)).toBe('1');
+      lookups.length = 0;
+      const { timeline: t } = await deliver(rawEvent({ payload: { _source_event_type: 'invoice_paid' } }), 'validated', '1');
+      expect(t[0]).toBe('lookup:Found');
+      expect(lookups).toEqual([{ org: ORG_A, conn: A_ODOO, generation: '1' }]);
+    });
+
+    it('F2. THE ALREADY-ACCEPTED RACE: X consumed under G1, the declaration narrows to G2 before its lookup, X validates under G1', async () => {
+      const X = rawEvent({ payload: { _source_event_type: 'invoice_paid' } });
+      let reached!: () => void;
+      let release!: () => void;
+      const atLookup = new Promise<void>((r) => (reached = r));
+      gate = { armed: true, reached, release: new Promise<void>((r) => (release = r)) };
+      lookups.length = 0;
+      const before = await committedOffset();
+      timeline.length = 0;
+      await produce(X, '1'); // A-C: ingest accepted X under G1; the raw record carries G1
+      await atLookup; // F: validate has consumed X and is about to look it up
+      try {
+        // D-E: the declaration NARROWS (invoice_paid removed, sale_order_cancelled added) → V042 opens G2, G1 superseded.
+        await ownerSql('UPDATE connectors SET event_type_definitions = $1::jsonb WHERE id = $2', [
+          JSON.stringify([entry('sale_order_created'), entry('sale_order_cancelled')]), A_ODOO,
+        ]);
+        expect(await generationOf(A_ODOO)).toBe('2');
+        const { rows } = await ownerSql(
+          'SELECT fence_generation::text AS g, superseded_at IS NOT NULL AS superseded FROM connector_event_type_declaration_generations WHERE connector_id = $1 ORDER BY fence_generation',
+          [A_ODOO],
+        );
+        expect(rows).toEqual([{ g: '1', superseded: true }, { g: '2', superseded: false }]);
+      } finally {
+        release(); // G-H: the lookup now runs, AFTER the narrowing
+        gate = null;
+      }
+      await waitFor('X committed', async () => ((await committedOffset()) === before + 1 ? true : undefined), 180_000);
+      const out = await waitFor('X validated', async () => validated.get(X.event_id), 60_000);
+      expect(out.event_id).toBe(X.event_id);
+      expect(dlq.has(X.event_id)).toBe(false);
+      expect(timeline).toEqual(['lookup:Found', `publish:${VALIDATED}`, `mark:dedup:${X.source_idempotency_key}`]);
+      // ONE lookup, for the event's own generation — the current declaration (G2) was never consulted.
+      expect(lookups).toEqual([{ org: ORG_A, conn: A_ODOO, generation: '1' }]);
+    });
+
+    it('F3. SUPERSEDED generation, permanently: a later G1 event of a type G2 removed still validates under G1', async () => {
+      expect(await generationOf(A_ODOO)).toBe('2');
+      const { timeline: t } = await deliver(rawEvent({ payload: { _source_event_type: 'invoice_paid' } }), 'validated', '1');
+      expect(t[0]).toBe('lookup:Found');
+    });
+
+    it('F4. WRONG TYPE IN THE OLD GENERATION: G2 declares sale_order_cancelled, G1 never did → a G1 event of it is refused', async () => {
+      const { out, timeline: t } = await deliver(rawEvent({ payload: { _source_event_type: 'sale_order_cancelled' } }), 'dlq', '1');
+      expect(t[0]).toBe('lookup:Found');
+      expect(out).toMatchObject({ failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE', failure_detail_code: 'event_type_contract' });
+    });
+
+    it('F5. the CURRENT generation judges its own events: G2 sale_order_cancelled → validated; G2 invoice_paid → refused', async () => {
+      expect((await deliver(rawEvent({ payload: { _source_event_type: 'sale_order_cancelled' } }), 'validated', '2')).timeline[0]).toBe('lookup:Found');
+      const { out } = await deliver(rawEvent({ payload: { _source_event_type: 'invoice_paid' } }), 'dlq', '2');
+      expect(out.failure_detail_code).toBe('event_type_contract');
+    });
+
+    it('F6. WIDENING the current generation in place: same generation, an event of the added type validates under G2', async () => {
+      await ownerSql('UPDATE connectors SET event_type_definitions = $1::jsonb WHERE id = $2', [
+        JSON.stringify([entry('sale_order_created'), entry('sale_order_cancelled'), entry('purchase_order_created')]), A_ODOO,
+      ]);
+      expect(await generationOf(A_ODOO)).toBe('2');
+      expect((await deliver(rawEvent({ payload: { _source_event_type: 'purchase_order_created' } }), 'validated', '2')).timeline[0]).toBe('lookup:Found');
+      // ... and an event accepted under G2 BEFORE the widening is unaffected (widening removes nothing).
+      expect((await deliver(rawEvent({ payload: { _source_event_type: 'sale_order_created' } }), 'validated', '2')).timeline[0]).toBe('lookup:Found');
+    });
+
+    it('F7. UNKNOWN generation (syntactically valid, no history row) → DLQ connector_contract / fence_generation_unknown; number never echoed', async () => {
+      const ev = rawEvent();
+      const { out, timeline: t } = await deliver(ev, 'dlq', CANARY.fenceGeneration);
+      expect(t).toEqual(['lookup:GenerationUnknown', `publish:${DLQ}`, `mark:dedup:${ev.source_idempotency_key}`]);
+      expect(conformsToContract(out)).toBe(true);
+      expect(out).toMatchObject({
+        failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE', failure_detail_code: 'connector_contract',
+        organization_id: ORG_A, organization_verified: true, connector_id: A_ODOO,
+      });
+      expect(logs.join('\n')).toContain('"refusal_cause":"fence_generation_unknown"');
+    });
+
+    it('F8. a foreign connector at a generation it HAS is the same NotFound as a missing connector (no generation oracle)', async () => {
+      const foreign = await deliver(rawEvent({ connector_id: B_ODOO }), 'dlq', '1');
+      expect(foreign.timeline[0]).toBe('lookup:NotFound');
+      expect(foreign.out.failure_detail_code).toBe('connector_contract');
+    });
+
+    it.each<[string, Fence, string]>([
+      ['an UNFENCED (pre-F4) record', null, 'ENVELOPE_HEADER_MISSING'],
+      ['a fence with a leading zero', '01', 'ENVELOPE_HEADER_MALFORMED'],
+      ['a fence of zero', '0', 'ENVELOPE_HEADER_MALFORMED'],
+      ['a fence above BIGINT', '9223372036854775808', 'ENVELOPE_HEADER_MALFORMED'],
+      ['a REPEATED fence (two headers on the wire)', ['1', '1'], 'ENVELOPE_HEADER_MALFORMED'],
+    ])('F9. %s → a structural DLQ refusal before dedup and lookup; committed', async (_l, fence, reason) => {
+      lookups.length = 0;
+      const { out, timeline: t } = await deliverStructural(rawEvent(), fence);
+      expect(out).toMatchObject({ failure_reason: reason, failure_detail_code: 'event_type_fence_generation', organization_verified: false });
+      expect(conformsToContract(out)).toBe(true);
+      expect(t).toEqual([`publish:${DLQ}`]); // no lookup, no validated publish, no dedup mark
+      expect(lookups).toEqual([]);
+    });
+
+    it('F10. the validated hop carries NO fence: exactly the five pipeline headers + event_id', () => {
+      expect(validatedHeaders.size).toBeGreaterThan(5);
+      for (const names of validatedHeaders.values()) {
+        expect(names).toEqual(['event_id', 'organization_id', 'produced_at', 'request_id', 'schema_version', 'service_name']);
+      }
+      for (const v of validated.values()) expect(JSON.stringify(v)).not.toContain('fence');
     });
 
     it('B12. PRIVACY: no canary in any DLQ record, any log line, or any thrown error', () => {

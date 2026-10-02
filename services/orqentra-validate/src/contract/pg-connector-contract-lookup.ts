@@ -4,37 +4,50 @@ import {
   ConnectorContractLookup,
   ConnectorContractLookupResult,
   contractFromRow,
+  generationUnknown,
 } from './connector-event-contract';
+import { isCanonicalFenceGeneration } from '../validation/raw-envelope';
 
 /**
- * RUNTIME EVENT-TYPE ENFORCEMENT, E2 — the PostgreSQL connector-contract lookup, as the `orqentra_validate` role.
- *
- * NOT MOUNTED. No Nest provider, no pool and no configuration exist for it yet (pinned by
- * contract-not-mounted.spec.ts). The pool is supplied by the caller; E3 builds it when it mounts enforcement.
+ * RUNTIME EVENT-TYPE ENFORCEMENT, E2 / H1c-F5 — the PostgreSQL GENERATION-BOUND connector-contract lookup, as the
+ * `orqentra_validate` role. Mounted by ContractDatabaseModule (E3) over the posture-checked pool.
  */
 
 /**
  * THE CONTRACT SQL — every statement the lookup runs, and nothing else. Exported so a test pins the exact text; every
  * value is a bound parameter, never part of the text.
  *
- * - `BEGIN READ ONLY`: the role can only read four columns of connectors, and the transaction says so too.
+ * - `BEGIN READ ONLY`: the role can only read seven columns of two tables, and the transaction says so too.
  * - `set_config(..., true)`: the third argument makes the tenant context TRANSACTION-LOCAL, so COMMIT or ROLLBACK
  *   clears it before the connection goes back to the pool. `false` would be a SESSION setting inherited by the next
  *   borrower of the physical connection.
- * - The SELECT names exactly the two contract columns. `id` and `organization_id` appear only in the predicate; the
- *   explicit `organization_id` predicate repeats the RLS tenant boundary (connectors is FORCE ROW LEVEL SECURITY) as
- *   defence in depth, so a policy regression still cannot return a foreign row. Every column it touches is inside the
- *   E1 column grant (id, organization_id, source_system, event_type_definitions); anything else is refused (42501).
- * - `event_type_definitions::text`: the declaration arrives as the server's canonical JSON TEXT and is parsed here.
- *   node-postgres' jsonb type parser is process-global and replaceable; reading text keeps what the declaration
+ * - ONE statement answers everything (H1c-F5): the tenant-bound connector row, LEFT JOINed to the immutable
+ *   declaration history row of EXACTLY the event's fencing generation ($3). It reads the connector's authoritative
+ *   `source_system` and the HISTORY row's `event_type_definitions` — never `connectors.event_type_definitions` (the
+ *   current declaration) and never `connectors.event_type_fence_generation` (the current generation). A superseded
+ *   generation is as valid as the current one: an event ingest accepted under G stays judged under G.
+ * - LEFT JOIN, so one round trip distinguishes the three outcomes without a second query: no row (connector missing,
+ *   foreign or hidden — one value), a connector row without a history declaration (it has no generation $3), and a
+ *   connector row with one. The connector row must exist for a history row to count: history alone proves nothing.
+ * - Explicit `organization_id = $2` predicates on BOTH tables repeat the RLS tenant boundary (both are FORCE ROW
+ *   LEVEL SECURITY) as defence in depth, so a policy regression still cannot return a foreign row. Every column it
+ *   touches is inside the F5 column grant — connectors (id, organization_id, source_system) and history
+ *   (organization_id, connector_id, fence_generation, event_type_definitions); anything else is refused (42501).
+ * - `$3` is bound as the generation's canonical decimal TEXT; PostgreSQL types it BIGINT from the column, so it never
+ *   passes through a JavaScript Number.
+ * - `h.event_type_definitions::text`: the declaration arrives as the server's canonical JSON TEXT and is parsed
+ *   here. node-postgres' jsonb type parser is process-global and replaceable; reading text keeps what the declaration
  *   parser sees independent of it, and a value that is not JSON is then a row-shape fault, never a declaration.
  */
 export const CONNECTOR_CONTRACT_SQL = Object.freeze({
   begin: 'BEGIN READ ONLY',
   setTenant: "SELECT set_config('app.current_organization_id', $1, true)",
   selectContract:
-    'SELECT source_system, event_type_definitions::text AS event_type_definitions ' +
-    'FROM connectors WHERE id = $1 AND organization_id = $2',
+    'SELECT c.source_system, h.event_type_definitions::text AS event_type_definitions ' +
+    'FROM connectors c ' +
+    'LEFT JOIN connector_event_type_declaration_generations h ' +
+    'ON h.organization_id = $2 AND h.connector_id = c.id AND h.fence_generation = $3 ' +
+    'WHERE c.id = $1 AND c.organization_id = $2',
   commit: 'COMMIT',
   rollback: 'ROLLBACK',
 });
@@ -50,6 +63,7 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** Where a lookup failed — a closed code for closed logs. Never SQL, a parameter or a driver/server message. */
 export type ConnectorContractLookupFailure =
   | 'organization_not_canonical'
+  | 'generation_not_canonical'
   | 'connect'
   | 'begin'
   | 'statement'
@@ -69,7 +83,8 @@ export class ConnectorContractLookupFailed extends Error {
 }
 
 /**
- * Reads one connector's event contract under RLS: verified organization + body connector id.
+ * Reads one connector's event contract under RLS: verified organization + body connector id + the event's verified
+ * fencing generation.
  *
  * ONE checked-out client, ONE transaction: BEGIN READ ONLY → transaction-local tenant context → the contract SELECT →
  * COMMIT. Every failure after BEGIN is rolled back on that same client. The client returns to the pool only after
@@ -77,17 +92,25 @@ export class ConnectorContractLookupFailed extends Error {
  * or ROLLBACK fails, the connection's transaction state is unknown, so the client is DESTROYED rather than returned.
  *
  * Inputs:
- * - the organization must already be VERIFIED (header = body) and canonical. A non-canonical value is a caller
- *   defect and throws before any connection is taken.
+ * - the organization must already be VERIFIED (header = body) and canonical, and the generation must be the canonical
+ *   decimal the envelope verified. A non-canonical value of either is a caller defect and throws before any
+ *   connection is taken — it is never read as an unknown generation.
  * - a `connectorId` that is not a canonical UUID cannot name a connector ingest bound, so it is `NotFound` without a
  *   round trip — the same value as any other NotFound, and never a 22P02 the consumer would redeliver forever.
  */
 export class PgConnectorContractLookup implements ConnectorContractLookup {
   constructor(private readonly pool: ConnectorContractPool) {}
 
-  async lookup(verifiedOrganizationId: string, connectorId: string): Promise<ConnectorContractLookupResult> {
+  async lookup(
+    verifiedOrganizationId: string,
+    connectorId: string,
+    fenceGeneration: string,
+  ): Promise<ConnectorContractLookupResult> {
     if (typeof verifiedOrganizationId !== 'string' || !CANONICAL_UUID.test(verifiedOrganizationId)) {
       throw new ConnectorContractLookupFailed('organization_not_canonical');
+    }
+    if (!isCanonicalFenceGeneration(fenceGeneration)) {
+      throw new ConnectorContractLookupFailed('generation_not_canonical');
     }
     if (typeof connectorId !== 'string' || !CANONICAL_UUID.test(connectorId)) return CONTRACT_NOT_FOUND;
 
@@ -111,7 +134,11 @@ export class PgConnectorContractLookup implements ConnectorContractLookup {
       let failure: ConnectorContractLookupFailure = 'statement';
       try {
         await client.query(CONNECTOR_CONTRACT_SQL.setTenant, [verifiedOrganizationId]);
-        const result = await client.query(CONNECTOR_CONTRACT_SQL.selectContract, [connectorId, verifiedOrganizationId]);
+        const result = await client.query(CONNECTOR_CONTRACT_SQL.selectContract, [
+          connectorId,
+          verifiedOrganizationId,
+          fenceGeneration,
+        ]);
         failure = 'row_shape';
         const outcome = toResult(result.rows);
         failure = 'statement';
@@ -134,16 +161,17 @@ export class PgConnectorContractLookup implements ConnectorContractLookup {
 }
 
 /**
- * Zero rows → NotFound. Exactly one row with a string `source_system` and a `event_type_definitions` string that is
- * valid JSON → the parsed contract (Found or Unusable). Anything else is a code/schema incompatibility and THROWS:
- * it must never be read as a declaration fact.
+ * Zero rows → NotFound. Exactly one row with a string `source_system` and a NULL history declaration →
+ * GenerationUnknown (the history column is NOT NULL, so NULL here can only mean "no row for that generation"). Exactly
+ * one row whose history declaration is a string that is valid JSON → the parsed contract (Found or Unusable). Anything
+ * else is a code/schema incompatibility and THROWS: it must never be read as a declaration fact.
  */
 function toResult(rows: ReadonlyArray<Record<string, unknown>>): ConnectorContractLookupResult {
   if (rows.length === 0) return CONTRACT_NOT_FOUND;
   if (rows.length !== 1) throw new Error('row shape');
   const [row] = rows;
-  if (typeof row.source_system !== 'string' || typeof row.event_type_definitions !== 'string') {
-    throw new Error('row shape');
-  }
+  if (typeof row.source_system !== 'string') throw new Error('row shape');
+  if (row.event_type_definitions === null) return generationUnknown(row.source_system);
+  if (typeof row.event_type_definitions !== 'string') throw new Error('row shape');
   return contractFromRow(row.source_system, JSON.parse(row.event_type_definitions) as unknown);
 }

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Real-PostgreSQL proof of the E2 validate connector-contract lookup (runtime event-type enforcement): the PRODUCTION
-    PgConnectorContractLookup, run as a DIRECT LOGIN of the literal orqentra_validate role, holding exactly the E1
+    Real-PostgreSQL proof of the E2 / H1c-F5 validate GENERATION-BOUND connector-contract lookup: the PRODUCTION
+    PgConnectorContractLookup, run as a DIRECT LOGIN of the literal orqentra_validate role, holding exactly the F5
     grant, inside a THROWAWAY PostgreSQL cluster.
 
 .DESCRIPTION
@@ -16,14 +16,16 @@
     The one published port is bound to 127.0.0.1 only, and only so the Jest spec on this host can log in.
 
     WHAT RUNS, AND WHAT IS REAL:
-      * the repository's Flyway chain, V001 -> V041, into the disposable cluster;
+      * the committed F2a fence-owner bootstrap, then the repository's Flyway chain V001 -> V042 (V042 frozen bytes);
       * `CREATE ROLE orqentra_validate ...` - the out-of-band operator step (E5 owns it for real) - with a per-run
         random password piped on STDIN;
-      * the committed E1 infra/docker/postgres/operator/orqentra_validate_grants.sql, byte-for-byte UNMODIFIED;
+      * the committed F5 infra/docker/postgres/operator/orqentra_validate_grants.sql, byte-for-byte UNMODIFIED;
       * a two-tenant fixture seeded as the owner (every declaration VALID for its adapter: this file is a gated
         connector fixture in EventTypeDeclarationPreflightTests);
       * services/orqentra-validate/src/contract/connector-contract-lookup.integration.spec.ts, connecting over TCP as
-        orqentra_validate with that role's own password (SCRAM) - production code, no SET ROLE, no owner connection.
+        orqentra_validate with that role's own password (SCRAM) - production code, no SET ROLE. The spec also receives
+        the DISPOSABLE owner password, used only to move declarations through V042's own triggers (new generation,
+        widening in place, unusable generation).
 
     Passwords are generated per run, never printed, never placed on a command line (they travel in this process's
     environment, forwarded to children BY NAME, or on stdin), and cleared at the end.
@@ -46,10 +48,13 @@ $Db          = 'orqentra_validate_lookup_test'
 $Role        = 'orqentra_validate'             # the REAL name - safe only because this cluster is disposable
 $DevPg       = 'orqentra-postgres'             # named ONLY so the guard below can refuse it
 $GrantFile   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_validate_grants.sql'
+$Bootstrap   = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_event_type_fence_grants.sql'
+$V042        = Join-Path $RepoRoot 'migrations\postgresql\V042__event_type_fence_persistence.sql'
+$V042Sha     = '5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225'
 $InitDir     = Join-Path $RepoRoot 'infra\docker\postgres\init'
 $ValidateDir = Join-Path $RepoRoot 'services\orqentra-validate'
 $Spec        = 'src/contract/connector-contract-lookup.integration.spec.ts'
-$TargetVer   = '041'
+$TargetVer   = '042'
 
 $OrgA   = 'f0e10000-0000-4000-8000-0000000000a1'
 $OrgB   = 'f0e20000-0000-4000-8000-0000000000b2'
@@ -109,7 +114,9 @@ try {
     Write-Host ''
     Write-Host '=== 0. Pre-flight (real development is never contacted) ===' -ForegroundColor Cyan
 
-    Check 'committed E1 grant script is present' (Test-Path -LiteralPath $GrantFile)
+    Check 'committed F5 grant script is present' (Test-Path -LiteralPath $GrantFile)
+    Check 'committed F2a fence-owner bootstrap is present' (Test-Path -LiteralPath $Bootstrap)
+    Check 'V042 is the frozen bytes' ((Get-FileHash -LiteralPath $V042 -Algorithm SHA256).Hash.ToLowerInvariant() -eq $V042Sha)
     Check 'E2 integration spec is present' (Test-Path -LiteralPath (Join-Path $ValidateDir $Spec))
     $GrantSha = (Get-FileHash -LiteralPath $GrantFile -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "  grant script SHA-256: $GrantSha"
@@ -157,19 +164,23 @@ try {
     if ($script:Failures -gt 0) { throw 'Refusing to continue: the cluster is not provably disposable.' }
 
     Write-Host ''
-    Write-Host "=== 2. Flyway V001 -> V$TargetVer ===" -ForegroundColor Cyan
+    Write-Host "=== 2. F2a fence owner, then Flyway V001 -> V$TargetVer ===" -ForegroundColor Cyan
+    $boot = OwnerStdin ([IO.File]::ReadAllText($Bootstrap))
+    Check 'the committed F2a bootstrap created the fence owner' ($boot.ExitCode -eq 0)
 
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flywayArgs = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                     '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
                     "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner",
-                    '-connectRetries=10', "-target=$TargetVer", 'migrate')   # pinned: V042 needs the fence-owner prerequisite
+                    '-connectRetries=10', "-target=$TargetVer", 'migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')
     $head = OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success'
     Check "disposable head is V$TargetVer (found $head)" ($head -eq $TargetVer)
-    Check 'no V042 exists' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '042'") -eq '0')
+    Check 'no migration beyond V042 exists (no V043)' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version > '042'") -eq '0')
+    $hrls = OwnerSql "SELECT relrowsecurity::text || '|' || relforcerowsecurity::text FROM pg_class WHERE oid = 'public.connector_event_type_declaration_generations'::regclass"
+    Check "declaration history RLS ENABLED and FORCED (found $hrls)" ($hrls -eq 'true|true')
     $rls = OwnerSql "SELECT relrowsecurity::text || '|' || relforcerowsecurity::text FROM pg_class WHERE oid = 'public.connectors'::regclass"
     Check "connectors RLS ENABLED and FORCED (found $rls)" ($rls -eq 'true|true')
 
@@ -197,31 +208,37 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     if ($seed.ExitCode -ne 0) { Write-Host $seed.Output }
     $count = OwnerSql "SELECT count(*) FROM connectors WHERE id::text LIKE 'f0e_c000-%'"
     Check "four fixture connectors present (found $count)" ($count -eq '4')
-    $fixtureSql = "SELECT md5(string_agg(to_jsonb(c)::text, ',' ORDER BY id)) FROM connectors c"
+    # The spec's OWNER moves declarations (and so generations and timestamps) on purpose; everything else must be
+    # untouched - the role itself writes nothing.
+    $fixtureSql = "SELECT md5(string_agg((to_jsonb(c) - 'event_type_definitions' - 'event_type_fence_generation' - 'updated_at')::text, ',' ORDER BY id)) FROM connectors c"
     $fixtureBefore = OwnerSql $fixtureSql
 
+    $g1 = OwnerSql "SELECT count(*) FROM connector_event_type_declaration_generations WHERE fence_generation = 1 AND superseded_at IS NULL AND connector_id::text LIKE 'f0e_c000-%'"
+    Check "V042 opened generation 1 for every seeded connector (found $g1)" ($g1 -eq '4')
+
     Write-Host ''
-    Write-Host "=== 4. Operator step: CREATE ROLE $Role, then the committed E1 grant script, unmodified ===" -ForegroundColor Cyan
+    Write-Host "=== 4. Operator step: CREATE ROLE $Role, then the committed F5 grant script, unmodified ===" -ForegroundColor Cyan
 
     $create = OwnerStdin "CREATE ROLE $Role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '$RolePw';"
     Check "$Role created out-of-band in the disposable cluster" ($create.ExitCode -eq 0)
     $grant = OwnerStdin (Get-Content -LiteralPath $GrantFile -Raw)
     Check 'committed grant script accepted the compliant role' ($grant.ExitCode -eq 0 -and $grant.Output -notmatch 'Refusing to grant')
     if ($grant.ExitCode -ne 0) { Write-Host $grant.Output }
-    $colPrivs = OwnerSql "SELECT string_agg(column_name || ':' || privilege_type, ',' ORDER BY column_name) FROM information_schema.column_privileges WHERE grantee = '$Role'"
-    Check "catalog: exactly four connectors columns, SELECT only (found $colPrivs)" `
-        ($colPrivs -eq 'event_type_definitions:SELECT,id:SELECT,organization_id:SELECT,source_system:SELECT')
+    $colPrivs = OwnerSql "SELECT string_agg(table_name || '.' || column_name || ':' || privilege_type, ',' ORDER BY table_name, column_name) FROM information_schema.column_privileges WHERE grantee = '$Role'"
+    Check "catalog: exactly the F5 columns (3 connectors + 4 history), SELECT only (found $colPrivs)" `
+        ($colPrivs -eq 'connector_event_type_declaration_generations.connector_id:SELECT,connector_event_type_declaration_generations.event_type_definitions:SELECT,connector_event_type_declaration_generations.fence_generation:SELECT,connector_event_type_declaration_generations.organization_id:SELECT,connectors.id:SELECT,connectors.organization_id:SELECT,connectors.source_system:SELECT')
     $auth = OwnerSql "SELECT count(*) FROM pg_hba_file_rules WHERE type = 'host' AND address = 'all' AND auth_method = 'scram-sha-256'"
     Check "non-loopback logins are governed by the scram-sha-256 'host all all all' rule (found $auth)" ($auth -eq '1')
 
     Write-Host ''
-    Write-Host "=== 5. E2 integration spec, as a DIRECT LOGIN of $Role ===" -ForegroundColor Cyan
+    Write-Host "=== 5. E2 / F5 integration spec, as a DIRECT LOGIN of $Role ===" -ForegroundColor Cyan
 
     $env:VALIDATE_CONTRACT_LOOKUP_HOST     = '127.0.0.1'
     $env:VALIDATE_CONTRACT_LOOKUP_PORT     = "$HostPort"
     $env:VALIDATE_CONTRACT_LOOKUP_DATABASE = $Db
     $env:VALIDATE_CONTRACT_LOOKUP_USER     = $Role
     $env:VALIDATE_CONTRACT_LOOKUP_PASSWORD = $RolePw
+    $env:VALIDATE_CONTRACT_LOOKUP_OWNER_PASSWORD = $OwnerPw
 
     Push-Location $ValidateDir
     try {
@@ -237,6 +254,8 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     $who = OwnerSql "SELECT count(*) FROM pg_stat_activity WHERE usename = '$Role'"
     Check "no $Role session is left open after the spec (found $who)" ($who -eq '0')
     Check 'the fixture is byte-identical after the spec (the role wrote nothing)' ((OwnerSql $fixtureSql) -eq $fixtureBefore)
+    $lineage = OwnerSql "SELECT string_agg(right(connector_id::text, 2) || ':' || fence_generation || ':' || (superseded_at IS NOT NULL)::text, ',' ORDER BY connector_id, fence_generation) FROM connector_event_type_declaration_generations WHERE connector_id::text LIKE 'f0e_c000-%'"
+    Check "the history holds exactly the owner's moves - no row written by the role (found $lineage)" ($lineage -eq 'a1:1:true,a1:2:false,a2:1:true,a2:2:false,a3:1:false,b1:1:false')
 }
 finally {
     Write-Host ''
@@ -249,7 +268,8 @@ finally {
         ((-not $GrantSha) -or ((Get-FileHash -LiteralPath $GrantFile -Algorithm SHA256).Hash.ToLowerInvariant() -eq $GrantSha))
 
     foreach ($v in 'VALIDATE_CONTRACT_LOOKUP_HOST', 'VALIDATE_CONTRACT_LOOKUP_PORT', 'VALIDATE_CONTRACT_LOOKUP_DATABASE',
-                   'VALIDATE_CONTRACT_LOOKUP_USER', 'VALIDATE_CONTRACT_LOOKUP_PASSWORD', 'PGPASSWORD', 'FLYWAY_PASSWORD',
+                   'VALIDATE_CONTRACT_LOOKUP_USER', 'VALIDATE_CONTRACT_LOOKUP_PASSWORD', 'VALIDATE_CONTRACT_LOOKUP_OWNER_PASSWORD',
+                   'PGPASSWORD', 'FLYWAY_PASSWORD',
                    'POSTGRES_PASSWORD') {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }

@@ -10,6 +10,7 @@ import {
   CONTRACT_NOT_FOUND,
   ConnectorContractLookupResult,
   contractFromRow,
+  generationUnknown,
 } from '../contract/connector-event-contract';
 import { ConnectorContractLookupFailed } from '../contract/pg-connector-contract-lookup';
 import { RawEvent } from './interfaces/raw-event.interface';
@@ -90,6 +91,8 @@ describe('ValidationService', () => {
       requestId,
       serviceName: 'orqentra-ingest',
       producedAt: '2026-06-07T10:00:00.000Z',
+      // Above Number.MAX_SAFE_INTEGER on purpose (H1c-F5): it must reach the lookup as this exact string.
+      fenceGeneration: '9007199254740993',
     };
   };
   const validateBody = (raw: unknown, requestId: string) => service.validate(raw, envelopeFor(raw, requestId), SOURCE);
@@ -586,6 +589,7 @@ describe('ValidationService', () => {
       service_name: Buffer.from('orqentra-ingest'),
       produced_at: Buffer.from('2026-09-29T10:00:00.123Z'),
       event_id: Buffer.from('evt-00000000-0000-4000-8000-000000000001'),
+      event_type_fence_generation: Buffer.from('9007199254740993'),
       ...overrides,
     }) as IHeaders;
     const record = (
@@ -695,6 +699,13 @@ describe('ValidationService', () => {
       ['another producer', { service_name: Buffer.from('orqentra-validate') }, 'ENVELOPE_PRODUCER_UNEXPECTED', 'service_name'],
       ['a malformed produced_at', { produced_at: Buffer.from('2026-09-29T10:00:00Z') }, 'ENVELOPE_HEADER_MALFORMED', 'produced_at'],
       ['an uppercase organization_id', { organization_id: Buffer.from(ORG_A.toUpperCase()) }, 'ENVELOPE_HEADER_MALFORMED', 'organization_id'],
+      // H1c-F5: the raw fence is structural. Malformed or repeated is refused before connector contract lookup.
+      ['a fence of zero', { event_type_fence_generation: Buffer.from('0') }, 'ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation'],
+      ['a fence with a leading zero', { event_type_fence_generation: Buffer.from('01') }, 'ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation'],
+      ['a fence above BIGINT', { event_type_fence_generation: Buffer.from('9223372036854775808') }, 'ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation'],
+      ['a repeated fence', { event_type_fence_generation: [Buffer.from('1'), Buffer.from('1')] }, 'ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation'],
+      ['an empty fence', { event_type_fence_generation: Buffer.alloc(0) }, 'ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation'],
+      ['a missing fence (a pre-F4 raw record)', { event_type_fence_generation: undefined }, 'ENVELOPE_HEADER_MISSING', 'event_type_fence_generation'],
     ])('%s → DLQ %s before dedup, lookup, publication or mark', async (_label, override, reason, code) => {
       await service.handleRecord(record(undefined, envelopeHeaders(override)));
 
@@ -705,7 +716,7 @@ describe('ValidationService', () => {
       expectNoBodyWork();
     });
 
-    it.each(['request_id', 'organization_id', 'schema_version', 'service_name', 'produced_at'])(
+    it.each(['request_id', 'organization_id', 'schema_version', 'service_name', 'produced_at', 'event_type_fence_generation'])(
       'a header whose KEY is absent (as KafkaJS delivers a missing header) — %s — is never filled in from the body',
       async (name) => {
         const headers = envelopeHeaders() as Record<string, unknown>;
@@ -842,10 +853,11 @@ describe('ValidationService', () => {
       return opts.value as Record<string, unknown>;
     };
 
-    it('looks the contract up with EXACTLY (verified organization, body connector id), once', async () => {
+    it('looks the contract up with EXACTLY (verified organization, body connector id, raw fence generation), once', async () => {
       await validateBody(event(), 'req-1');
       expect(contractLookupMock).toHaveBeenCalledTimes(1);
-      expect(contractLookupMock).toHaveBeenCalledWith(ORG, CONN);
+      expect(contractLookupMock).toHaveBeenCalledWith(ORG, CONN, '9007199254740993');
+      expect(typeof contractLookupMock.mock.calls[0][2]).toBe('string');
     });
 
     it('a declared event: lookup → validated publish → mark', async () => {
@@ -895,6 +907,47 @@ describe('ValidationService', () => {
       contractLookupMock.mockResolvedValue(contract);
       await validateBody(event(), 'req-1');
       expect(dlqValue()).toMatchObject({ failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE', failure_detail_code: 'connector_contract' });
+    });
+
+    it('H1c-F5: an UNKNOWN generation → DLQ CONNECTOR_UNKNOWN_EVENT_TYPE / connector_contract; lookup → DLQ → mark', async () => {
+      const logs = captureLogs();
+      contractLookupMock.mockResolvedValue(generationUnknown('sap'));
+      await validateBody(event(), 'req-1');
+      const value = dlqValue();
+      expect(value).toMatchObject({
+        failure_reason: 'CONNECTOR_UNKNOWN_EVENT_TYPE',
+        failure_detail_code: 'connector_contract',
+        organization_id: ORG,
+        organization_verified: true,
+        connector_id: CONN,
+      });
+      expect(contractLookupMock.mock.invocationCallOrder[0]).toBeLessThan(publishMock.mock.invocationCallOrder[0]);
+      expect(publishMock.mock.invocationCallOrder[0]).toBeLessThan(markProcessedMock.mock.invocationCallOrder[0]);
+      expect(logs.text()).toContain('"refusal_cause":"fence_generation_unknown"');
+      // The generation is never echoed: not in the DLQ record, its headers, or any log line.
+      expect(JSON.stringify(publishMock.mock.calls)).not.toContain('9007199254740993');
+      expect(logs.text()).not.toContain('9007199254740993');
+      logs.restore();
+    });
+
+    it('H1c-F5: the CURRENT declaration never rescues an event — the decision uses only what the generation lookup returned', async () => {
+      // The lookup double answers for the event generation; there is no second lookup and no current-declaration read.
+      contractLookupMock.mockResolvedValue(declaring('order_created'));
+      await validateBody(event({ payload: { _source_event_type: 'order_shipped' } }), 'req-1');
+      expect(contractLookupMock).toHaveBeenCalledTimes(1);
+      expect(dlqValue()).toMatchObject({ failure_detail_code: 'event_type_contract' });
+    });
+
+    it('H1c-F5: the validated record carries no fence — body unchanged, the five pipeline headers + event_id only', async () => {
+      const logs = captureLogs();
+      await validateBody(event(), 'req-1');
+      const opts = publishMock.mock.calls[0][0] as KafkaPublishOptions;
+      expect(opts.topic).toBe('orqentra.pipeline.validated');
+      expect(Object.keys(opts.headers).sort()).toEqual(['event_id', 'organization_id', 'produced_at', 'request_id', 'schema_version', 'service_name']);
+      expect(JSON.stringify(opts)).not.toContain('9007199254740993');
+      expect(JSON.stringify(opts)).not.toContain('fence');
+      expect(logs.text()).not.toContain('9007199254740993');
+      logs.restore();
     });
 
     it('two NotFound refusals are identical apart from per-record identity fields', async () => {
@@ -951,9 +1004,11 @@ describe('ValidationService', () => {
               request_id: Buffer.from('0e30f000-0000-4000-8000-000000000001'),
               service_name: Buffer.from('orqentra-ingest'),
               produced_at: Buffer.from('2026-06-07T10:00:00.000Z'),
+              event_type_fence_generation: Buffer.from('3'),
             },
           }),
         ).rejects.toBeInstanceOf(ConnectorContractLookupFailed);
+        expect(contractLookupMock).toHaveBeenCalledWith(ORG, CONN, '3');
         expect(publishMock).not.toHaveBeenCalled();
         expect(markProcessedMock).not.toHaveBeenCalled();
       });
@@ -1006,6 +1061,51 @@ describe('ValidationService', () => {
       existsMock.mockResolvedValue(true);
       await validateBody(event(), 'req-1');
       expect(contractLookupMock).not.toHaveBeenCalled();
+    });
+
+    it('H1c-F5: a DUPLICATE with a fenced envelope is skipped (no lookup, no publish, no mark)', async () => {
+      existsMock.mockResolvedValue(true);
+      await service.handleRecord({
+        ...SOURCE,
+        value: Buffer.from(JSON.stringify(event())),
+        headers: {
+          schema_version: Buffer.from('1'),
+          organization_id: Buffer.from(ORG),
+          request_id: Buffer.from('req-dup-1'),
+          service_name: Buffer.from('orqentra-ingest'),
+          produced_at: Buffer.from('2026-06-07T10:00:00.000Z'),
+          event_type_fence_generation: Buffer.from('2'),
+        },
+      });
+      expect(existsMock).toHaveBeenCalledTimes(1);
+      expect(contractLookupMock).not.toHaveBeenCalled();
+      expect(publishMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown]>([
+      ['missing', undefined],
+      ['malformed', Buffer.from('-1')],
+      ['repeated', [Buffer.from('2'), Buffer.from('2')]],
+    ])('H1c-F5: a duplicate is NOT a bypass — a %s fence is refused STRUCTURALLY before the dedup check', async (_l, fence) => {
+      existsMock.mockResolvedValue(true); // would be a handed-off duplicate if it got that far
+      const headers: Record<string, unknown> = {
+        schema_version: Buffer.from('1'),
+        organization_id: Buffer.from(ORG),
+        request_id: Buffer.from('req-dup-2'),
+        service_name: Buffer.from('orqentra-ingest'),
+        produced_at: Buffer.from('2026-06-07T10:00:00.000Z'),
+      };
+      if (fence !== undefined) headers.event_type_fence_generation = fence;
+      await service.handleRecord({ ...SOURCE, value: Buffer.from(JSON.stringify(event())), headers: headers as IHeaders });
+      expect(existsMock).not.toHaveBeenCalled();
+      expect(contractLookupMock).not.toHaveBeenCalled();
+      expect(markProcessedMock).not.toHaveBeenCalled();
+      expect(dlqValue()).toMatchObject({
+        failure_reason: fence === undefined ? 'ENVELOPE_HEADER_MISSING' : 'ENVELOPE_HEADER_MALFORMED',
+        failure_detail_code: 'event_type_fence_generation',
+        organization_verified: false,
+      });
     });
   });
 });

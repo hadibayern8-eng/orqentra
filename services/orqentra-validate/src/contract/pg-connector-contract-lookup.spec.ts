@@ -7,7 +7,7 @@ import {
 } from './pg-connector-contract-lookup';
 
 /**
- * E2 — the lookup's statements and transaction discipline, against a scripted client.
+ * E2 / H1c-F5 — the generation-bound lookup's statements and transaction discipline, against a scripted client.
  *
  * This pins WHAT is sent, in WHAT order, on WHICH client, how the client is handed back, and that every failure is a
  * THROWN fixed error rather than a result. Whether PostgreSQL then enforces RLS, the column grant and context
@@ -16,6 +16,8 @@ import {
 
 const ORG = 'f0e10000-0000-4000-8000-0000000000a1';
 const CONN = 'f0e1c000-0000-4000-8000-0000000000a1';
+// Above Number.MAX_SAFE_INTEGER on purpose: it must reach PostgreSQL as this exact decimal text.
+const GEN = '9007199254740993';
 const DECLARATION_TEXT = JSON.stringify([
   { event_type: 'sale_order_created', default_category: 'commercial', default_subcategory: 'sales', default_severity: 'info' },
 ]);
@@ -57,7 +59,7 @@ const S = CONNECTOR_CONTRACT_SQL;
 const HAPPY = [
   { text: S.begin, values: undefined },
   { text: S.setTenant, values: [ORG] },
-  { text: S.selectContract, values: [CONN, ORG] },
+  { text: S.selectContract, values: [CONN, ORG, GEN] },
   { text: S.commit, values: undefined },
 ];
 
@@ -67,8 +69,11 @@ describe('CONNECTOR_CONTRACT_SQL — the exact statements', () => {
       begin: 'BEGIN READ ONLY',
       setTenant: "SELECT set_config('app.current_organization_id', $1, true)",
       selectContract:
-        'SELECT source_system, event_type_definitions::text AS event_type_definitions ' +
-        'FROM connectors WHERE id = $1 AND organization_id = $2',
+        'SELECT c.source_system, h.event_type_definitions::text AS event_type_definitions ' +
+        'FROM connectors c ' +
+        'LEFT JOIN connector_event_type_declaration_generations h ' +
+        'ON h.organization_id = $2 AND h.connector_id = c.id AND h.fence_generation = $3 ' +
+        'WHERE c.id = $1 AND c.organization_id = $2',
       commit: 'COMMIT',
       rollback: 'ROLLBACK',
     });
@@ -83,20 +88,42 @@ describe('CONNECTOR_CONTRACT_SQL — the exact statements', () => {
     }
   });
 
-  it('selects ONLY source_system and event_type_definitions, never * or a forbidden column', () => {
+  it('selects ONLY the connector source_system and the HISTORY declaration, never * or a forbidden column', () => {
     const projection = S.selectContract.slice('SELECT '.length, S.selectContract.indexOf(' FROM '));
-    expect(projection).toBe('source_system, event_type_definitions::text AS event_type_definitions');
+    expect(projection).toBe('c.source_system, h.event_type_definitions::text AS event_type_definitions');
     expect(S.selectContract).not.toMatch(/\*/);
     for (const forbidden of [
       'credential_ref', 'configuration', 'ues_mapping', 'enabled', 'health', 'revision', 'secret', 'connector_type',
-      'transport_mode', 'last_', 'name',
+      'transport_mode', 'last_', 'name', 'declaration_sha256', 'opened_at', 'superseded_at',
     ]) {
       expect(S.selectContract).not.toContain(forbidden);
     }
   });
 
-  it('keys on BOTH the connector id and the explicit organization predicate (defence in depth over RLS)', () => {
-    expect(S.selectContract).toMatch(/ FROM connectors WHERE id = \$1 AND organization_id = \$2$/);
+  it('NEVER reads the current declaration or the current generation of the connector (H1c-F5)', () => {
+    // The declaration comes only from the history alias; the connector's own columns are id, organization_id and
+    // source_system. An old generation is valid by design, so nothing compares it with the current one.
+    expect(S.selectContract).not.toMatch(/c\.event_type_definitions|connectors\.event_type_definitions/);
+    expect(S.selectContract).not.toContain('event_type_fence_generation');
+    expect(S.selectContract.match(/\bc\.\w+/g)!.sort()).toEqual(['c.id', 'c.id', 'c.organization_id', 'c.source_system']);
+    expect(S.selectContract).not.toMatch(/superseded|<|>|max\(|ORDER BY|LIMIT/i);
+  });
+
+  it('binds the history row to the verified organization, the connector and EXACTLY the event generation ($3)', () => {
+    expect(S.selectContract).toContain(
+      'LEFT JOIN connector_event_type_declaration_generations h ' +
+        'ON h.organization_id = $2 AND h.connector_id = c.id AND h.fence_generation = $3 ',
+    );
+  });
+
+  it('keys the connector on BOTH its id and the explicit organization predicate (defence in depth over RLS)', () => {
+    expect(S.selectContract).toMatch(/ WHERE c\.id = \$1 AND c\.organization_id = \$2$/);
+  });
+
+  it('is ONE statement: exactly one SELECT, against connectors and history together', () => {
+    const selects = Object.values(S).filter((t) => /\bFROM\b/.test(t));
+    expect(selects).toEqual([S.selectContract]);
+    expect(S.selectContract.match(/\bFROM\b/g)).toHaveLength(1);
   });
 });
 
@@ -105,7 +132,7 @@ describe('PgConnectorContractLookup — one client, one READ ONLY transaction', 
     const client = new ScriptedClient({ [S.selectContract]: { rows: [ROW] } });
     const { pool, lookup } = lookupWith(client);
 
-    const result = await lookup.lookup(ORG, CONN);
+    const result = await lookup.lookup(ORG, CONN, GEN);
     expect(result.kind).toBe('Found');
     if (result.kind === 'Found') {
       expect(result.contract.sourceSystem).toBe('odoo');
@@ -119,16 +146,36 @@ describe('PgConnectorContractLookup — one client, one READ ONLY transaction', 
 
   it('never puts a value into SQL text', async () => {
     const client = new ScriptedClient({});
-    await lookupWith(client).lookup.lookup(ORG, CONN);
+    await lookupWith(client).lookup.lookup(ORG, CONN, GEN);
     for (const { text } of client.sent) {
       expect(text).not.toContain(ORG);
       expect(text).not.toContain(CONN);
+      expect(text).not.toContain(GEN);
     }
+  });
+
+  it('binds the generation as the EXACT decimal string — never a Number', async () => {
+    const client = new ScriptedClient({});
+    await lookupWith(client).lookup.lookup(ORG, CONN, GEN);
+    const bound = client.sent.find((s) => s.text === S.selectContract)!.values!;
+    expect(bound[2]).toBe('9007199254740993');
+    expect(typeof bound[2]).toBe('string');
+    expect(bound[2]).not.toBe(String(Number(GEN)));
+  });
+
+  it('a visible connector with NO history row for the generation → GenerationUnknown (COMMITted, no generation, no declaration)', async () => {
+    const client = new ScriptedClient({ [S.selectContract]: { rows: [{ source_system: 'odoo', event_type_definitions: null }] } });
+    const result = await lookupWith(client).lookup.lookup(ORG, CONN, GEN);
+    expect(result).toEqual({ kind: 'GenerationUnknown', sourceSystem: 'odoo' });
+    expect(JSON.stringify(result)).not.toContain(GEN);
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(client.sent).toEqual(HAPPY);
+    expect(client.released).toBe(false);
   });
 
   it('zero rows → the one NotFound value, still COMMITted, client returned', async () => {
     const client = new ScriptedClient({});
-    expect(await lookupWith(client).lookup.lookup(ORG, CONN)).toBe(CONTRACT_NOT_FOUND);
+    expect(await lookupWith(client).lookup.lookup(ORG, CONN, GEN)).toBe(CONTRACT_NOT_FOUND);
     expect(client.sent).toEqual(HAPPY);
     expect(client.released).toBe(false);
   });
@@ -138,9 +185,9 @@ describe('PgConnectorContractLookup — one client, one READ ONLY transaction', 
     ['the V007 object default', '{}', 'not_array'],
     ['a blank entry', '[{"event_type":"  "}]', 'event_type_blank'],
     ['JSON null', 'null', 'not_array'],
-  ])('a visible row with %s → Unusable (a data fact, COMMITted — not an infrastructure error)', async (_l, text, defect) => {
+  ])('a visible generation row with %s → Unusable (a data fact, COMMITted — not an infrastructure error)', async (_l, text, defect) => {
     const client = new ScriptedClient({ [S.selectContract]: { rows: [{ source_system: 'odoo', event_type_definitions: text }] } });
-    expect(await lookupWith(client).lookup.lookup(ORG, CONN)).toEqual({ kind: 'Unusable', sourceSystem: 'odoo', defect });
+    expect(await lookupWith(client).lookup.lookup(ORG, CONN, GEN)).toEqual({ kind: 'Unusable', sourceSystem: 'odoo', defect });
     expect(client.sent).toEqual(HAPPY);
     expect(client.released).toBe(false);
   });
@@ -150,7 +197,7 @@ describe('PgConnectorContractLookup — one client, one READ ONLY transaction', 
     const client = new ScriptedClient({
       [S.selectContract]: { rows: [{ source_system: 'odoo', event_type_definitions: JSON.parse(DECLARATION_TEXT) }] },
     });
-    await expect(lookupWith(client).lookup.lookup(ORG, CONN)).rejects.toBeInstanceOf(ConnectorContractLookupFailed);
+    await expect(lookupWith(client).lookup.lookup(ORG, CONN, GEN)).rejects.toBeInstanceOf(ConnectorContractLookupFailed);
   });
 });
 
@@ -164,7 +211,7 @@ describe('PgConnectorContractLookup — input contract', () => {
   ])('a non-canonical connector id (%s) → NotFound without touching the pool', async (_label, connectorId) => {
     const client = new ScriptedClient({ [S.selectContract]: { rows: [ROW] } });
     const { pool, lookup } = lookupWith(client);
-    expect(await lookup.lookup(ORG, connectorId as string)).toBe(CONTRACT_NOT_FOUND);
+    expect(await lookup.lookup(ORG, connectorId as string, GEN)).toBe(CONTRACT_NOT_FOUND);
     expect(pool.connects).toBe(0);
   });
 
@@ -176,9 +223,28 @@ describe('PgConnectorContractLookup — input contract', () => {
   ])('a non-canonical VERIFIED organization (%s) THROWS before any connection — never NotFound', async (_label, org) => {
     const client = new ScriptedClient({});
     const { pool, lookup } = lookupWith(client);
-    const error = await lookup.lookup(org as string, CONN).catch((e: unknown) => e);
+    const error = await lookup.lookup(org as string, CONN, GEN).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ConnectorContractLookupFailed);
     expect((error as ConnectorContractLookupFailed).failure).toBe('organization_not_canonical');
+    expect(pool.connects).toBe(0);
+  });
+
+  it.each<[string, unknown]>([
+    ['zero', '0'],
+    ['a leading zero', '01'],
+    ['negative', '-1'],
+    ['above BIGINT', '9223372036854775808'],
+    ['whitespace', ' 1'],
+    ['empty', ''],
+    ['a Number', 7],
+    ['a BigInt', 7n],
+    ['undefined', undefined],
+  ])('a non-canonical generation (%s) THROWS before any connection — never GenerationUnknown', async (_label, generation) => {
+    const client = new ScriptedClient({});
+    const { pool, lookup } = lookupWith(client);
+    const error = await lookup.lookup(ORG, CONN, generation as string).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConnectorContractLookupFailed);
+    expect((error as ConnectorContractLookupFailed).failure).toBe('generation_not_canonical');
     expect(pool.connects).toBe(0);
   });
 });
@@ -188,7 +254,7 @@ describe('PgConnectorContractLookup — every infrastructure failure THROWS, nev
   const pgError = (code: string) => Object.assign(new Error(`ERROR: ${CANARY} ${ORG} password=hunter2`), { code });
 
   const expectFailed = async (lookup: PgConnectorContractLookup, failure: string) => {
-    const error = await lookup.lookup(ORG, CONN).then(
+    const error = await lookup.lookup(ORG, CONN, GEN).then(
       (result) => ({ resolvedWith: result }),
       (e: unknown) => e,
     );
@@ -225,7 +291,8 @@ describe('PgConnectorContractLookup — every infrastructure failure THROWS, nev
     ['source_system missing', [{ event_type_definitions: DECLARATION_TEXT }]],
     ['source_system not text', [{ source_system: 7, event_type_definitions: DECLARATION_TEXT }]],
     ['event_type_definitions missing', [{ source_system: 'odoo' }]],
-    ['event_type_definitions SQL NULL', [{ source_system: 'odoo', event_type_definitions: null }]],
+    ['event_type_definitions already parsed (a jsonb array)', [{ source_system: 'odoo', event_type_definitions: [] }]],
+    ['source_system NULL with no history', [{ source_system: null, event_type_definitions: null }]],
     ['event_type_definitions not JSON text', [{ source_system: 'odoo', event_type_definitions: '[{' }]],
   ])('an unexpected row shape (%s) THROWS — rolled back, never COMMITted, never NotFound/Unusable', async (_l, rows) => {
     const client = new ScriptedClient({ [S.selectContract]: { rows } });

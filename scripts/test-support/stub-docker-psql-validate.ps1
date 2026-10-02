@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Models just enough PostgreSQL for the orqentra_validate role tool to be tested hermetically: role
-    existence, CREATE/ALTER ROLE, the committed grant script, the E1 posture query and the direct-login
+    existence, CREATE/ALTER ROLE, the committed grant script, the F5 posture query and the direct-login
     proofs (including the trusted-loopback trap: a login over 127.0.0.1 is ACCEPTED WITH ANY PASSWORD, as the
     real postgres image does, so a tool that proved passwords over loopback would pass wrongly here too - the
     tests check the tool never does).
@@ -31,7 +31,7 @@ $sql = [Text.Encoding]::UTF8.GetString($bytes)
 function Sha([byte[]]$b) { $s = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($s.ComputeHash($b)) -replace '-', '').ToLower() } finally { $s.Dispose() } }
 function ShaText([string]$t) { Sha ([Text.Encoding]::UTF8.GetBytes($t)) }
 
-$Exact = 't|f|f|f|f|f|f|0|0|t|t|f|f|event_type_definitions,id,organization_id,source_system|0|0|0|t'
+$Exact = 't|f|f|f|f|f|f|0|0|t|t|f|f|id,organization_id,source_system|0|t|f|connector_id,event_type_definitions,fence_generation,organization_id|0|0|0|t|t'
 $statePath = $env:ORQ_STUB_PSQL_STATE
 $state = if ($statePath -and (Test-Path $statePath)) { Get-Content $statePath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ roleExists = $false; posture = $Exact; passwordSha256 = ''; failCreate = $false; failAlter = $false } }
 function Save-State { if ($statePath) { $state | ConvertTo-Json | Set-Content -Path $statePath -Encoding utf8 } }
@@ -48,7 +48,7 @@ $kind = switch -Regex -CaseSensitive ($sql) {
     'rolcanlogin, r\.rolsuper'                     { 'posture'; break }
     'FROM pg_roles WHERE rolname'                  { 'role-count'; break }
     'session_user'                                 { 'login-proof'; break }
-    'credential_ref|SELECT \*|DELETE FROM|organizations|SET ROLE' { 'denial-probe'; break }
+    'credential_ref|event_type_definitions FROM|event_type_fence_generation FROM|declaration_sha256|SELECT \*|DELETE FROM|organizations|SET ROLE' { 'denial-probe'; break }
     default                                        { 'other' }
 }
 
@@ -72,7 +72,7 @@ if ($user -eq 'orqentra_validate') {
         exit 2
     }
     switch ($kind) {
-        'login-proof'  { Write-Output 'orqentra_validate|orqentra_validate|0'; exit 0 }
+        'login-proof'  { Write-Output 'orqentra_validate|orqentra_validate|0|0'; exit 0 }
         'denial-probe' { [Console]::Error.WriteLine('ERROR:  permission denied for table connectors'); exit 3 }
         default        { Write-Output '1'; exit 0 }
     }

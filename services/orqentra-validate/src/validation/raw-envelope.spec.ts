@@ -1,10 +1,20 @@
 import type { IHeaders } from 'kafkajs';
 import {
   canonicalInboundRequestId,
+  FENCE_GENERATION_MAX,
+  isCanonicalFenceGeneration,
   MANDATORY_HEADERS,
   MandatoryHeader,
   verifyRawEnvelope,
 } from './raw-envelope';
+
+// KafkaJS's own wire codec for a v2 record, and its decoder: the bytes a broker stores and a consumer decodes.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const encodeRecord = require('kafkajs/src/protocol/recordBatch/record/v0');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const decodeRecord = require('kafkajs/src/protocol/recordBatch/record/v0/decoder');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const KafkaDecoder = require('kafkajs/src/protocol/decoder');
 
 // Every fixture is a real Buffer — exactly what KafkaJS hands a consumer — never a convenient plain string.
 const ORG = '0b1c0000-0000-4000-8000-0000000000a1';
@@ -15,6 +25,8 @@ const VALID: Record<MandatoryHeader, string> = {
   request_id: 'req_3f1d2c4e-1111-4222-8333-944455556666',
   service_name: 'orqentra-ingest',
   produced_at: PRODUCED_AT,
+  // Above Number.MAX_SAFE_INTEGER on purpose: Number('9007199254740993') === 9007199254740992.
+  event_type_fence_generation: '9007199254740993',
 };
 
 const buf = (s: string) => Buffer.from(s, 'utf8');
@@ -37,7 +49,7 @@ const refusal = (h: IHeaders | undefined) => {
 };
 
 describe('verifyRawEnvelope', () => {
-  it('accepts the five canonical headers and returns them VERBATIM', () => {
+  it('accepts the six canonical headers and returns them VERBATIM', () => {
     const v = verifyRawEnvelope(headers());
     expect(v).toEqual({
       ok: true,
@@ -47,6 +59,7 @@ describe('verifyRawEnvelope', () => {
         requestId: VALID.request_id,
         serviceName: 'orqentra-ingest',
         producedAt: PRODUCED_AT,
+        fenceGeneration: '9007199254740993',
       },
     });
   });
@@ -160,7 +173,114 @@ describe('verifyRawEnvelope', () => {
     });
   });
 
-  it('reads ONLY the five mandatory keys — no body, no payload, no other header', () => {
+  describe('event_type_fence_generation (H1c-F5) — a canonical positive BIGINT decimal, exact', () => {
+    const fence = (v: string) => verifyRawEnvelope(headers({ event_type_fence_generation: buf(v) }));
+
+    it.each([
+      ['1', '1'],
+      ['2^53 - 1', '9007199254740991'],
+      ['2^53 + 1 (a Number would round it to 9007199254740992)', '9007199254740993'],
+      ['BIGINT max', '9223372036854775807'],
+    ])('accepts %s and carries it as the exact decimal string', (_label, v) => {
+      const verdict = fence(v);
+      expect(verdict.ok && verdict.envelope.fenceGeneration).toBe(v);
+      expect(verdict.ok && typeof verdict.envelope.fenceGeneration).toBe('string');
+    });
+
+    it('9007199254740993 survives exactly — the value a Number-based parser would corrupt', () => {
+      const verdict = fence('9007199254740993');
+      expect(Number('9007199254740993')).toBe(9007199254740992); // the hazard this parser avoids
+      expect(verdict.ok && verdict.envelope.fenceGeneration).toBe('9007199254740993');
+      expect(verdict.ok && verdict.envelope.fenceGeneration).not.toBe(String(Number('9007199254740993')));
+    });
+
+    it.each([
+      ['empty', ''],
+      ['zero', '0'],
+      ['negative', '-1'],
+      ['a plus sign', '+1'],
+      ['a leading zero', '01'],
+      ['leading whitespace', ' 1'],
+      ['trailing whitespace', '1 '],
+      ['an inner space', '1 2'],
+      ['a trailing newline', '1\n'],
+      ['a decimal point', '1.0'],
+      ['an exponent', '1e3'],
+      ['hex', '0x10'],
+      ['a separator', '1_000'],
+      ['comma-joined duplicates', '1,2'],
+      ['Arabic-Indic digits', '١٢'],
+      ['full-width digits', '１２'],
+      ['BIGINT max + 1', '9223372036854775808'],
+      ['twenty digits', '10000000000000000000'],
+      ['far above BIGINT', '99999999999999999999999'],
+      ['Infinity', 'Infinity'],
+      ['NaN', 'NaN'],
+    ])('%s → ENVELOPE_HEADER_MALFORMED, header named, value never echoed', (_label, v) => {
+      const verdict = fence(v);
+      expect(verdict).toEqual({ ok: false, reason: 'ENVELOPE_HEADER_MALFORMED', header: 'event_type_fence_generation' });
+    });
+
+    it('missing → ENVELOPE_HEADER_MISSING (an unfenced pre-F4 record is refused, never "generation 1")', () => {
+      expect(refusal(headers({}, ['event_type_fence_generation']))).toEqual({
+        reason: 'ENVELOPE_HEADER_MISSING', header: 'event_type_fence_generation',
+      });
+    });
+
+    it('is checked after the five E3 headers: an earlier defect of the same stage is reported first', () => {
+      expect(refusal(headers({}, ['produced_at', 'event_type_fence_generation']))).toEqual({
+        reason: 'ENVELOPE_HEADER_MISSING', header: 'produced_at',
+      });
+      expect(refusal(headers({ produced_at: buf('x'), event_type_fence_generation: buf('0') }))).toEqual({
+        reason: 'ENVELOPE_HEADER_MALFORMED', header: 'produced_at',
+      });
+    });
+
+    it('a REPEATED fence in a genuinely Kafka-encoded record is decoded as an array by KafkaJS and refused', () => {
+      const valid = Object.fromEntries(MANDATORY_HEADERS.map((n) => [n, buf(VALID[n])]));
+      const encode = (h: Record<string, Buffer | Buffer[]>) => {
+        const bytes: Buffer = encodeRecord({ key: buf('k'), value: buf('{}'), headers: h }).buffer;
+        const decoder = new KafkaDecoder(bytes);
+        decoder.readVarInt(); // the record length prefix, read by the batch decoder in production
+        return decodeRecord(decoder, { firstOffset: '0', firstTimestamp: '0', magicByte: 2 }).headers as IHeaders;
+      };
+
+      // Same value twice, and two different values: neither is collapsed to one, neither is chosen.
+      for (const values of [[buf('7'), buf('7')], [buf('7'), buf('8')]]) {
+        const decoded = encode({ ...valid, event_type_fence_generation: values });
+        expect(Array.isArray(decoded.event_type_fence_generation)).toBe(true);
+        expect(decoded.event_type_fence_generation).toHaveLength(2);
+        expect(verifyRawEnvelope(decoded)).toEqual({
+          ok: false, reason: 'ENVELOPE_HEADER_MALFORMED', header: 'event_type_fence_generation',
+        });
+      }
+
+      // Control: the SAME codec with one fence decodes a single Buffer and verifies.
+      const single = encode({ ...valid });
+      expect(Buffer.isBuffer(single.event_type_fence_generation)).toBe(true);
+      expect(verifyRawEnvelope(single).ok).toBe(true);
+    });
+  });
+
+  describe('isCanonicalFenceGeneration', () => {
+    it('the upper bound is exactly PostgreSQL BIGINT max, held as a BigInt', () => {
+      expect(FENCE_GENERATION_MAX).toBe(9223372036854775807n);
+      expect(isCanonicalFenceGeneration('9223372036854775807')).toBe(true);
+      expect(isCanonicalFenceGeneration('9223372036854775808')).toBe(false);
+    });
+    it.each<unknown>([1, 1n, null, undefined, {}, ['1']])('a non-string %p is never canonical', (v) => {
+      expect(isCanonicalFenceGeneration(v)).toBe(false);
+    });
+    it('the parser source never converts the fence through Number/parseInt/parseFloat/unary plus', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const source: string = require('fs').readFileSync(require('path').join(__dirname, 'raw-envelope.ts'), 'utf8');
+      const fn = source.slice(source.indexOf('export function isCanonicalFenceGeneration'), source.indexOf('/** A well-formed version token'));
+      expect(fn).toContain('BigInt(value)');
+      expect(fn).not.toMatch(/Number\(|parseInt|parseFloat|\+value|Number\.isSafeInteger/);
+    });
+  });
+
+  it('reads ONLY the six mandatory keys — no body, no payload, no other header', () => {
     const allowed = new Set<string>(MANDATORY_HEADERS);
     const touched: string[] = [];
     const trap = new Proxy(headers() as Record<string, unknown>, {

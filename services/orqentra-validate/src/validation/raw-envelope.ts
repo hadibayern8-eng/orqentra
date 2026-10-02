@@ -4,13 +4,19 @@ import type { IHeaders } from 'kafkajs';
  * THE RAW-INGRESS KAFKA ENVELOPE, VERIFIED (contracts/kafka-message-headers.md).
  *
  * orqentra-validate is the first consumer after orqentra-ingest, so it is where a broken envelope must be
- * caught rather than carried forward. This module is PURE: it reads exactly the five mandatory header keys and
+ * caught rather than carried forward. This module is PURE: it reads exactly the six mandatory header keys and
  * nothing else — never the message body, never `payload` — and it never throws for input. A value is either
  * already canonical, and returned verbatim, or it is refused with a closed reason. Nothing is normalized,
  * trimmed, case-folded, defaulted or filled in from the body.
  *
  * `service_name` must be `orqentra-ingest`, the only producer of the raw topics. That is an INTEGRITY and
  * MISROUTING assertion, not producer authentication: anyone permitted to write the raw topic can set any header.
+ *
+ * RUNTIME EVENT-TYPE H1c-F5. `event_type_fence_generation` is the sixth mandatory RAW-HOP header: the connector's
+ * event-type fencing generation that orqentra-ingest verified and stamped (H1c-F4). It names the immutable
+ * declaration history row the event is judged against. There is no default and no fallback: an unfenced record is a
+ * structural refusal (missing), never "generation 1" or "the current declaration" — either would reopen the race the
+ * generation history closes. It is consumed here and never forwarded to a later hop.
  */
 
 export const MANDATORY_HEADERS = [
@@ -19,6 +25,7 @@ export const MANDATORY_HEADERS = [
   'request_id',
   'service_name',
   'produced_at',
+  'event_type_fence_generation',
 ] as const;
 
 export type MandatoryHeader = (typeof MANDATORY_HEADERS)[number];
@@ -38,6 +45,20 @@ export const ORGANIZATION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 /** The producer's `new Date().toISOString()` form, and nothing looser. */
 const PRODUCED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
+/**
+ * The fence generation: a canonical positive BIGINT decimal — ASCII digits, no sign, no leading zero, no whitespace,
+ * no decimal point or exponent — at most 19 digits and at most PostgreSQL's BIGINT maximum. The range is checked with
+ * BigInt and the value is carried as this exact string: never through a JavaScript Number, which would round
+ * 9007199254740993 to 9007199254740992.
+ */
+const FENCE_GENERATION_PATTERN = /^[1-9][0-9]{0,18}$/;
+export const FENCE_GENERATION_MAX = 9223372036854775807n;
+
+/** True only for the canonical decimal text of an integer in [1, BIGINT max]. Pure; never throws. */
+export function isCanonicalFenceGeneration(value: unknown): value is string {
+  return typeof value === 'string' && FENCE_GENERATION_PATTERN.test(value) && BigInt(value) <= FENCE_GENERATION_MAX;
+}
+
 /** A well-formed version token: digits and dots only. Well-formed but not "1" is UNSUPPORTED, not malformed. */
 const VERSION_TOKEN = /^[0-9]+(\.[0-9]+)*$/;
 
@@ -56,6 +77,8 @@ export interface RawEnvelope {
   readonly requestId: string;
   readonly serviceName: typeof RAW_EVENT_PRODUCER;
   readonly producedAt: string;
+  /** The verified fencing generation, as its canonical decimal text (see isCanonicalFenceGeneration). */
+  readonly fenceGeneration: string;
 }
 
 export type EnvelopeVerdict =
@@ -97,7 +120,7 @@ export function canonicalInboundRequestId(headers: IHeaders | undefined): string
   return decoded.kind === 'value' && REQUEST_ID_PATTERN.test(decoded.text) ? decoded.text : null;
 }
 
-/** Verifies the five mandatory headers, in a fixed order; the first refusal is returned. Never throws. */
+/** Verifies the six mandatory headers, in a fixed order; the first refusal is returned. Never throws. */
 export function verifyRawEnvelope(headers: IHeaders | undefined): EnvelopeVerdict {
   const text: Partial<Record<MandatoryHeader, string>> = {};
   for (const name of MANDATORY_HEADERS) {
@@ -124,6 +147,9 @@ export function verifyRawEnvelope(headers: IHeaders | undefined): EnvelopeVerdic
   const producedAt = text.produced_at!;
   if (!isCanonicalInstant(producedAt)) return refuse('ENVELOPE_HEADER_MALFORMED', 'produced_at');
 
+  const fenceGeneration = text.event_type_fence_generation!;
+  if (!isCanonicalFenceGeneration(fenceGeneration)) return refuse('ENVELOPE_HEADER_MALFORMED', 'event_type_fence_generation');
+
   return {
     ok: true,
     envelope: {
@@ -132,6 +158,7 @@ export function verifyRawEnvelope(headers: IHeaders | undefined): EnvelopeVerdic
       requestId,
       serviceName: RAW_EVENT_PRODUCER,
       producedAt,
+      fenceGeneration,
     },
   };
 }

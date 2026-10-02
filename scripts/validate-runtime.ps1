@@ -11,8 +11,9 @@
         POSTGRES_USER=orqentra_validate            a LITERAL in docker-compose.validate-db.yml
         POSTGRES_PASSWORD                          the orqentra_validate password - secret
 
-    and then verifies the role's E1 posture before its Kafka consumer exists. There is no permissive mode:
-    without that configuration the enforcing image does not start at all.
+    and then verifies the role's F5 posture (H1c-F5: three connectors columns + four declaration-history columns,
+    V042 present) before its Kafka consumer exists. There is no permissive mode: without that configuration the
+    enforcing image does not start at all.
 
     INJECTION PATH (the narrowest one Docker Compose supports without a tracked secret):
 
@@ -27,11 +28,12 @@
     exported POSTGRES_USER or an already-set ORQENTRA_PG_VALIDATE_PASSWORD is present in its environment (the
     docker CLI would inherit it), so the only secret the compose process can hold is validate's own.
 
-    ACTIVATION PRECONDITIONS (all fail closed, in order): a pre-E3 snapshot exists; the environment and .env
-    are clean; the overlay is byte-identical to the reviewed version; the E1 grant script is the committed
-    blob; the DPAPI credential loads; scripts/validate-db-credential.ps1 -Action verify-role PASSES (exact E1
-    posture, scram direct login, denials) - run as a child process that alone receives the database owner's
-    password, read in memory from the compose env file; the Dockerfile exists. Only then is ONLY
+    ACTIVATION PRECONDITIONS (all fail closed, in order): a pre-E3 snapshot exists; the F5 grant script is the
+    committed blob; the PRE-F4 RAW-BACKLOG BARRIER is proven drained (see below); the environment and .env are
+    clean; the overlay is byte-identical to the reviewed version; the DPAPI credential loads;
+    scripts/validate-db-credential.ps1 -Action verify-role PASSES (exact F5 posture, scram direct login,
+    denials) - run as a child process that alone receives the database owner's password, read in memory from
+    the compose env file; the Dockerfile exists. Only then is ONLY
     orqentra-validate rebuilt and recreated with the overlay, and activation is complete only when
     /health/ready reports ready with contract_database_verified true and the container's recorded
     POSTGRES_USER is orqentra_validate. This tool never grants or repairs a privilege.
@@ -40,6 +42,23 @@
     is visible to anyone who can run `docker inspect` - the same principal that can already read every
     container's secrets on this machine. This is the existing trust boundary of the local Docker stack; this
     tool does not pretend to be stronger than it.
+
+    THE PRE-F4 RAW-BACKLOG BARRIER (H1c-F5). activate always builds the CURRENT source, and since H1c-F5 that
+    source REQUIRES the raw-hop event_type_fence_generation header: an unfenced (pre-F4) raw record is refused
+    structurally by design. So EVERY activation by this tool is an F5 activation, and it is refused unless
+    services/orqentra-validate/tools/raw-backlog-barrier proves, from Kafka itself, that the validate consumer
+    group's committed offset is >= the captured barrier on EVERY raw partition (a partition that held no record
+    below its barrier needs none). Offsets are compared exactly (BigInt), never by time. There is no force, skip
+    or override - not as a switch, not as an environment variable.
+
+        cutover order (an E6 operational requirement - the barrier is only valid this way):
+          1. legacy (unfenced) ingest QUIESCED - the orqentra-ingest container is not running;
+          2. -Action barrier-capture   (refused while orqentra-ingest runs, before or after the read);
+          3. F4 ingest becomes authoritative (scripts/ingest-runtime.ps1 builds the fenced source);
+          4. the PRE-F5 validate drains past the barrier (watch with -Action barrier-status);
+          5. -Action activate          (refused until the barrier is drained).
+        A rolling state in which old and F4 ingest both produce after the capture is NOT safe. Never reset the
+        validate group's offsets between steps 2 and 5: committed offsets are the whole proof.
 
     THERE IS NO ENFORCEMENT-OPTIONAL MODE. -Action rollback restores the PRE-E3 IMAGE snapshotted before
     activation - an explicit, confirmed return to the previous BUILD, never a configuration switch, never
@@ -50,14 +69,19 @@
     render    Resolve the container environment through `docker compose config` and print a safe summary
               (names, non-secret values, a short SHA-256 fingerprint of the password).
     snapshot  Tag the current, still-PERMISSIVE validate image as <image>:pre-e3 (never overwritten).
+    barrier-capture  Capture the pre-F4 raw-backlog barrier (cluster id, every raw partition's log-start/log-end
+              offsets, the validate group) into $HOME\.orqentra-validate-raw-barrier.json. Refused while
+              orqentra-ingest is running, and never overwrites an existing barrier.
+    barrier-status   Read-only: verify the barrier against the cluster now (drained / refused, and why).
     activate  The preconditions above, then rebuild and recreate ONLY orqentra-validate with the overlay.
     rollback  Retag <image>:pre-e3 as the service image and recreate validate WITHOUT the overlay.
               Requires -ConfirmRollbackToPreE3Image.
-    status    Read-only: credential artifact state, container, recorded role, overlay active, image, readiness.
+    status    Read-only: credential artifact state, barrier artifact state, container, recorded role, overlay
+              active, image, readiness.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('validate', 'render', 'snapshot', 'activate', 'rollback', 'status')]
+    [ValidateSet('validate', 'render', 'snapshot', 'barrier-capture', 'barrier-status', 'activate', 'rollback', 'status')]
     [string]$Action = 'validate',
 
     [string]$EnvFile,
@@ -71,10 +95,14 @@ param(
     [string]$OwnerUser = 'orqentra_dev',
     [switch]$AllowNonDevDatabase,
 
+    # The Kafka listener the raw-backlog barrier reads from this host (the compose EXTERNAL listener).
+    [string]$KafkaBootstrap = 'localhost:29092',
+
     # Test seams. Normal operation never sets these.
     [string]$DockerCommand = 'docker',
     [string]$CredentialDockerCommand = 'docker',
     [string]$ComposeDir,
+    [string]$NodeCommand = 'node',
     [int]$HealthTimeoutSeconds = 180
 )
 
@@ -91,6 +119,13 @@ $RuntimeRole   = 'orqentra_validate'
 $InjectedName  = 'ORQENTRA_PG_VALIDATE_PASSWORD'
 $CredentialTool = Join-Path $PSScriptRoot 'validate-db-credential.ps1'
 $GrantRelPath  = 'infra/docker/postgres/operator/orqentra_validate_grants.sql'
+# The raw-backlog barrier (H1c-F5): the validate consumer group is a LITERAL (docker-compose.yml sets exactly this),
+# the CLI is the committed tool, and the artifact lives beside validate's credential, outside the repository.
+$ConsumerGroup = 'orqentra-validate'
+$IngestService = 'orqentra-ingest'
+$ValidateDir   = Join-Path $RepoRoot 'services\orqentra-validate'
+$BarrierCli    = Join-Path $ValidateDir 'tools\raw-backlog-barrier\cli.ts'
+$BarrierPath   = Join-Path $(if ($StoreDir) { $StoreDir } else { $env:USERPROFILE }) '.orqentra-validate-raw-barrier.json'
 
 # Other services' secrets and privileged credentials. The docker CLI inherits this process's environment,
 # so none may be here.
@@ -109,7 +144,9 @@ $IdentityOverrides = @('POSTGRES_USER', $InjectedName)
 $BypassNames = @(
     'VALIDATE_ENFORCEMENT_DISABLED', 'DISABLE_EVENT_TYPE_ENFORCEMENT', 'EVENT_TYPE_ENFORCEMENT_DISABLED',
     'EVENT_TYPE_ENFORCEMENT_OPTIONAL', 'ALLOW_PERMISSIVE_CONTRACT', 'VALIDATE_PERMISSIVE_MODE',
-    'SKIP_CONTRACT_POSTURE_CHECK', 'SKIP_DB_POSTURE_CHECK', 'CONTRACT_LOOKUP_DISABLED'
+    'SKIP_CONTRACT_POSTURE_CHECK', 'SKIP_DB_POSTURE_CHECK', 'CONTRACT_LOOKUP_DISABLED',
+    # H1c-F5: the raw-backlog activation barrier has no bypass either.
+    'SKIP_RAW_BACKLOG_BARRIER', 'RAW_BACKLOG_BARRIER_DISABLED', 'VALIDATE_SKIP_BACKLOG', 'FORCE_F5_ACTIVATION'
 )
 
 . (Join-Path $PSScriptRoot 'lib\native-stdin.ps1')
@@ -183,7 +220,7 @@ function Assert-GrantScriptCommitted {
     $headBlob = (& git -C $RepoRoot rev-parse "HEAD:$GrantRelPath" 2>$null)
     $fileBlob = (& git -C $RepoRoot hash-object -- (Join-Path $RepoRoot ($GrantRelPath -replace '/', '\')) 2>$null)
     if (-not $headBlob -or $headBlob.Trim() -ne ([string]$fileBlob).Trim()) {
-        Stop-Runtime "The E1 grant script differs from the committed version (or is not committed). Refusing to run against an unreviewed privilege authority."
+        Stop-Runtime "The F5 grant script differs from the committed version (or is not committed). Refusing to run against an unreviewed privilege authority."
     }
 }
 
@@ -279,6 +316,65 @@ function Get-ContainerState {
     }
 }
 
+# Whether a compose service's container is RUNNING. Absent = not running. A docker failure is NOT "not running".
+function Test-ServiceRunning {
+    param([string]$Name)
+    $ps = Invoke-Docker -Arguments ((Get-ComposeFileArgs) + @('ps', '-a', '-q', $Name)) -InComposeDir
+    if ($ps.ExitCode -ne 0) { Stop-Runtime "docker compose could not list the $Name container; refusing to assume it is stopped." }
+    $id = ($ps.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if (-not $id) { return $false }
+    $r = Invoke-Docker -Arguments @('inspect', '--format', '{{.State.Running}}', $id.Trim())
+    if ($r.ExitCode -ne 0) { Stop-Runtime "docker could not inspect the $Name container; refusing to assume it is stopped." }
+    $state = [string](($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1))
+    if ($state.Trim() -notin 'true', 'false') { Stop-Runtime "docker reported no running state for the $Name container; refusing to assume it is stopped." }
+    return ($state.Trim() -eq 'true')
+}
+
+# The validate consumer group the composed service will use - it must be the literal the barrier is measured for.
+function Assert-ComposedConsumerGroup {
+    $r = Invoke-Docker -Arguments ((Get-ComposeFileArgs) + @('config', '--format', 'json')) -InComposeDir
+    $group = $null
+    if ($r.ExitCode -eq 0) {
+        try { $group = [string](($r.StdOut | ConvertFrom-Json).services.$Service.environment.KAFKA_CONSUMER_GROUP) } catch { $group = $null }
+    }
+    $r = $null
+    # Unset means validate's own default, which is the same literal.
+    if (-not [string]::IsNullOrEmpty($group) -and $group -ne $ConsumerGroup) {
+        Stop-Runtime "The composed orqentra-validate consumer group is not $ConsumerGroup. The raw-backlog barrier is measured for that group only."
+    }
+}
+
+# Runs the committed barrier CLI. Its stdout is ONE closed line; the exit code is the verdict.
+function Invoke-BarrierCli {
+    param([string]$Command)
+    if (-not (Test-Path -LiteralPath $BarrierCli)) {
+        Stop-Runtime "The committed raw-backlog barrier tool is missing ($BarrierCli). Refusing to proceed without it."
+    }
+    $fileFlag = if ($Command -eq 'capture') { '--out' } else { '--artifact' }
+    $r = Invoke-NativeWithStdin -FilePath $NodeCommand -WorkingDirectory $ValidateDir -ArgumentList @(
+        '-r', 'ts-node/register/transpile-only', $BarrierCli, $Command,
+        '--brokers', $KafkaBootstrap, '--group', $ConsumerGroup, $fileFlag, $BarrierPath)
+    $line = (($r.StdOut -split "`r?`n") | Where-Object { $_ -match '^BARRIER_' } | Select-Object -First 1)
+    return [pscustomobject]@{ ExitCode = $r.ExitCode; Line = $(if ($line) { $line.Trim() } else { 'BARRIER_ERROR no_verdict' }) }
+}
+
+<#
+    THE F5 ACTIVATION GATE. Refuses unless the barrier CLI reports BARRIER_DRAINED with exit 0 for the literal group.
+    No artifact, a corrupt or foreign artifact, any partition below its barrier, a missing group offset, a changed
+    partition set, Kafka unreachable, or any other answer: refused. There is no override.
+#>
+function Assert-BarrierDrained {
+    if (-not (Test-Path -LiteralPath $BarrierPath)) {
+        Stop-Runtime "No pre-F4 raw-backlog barrier at $BarrierPath. This validate build REQUIRES event_type_fence_generation and would refuse every unfenced pre-F4 raw record. Follow the cutover: quiesce legacy ingest, -Action barrier-capture, make F4 ingest authoritative, let the current validate drain, then activate. Nothing was built or recreated."
+    }
+    Assert-ComposedConsumerGroup
+    $v = Invoke-BarrierCli -Command 'verify'
+    if ($v.ExitCode -ne 0 -or $v.Line -notmatch '^BARRIER_DRAINED partitions=\d+ vacuous=\d+$') {
+        Stop-Runtime "The pre-F4 raw backlog is NOT proven drained ($($v.Line)). Refusing to activate the F5 validate; nothing was built or recreated. Check with: .\scripts\validate-runtime.ps1 -Action barrier-status"
+    }
+    Write-Host "  raw-backlog barrier: $($v.Line)"
+}
+
 function Get-Readiness {
     try {
         $h = Invoke-WebRequest -Uri "$ValidateUrl/health/ready" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
@@ -348,15 +444,44 @@ switch ($Action) {
         Write-Host "Snapshotted the pre-E3 validate image as $snapshot." -ForegroundColor Green
     }
 
+    'barrier-capture' {
+        if (Test-Path -LiteralPath $BarrierPath) {
+            Stop-Runtime "A raw-backlog barrier already exists at $BarrierPath. The FIRST capture is the barrier of record and is never overwritten."
+        }
+        if (Test-ServiceRunning $IngestService) {
+            Stop-Runtime "$IngestService is RUNNING. The barrier is valid only if NO legacy (unfenced) ingest can produce after it: stop ingest first, capture, then start the F4 ingest. Nothing was captured."
+        }
+        Assert-ComposedConsumerGroup
+        $c = Invoke-BarrierCli -Command 'capture'
+        if ($c.ExitCode -ne 0 -or $c.Line -notmatch '^BARRIER_CAPTURED partitions=\d+$') {
+            Stop-Runtime "The raw-backlog barrier was NOT captured ($($c.Line))."
+        }
+        # Re-checked AFTER the read: an ingest that started during the capture could have produced past the barrier.
+        if (Test-ServiceRunning $IngestService) {
+            Remove-Item -LiteralPath $BarrierPath -Force -ErrorAction SilentlyContinue
+            Stop-Runtime "$IngestService started while the barrier was being captured. The capture was DISCARDED; stop ingest and capture again."
+        }
+        Write-Host "$($c.Line) -> $BarrierPath" -ForegroundColor Green
+        Write-Host 'Next: start the F4 (fenced) ingest, let the CURRENT validate drain, then -Action barrier-status / -Action activate.'
+    }
+
+    'barrier-status' {
+        if (-not (Test-Path -LiteralPath $BarrierPath)) { Stop-Runtime "No raw-backlog barrier at $BarrierPath." }
+        $v = Invoke-BarrierCli -Command 'verify'
+        Write-Host $v.Line
+        if ($v.ExitCode -ne 0) { exit 1 }
+    }
+
     'activate' {
         $image = Get-ServiceImage
         $snapshot = Get-SnapshotImage $image
         if (-not (Test-ImageExists $snapshot)) {
             Stop-Runtime "No pre-E3 snapshot ($snapshot). Take it first so a rollback target exists: .\scripts\validate-runtime.ps1 -Action snapshot"
         }
-        $inj = Resolve-InjectedEnvironment
         Assert-GrantScriptCommitted
-        Write-Host '  verify-role (E1 posture, scram direct login, denials):'
+        Assert-BarrierDrained
+        $inj = Resolve-InjectedEnvironment
+        Write-Host '  verify-role (F5 posture, scram direct login, denials):'
         if (-not (Invoke-VerifyRole)) {
             $inj = $null
             Stop-Runtime 'orqentra_validate did not verify. Refusing to start the enforcing image; nothing was built or recreated. Inspect: .\scripts\validate-db-credential.ps1 -Action status -IncludeDatabase'
@@ -405,6 +530,7 @@ switch ($Action) {
         $storeDirShown = if ($StoreDir) { $StoreDir } else { $env:USERPROFILE }
         $artifact = Join-Path $storeDirShown '.orqentra-pg-validate.xml'
         Write-Host "  credential artifact   : $(if (Test-Path -LiteralPath $artifact) { 'present (value not read or displayed)' } else { 'absent' })"
+        Write-Host "  raw-backlog barrier   : $(if (Test-Path -LiteralPath $BarrierPath) { 'captured (check with -Action barrier-status)' } else { 'not captured' })"
         $state = Get-ContainerState
         Write-Host "  container             : $(if ($state.Exists) { "present ($($state.Status))" } else { 'absent' })"
         Write-Host "  image                 : $(if ($state.Image) { $state.Image } else { '(none)' })"

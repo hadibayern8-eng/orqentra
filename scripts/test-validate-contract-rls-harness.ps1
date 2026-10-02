@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Real-PostgreSQL proof of the E1 validate contract-read authority (runtime event-type enforcement): the
-    committed infra/docker/postgres/operator/orqentra_validate_grants.sql, run against a DIRECT LOGIN of the
-    literal orqentra_validate role, inside a THROWAWAY PostgreSQL cluster.
+    Real-PostgreSQL proof of the validate contract-read authority in its F5 posture (runtime event-type
+    enforcement, H1c-F5): the committed infra/docker/postgres/operator/orqentra_validate_grants.sql, run against
+    a DIRECT LOGIN of the literal orqentra_validate role, inside a THROWAWAY PostgreSQL cluster.
 
 .DESCRIPTION
     WHY A SEPARATE CLUSTER, NOT A SEPARATE DATABASE. PostgreSQL roles are CLUSTER-wide. Creating
@@ -15,9 +15,11 @@
     that cluster is fresh (it contains no `orqentra` database) and is the container it started.
 
     WHAT RUNS, AND WHAT IS REAL:
-      * the repository's Flyway chain, V001 -> V041, into the disposable cluster;
+      * the committed F2a fence-owner bootstrap, then the repository's Flyway chain V001 -> V041 FIRST (the grant
+        script must REFUSE there and leave nothing behind), then -> V042 (frozen bytes);
       * the committed grant script, byte-for-byte - never renamed, never edited; every refusal and drift
-        case re-creates the literal orqentra_validate role in the state under test;
+        case re-creates the literal orqentra_validate role in the state under test; the OLD E1 grant
+        (connectors.event_type_definitions) is planted and must be normalized away;
       * `CREATE ROLE orqentra_validate ...` - the out-of-band operator step (E5 owns it for real), with a
         per-run random password piped on STDIN;
       * a two-tenant fixture seeded as the owner;
@@ -36,11 +38,13 @@
       bypassrls-after-grant  owner alters the role to BYPASSRLS after the grant
       session-context        the lookup pattern sets the tenant context SESSION-level (is_local = false)
       no-tenant-context      the lookup pattern omits the tenant context entirely
+      history-no-force-rls   owner removes FORCE ROW LEVEL SECURITY from the declaration history
+      history-permissive     owner adds a second, always-true SELECT policy on the declaration history
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('none', 'disable-rls', 'no-force-rls', 'permissive-policy', 'bypassrls-after-grant',
-                 'session-context', 'no-tenant-context')]
+                 'session-context', 'no-tenant-context', 'history-no-force-rls', 'history-permissive')]
     [string]$Probe = 'none'
 )
 
@@ -59,8 +63,14 @@ $Role      = 'orqentra_validate'            # the REAL name - safe only because 
 $Parent    = 'orqentra_validate_rls_parent' # disposable parent role for the membership refusal
 $DevPg     = 'orqentra-postgres'            # named ONLY so the guard below can refuse it
 $GrantFile = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_validate_grants.sql'
+$Bootstrap = Join-Path $RepoRoot 'infra\docker\postgres\operator\orqentra_event_type_fence_grants.sql'
+$V042      = Join-Path $RepoRoot 'migrations\postgresql\V042__event_type_fence_persistence.sql'
+$V042Sha   = '5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225'
 $InitDir   = Join-Path $RepoRoot 'infra\docker\postgres\init'
-$TargetVer = '041'
+$TargetVer = '041'                          # first stage only: the grant script must refuse here
+$History   = 'connector_event_type_declaration_generations'
+$F5Columns = 'connector_event_type_declaration_generations.connector_id:SELECT,connector_event_type_declaration_generations.event_type_definitions:SELECT,connector_event_type_declaration_generations.fence_generation:SELECT,connector_event_type_declaration_generations.organization_id:SELECT,connectors.id:SELECT,connectors.organization_id:SELECT,connectors.source_system:SELECT'
+$ColPrivsSql = "SELECT coalesce(string_agg(table_name || '.' || column_name || ':' || privilege_type, ',' ORDER BY table_name, column_name), '') FROM information_schema.column_privileges WHERE grantee = 'orqentra_validate'"
 
 $OrgA  = 'f0e10000-0000-4000-8000-0000000000a1'
 $OrgB  = 'f0e20000-0000-4000-8000-0000000000b2'
@@ -142,14 +152,17 @@ function TenantContext { param([string]$Org)
     }
 }
 
-# The contract read, in the shape E2 will run it: READ ONLY, tenant context, explicit organization predicate.
-function Lookup { param([string]$Org, [string]$ConnectorId)
+# The F5 contract read, in the shape the production lookup runs it: READ ONLY, tenant context, the connector row
+# LEFT JOINed to the history row of exactly one generation, explicit organization predicates on both tables.
+function Lookup { param([string]$Org, [string]$ConnectorId, [string]$Generation = '1')
     return AsRole @"
 BEGIN READ ONLY;
 $(TenantContext $Org)
 SELECT 'ro=' || current_setting('transaction_read_only');
-SELECT 'row=' || id || '|' || organization_id || '|' || source_system || '|' || jsonb_typeof(event_type_definitions)
-  FROM connectors WHERE id = '$ConnectorId' AND organization_id = '$Org';
+SELECT 'row=' || c.id || '|' || c.organization_id || '|' || c.source_system || '|' || coalesce(h.event_type_definitions::text, '<no-generation>')
+  FROM connectors c
+  LEFT JOIN $History h ON h.organization_id = '$Org' AND h.connector_id = c.id AND h.fence_generation = $Generation
+ WHERE c.id = '$ConnectorId' AND c.organization_id = '$Org';
 COMMIT;
 "@
 }
@@ -170,6 +183,8 @@ try {
     Write-Host "=== 0. Pre-flight (probe: $Probe) ===" -ForegroundColor Cyan
 
     Check 'committed grant script is present' (Test-Path -LiteralPath $GrantFile)
+    Check 'committed F2a fence-owner bootstrap is present' (Test-Path -LiteralPath $Bootstrap)
+    Check 'V042 is the frozen bytes' ((Get-FileHash -LiteralPath $V042 -Algorithm SHA256).Hash.ToLowerInvariant() -eq $V042Sha)
     $GrantSha = (Get-FileHash -LiteralPath $GrantFile -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "  grant script SHA-256: $GrantSha"
     if ($script:Failures -gt 0) { throw 'Pre-flight failed: refusing to create the disposable cluster.' }
@@ -213,19 +228,21 @@ try {
     if ($script:Failures -gt 0) { throw 'Refusing to continue: the cluster is not provably disposable.' }
 
     Write-Host ''
-    Write-Host "=== 2. Flyway V001 -> V$TargetVer ===" -ForegroundColor Cyan
+    Write-Host "=== 2. F2a fence owner, then Flyway V001 -> V$TargetVer (V042 deliberately NOT yet applied) ===" -ForegroundColor Cyan
+    $boot = OwnerStdin ([IO.File]::ReadAllText($Bootstrap))
+    Check 'the committed F2a bootstrap created the fence owner' ($boot.ExitCode -eq 0)
 
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flywayArgs = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                     '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
                     "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner",
-                    '-connectRetries=10', "-target=$TargetVer", 'migrate')   # pinned: V042 needs the fence-owner prerequisite
+                    '-connectRetries=10', "-target=$TargetVer", 'migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')
     $head = OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success'
     Check "disposable head is V$TargetVer (found $head)" ($head -eq $TargetVer)
-    Check 'no V042 exists' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '042'") -eq '0')
+    Check 'V042 is NOT yet applied (first stage)' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '042'") -eq '0')
 
     Write-Host ''
     Write-Host '=== 3. Two-tenant fixture (owner) ===' -ForegroundColor Cyan
@@ -247,7 +264,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
 "@
     Check 'fixture seeded' ($seed.ExitCode -eq 0)
     $fixtureSql = "SELECT md5(string_agg(to_jsonb(c)::text, ',' ORDER BY id)) FROM connectors c"
-    $fixtureBefore = OwnerSql $fixtureSql
+    $historySql = "SELECT md5(string_agg(to_jsonb(h)::text, ',' ORDER BY connector_id, fence_generation)) FROM $History h"
 
     Write-Host ''
     Write-Host '=== 4. The script refuses a role that does not exist, and never creates one ===' -ForegroundColor Cyan
@@ -262,10 +279,43 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
 
     $create = OwnerStdin "CREATE ROLE $Role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '$RolePw';"
     Check "$Role created out-of-band in the disposable cluster" ($create.ExitCode -eq 0)
+
+    # V041: the F5 grant script must REFUSE before changing anything - even with the old E1 grant in place.
+    OwnerStdin "GRANT CONNECT ON DATABASE $Db TO $Role; GRANT USAGE ON SCHEMA public TO $Role; GRANT SELECT (id, organization_id, source_system, event_type_definitions) ON public.connectors TO $Role;" | Out-Null
+    $e1Snapshot = OwnerSql $PrivilegeSnapshotSql
+    $onV041 = OwnerStdin (Get-Content -LiteralPath $GrantFile -Raw)
+    Check 'V041: the F5 grant script REFUSES (the declaration history does not exist), naming V042' `
+        (($onV041.ExitCode -ne 0) -and ($onV041.Output -match 'connector_event_type_declaration_generations does not exist') -and ($onV041.Output -match 'Apply V042'))
+    Check 'V041: the refusal changed NOTHING (the prior E1 grant is untouched, no partial F5 authority)' ((OwnerSql $PrivilegeSnapshotSql) -eq $e1Snapshot)
+
+    Write-Host ''
+    Write-Host '=== 5b. Flyway -> V042, then the F5 grant over the OLD E1 grant ===' -ForegroundColor Cyan
+    $env:FLYWAY_PASSWORD = $OwnerPw
+    $flyway2 = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
+                 '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
+                 "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner", '-connectRetries=10', 'migrate')
+    $flywayOut2 = & docker @flyway2 2>&1 | ForEach-Object { "$_" } | Out-String
+    $env:FLYWAY_PASSWORD = $null
+    Check 'Flyway V042 applied without error' ($flywayOut2 -notmatch '(?m)^ERROR')
+    Check 'disposable head is V042 (no V043)' ((OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '042')
+    Check 'V042 backfilled generation 1 for the three fixture connectors' `
+        ((OwnerSql "SELECT count(*) FROM $History WHERE fence_generation = 1 AND superseded_at IS NULL AND connector_id IN ('$ConnA1', '$ConnA2', '$ConnB1')") -eq '3')
+    Check 'the OLD E1 grant is still in place before the F5 run (current declaration readable)' `
+        ((OwnerSql "SELECT has_column_privilege('$Role', 'public.connectors', 'event_type_definitions', 'SELECT')::text") -eq 'true')
     $grant = OwnerStdin (Get-Content -LiteralPath $GrantFile -Raw)
-    Check 'committed grant script accepted the compliant role' ($grant.ExitCode -eq 0 -and $grant.Output -notmatch 'Refusing to grant')
+    Check 'committed grant script accepted the compliant role on V042' ($grant.ExitCode -eq 0 -and $grant.Output -notmatch 'Refusing to grant')
     if ($grant.ExitCode -ne 0) { Write-Host $grant.Output }
+    Check 'the OLD E1 current-declaration grant was REVOKED by the F5 run' `
+        ((OwnerSql "SELECT has_column_privilege('$Role', 'public.connectors', 'event_type_definitions', 'SELECT')::text") -eq 'false')
     $approvedSnapshot = OwnerSql $PrivilegeSnapshotSql
+
+    # A superseded generation for the own-tenant read below: A1 sale_order_created -> invoice_paid (a removal), so V042
+    # supersedes G1 and opens G2. jsonb_set, not a declaration literal: this fixture's declarations stay the seeded ones.
+    OwnerSql "UPDATE connectors SET event_type_definitions = jsonb_set(event_type_definitions, '{0,event_type}', to_jsonb('invoice_paid'::text)) WHERE id = '$ConnA1'" | Out-Null
+    Check 'A1 advanced to generation 2 through V042 (G1 superseded)' `
+        ((OwnerSql "SELECT string_agg(fence_generation || ':' || (superseded_at IS NOT NULL)::text, ',' ORDER BY fence_generation) FROM $History WHERE connector_id = '$ConnA1'") -eq '1:true,2:false')
+    $fixtureAfterAdvance = OwnerSql $fixtureSql
+    $historyBefore = OwnerSql $historySql
 
     # Probes that change the cluster are injected here: after the grant, before every proof.
     switch ($Probe) {
@@ -273,6 +323,8 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
         'no-force-rls'          { OwnerSql 'ALTER TABLE connectors NO FORCE ROW LEVEL SECURITY' | Out-Null }
         'permissive-policy'     { OwnerSql 'CREATE POLICY harness_probe_open ON connectors AS PERMISSIVE FOR SELECT USING (true)' | Out-Null }
         'bypassrls-after-grant' { OwnerSql "ALTER ROLE $Role BYPASSRLS" | Out-Null }
+        'history-no-force-rls'  { OwnerSql "ALTER TABLE $History NO FORCE ROW LEVEL SECURITY" | Out-Null }
+        'history-permissive'    { OwnerSql "CREATE POLICY harness_probe_open ON $History AS PERMISSIVE FOR SELECT USING (true)" | Out-Null }
     }
 
     Write-Host ''
@@ -282,6 +334,10 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     Check "connectors RLS ENABLED and FORCED (found $rls)" ($rls -eq 'true|true')
     $policies = OwnerSql "SELECT string_agg(policyname || ':' || cmd || ':' || permissive, ',' ORDER BY policyname) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'connectors'"
     Check "connectors has exactly the tenant_isolation policy (found $policies)" ($policies -eq 'tenant_isolation:ALL:PERMISSIVE')
+    $hrls = OwnerSql "SELECT relrowsecurity::text || '|' || relforcerowsecurity::text FROM pg_class WHERE oid = 'public.$History'::regclass"
+    Check "declaration history RLS ENABLED and FORCED (found $hrls)" ($hrls -eq 'true|true')
+    $hpolicies = OwnerSql "SELECT string_agg(policyname || ':' || cmd || ':' || permissive, ',' ORDER BY policyname) FROM pg_policies WHERE schemaname = 'public' AND tablename = '$History'"
+    Check "declaration history has exactly the tenant_isolation policy (found $hpolicies)" ($hpolicies -eq 'tenant_isolation:ALL:PERMISSIVE')
 
     Write-Host ''
     Write-Host '=== 7. Role posture (catalog) ===' -ForegroundColor Cyan
@@ -298,13 +354,14 @@ SELECT (SELECT count(*) FROM pg_class     WHERE relowner = (SELECT oid FROM pg_r
      + (SELECT count(*) FROM pg_database  WHERE datdba   = (SELECT oid FROM pg_roles WHERE rolname = '$Role'))
 "@
     Check 'owns no relation, schema, function or database' ($owns -eq '0')
-    $colPrivs = OwnerSql "SELECT string_agg(column_name || ':' || privilege_type, ',' ORDER BY column_name) FROM information_schema.column_privileges WHERE grantee = '$Role'"
-    Check "catalog: exactly four connectors columns, SELECT only (found $colPrivs)" `
-        ($colPrivs -eq 'event_type_definitions:SELECT,id:SELECT,organization_id:SELECT,source_system:SELECT')
+    $colPrivs = OwnerSql $ColPrivsSql
+    Check "catalog: exactly 3 connectors + 4 history columns, SELECT only (found $colPrivs)" ($colPrivs -eq $F5Columns)
+    Check 'catalog: the current declaration and the current generation are NOT readable' `
+        ((OwnerSql "SELECT has_column_privilege('$Role', 'public.connectors', 'event_type_definitions', 'SELECT')::text || has_column_privilege('$Role', 'public.connectors', 'event_type_fence_generation', 'SELECT')::text") -eq 'falsefalse')
     Check 'catalog: no table-level grant anywhere' `
         ((OwnerSql "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = '$Role'") -eq '0')
-    Check 'catalog: no table-level SELECT on connectors (effective)' `
-        ((OwnerSql "SELECT has_table_privilege('$Role', 'public.connectors', 'SELECT')::text") -eq 'false')
+    Check 'catalog: no table-level SELECT on connectors or the history (effective)' `
+        ((OwnerSql "SELECT has_table_privilege('$Role', 'public.connectors', 'SELECT')::text || has_table_privilege('$Role', 'public.$History', 'SELECT')::text") -eq 'falsefalse')
     Check 'catalog: CONNECT on the database, USAGE on public, no CREATE on public' `
         ((OwnerSql "SELECT has_database_privilege('$Role', current_database(), 'CONNECT')::text || has_schema_privilege('$Role', 'public', 'USAGE')::text || has_schema_privilege('$Role', 'public', 'CREATE')::text") -eq 'truetruefalse')
     # A trigger-returning function cannot be invoked outside a trigger (proved executed in section 8), so the
@@ -337,12 +394,20 @@ SELECT (SELECT count(*) FROM pg_class     WHERE relowner = (SELECT oid FROM pg_r
 
     # The positive reads come FIRST: without them every isolation assertion could pass on a role that can
     # read nothing at all.
-    $ownA = Lookup $OrgA $ConnA1
-    Check 'own tenant: the lookup reads the org-A connector (4 approved columns)' `
-        ((Lines $ownA 'row=') -eq "$ConnA1|$OrgA|odoo|array")
+    $g1Decl = '[{"event_type": "sale_order_created", "default_category": "commercial", "default_severity": "info", "default_subcategory": "sales"}]'
+    $g2Decl = '[{"event_type": "invoice_paid", "default_category": "commercial", "default_severity": "info", "default_subcategory": "sales"}]'
+    $ownA = Lookup $OrgA $ConnA1 '2'
+    Check 'own tenant, CURRENT generation: the lookup reads the org-A connector and its G2 declaration' `
+        ((Lines $ownA 'row=') -eq "$ConnA1|$OrgA|odoo|$g2Decl")
     Check 'own tenant: the lookup transaction is READ ONLY' ((Lines $ownA 'ro=') -eq 'on')
+    $supA = Lookup $OrgA $ConnA1 '1'
+    Check 'own tenant, SUPERSEDED generation: G1 is still readable, with its own declaration' `
+        ((Lines $supA 'row=') -eq "$ConnA1|$OrgA|odoo|$g1Decl")
+    $unkA = Lookup $OrgA $ConnA1 '9223372036854775807'
+    Check 'own tenant, UNKNOWN generation: the connector row with no history declaration' `
+        ((Lines $unkA 'row=') -eq "$ConnA1|$OrgA|odoo|<no-generation>")
     $ownB = Lookup $OrgB $ConnB1
-    Check 'own tenant: the lookup reads the org-B connector' ((Lines $ownB 'row=') -eq "$ConnB1|$OrgB|odoo|array")
+    Check 'own tenant: the lookup reads the org-B connector and its G1' ((Lines $ownB 'row=') -eq "$ConnB1|$OrgB|odoo|$g1Decl")
 
     $listA = AsRole @"
 BEGIN READ ONLY;
@@ -353,8 +418,19 @@ COMMIT;
     Check "RLS alone (no predicate): org-A context lists exactly org A's connectors (found $((Lines $listA 'id=') -join ','))" `
         ((@(Lines $listA 'id=') -join ',') -eq "$ConnA1,$ConnA2")
 
+    $listHistA = AsRole @"
+BEGIN READ ONLY;
+$(TenantContext $OrgA)
+SELECT 'h=' || connector_id || ':' || fence_generation FROM $History ORDER BY connector_id, fence_generation;
+COMMIT;
+"@
+    Check "RLS alone: org-A context lists exactly org A's history rows, superseded included (found $((Lines $listHistA 'h=') -join ','))" `
+        ((@(Lines $listHistA 'h=') -join ',') -eq "${ConnA1}:1,${ConnA1}:2,${ConnA2}:1")
+
     $noCtx = AsRole "SELECT 'n=' || count(id) FROM connectors;"
     Check "no tenant context: zero rows (found $(Lines $noCtx 'n='))" ((Lines $noCtx 'n=') -eq '0')
+    $noCtxH = AsRole "SELECT 'n=' || count(fence_generation) FROM $History;"
+    Check "no tenant context: zero history rows (found $(Lines $noCtxH 'n='))" ((Lines $noCtxH 'n=') -eq '0')
     $emptyCtx = AsRole "SELECT set_config('app.current_organization_id', '', false) IS NULL; SELECT 'n=' || count(id) FROM connectors;"
     Check "empty tenant context: zero rows (found $(Lines $emptyCtx 'n='))" ((Lines $emptyCtx 'n=') -eq '0')
     $badCtx = AsRole "SELECT set_config('app.current_organization_id', 'not-a-uuid', false) IS NULL; SELECT 'n=' || count(id) FROM connectors;"
@@ -362,6 +438,17 @@ COMMIT;
         (($badCtx.Output -match 'invalid input syntax for type uuid') -and -not (Lines $badCtx 'n='))
 
     $foreign     = Lookup $OrgA $ConnB1                   # org-B connector, org-A context and predicate
+    $foreignH    = AsRole @"
+BEGIN READ ONLY;
+$(TenantContext $OrgA)
+SELECT 'row=' || connector_id FROM $History WHERE connector_id = '$ConnB1' AND organization_id = '$OrgB';
+COMMIT;
+"@
+    Check 'foreign tenant: an org-B history row is invisible under org-A context, even named explicitly' `
+        (($foreignH.ExitCode -eq 0) -and -not (Lines $foreignH 'row='))
+    $foreignGen  = Lookup $OrgA $ConnB1 '2'                # a generation org B does NOT have
+    Check 'no generation oracle: a foreign connector at an existing and a non-existing generation answer identically' `
+        (($foreign.Output -eq $foreignGen.Output) -and ($foreign.ExitCode -eq $foreignGen.ExitCode))
     $crossPred   = AsRole @"
 BEGIN READ ONLY;
 $(TenantContext $OrgA)
@@ -409,13 +496,16 @@ SELECT 'after_n=' || count(id) FROM connectors;
     $cols = AsRole @"
 BEGIN READ ONLY;
 $(TenantContext $OrgA)
-SELECT 'cols=' || id || '|' || organization_id || '|' || source_system || '|' || jsonb_array_length(event_type_definitions)
+SELECT 'cols=' || id || '|' || organization_id || '|' || source_system
   FROM connectors WHERE id = '$ConnA1' AND organization_id = '$OrgA';
+SELECT 'hcols=' || organization_id || '|' || connector_id || '|' || fence_generation || '|' || jsonb_array_length(event_type_definitions)
+  FROM $History WHERE connector_id = '$ConnA1' AND fence_generation = 1;
 COMMIT;
 "@
-    Check 'the four approved columns are readable together' ((Lines $cols 'cols=') -eq "$ConnA1|$OrgA|odoo|1")
+    Check 'the three approved connectors columns are readable together' ((Lines $cols 'cols=') -eq "$ConnA1|$OrgA|odoo")
+    Check 'the four approved history columns are readable together' ((Lines $cols 'hcols=') -eq "$OrgA|$ConnA1|1|1")
 
-    foreach ($c in 'credential_ref', 'configuration', 'ues_mapping') {
+    foreach ($c in 'event_type_definitions', 'event_type_fence_generation', 'credential_ref', 'configuration', 'ues_mapping') {
         $r = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT 'leak=' || $c::text FROM connectors;"
         Check "SELECT $c is refused (42501)" (($r.Output -match 'permission denied for table connectors') -and -not (Lines $r 'leak='))
     }
@@ -423,8 +513,14 @@ COMMIT;
     Check 'SELECT * is refused' (($star.ExitCode -ne 0) -and ($star.Output -match 'permission denied for table connectors'))
     $whole = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT 'leak=' || c::text FROM connectors c;"
     Check 'a whole-row reference is refused' (($whole.Output -match 'permission denied') -and -not (Lines $whole 'leak='))
+    foreach ($c in 'declaration_sha256', 'opened_at', 'superseded_at') {
+        $r = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT 'leak=' || $c::text FROM $History;"
+        Check "SELECT history.$c is refused (42501)" (($r.Output -match "permission denied for table $History") -and -not (Lines $r 'leak='))
+    }
+    $hstar = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT * FROM $History;"
+    Check 'SELECT * on the history is refused' (($hstar.ExitCode -ne 0) -and ($hstar.Output -match "permission denied for table $History"))
 
-    $others = @((OwnerSql "SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'public.connectors'::regclass AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('id','organization_id','source_system','event_type_definitions')") -split ',')
+    $others = @((OwnerSql "SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'public.connectors'::regclass AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('id','organization_id','source_system')") -split ',')
     $sweep = AsRole ((@("SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL;") +
                       ($others | ForEach-Object { "SELECT 'leak=' || ($_)::text FROM connectors LIMIT 1;" })) -join "`n") -StopOnError $false
     $denied = ([regex]::Matches($sweep.Output, 'permission denied for table connectors')).Count
@@ -434,7 +530,7 @@ COMMIT;
     Write-Host ''
     Write-Host '=== 12. Every other relation is unreadable (executed) ===' -ForegroundColor Cyan
 
-    $rels = @((OwnerSql "SELECT string_agg('public.' || quote_ident(c.relname), ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m') AND c.relname <> 'connectors'") -split ',')
+    $rels = @((OwnerSql "SELECT string_agg('public.' || quote_ident(c.relname), ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m') AND c.relname NOT IN ('connectors', '$History')") -split ',')
     $relSweep = AsRole (($rels | ForEach-Object { "SELECT 'leak=1' FROM $_ LIMIT 1;" }) -join "`n") -StopOnError $false
     $relDenied = ([regex]::Matches($relSweep.Output, 'permission denied for')).Count
     Check "every other relation in public ($($rels.Count)) refuses SELECT (denied $relDenied)" `
@@ -449,6 +545,10 @@ COMMIT;
         'UPDATE'   = "$ctxA UPDATE connectors SET enabled = false WHERE id = '$ConnA1';"
         'DELETE'   = "$ctxA DELETE FROM connectors WHERE id = '$ConnA1';"
         'TRUNCATE' = 'TRUNCATE connectors;'
+        'history INSERT'   = "$ctxA INSERT INTO $History (organization_id, connector_id, fence_generation, event_type_definitions, declaration_sha256, opened_at) SELECT organization_id, connector_id, 99, event_type_definitions, declaration_sha256, opened_at FROM $History LIMIT 1;"
+        'history UPDATE'   = "$ctxA UPDATE $History SET event_type_definitions = event_type_definitions WHERE connector_id = '$ConnA1';"
+        'history DELETE'   = "$ctxA DELETE FROM $History WHERE connector_id = '$ConnA1';"
+        'history TRUNCATE' = "TRUNCATE $History;"
     }
     foreach ($w in $writes.GetEnumerator()) {
         $r = AsRole $w.Value
@@ -456,7 +556,8 @@ COMMIT;
         Check "$($w.Key) on connectors is refused (42501)" $ok
         if (-not $ok) { Write-Host "    [$($r.ExitCode)] $($r.Output)" }
     }
-    Check 'the fixture is byte-identical after every refused write' ((OwnerSql $fixtureSql) -eq $fixtureBefore)
+    Check 'the fixture is byte-identical after every refused write' ((OwnerSql $fixtureSql) -eq $fixtureAfterAdvance)
+    Check 'the history is byte-identical after every refused write' ((OwnerSql $historySql) -eq $historyBefore)
 
     Write-Host ''
     Write-Host '=== 14. Idempotent replay ===' -ForegroundColor Cyan
@@ -478,8 +579,12 @@ GRANT SELECT ON public.users TO $Role;
 GRANT SELECT (id) ON public.organizations TO $Role;
 GRANT CREATE ON SCHEMA public TO $Role;
 GRANT USAGE ON SEQUENCE public.odoo_sync_run_models_id_seq TO $Role;
+GRANT SELECT (event_type_definitions, event_type_fence_generation) ON public.connectors TO $Role;
+GRANT SELECT ON public.$History TO $Role;
+GRANT INSERT, UPDATE, DELETE ON public.$History TO $Role;
+GRANT SELECT (declaration_sha256, superseded_at) ON public.$History TO $Role;
 "@
-    Check 'drift applied (table SELECT, UPDATE, forbidden columns, column INSERT/REFERENCES, other tables, CREATE, sequence)' ($drift.ExitCode -eq 0)
+    Check 'drift applied (table SELECT, UPDATE, forbidden columns, E1 + current-generation columns, history table/write/hash, column INSERT/REFERENCES, other tables, CREATE, sequence)' ($drift.ExitCode -eq 0)
     $widened = OwnerSql "SELECT has_table_privilege('$Role','public.connectors','SELECT')::text || has_column_privilege('$Role','public.connectors','credential_ref','SELECT')::text || has_table_privilege('$Role','public.users','SELECT')::text"
     Check "drift is real before the re-run (found $widened)" ($widened -eq 'truetruetrue')
     $renorm = OwnerStdin (Get-Content -LiteralPath $GrantFile -Raw)
@@ -488,6 +593,10 @@ GRANT USAGE ON SEQUENCE public.odoo_sync_run_models_id_seq TO $Role;
     $afterDrift = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT 'leak=' || credential_ref FROM connectors;"
     Check 'executed: credential_ref is refused again after normalization' `
         (($afterDrift.Output -match 'permission denied') -and -not (Lines $afterDrift 'leak='))
+    $afterDriftH = AsRole "SELECT set_config('app.current_organization_id', '$OrgA', false) IS NULL; SELECT 'leak=' || declaration_sha256 FROM $History;"
+    Check 'executed: the history hash is refused again after normalization' `
+        (($afterDriftH.Output -match 'permission denied') -and -not (Lines $afterDriftH 'leak='))
+    Check 'catalog: exactly the F5 columns after normalization' ((OwnerSql $ColPrivsSql) -eq $F5Columns)
 
     Write-Host ''
     Write-Host '=== 16. Fail-closed refusal matrix (the literal role, re-created per case) ===' -ForegroundColor Cyan

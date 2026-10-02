@@ -190,24 +190,30 @@ public sealed class EventTypeFenceWiringGuardTests
         }
     }
 
-    // ── F3 boundaries: no F4 / F5 work, no migration change ───────────────────
+    // ── F3 → F5 boundary: the fence the API freezes is the fence validate judges by ───────────────────
 
     [Fact]
-    public void ValidateProduction_IsUntouched_UntilF5()
+    public void ValidateProduction_RequiresTheRawFenceIngestStamps_AndReadsOnlyTheGenerationHistory()
     {
-        // H1c-F4 implemented the fence in orqentra-ingest (pinned by ingest's own guards); validate PRODUCTION source
-        // must still not consume it before F5. A validate SPEC may name it (the F4 compatibility test does).
-        var src = Path.Combine(RepoRoot(), "services", "orqentra-validate", "src");
-        var files = Directory.EnumerateFiles(src, "*.ts", SearchOption.AllDirectories)
-            .Where(f => !f.EndsWith(".spec.ts", StringComparison.Ordinal)).ToList();
-        files.Should().NotBeEmpty();
-        files.Where(f => Regex.IsMatch(File.ReadAllText(f), @"event[-_ ]?type[-_ ]?fence", RegexOptions.IgnoreCase))
-            .Should().BeEmpty("validate neither requires nor reads the raw fence header before F5");
-
+        // H1c-F4 stamps the raw header in ingest; H1c-F5 makes validate REQUIRE exactly that header and judge the event
+        // by the immutable declaration history of that generation - never the current declaration or generation.
         var ingest = Path.Combine(RepoRoot(), "services", "orqentra-ingest", "src");
         File.ReadAllText(Path.Combine(ingest, "events", "event-type-fence.ts"))
             .Should().Contain("export const RAW_EVENT_TYPE_FENCE_HEADER = 'event_type_fence_generation';",
-                "ingest (F4) stamps the raw header validate will require in F5");
+                "ingest (F4) stamps the raw header validate requires (F5)");
+
+        var src = Path.Combine(RepoRoot(), "services", "orqentra-validate", "src");
+        var envelope = File.ReadAllText(Path.Combine(src, "validation", "raw-envelope.ts"));
+        Regex.Match(envelope, @"(?s)export const MANDATORY_HEADERS = \[(?<names>.*?)\] as const;").Groups["names"].Value
+            .Should().Contain("'event_type_fence_generation'", "validate (F5) refuses a raw record without the fence");
+
+        var lookup = Regex.Replace(File.ReadAllText(Path.Combine(src, "contract", "pg-connector-contract-lookup.ts")),
+            @"(?s)/\*.*?\*/|//[^\n]*", " ");
+        lookup.Should().Contain("LEFT JOIN connector_event_type_declaration_generations h",
+            "the declaration comes from the generation's history row");
+        lookup.Should().Contain("h.fence_generation = $3", "exactly the event's generation");
+        lookup.Should().NotContain("c.event_type_definitions", "never the connector's CURRENT declaration");
+        lookup.Should().NotContain("event_type_fence_generation", "never the connector's CURRENT generation");
     }
 
     [Fact]
@@ -216,7 +222,11 @@ public sealed class EventTypeFenceWiringGuardTests
         var migrations = Path.Combine(RepoRoot(), "migrations", "postgresql");
         Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(migrations, "V042__event_type_fence_persistence.sql"))))
             .ToLowerInvariant().Should().Be("5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225");
-        Directory.EnumerateFiles(migrations, "V04[3-9]__*").Should().BeEmpty();
+        // A .NET search pattern has no character classes ("V04[3-9]__*" matched nothing), so parse every version.
+        Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
+            .Select(n => Regex.Match(n!, @"^V(\d+)__"))
+            .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
+            .Max().Should().Be(42, "V042 is the highest migration: no V043 exists");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

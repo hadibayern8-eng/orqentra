@@ -8136,7 +8136,7 @@ source change except one new allowlist spec.*
 |---|---|
 | `scripts/validate-db-credential.ps1` | `status \| load \| provision-role \| rotate-password \| verify-role` for the literal role `orqentra_validate` |
 | `infra/docker/docker-compose.validate-db.yml` | validate's contract-database overlay — NEVER auto-merged |
-| `scripts/validate-runtime.ps1` | `validate \| render \| snapshot \| activate \| rollback \| status` for the validate container |
+| `scripts/validate-runtime.ps1` | `validate \| render \| snapshot \| barrier-capture \| barrier-status \| activate \| rollback \| status` for the validate container (barrier actions + activation gate since H1c-F5) |
 | `services/orqentra-validate/src/config/runtime-environment.guard.spec.ts` | allowlist of every environment variable validate reads |
 | `scripts/test-validate-db-credential.ps1`, `scripts/test-validate-runtime.ps1` (+ stubs in `scripts/test-support/`) | permanent hermetic tool tests |
 | `scripts/test-validate-runtime-harness.ps1` | disposable end-to-end proof of both tools |
@@ -9839,5 +9839,125 @@ was upgraded. F4 deliberately implements no dual-mode validate.
 
 V043 does not exist. Nothing was deployed, migrated or applied to real development.
 
-**Next: H1c-F5 — VALIDATE GENERATION-BOUND CONTRACT ENFORCEMENT**, under separate explicit authorization. The
-pre-F4 raw-Kafka backlog barrier must be solved before F5 activation.
+**Next: H1c-F5 — VALIDATE GENERATION-BOUND CONTRACT ENFORCEMENT** — DONE since (see the next section).
+
+## Runtime Event-Type H1c-F5 — validate generation-bound contract enforcement (DONE IN COMMITTED SOURCE; NOT DEPLOYED)
+
+**What changed.** `orqentra-validate` now:
+1. REQUIRES the raw-hop `event_type_fence_generation` header that F4 ingest stamps;
+2. looks the contract up for EXACTLY that generation, from V042's immutable `connector_event_type_declaration_generations`;
+3. never reads the connector's current declaration and never compares the event's generation with the current one;
+4. cannot be activated (through `scripts/validate-runtime.ps1`) until the pre-F4 raw backlog is proven drained.
+
+### 1. The race it closes
+
+| Step | What happens |
+|---|---|
+| A–C | The connector is at G1; ingest accepts event X under G1; the raw record carries `event_type_fence_generation: 1`. |
+| D–E | The declaration narrows; V042 opens G2 and freezes G1 (superseded, immutable). |
+| F–H | Validate consumes X afterwards, reads G1's history row, and X validates if G1 declared its type. |
+
+Never: "the current declaration (G2) removed the type, so X is refused". Proved deterministically in
+`event-type-enforcement.integration.spec.ts` F2 (the production AppModule takes X, its lookup is held, the owner narrows
+through the real trigger, the lookup is released and asked for generation 1) and end to end in
+`tools/raw-backlog-barrier/f4-f5-activation.integration.spec.ts`.
+
+### 2. The raw header
+
+| Input | Result |
+|---|---|
+| `1` … `9223372036854775807`, canonical (`[1-9][0-9]{0,18}`, BigInt range check) | accepted, carried as the exact decimal string |
+| absent | `ENVELOPE_HEADER_MISSING` / `event_type_fence_generation` |
+| empty, `0`, `-1`, `+1`, `01`, whitespace, `1.0`, `1e3`, non-ASCII digits, > BIGINT max, a non-Buffer value | `ENVELOPE_HEADER_MALFORMED` / `event_type_fence_generation` |
+| repeated (KafkaJS decodes two record headers with one key as an array — proved with its own record codec and a real broker) | `ENVELOPE_HEADER_MALFORMED` / `event_type_fence_generation` |
+
+It is checked with the other raw headers, before the body is used, before dedup and before any lookup; a duplicate
+idempotency key never bypasses it. A pre-F4 record is refused BY DESIGN: there is no "missing means generation 1" and
+no "missing means the current declaration" — either would reopen the race.
+
+### 3. The one statement
+
+```sql
+SELECT c.source_system, h.event_type_definitions::text AS event_type_definitions
+  FROM connectors c
+  LEFT JOIN connector_event_type_declaration_generations h
+    ON h.organization_id = $2 AND h.connector_id = c.id AND h.fence_generation = $3
+ WHERE c.id = $1 AND c.organization_id = $2
+```
+
+Inside `BEGIN READ ONLY` with the transaction-local tenant context; RLS forced on both tables; explicit organization
+predicates on both. One round trip per non-duplicate event, whatever the outcome.
+
+| Row | Result | Decision |
+|---|---|---|
+| none (missing, foreign, hidden — any generation) | `NotFound` | `connector_contract` / `connector_not_found` |
+| connector, no history row for the generation | `GenerationUnknown` | `connector_contract` / `fence_generation_unknown` |
+| connector + history row, unusable declaration | `Unusable` | `connector_contract` / `declaration_unusable` |
+| connector + usable history row | `Found` | carrier → membership, exactly as E2 |
+
+Precedence: connector not found → source-system mismatch (against the connector's authoritative `source_system`) →
+generation unknown → declaration unusable → carrier → membership. Every refusal is the canonical
+`CONNECTOR_UNKNOWN_EVENT_TYPE`; no number, chronology or declaration is carried. A superseded generation is as valid
+as the current one; a current generation widened in place (V042's only same-generation change) answers its widened
+declaration, which can only add types. Database failure, timeout or a role/RLS fault still THROWS — no DLQ, no dedup
+mark, no offset commit.
+
+### 4. The validate role, F5 posture
+
+| Relation | Columns (SELECT only) |
+|---|---|
+| `connectors` | `id`, `organization_id`, `source_system` |
+| `connector_event_type_declaration_generations` | `organization_id`, `connector_id`, `fence_generation`, `event_type_definitions` |
+
+The E1 grant of `connectors.event_type_definitions` is revoked (re-running the script normalizes it away);
+`connectors.event_type_fence_generation`, the history hash and timestamps are never granted; no table-level grant, no
+write, no sequence. `orqentra_validate_grants.sql` refuses a database without V042 before changing anything. Startup
+(`contract_database_verified`) and `scripts/validate-db-credential.ps1` require exactly this posture; V041, the old E1
+grant, a table-level or widened grant, a missing history column or unforced RLS all refuse.
+
+### 5. The raw-backlog activation barrier — MANDATORY, FAIL-CLOSED
+
+`services/orqentra-validate/tools/raw-backlog-barrier/` (operator tooling; excluded from the image):
+
+- **Capture** records the cluster id, the raw topic pattern, the literal consumer group `orqentra-validate`, a creation
+  time (metadata only) and every raw partition's log-start / log-end offsets, with an integrity hash. It never
+  overwrites an artifact. No broker address or credential is stored.
+- **Verify** requires the same cluster, pattern and group, EXACTLY the captured partition set (a new topic or partition
+  refuses), and a COMMITTED group offset ≥ the barrier on every partition (BigInt). A partition that held no record
+  below its barrier at capture needs none; any other missing offset refuses. Kafka errors and corrupt artifacts refuse.
+- **Why offsets are proof:** validate runs KafkaJS `eachMessage` (autoCommit, one partition at a time); an offset is
+  resolved only after `eachMessage` resolves — i.e. after the durable validated/DLQ handoff — and only resolved offsets
+  are committed.
+- **Runtime integration:** `scripts/validate-runtime.ps1 -Action barrier-capture` (refused while `orqentra-ingest` is
+  running, checked before AND after the read — a capture that raced an ingest start is discarded), `-Action
+  barrier-status`, and `-Action activate`, which builds the current (F5) source and is REFUSED without a DRAINED proof
+  — before any credential is loaded. No force, skip or environment bypass exists.
+
+**E6 operational order (required for the barrier to be valid):** legacy (unfenced) ingest quiesced → barrier captured
+→ F4 ingest authoritative → the pre-F5 validate drains past the barrier → F5 activates. A rolling state in which old
+and F4 ingest both produce after the capture is NOT safe. Never reset the validate group's offsets in between.
+
+### 6. Downstream
+
+Validated, classify and store hops are unchanged: the fence is consumed by validate and never forwarded, logged,
+written to a DLQ record, a metric or health. Validate remains the single per-event contract enforcement point.
+
+### 7. Proofs (all disposable; real development never contacted)
+
+| Harness | Scope |
+|---|---|
+| `scripts/test-validate-contract-rls-harness.ps1` | V041 refusal, E1→F5 normalization, column + row security on both tables |
+| `scripts/test-validate-contract-lookup-harness.ps1` | the production lookup: current / superseded / widened / unknown / unusable generation, tenancy, failures |
+| `scripts/test-validate-enforcement-harness.ps1` | production AppModule: the already-accepted race, no-rescue both ways, unknown generation, structural fence refusals, downstream headers |
+| `scripts/test-validate-fence-harness.ps1` | the barrier CLI on real Kafka (below / equal / above, real consumer group, wrong cluster / group, corrupt, new topic / partition, unreachable) and the F4 → F5 activation end to end |
+| `scripts/test-validate-runtime.ps1`, `scripts/test-validate-db-credential.ps1` | the E5 tools at the F5 posture and the activation gate (hermetic) |
+| `scripts/test-validate-runtime-harness.ps1` | the E5 tools against a disposable compose project, including the barrier with the genuine pre-E3 image |
+
+### 8. Not done by F5
+
+The declaration replacement PUT (row lock, CAS, `event_type_definitions.updated` audit, discovery coverage report),
+H1d, the H1 closeout and E6. V042 unchanged (`5eca2401…5225`); V043 does not exist. Nothing was deployed or applied
+to real development; no live barrier was captured.
+
+**Next: H1c — declaration replacement guard + audit + discovery coverage report**, under separate explicit
+authorization.

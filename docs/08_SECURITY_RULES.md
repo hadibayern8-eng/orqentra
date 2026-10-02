@@ -684,10 +684,15 @@ real-development cutover (E6) is BLOCKED until a discovery-coverage guard exists
 
 - `CONNECT`;
 - `USAGE` on `public`;
-- `SELECT (id, organization_id, source_system, event_type_definitions)` on `connectors`, and nothing else.
+- **since H1c-F5 (the F5 posture):** `SELECT (id, organization_id, source_system)` on `connectors` and
+  `SELECT (organization_id, connector_id, fence_generation, event_type_definitions)` on
+  `connector_event_type_declaration_generations`, and nothing else. (E1 granted `connectors.event_type_definitions`
+  instead of the history; re-running the F5 script REVOKES it. The script refuses a database without V042 before
+  any privilege changes, so it never leaves a partial authority.)
 
-That means no table-level `SELECT`. `credential_ref`, `configuration`, `ues_mapping` and every other column,
-including columns added later, are unreadable. There is no write verb, no other table, no sequence, no function,
+That means no table-level `SELECT` on either table. `credential_ref`, `configuration`, `ues_mapping`, the
+connector's CURRENT declaration and CURRENT generation, the history's hash and timestamps, and every other column,
+including columns added later, are unreadable. Both tables are RLS `ENABLE` + `FORCE`. There is no write verb, no other table, no sequence, no function,
 no `CREATE`, and PUBLIC is untouched.
 
 `orqentra_ingest` chose table-level SELECT because a column list must include the `organization_id` the policy
@@ -730,10 +735,11 @@ No role exists in real development and E3 is not deployed, so **no real-developm
 
 - **Fail-closed startup.** `prepareValidateRuntime` runs before Nest: `POSTGRES_HOST/PORT/DB/USER/PASSWORD` are
   mandatory and `POSTGRES_USER` must be EXACTLY `orqentra_validate` (refusals name variables, never values); then
-  PostgreSQL itself must report the E1 posture — `session_user = current_user = orqentra_validate`, LOGIN,
+  PostgreSQL itself must report the F5 posture (H1c-F5) — `session_user = current_user = orqentra_validate`, LOGIN,
   NOSUPERUSER, NOBYPASSRLS, NOINHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION, zero memberships, owns nothing,
-  CONNECT, USAGE without CREATE on `public`, no table-level privilege on `connectors`, readable columns EXACTLY
-  the four, no column write, no privilege on any other relation or sequence, `connectors` RLS enabled and forced.
+  CONNECT, USAGE without CREATE on `public`, no table-level privilege on `connectors` or the declaration history,
+  readable columns EXACTLY the three connectors columns and the four history columns, the history present (V041 is
+  refused), no column write, no privilege on any other relation or sequence, RLS enabled and forced on both.
   Any deviation ends the pool and exits; the service never grants, repairs or widens anything, and there is no
   "warn and continue" and no permissive fallback.
 - **No credential in Git.** The password is read only from the environment (`config/validate-env.ts`); E5's tooling
@@ -776,7 +782,7 @@ rotate-password | verify-role`):
   `status -IncludeDatabase` reports `consistent`, `absent`, `MISMATCH` or `POSTURE DRIFT`; plain `status` makes no
   database call.
 
-**The container** (`scripts/validate-runtime.ps1`: `validate | render | snapshot | activate | rollback | status`;
+**The container** (`scripts/validate-runtime.ps1`: `validate | render | snapshot | barrier-capture | barrier-status | activate | rollback | status` — the two barrier actions and the activation gate since H1c-F5;
 `infra/docker/docker-compose.validate-db.yml`):
 - The overlay is never auto-merged (not `docker-compose.override.yml`); it sets the literal role and
   `${ORQENTRA_PG_VALIDATE_PASSWORD:?…}` — no default password, no fallback role. The tool pins its reviewed digest.
@@ -826,6 +832,18 @@ rotate-password | verify-role`):
   no cache and no history access, and is never converted through a JavaScript number. The raw header carries the
   VERIFIED persisted value — the only fence-value transport after ingest. F4 is not a standalone control: validate
   stays generation-unaware until F5.
+- **H1c-F5 (DONE in committed source; NOT DEPLOYED):** validate's raw fence is a structural input — missing,
+  repeated or non-canonical is refused before dedup and lookup, so a duplicate can never bypass it — and is never
+  defaulted ("generation 1") or replaced by the current declaration. Its single lookup binds the verified
+  organization (transaction-local context + explicit predicates on BOTH tables + RLS on both), the body connector and
+  the exact generation; a foreign or missing connector is one NotFound whatever the generation (no generation-existence
+  oracle); an unknown generation is a closed `fence_generation_unknown` cause that carries no number. The generation
+  never reaches a log, DLQ record, metric, health response or downstream header. The validate role is least-privilege
+  for exactly this read (above). ACTIVATION is fail-closed: `scripts/validate-runtime.ps1 -Action activate` refuses
+  an F5 validate until a raw-backlog barrier captured with legacy ingest quiesced is proven drained from the validate
+  group's committed Kafka offsets (exact BigInt; cluster id, topic set, partition set and group must match the
+  artifact; corrupt artifacts, missing offsets and Kafka errors refuse). There is no force, skip or environment
+  bypass. The artifact holds no secret (no broker address or credential).
 - **H1c-F3 (DONE in committed source; NOT DEPLOYED):** the fence is protocol state derived ONLY from the persisted
   connector row, in the same tenant-scoped ownership statement as the declaration. No request header, body field,
   query parameter or configuration value can produce or override it (a forged header and body canary are proved
