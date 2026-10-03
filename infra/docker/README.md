@@ -203,6 +203,15 @@ been run against real development (that is the E6 cutover, BLOCKED until H1); do
 real-development validate container from current source.
 All other pipeline services communicate exclusively via Kafka.
 
+**Scheduler database credential (Connector Scheduler Identity, SI-2 — NOT provisioned in real development).**
+`scripts/scheduler-db-credential.ps1` gives the SI-1 role `orqentra_scheduler` its password and keeps it DPAPI-encrypted
+at `%USERPROFILE%\.orqentra-pg-scheduler.xml` (`-Action provision-credential | rotate-password | verify-role |
+verify-login | status [-IncludeDatabase] | load`). It never creates the role and refuses a database without V043 or a
+drifted role. `scripts/run-api-local.ps1` uses it only when `Odoo__PollingEnabled` is effectively `true` (inherited
+environment, else `appsettings.json` / `appsettings.Development.json`; `-DisableOdooPolling` wins): it runs
+`verify-login`, refuses to start the API on any failure, and passes `ConnectionStrings__Scheduler` to the API process
+only. With polling off (the committed default) the scheduler credential is not needed and not read.
+
 **Tail logs:**
 
 ```bash

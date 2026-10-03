@@ -140,6 +140,17 @@ param(
     # to the user profile; normal operation never sets it.
     [string]$ServicePrincipalStoreDir,
 
+    # Connector Scheduler Identity (SI-2). Consulted ONLY when Odoo polling is effectively enabled (section 5e): where
+    # scripts/scheduler-db-credential.ps1 keeps the orqentra_scheduler DPAPI credential (default: the user profile), and
+    # the container whose database that credential is verified against before launch.
+    [string]$SchedulerCredentialStoreDir,
+    [string]$SchedulerPostgresContainer = 'orqentra-postgres',
+
+    # Test seams. Normal operation never sets these: the scheduler credential tool, and the command that starts the
+    # API child process.
+    [string]$SchedulerCredentialTool,
+    [string]$DotnetCommand = 'dotnet',
+
     [switch]$DisableOdooPolling,
 
     [switch]$SkipBuild,
@@ -473,6 +484,98 @@ if ($IamBaseUrl -notmatch '^https?://[^/?#@\s]+/?$') {
 }
 Write-Host "Ingest service principal: $env:IamServiceToken__ClientId (secret loaded, not displayed). IAM: $IamBaseUrl"
 
+# ── 5e. Odoo polling and the scheduler identity (Connector Scheduler Identity, SI-2) ──
+# THE EFFECTIVE SETTING. The API reads Odoo:PollingEnabled from exactly two committed files (appsettings.json, then
+# appsettings.Development.json - this launcher runs it as Development) and from the environment, which outranks both;
+# there are no user secrets. This launcher resolves the same chain - -DisableOdooPolling, then an inherited
+# Odoo__PollingEnabled, then the committed files, then the OdooPollingOptions default (false) - and EXPORTS the result
+# in section 9, so what it decides here is exactly what the API sees. Anything but 'true' / 'false' is refused.
+#
+# POLLING OFF (the default): nothing about the scheduler identity is read, decrypted, verified or contacted, and a
+# missing, corrupt or stale scheduler credential cannot stop the API. POLLING ON: the orqentra_scheduler credential is
+# REQUIRED and is verified (scripts/scheduler-db-credential.ps1 -Action verify-login: the stored password authenticates
+# over scram, the role and its V043 policy and four-column grant are exact, every forbidden access is denied) BEFORE the
+# API starts; on any failure the API is NOT started and nothing falls back to another identity. The scheduler
+# connection string then reaches the API child as ConnectionStrings__Scheduler, beside - never instead of -
+# ConnectionStrings__Postgres, and is removed from this process when the API exits. Nothing in the API consumes it yet
+# (SI-3); cross-tenant enumeration stays fenced.
+$SchedulerConnectionVar = 'ConnectionStrings__Scheduler'
+$SchedulerPasswordVar   = 'ORQENTRA_PG_SCHEDULER_PASSWORD'
+$SchedulerRole          = 'orqentra_scheduler'
+if (-not $SchedulerCredentialTool) { $SchedulerCredentialTool = Join-Path $PSScriptRoot 'scheduler-db-credential.ps1' }
+
+function Resolve-OdooPolling {
+    if ($DisableOdooPolling) { return [pscustomobject]@{ Enabled = $false; Source = '-DisableOdooPolling' } }
+    $inherited = [Environment]::GetEnvironmentVariable('Odoo__PollingEnabled', 'Process')
+    if (-not [string]::IsNullOrWhiteSpace($inherited)) {
+        $v = $inherited.Trim()
+        if ($v -ieq 'true')  { return [pscustomobject]@{ Enabled = $true;  Source = 'environment Odoo__PollingEnabled' } }
+        if ($v -ieq 'false') { return [pscustomobject]@{ Enabled = $false; Source = 'environment Odoo__PollingEnabled' } }
+        Stop-Launcher "Odoo__PollingEnabled in this environment must be 'true' or 'false'. Refusing to guess whether the scheduler should run."
+    }
+    $enabled = $false; $source = 'default (OdooPollingOptions)'
+    $apiDir = Split-Path -Parent $ApiProject
+    foreach ($file in 'appsettings.json', 'appsettings.Development.json') {
+        $path = Join-Path $apiDir $file
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try { $json = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+        catch { Stop-Launcher "$file could not be parsed to resolve Odoo:PollingEnabled. Refusing to guess whether the scheduler should run." }
+        if ($json.Odoo -and ($json.Odoo.PSObject.Properties.Name -contains 'PollingEnabled')) {
+            $raw = $json.Odoo.PollingEnabled
+            if ($raw -is [bool]) { $enabled = $raw }
+            elseif ("$raw" -ieq 'true') { $enabled = $true }
+            elseif ("$raw" -ieq 'false') { $enabled = $false }
+            else { Stop-Launcher "$file sets Odoo:PollingEnabled to something other than true / false. Refusing to guess." }
+            $source = $file
+        }
+    }
+    return [pscustomobject]@{ Enabled = $enabled; Source = $source }
+}
+
+$polling = Resolve-OdooPolling
+$OdooPollingEnabled = [bool]$polling.Enabled
+
+# A scheduler secret inherited from the calling shell never reaches the API, in either mode: only this section, and
+# only with polling on, may produce one.
+foreach ($n in $SchedulerConnectionVar, $SchedulerPasswordVar) { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+$SchedulerConnectionString = $null
+
+if (-not $OdooPollingEnabled) {
+    Write-Host "Odoo polling: disabled ($($polling.Source)); the scheduler credential is not used."
+}
+else {
+    Write-Host "Odoo polling: ENABLED ($($polling.Source)); the orqentra_scheduler credential is required."
+    if (-not (Test-Path -LiteralPath $SchedulerCredentialTool)) {
+        Stop-Launcher "Odoo polling is enabled but the scheduler credential tool is missing ($SchedulerCredentialTool). The API was NOT started."
+    }
+    # Verified in a CHILD process that receives no owner credential: the proof runs as orqentra_scheduler itself.
+    $verifyArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $SchedulerCredentialTool,
+                    '-Action', 'verify-login', '-PostgresContainer', $SchedulerPostgresContainer, '-Database', $pgDb)
+    if ($SchedulerCredentialStoreDir) { $verifyArgs += @('-StoreDir', $SchedulerCredentialStoreDir) }
+    if ($AllowNonDevDatabase)         { $verifyArgs += '-AllowNonDevDatabase' }
+    $verifyOut = @(& powershell.exe @verifyArgs 2>&1 | ForEach-Object { "$_" })
+    $verifyCode = $LASTEXITCODE
+    if ($verifyCode -ne 0) {
+        # The tool prints closed, secret-free messages; only its ERROR line is relayed.
+        $reason = ($verifyOut | Where-Object { $_ -match 'ERROR:' } | Select-Object -First 1)
+        Stop-Launcher ("Odoo polling is enabled but the orqentra_scheduler credential did not verify" +
+                       $(if ($reason) { " ($($reason.Trim()))" } else { '' }) +
+                       ". The API was NOT started, and no other database identity is used in its place. Inspect: .\scripts\scheduler-db-credential.ps1 -Action status -IncludeDatabase")
+    }
+    $loadArgs = @{ Action = 'load' }
+    if ($SchedulerCredentialStoreDir) { $loadArgs['StoreDir'] = $SchedulerCredentialStoreDir }
+    & $SchedulerCredentialTool @loadArgs | Out-Null
+    $schedulerPassword = [Environment]::GetEnvironmentVariable($SchedulerPasswordVar, 'Process')
+    [Environment]::SetEnvironmentVariable($SchedulerPasswordVar, $null, 'Process')
+    if ([string]::IsNullOrWhiteSpace($schedulerPassword)) {
+        Stop-Launcher 'Odoo polling is enabled but the orqentra_scheduler credential could not be loaded. The API was NOT started.'
+    }
+    # A SEPARATE identity and therefore a separate Npgsql pool; assembled here and never echoed.
+    $SchedulerConnectionString = "Host=$pgHost;Port=$pgPort;Database=$pgDb;Username=$SchedulerRole;Password=$schedulerPassword;"
+    $schedulerPassword = $null
+    Write-Host "Scheduler database identity: $SchedulerRole (verified; password supplied from its DPAPI store)"
+}
+
 # ── 6. Validate-only mode (used by the focused tests) ─────────────────────────
 # Prints the mapped NON-SECRET configuration identifiers so the mapping can be asserted.
 # Secrets are reported by presence only and are never emitted.
@@ -510,6 +613,12 @@ if ($ValidateOnly) {
     Write-Host "IamServiceToken__ClientSecret_present: true"
     Write-Host "service_principal_verifier_present: false"
     Write-Host "auth_bypass_supported: false"
+    # Connector Scheduler Identity (SI-2): presence and identity only - never the scheduler password or connection.
+    Write-Host "Odoo__PollingEnabled: $(if ($OdooPollingEnabled) { 'true' } else { 'false' })"
+    Write-Host "odoo_polling_source: $($polling.Source)"
+    Write-Host "scheduler_credential_required: $(if ($OdooPollingEnabled) { 'true' } else { 'false' })"
+    Write-Host "ConnectionStrings__Scheduler_present: $(if ($SchedulerConnectionString) { 'true' } else { 'false' })"
+    if ($SchedulerConnectionString) { Write-Host "SCHEDULER_USERNAME: $SchedulerRole" }
     exit 0
 }
 
@@ -576,6 +685,9 @@ if ($DisableOdooPolling) {
     Write-Host "Odoo background polling explicitly disabled for this instance."
 }
 
+# THE EFFECTIVE POLLING SETTING (section 5e), exported so the API sees exactly what this launcher verified for.
+$env:Odoo__PollingEnabled = $(if ($OdooPollingEnabled) { 'true' } else { 'false' })
+
 Write-Host "Launching Orqentra API on http://127.0.0.1:$Port ($Configuration) ..."
 
 # Invoke the DLL rather than the apphost .exe: on Windows a running instance holds the apphost
@@ -584,10 +696,15 @@ Write-Host "Launching Orqentra API on http://127.0.0.1:$Port ($Configuration) ..
 # content root would be the caller's directory and the API would start with no appsettings at all.
 Push-Location $binDir
 try {
-    dotnet $apiDll
+    # Only with polling on, and only after section 5e verified it. It is removed again in `finally`, so it does not
+    # outlive the API in this process (or in the caller's session when the launcher was not given its own process).
+    if ($SchedulerConnectionString) { [Environment]::SetEnvironmentVariable($SchedulerConnectionVar, $SchedulerConnectionString, 'Process') }
+    $SchedulerConnectionString = $null
+    & $DotnetCommand $apiDll
     $apiExitCode = $LASTEXITCODE
 }
 finally {
+    [Environment]::SetEnvironmentVariable($SchedulerConnectionVar, $null, 'Process')
     Pop-Location
 }
 exit $apiExitCode

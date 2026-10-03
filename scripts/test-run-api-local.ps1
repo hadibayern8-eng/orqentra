@@ -147,8 +147,13 @@ function Invoke-Wrapper {
         [string]$SpClientId  = $SentinelSpClientId,
         [string]$SpSecret    = $SentinelSpSecret,
         [string]$SpVerifierEnv = '',
-        [string]$IamBaseUrlEnv = ''
+        [string]$IamBaseUrlEnv = '',
+        # Connector Scheduler Identity (SI-2): extra process-environment values for this run only (name -> value;
+        # $null removes). Restored exactly afterwards.
+        [hashtable]$ExtraEnv = @{}
     )
+    $prevExtra = @{}
+    foreach ($n in $ExtraEnv.Keys) { $prevExtra[$n] = [Environment]::GetEnvironmentVariable($n, 'Process'); [Environment]::SetEnvironmentVariable($n, $ExtraEnv[$n], 'Process') }
     # Run in a child PowerShell so `exit` inside the wrapper cannot end this test run. The app
     # token is passed through the child's environment, exactly as the operator workflow does.
     $prev      = $env:ORQENTRA_VAULT_APP_TOKEN
@@ -192,7 +197,55 @@ function Invoke-Wrapper {
         if ($prevIngest) { $env:Connectors__IngestBaseUrl = $prevIngest }
         elseif (Test-Path Env:Connectors__IngestBaseUrl) { Remove-Item Env:Connectors__IngestBaseUrl -Force }
         foreach ($n in $spNames) { [Environment]::SetEnvironmentVariable($n, $prevSp[$n], 'Process') }
+        foreach ($n in $prevExtra.Keys) { [Environment]::SetEnvironmentVariable($n, $prevExtra[$n], 'Process') }
     }
+}
+
+# ── Connector Scheduler Identity (SI-2) fixtures ────────────────────────────────────────────────────────
+# A SPY credential tool: it records every invocation (action only) and always fails. With polling off it must never
+# run; with polling on, its failure must stop the launch.
+function New-SchedulerSpy {
+    param([string]$Dir)
+    $marker = Join-Path $Dir 'scheduler-tool-invocations.txt'
+    $spy = Join-Path $Dir 'spy-scheduler-db-credential.ps1'
+    Set-Content -LiteralPath $spy -Encoding ASCII -Value @"
+[CmdletBinding()]
+param([string]`$Action, [string]`$StoreDir, [string]`$PostgresContainer, [string]`$Database, [switch]`$AllowNonDevDatabase)
+Add-Content -LiteralPath '$marker' -Value `$Action
+Write-Host 'ERROR: spy scheduler tool refuses by design.'
+exit 1
+"@
+    return [pscustomobject]@{ Tool = $spy; Marker = $marker }
+}
+# A FAKE `dotnet`: a separate child process that records what reached its environment - presence, the scheduler
+# connection's user name, and a SHA-256 of the scheduler connection string - never a value.
+function New-FakeDotnet {
+    param([string]$Dir)
+    $child = Join-Path $Dir 'fake-api-child.ps1'
+    Set-Content -LiteralPath $child -Encoding ASCII -Value @'
+$s = [Environment]::GetEnvironmentVariable('ConnectionStrings__Scheduler')
+$p = [Environment]::GetEnvironmentVariable('ConnectionStrings__Postgres')
+function Get-ConnUser([string]$c) { if ($c -match 'Username=([^;]+)') { $Matches[1] } else { '' } }
+function Get-ConnHash([string]$c) { if (-not $c) { return '' }; $sha = [Security.Cryptography.SHA256]::Create(); try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($c)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() } }
+[ordered]@{
+    scheduler_present        = [bool]$s
+    scheduler_user           = (Get-ConnUser $s)
+    scheduler_has_password   = ($s -match 'Password=[^;]+;')
+    scheduler_sha256         = (Get-ConnHash $s)
+    postgres_present         = [bool]$p
+    postgres_user            = (Get-ConnUser $p)
+    scheduler_password_var   = [bool][Environment]::GetEnvironmentVariable('ORQENTRA_PG_SCHEDULER_PASSWORD')
+    polling                  = [Environment]::GetEnvironmentVariable('Odoo__PollingEnabled')
+} | ConvertTo-Json | Set-Content -LiteralPath $env:ORQ_FAKE_CHILD_OUT -Encoding ASCII
+exit 0
+'@
+    $cmd = Join-Path $Dir 'fake-dotnet.cmd'
+    Set-Content -LiteralPath $cmd -Encoding ASCII -Value "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$child`" %*"
+    return $cmd
+}
+function Get-FreePort {
+    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start()
+    try { return ([System.Net.IPEndPoint]$l.LocalEndpoint).Port } finally { $l.Stop() }
 }
 
 New-Item -ItemType Directory -Path $FixtureRoot -Force | Out-Null
@@ -459,6 +512,66 @@ CLICKHOUSE_USER=fixture_user
         $env:Jwt__PublicKey = $prevKey; $env:Jwt__Issuer = $prevIss
         $env:IamServiceToken__ClientId = $prevSpId; $env:IamServiceToken__ClientSecret = $prevSpSecret
     }
+
+    Write-Host "=== 21: Connector Scheduler Identity (SI-2) - the scheduler credential only when polling is on ==="
+    $schedDir = Join-Path $FixtureRoot 'scheduler'; New-Item -ItemType Directory -Path $schedDir -Force | Out-Null
+    $spy = New-SchedulerSpy -Dir $schedDir
+    $fakeDotnet = New-FakeDotnet -Dir $schedDir
+    $childOut = Join-Path $schedDir 'child.json'
+    $SentinelSchedConn = 'Host=sentinel;Username=orqentra_scheduler;Password=SENTINEL-SCHED-CONN-6d1e;'
+    $SentinelSchedPw   = 'SENTINEL-SCHED-PASSWORD-a93c'
+    $corruptStore = Join-Path $schedDir 'corrupt-store'; New-Item -ItemType Directory -Path $corruptStore -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $corruptStore '.orqentra-pg-scheduler.xml') -Value '<not-a-clixml SENTINEL-CORRUPT-CONTENT-77c2'
+    $realTool = Join-Path $PSScriptRoot 'scheduler-db-credential.ps1'
+    $stray = @{ ConnectionStrings__Scheduler = $SentinelSchedConn; ORQENTRA_PG_SCHEDULER_PASSWORD = $SentinelSchedPw }
+
+    # 21a-e. POLLING OFF (the committed default): the scheduler tool is never invoked, even with a stray scheduler secret
+    # inherited from the shell; nothing about it is reported as present.
+    $r21a = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-SchedulerCredentialTool', $spy.Tool) -ExtraEnv ($stray + @{ Odoo__PollingEnabled = $null })
+    Check "21a. polling off by default: validate-only succeeds" ($r21a.ExitCode -eq 0)
+    Check "21b. reports Odoo__PollingEnabled false from the committed appsettings" ($r21a.Output -match 'Odoo__PollingEnabled: false' -and $r21a.Output -match 'odoo_polling_source: appsettings\.Development\.json')
+    Check "21c. scheduler credential not required, no scheduler connection" ($r21a.Output -match 'scheduler_credential_required: false' -and $r21a.Output -match 'ConnectionStrings__Scheduler_present: false')
+    Check "21d. the scheduler credential tool was NEVER invoked (spy marker absent)" (-not (Test-Path -LiteralPath $spy.Marker))
+    Check "21e. no stray scheduler secret printed" ($r21a.Output -notmatch 'SENTINEL-SCHED')
+
+    # 21f-g. -DisableOdooPolling wins over an inherited true, and still never touches the tool.
+    $r21f = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-DisableOdooPolling', '-SchedulerCredentialTool', $spy.Tool) -ExtraEnv @{ Odoo__PollingEnabled = 'true' }
+    Check "21f. -DisableOdooPolling overrides an inherited true" ($r21f.ExitCode -eq 0 -and $r21f.Output -match 'Odoo__PollingEnabled: false' -and $r21f.Output -match 'odoo_polling_source: -DisableOdooPolling')
+    Check "21g. ...and the tool is still never invoked" (-not (Test-Path -LiteralPath $spy.Marker))
+
+    # 21h. A value that is neither true nor false is refused (never guessed).
+    $r21h = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-SchedulerCredentialTool', $spy.Tool) -ExtraEnv @{ Odoo__PollingEnabled = 'maybe' }
+    Check "21h. Odoo__PollingEnabled='maybe' is refused" ($r21h.ExitCode -ne 0 -and $r21h.Output -match "must be 'true' or 'false'")
+
+    # 21i-k. POLLING ON + the tool refuses -> the launch stops before the API (validate-only and a real launch).
+    $r21i = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-SchedulerCredentialTool', $spy.Tool) -ExtraEnv @{ Odoo__PollingEnabled = 'TRUE' }
+    Check "21i. polling on: the scheduler credential is required and verified (spy invoked with verify-login)" ((Test-Path -LiteralPath $spy.Marker) -and ((Get-Content -LiteralPath $spy.Marker) -contains 'verify-login'))
+    Check "21j. polling on + a refused verification fails closed, names no fallback" ($r21i.ExitCode -ne 0 -and $r21i.Output -match 'did not verify' -and $r21i.Output -match 'NOT started' -and $r21i.Output -match 'no other database identity')
+    Remove-Item -LiteralPath $spy.Marker -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $childOut -Force -ErrorAction SilentlyContinue
+    $r21k = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-SkipBuild', '-Port', "$(Get-FreePort)", '-SchedulerCredentialTool', $spy.Tool, '-DotnetCommand', $fakeDotnet) -ExtraEnv @{ Odoo__PollingEnabled = 'true'; ORQ_FAKE_CHILD_OUT = $childOut }
+    Check "21k. polling on + refused verification: NO API child process was started" ($r21k.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $childOut) -and $r21k.Output -notmatch 'Launching Orqentra API')
+
+    # 21l-m. The REAL tool: no credential stored / a corrupt credential -> refused before any database contact.
+    $emptyStore = Join-Path $schedDir 'empty-store'; New-Item -ItemType Directory -Path $emptyStore -Force | Out-Null
+    $r21l = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-SchedulerCredentialStoreDir', $emptyStore, '-SchedulerCredentialTool', $realTool) -ExtraEnv @{ Odoo__PollingEnabled = 'true' }
+    Check "21l. polling on + NO stored scheduler credential is refused" ($r21l.ExitCode -ne 0 -and $r21l.Output -match 'No stored orqentra_scheduler credential' -and $r21l.Output -match 'NOT started')
+    $r21m = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-ValidateOnly', '-SchedulerCredentialStoreDir', $corruptStore, '-SchedulerCredentialTool', $realTool) -ExtraEnv @{ Odoo__PollingEnabled = 'true' }
+    Check "21m. polling on + a CORRUPT credential is refused, its content never echoed" ($r21m.ExitCode -ne 0 -and $r21m.Output -match 'Could not decrypt' -and $r21m.Output -notmatch 'SENTINEL-CORRUPT')
+    Check "21n. the corrupt file is left untouched by the refusal" ((Get-Content -LiteralPath (Join-Path $corruptStore '.orqentra-pg-scheduler.xml') -Raw) -match 'SENTINEL-CORRUPT-CONTENT-77c2')
+
+    # 21o-s. POLLING OFF, REAL LAUNCH (fake dotnet): a stray scheduler secret in the shell never reaches the child; the
+    # normal API identity does; polling is exported false; a corrupt credential store is not even read.
+    Remove-Item -LiteralPath $childOut -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $spy.Marker -Force -ErrorAction SilentlyContinue
+    $r21o = Invoke-Wrapper @('-EnvFile', $validEnv, '-VaultAddress', $unsealedVault.Address, '-SkipBuild', '-Port', "$(Get-FreePort)", '-SchedulerCredentialStoreDir', $corruptStore, '-SchedulerCredentialTool', $spy.Tool, '-DotnetCommand', $fakeDotnet) -ExtraEnv ($stray + @{ ORQ_FAKE_CHILD_OUT = $childOut; Odoo__PollingEnabled = $null })
+    $c = if (Test-Path -LiteralPath $childOut) { Get-Content -LiteralPath $childOut -Raw | ConvertFrom-Json } else { $null }
+    Check "21o. polling off: the API child IS started" ($r21o.ExitCode -eq 0 -and $null -ne $c)
+    if ($null -eq $c) { Write-Host ("        launcher output: " + $r21o.Output.Substring(0, [Math]::Min(700, $r21o.Output.Length))) }
+    Check "21p. ...without ConnectionStrings__Scheduler or the scheduler password variable (stray values stripped)" ($c -and -not $c.scheduler_present -and -not $c.scheduler_password_var)
+    Check "21q. ...with the normal API identity unchanged (ConnectionStrings__Postgres as orqentra_api)" ($c -and $c.postgres_present -and $c.postgres_user -eq 'orqentra_api')
+    Check "21r. ...and Odoo__PollingEnabled exported as false" ($c -and $c.polling -eq 'false')
+    Check "21s. ...the scheduler tool was never invoked and no scheduler secret was printed" ((-not (Test-Path -LiteralPath $spy.Marker)) -and $r21o.Output -notmatch 'SENTINEL-SCHED')
 }
 finally {
     foreach ($stub in @($unsealedVault, $sealedVault, $uninitVault)) { if ($stub) { Stop-StubVault -Stub $stub } }

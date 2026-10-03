@@ -523,6 +523,27 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **PowerShell probe runners:** `$ErrorActionPreference = 'Continue'` around native commands, and ASCII anchors — Windows
   PowerShell 5.1 reads a BOM-less script as ANSI, so non-ASCII anchors silently fail to match.
 
+### SI-2 — scheduler credential + launcher: what was proven and how (2026-10-03)
+
+- **A credential tool is proven against the committed bytes on a disposable cluster, never against real development:**
+  the store directory, container and database are ordinary parameters (`-StoreDir`, `-PostgresContainer`, `-Database`,
+  `-AllowNonDevDatabase`), and the operator's profile store is asserted absent before and after.
+- **Every failure window is forced, not argued:** a store path that cannot be written (database untouched), a docker
+  stand-in (`-DockerCommand` → a `.ps1` that fails when the SQL on stdin matches a pattern) for a failed `ALTER` (stored
+  file removed, role still without password) and a failed post-provision proof (tool fails loudly), and a store held
+  open during rotation promotion (pending file reported by status, converged by re-running).
+- **"Only the password changed" is a byte comparison** of the role's attributes, memberships, column / table grants,
+  policies and RLS flags before and after provisioning, every drift case and the whole run.
+- **A launcher's child environment is observed through a fake `dotnet`** (`-DotnetCommand` → a `.cmd` that runs a
+  script writing presence, user and SHA-256 of each connection string — never the value); the calling session's
+  environment is read back after the launcher returns.
+- **Polling-off safety is proven with hostile inputs:** an unreachable scheduler database and a corrupt store still
+  start the API without a scheduler connection; a spy tool proves the credential tool is never invoked.
+- **A denial probe must name an object that exists on every cluster:** `SET ROLE orqentra_api` fails with "does not
+  exist" on a cluster without that role and proves nothing; the tool probes the built-in `pg_read_all_data`.
+- **Shared-5433 suites:** unchanged from SI-1 — the five harnesses that build databases on the shared local cluster
+  still refuse at V043 until the live bootstrap (SI-5); no SI-2 suite uses that cluster.
+
 ### Connector Scheduler Identity — required proofs (design, 2026-10-03; to be implemented in SI-1 … SI-4)
 
 - **Authority on real PostgreSQL**, two tenants: `orqentra_api` (with and without context) never sees another

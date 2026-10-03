@@ -10905,5 +10905,132 @@ with **every real-PostgreSQL Tenancy suite 392 passed / 0 failed** (11 env-gated
 runtime 76; **full API aggregate 4242 passed / 0 failed / 451 env-gated skips** (the H1 closeout's 4232 + the 10 new guards). The first aggregate run failed exactly one test — the declaration-fixture gate (`EveryFileThatSeedsAConnector_IsGated…`) correctly flagged the new harness as an unregistered connector seeder (its Business Central rows carried an Odoo type); the harness now seeds catalog-valid per-adapter declarations and is registered in `CatalogBackedFixtures` (5 rows), and both the gate and the harness (200 / 200) pass.
 
 **D-SI-1 remains OPEN** (refusing disabled connectors at the gate is a product-wide decision); it does not block SI-1 or
-SI-2 and must be resolved before SI-3. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-2 — scheduler credential +
-launcher.**
+SI-2 and must be resolved before SI-3. *(Superseded 2026-10-03: SI-2 is DONE — see "SI-2" below.)*
+
+### SI-2 — scheduler credential + launcher (DONE + PUSHED, 2026-10-03; source + disposable only)
+
+Commit `feat: add scheduler database credential tooling`. **Nothing was provisioned, applied or started in real
+development:** V043 is NOT APPLIED live, `orqentra_scheduler` does NOT exist live, no scheduler credential exists
+(`%USERPROFILE%\.orqentra-pg-scheduler.xml` is absent, asserted by the harness before and after), no API was restarted,
+`Odoo:PollingEnabled` stays `false`, `ListAllEnabledBySourceSystemAsync` stays FENCED, and no C# code reads
+`ConnectionStrings:Scheduler` (no pool, repository or leader lock — SI-3).
+
+**Audit of the existing pattern.** Three credential tools exist: `api-db-credential.ps1` (raw DPAPI SecureString blob,
+`orqentra_api`), `validate-db-credential.ps1` (CLIXML `{Role, Created, Password}`, literal role, store-first, pending
+rotation, quiet session, scram proof over the container network address) and `ingest-db-credential.ps1`. The scheduler
+tool follows the validate tool exactly; no shared helper changed (`lib/native-stdin.ps1`, `lib/db-target-guard.ps1`,
+`lib/local-postgres-credential.ps1` are reused unmodified). File permissions: as for every other store, the boundary is
+DPAPI CurrentUser in the user profile; no ACL handling is added.
+
+**`scripts/scheduler-db-credential.ps1`** — actions `status [-IncludeDatabase]`, `load`, `provision-credential`,
+`rotate-password`, `verify-role`, `verify-login`; no remove action (none of the other tools has one).
+- **Role:** the literal `orqentra_scheduler`, never a parameter. **Never creates the role.**
+- **Posture (required exactly by every mutating and verifying action, repaired by none):** one catalog row read with
+  `has_*_privilege(role, …)` so the SAME statement runs as the owner and as the scheduler itself — LOGIN; no SUPERUSER /
+  CREATEDB / CREATEROLE / REPLICATION / BYPASSRLS / INHERIT; 0 memberships either way; owns nothing (classes, schemas,
+  functions, types, databases); CONNECT; USAGE not CREATE on `public`; no table-level privilege; readable columns exactly
+  `enabled,id,organization_id,source_system`; no column write; no other relation; no sequence; RLS enabled + forced;
+  `orqentra_scheduler_fleet_select` exactly (`r`, permissive, `{orqentra_scheduler}`, `true`, no WITH CHECK);
+  `tenant_isolation` exactly (V016 expression, PUBLIC); exactly 2 policies. A V042-only database fails it.
+- **provision-credential:** target guard → refuses an existing stored or pending file → refuses an absent role →
+  posture → refuses a role that already has a password ("use rotate-password") → 48-character CSPRNG password →
+  **stored FIRST** (DPAPI CLIXML, temp file + atomic move; failure → database untouched) → `ALTER ROLE … PASSWORD` on
+  psql stdin with `log_statement = 'none'`, `log_min_error_statement = 'panic'` for that session (failure → the stored
+  file is REMOVED, the role still has no password, psql output withheld) → posture again → direct-login proof.
+- **Failure windows:** (A) store fails → nothing in the database; (B) the password is set but a proof fails → the tool
+  FAILS and says so ("did not prove out"); the store and the database agree, the identity is not declared usable;
+  (C) rotation promotion fails → the pending file holds the live password, `status` reports it, re-running
+  `rotate-password` converges. There is no silent-success path. Temp files hold only the DPAPI form and are removed in
+  `finally`.
+- **Direct-login proof** (scram over the container network address — loopback is trusted): session = current user =
+  `orqentra_scheduler`; the four-column projection readable without tenant context; DENIED: `configuration`,
+  `credential_ref`, `event_type_definitions`, `event_type_fence_generation`, `health_status`, `SELECT *`, declaration
+  history, `audit_log`, `organizations`, INSERT / UPDATE / DELETE on `connectors`, `CREATE` in `public`, `SET ROLE
+  pg_read_all_data` (a built-in that exists on every cluster; a missing role name would prove nothing); a wrong password
+  refused.
+- **verify-role** (owner posture + proof) and **verify-login** (NO owner credential: posture read as the scheduler +
+  proof) never mutate. **status** reports absent / ready / consistent / POSTURE DRIFT / MISMATCH (stored password does not
+  authenticate, or none stored) and never mutates. A corrupt file, one written for another role or another profile is
+  refused with a closed message; nothing is rewritten or regenerated; its content is never echoed.
+
+**`scripts/run-api-local.ps1` (section 5e).** Effective polling is resolved WITHOUT new configuration semantics, in the
+API's own precedence: `-DisableOdooPolling` → false; else an inherited `Odoo__PollingEnabled` (`true` / `false`, any
+other value REFUSED); else `appsettings.Development.json` over `appsettings.json` (the launcher runs Development); else
+false. In both modes an inherited `ConnectionStrings__Scheduler` / `ORQENTRA_PG_SCHEDULER_PASSWORD` is stripped.
+**Polling off:** the tool is never invoked, the store never read, the scheduler database never contacted, no scheduler
+connection exists — a missing, corrupt or stale credential cannot stop the API. **Polling on:** the tool's
+`verify-login` runs in a child with no owner credential; any failure (tool missing, credential missing / corrupt /
+stale / foreign, wrong database, no V043, posture drift, database unreachable) stops the launcher BEFORE the API child
+exists, with no fallback identity; on success the password is loaded, the connection string
+`Host;Port;Database;Username=orqentra_scheduler;Password` is assembled (never printed), set in the process environment
+immediately before `dotnet` starts and removed in `finally`. `ConnectionStrings__Postgres` stays the `orqentra_api`
+string. `Odoo__PollingEnabled` is exported to the child as the resolved value. `-ValidateOnly` reports presence and the
+username only. New parameters: `-SchedulerCredentialStoreDir`, `-SchedulerPostgresContainer`, and two test seams
+(`-SchedulerCredentialTool`, `-DotnetCommand`).
+
+**Disposable proof — `scripts/test-scheduler-credential-harness.ps1`: 98 / 98** (labelled `postgres:16-alpine`, own
+network, no published port; main database at V042 → V043; a V042-only and an empty side database; two organizations,
+five connectors with catalog-valid declarations; registered in the declaration-fixture gate): refusal on V042, on the
+V042-only database, with an unwritable store and with a failed ALTER (no password, no file); exact provisioning with the
+role / grant / policy / RLS surface byte-identical; a second provision refused; verify-role / verify-login / status
+consistent and non-mutating (verifier hash and file hash unchanged); the harness's own scram login reads 5 rows of 2
+organizations and is denied 9 forbidden operations; **drift matrix (18), each refused by verify-login and restored:**
+SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE, REPLICATION, INHERIT, membership, ownership, policy missing / PUBLIC / wrong
+role, FORCE RLS off, RLS off, table-level SELECT, extra column, write grant, history grant, schema CREATE; a password
+changed behind the store refused by verify-login / verify-role and reported by status, the store unchanged; rotation
+converges and the old password is refused; interrupted promotion reported then converged; a failed post-provision proof
+fails loudly; corrupt, foreign-role and API-tool cross-use refused; no temp / pending / plaintext left; `orqentra_validate`
+provisioned beside it with a different password, file and tool, neither password authenticating the other role;
+**launcher (stub Vault, fake `dotnet`):** Polling on + exact credential → the child holds `ConnectionStrings__Scheduler`
+for `orqentra_scheduler` (SHA-256 equal to the expected string) beside the unchanged `orqentra_api` connection, no raw
+password variable, polling `true`, and the calling session retains neither; refusal BEFORE the child for missing,
+corrupt, stale, wrong database, V042 database, broad grant, BYPASSRLS and unreachable database; Polling off with an
+unreachable database and a corrupt store → the child starts with no scheduler connection.
+
+**Hermetic launcher tests — `scripts/test-run-api-local.ps1`: 121 / 121** (21a–21s added: polling off by default; the
+spy tool never invoked; stray inherited secrets stripped and never printed; `-DisableOdooPolling` beats an inherited
+`true`; an invalid value refused; polling on → `verify-login` invoked and a failure refuses the launch; the real tool
+against an empty or corrupt store refuses without echoing it; a real Polling-off launch through the fake `dotnet`).
+
+**Guards — `SchedulerDatabaseAuthorityGuardTests`: 12** (SI-1's 10, re-aimed: the scheduler scripts are exactly the
+tool and the two harnesses; plus `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` and
+`SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration`). The remaining SI-1 scope guards are unchanged:
+fence throws, `OdooSchedulerService.cs` byte-identical, no runtime `orqentra_scheduler` / advisory lock /
+`ConnectionStrings:Scheduler`, `PollingEnabled` false, capabilities unchanged, D-SI-1 not implemented, V043 frozen, no
+V044.
+
+**Mutation probes — 21, all CAUGHT, every file restored byte-identically:**
+
+| mutation | catching test | result |
+|---|---|---|
+| scheduler password printed (tool) | `SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration` | CAUGHT, restored |
+| scheduler password printed (launcher) | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| connection string printed | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| plaintext credential committed (store file in repo) | `SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration` | CAUGHT, restored |
+| plaintext credential committed (password literal) | `SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration` | CAUGHT, restored |
+| credential stored in `.env` | `SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration` | CAUGHT, restored |
+| credential stored in appsettings | `NoSchedulerConnectionString_CredentialTool_OrPollingChange` | CAUGHT, restored |
+| credential imported from `.env` (launcher allowlist) | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| scheduler connection injected while Polling false | `Launcher_InjectsTheSchedulerConnection_… + test-run-api-local.ps1` | CAUGHT, restored |
+| credential decrypted while Polling false | `test-run-api-local.ps1 (spy tool invoked)` | CAUGHT, restored |
+| missing credential ignored while Polling true | `test-run-api-local.ps1 (launch not refused)` | CAUGHT, restored |
+| fallback to API DB identity | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| scheduler credential replaces API credential | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| parent environment retains scheduler connection | `Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity` | CAUGHT, restored |
+| V043 modified | `V043_IsFrozen_AndIsTheHighestMigration` | CAUGHT, restored |
+| V044 added | `V043_IsFrozen_AndIsTheHighestMigration + V039MigrationFreezeTests` | CAUGHT, restored |
+| enumeration fence opened | `TheCrossTenantEnumerationFence_IsStillAnUnconditionalThrow` | CAUGHT, restored |
+| leader lock runtime added | `NoRuntimeCode_NamesTheSchedulerIdentity_OrHoldsALeaderLock` | CAUGHT, restored |
+| D-SI-1 added | `PollingCapabilityAndDSI1_AreUnchanged` | CAUGHT, restored |
+| Polling default enabled | `NoSchedulerConnectionString_CredentialTool_OrPollingChange` | CAUGHT, restored |
+| Polling capability changed (Business Central) | `PollingCapabilityAndDSI1_AreUnchanged` | CAUGHT, restored |
+
+**Regression:** scheduler credential harness 98 / 98; launcher `test-run-api-local.ps1` 121 / 121; SI-1 scheduler authority harness 200 / 200; validate credential 101 / 0; API credential 15 / 0; ingest credential 47 / 0; `test-start-local-dev.ps1` 80 / 0; scheduler guards + declaration-fixture gate + Odoo scheduler fence 80 / 0; **full API aggregate 4244 passed / 0 failed / 451 env-gated skips** (SI-1's 4242 + the 2 new guards; includes V043 freeze / shape guards, the scheduler fence, H1b, startup / configuration). The first guard run caught two real issues, both fixed: the tool's INSERT denial probe was read as a connector seeder by the declaration-fixture gate (now spelled with a quoted identifier), and the tool's `SET ROLE orqentra_api` probe proved nothing on a cluster without that role (now `pg_read_all_data`).
+
+**Shared-5433 suites:** unchanged from SI-1 — the five harnesses that build databases on the shared local cluster
+(connector-config migration and rehearsal, IAM RLS, ingest RLS, MFA proof) still refuse at V043 until the separately
+authorized live bootstrap (SI-5); they were not run, and the behavior they would cover at V043 is covered by the SI-1
+authority harness (200) and this harness (98). No SI-2 suite uses that cluster.
+
+**D-SI-1 remains OPEN.** It did not block SI-2. **SI-3 — scheduler runtime wiring is BLOCKED until D-SI-1 is explicitly
+approved**, and then requires separate authorization.

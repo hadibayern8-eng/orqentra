@@ -242,8 +242,13 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > build databases on the shared local cluster (port 5433) refuse at V043 until the live bootstrap (SI-5); the disposable
 > harnesses pin `-target=042`. Full record: docs/06, "SI-1".
 >
-> **WHAT IS NEXT?** **SI-2 — scheduler credential + launcher.** **It requires separate, explicit authorization**, which
-> nothing here grants.
+> Then **SI-2 — scheduler credential + launcher — DONE + PUSHED** (2026-10-03, source + disposable only; commit `feat: add scheduler database credential tooling`). `scripts/scheduler-db-credential.ps1` (literal role `orqentra_scheduler`; actions status / load / provision-credential / rotate-password / verify-role / verify-login; 48-character CSPRNG password stored FIRST as a DPAPI CLIXML at `%USERPROFILE%\.orqentra-pg-scheduler.xml`, then `ALTER ROLE … PASSWORD` on stdin with statement logging off; refuses an absent role, any SI-1 posture drift and a database without V043; only the password changes; scram direct-login proof with denials) and the Polling-aware `scripts/run-api-local.ps1` (Polling off: the scheduler credential is never read, decrypted or contacted and `ConnectionStrings__Scheduler` is never set; Polling on: `verify-login` must pass in a child with no owner credential, else the API is NOT started and no other identity is substituted; the connection is set for the API child only and removed afterwards; `ConnectionStrings__Postgres` stays `orqentra_api`). Proven by `scripts/test-scheduler-credential-harness.ps1` (98 / 98, disposable) and
+> `scripts/test-run-api-local.ps1` (121 / 121). **`orqentra_scheduler` and its credential are NOT PROVISIONED live (no
+> `%USERPROFILE%\.orqentra-pg-scheduler.xml` exists); V043 is NOT APPLIED live; enumeration FENCED; Polling DISABLED, so
+> the launcher never touches the scheduler credential today.**
+>
+> **WHAT IS NEXT?** **D-SI-1 must be explicitly decided.** **SI-3 — scheduler runtime wiring is BLOCKED until D-SI-1 is
+> approved**, and then requires separate, explicit authorization, which nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** *(Updated 2026-10-03 by the E6 closeout.)* Real-development event-type
 > enforcement IS ACTIVE since E6 (V042, fence owner, F3 / F4 / F5, `orqentra_validate`, H1b admission, H1c guarded
@@ -433,7 +438,8 @@ Remaining platform scope: connector suites (ERP / collaboration / IT / industria
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
   SI-1 scheduler database authority                        DONE + PUSHED — V043 frozen in source, NOT applied live
-  SI-2 scheduler credential + launcher                     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+  SI-2 scheduler credential + launcher                     DONE + PUSHED — tooling only; credential NOT provisioned live
+  SI-3 scheduler runtime wiring                            BLOCKED until D-SI-1 is approved
   D-SI-1 enabled connectors at the gate                    OPEN — required before SI-3
 Add Connector frontend workflow                             NOT STARTED (not approved)
 ```
@@ -8573,8 +8579,10 @@ permissive placeholders.
     FROZEN) + grant script; harness 200 / 200; 10 guards; 24 + 2 mutation probes caught; regression green including
     Tenancy 392 / 0 and the full API aggregate 4242 / 0. V043 NOT APPLIED live; role NOT PROVISIONED live; no credential;
     enumeration FENCED; Polling DISABLED; D-SI-1 OPEN. Full record: docs/06, "SI-1".
-50. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-2 — scheduler credential + launcher.** D-SI-1 must be
-    decided before SI-3.
+50. **SI-2 — scheduler credential + launcher — DONE + PUSHED** (2026-10-03, source + disposable only; commit `feat: add scheduler database credential tooling`). `scripts/scheduler-db-credential.ps1` (literal role `orqentra_scheduler`; actions status / load / provision-credential / rotate-password / verify-role / verify-login; 48-character CSPRNG password stored FIRST as a DPAPI CLIXML at `%USERPROFILE%\.orqentra-pg-scheduler.xml`, then `ALTER ROLE … PASSWORD` on stdin with statement logging off; refuses an absent role, any SI-1 posture drift and a database without V043; only the password changes; scram direct-login proof with denials) and the Polling-aware `scripts/run-api-local.ps1` (Polling off: the scheduler credential is never read, decrypted or contacted and `ConnectionStrings__Scheduler` is never set; Polling on: `verify-login` must pass in a child with no owner credential, else the API is NOT started and no other identity is substituted; the connection is set for the API child only and removed afterwards; `ConnectionStrings__Postgres` stays `orqentra_api`). Harness 98 / 98; launcher tests 121 / 121; guards 12; 21 mutation probes caught;
+    full API aggregate 4244 / 0 failed. Credential NOT PROVISIONED live; V043 NOT APPLIED live; enumeration FENCED; Polling
+    DISABLED; D-SI-1 OPEN. Full record: docs/06, "SI-2".
+51. **BLOCKED — D-SI-1 must be explicitly approved first:** **SI-3 — scheduler runtime wiring.**
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

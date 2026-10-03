@@ -193,14 +193,102 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
 
         var launcher = File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "run-api-local.ps1"));
         launcher.Should().Contain("$env:Odoo__PollingEnabled    = 'false'");
-        launcher.Should().NotContain("Scheduler", "the launcher wiring is SI-2");
 
+        // SI-2: the scheduler scripts are exactly the credential tool and the two disposable harnesses.
         Directory.EnumerateFiles(Path.Combine(RepoRoot(), "scripts"), "*.ps1").Select(Path.GetFileName)
-            .Where(n => n!.Contains("scheduler", StringComparison.OrdinalIgnoreCase))
-            .Should().Equal(["test-scheduler-authority-harness.ps1"], "the only scheduler script in SI-1 is its disposable harness");
+            .Where(n => n!.Contains("scheduler", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal)
+            .Should().Equal(["scheduler-db-credential.ps1", "test-scheduler-authority-harness.ps1", "test-scheduler-credential-harness.ps1"],
+                "SI-2 adds only the credential tool and its disposable harness");
 
         foreach (var compose in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "infra", "docker"), "docker-compose*.yml"))
             File.ReadAllText(compose).Should().NotContain("orqentra_scheduler", "{0} gains no scheduler identity", Path.GetFileName(compose));
+    }
+
+    [Fact]
+    public void Launcher_InjectsTheSchedulerConnection_OnlyUnderPolling_WithNoFallbackIdentity()
+    {
+        var launcher = File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "run-api-local.ps1")).Replace("\r\n", "\n");
+
+        // The scheduler identity is the literal role; the connection string is built for it and nothing else.
+        launcher.Should().Contain("$SchedulerRole          = 'orqentra_scheduler'");
+        Regex.Matches(launcher, @"Username=\$SchedulerRole;").Count.Should().Be(1, "exactly one scheduler connection string is built");
+        launcher.Should().NotMatchRegex(@"(?i)Username=(orqentra_api|orqentra_dev|orqentra_validate|orqentra_ingest);Password=\$schedulerPassword",
+            "the scheduler password never pairs with another identity");
+        launcher.Should().NotMatchRegex(@"\$SchedulerConnectionString\s*=\s*\$pgConnectionString", "no fallback to the API identity");
+
+        // Built ONLY inside the polling-enabled branch, after verify-login, and injected into the child process scope only.
+        var enabled = launcher.IndexOf("if (-not $OdooPollingEnabled)", StringComparison.Ordinal);
+        enabled.Should().BeGreaterThan(0, "anti-vacuity: the polling branch must be found");
+        launcher.IndexOf("'-Action', 'verify-login'", StringComparison.Ordinal).Should().BeGreaterThan(enabled);
+        launcher.IndexOf("Username=$SchedulerRole;", StringComparison.Ordinal)
+            .Should().BeGreaterThan(launcher.IndexOf("'-Action', 'verify-login'", StringComparison.Ordinal), "the connection is built only after verification");
+        launcher.Should().Contain("foreach ($n in $SchedulerConnectionVar, $SchedulerPasswordVar) { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }",
+            "an inherited scheduler secret is stripped in both modes");
+        launcher.Should().NotMatchRegex(@"SetEnvironmentVariable\(\$SchedulerConnectionVar,[^)]*'(User|Machine)'\)", "never persisted beyond the process");
+        launcher.Should().Contain("The API was NOT started, and no other database identity is used in its place.");
+
+        // Never printed: no Write-Host line interpolates the scheduler password or connection string.
+        foreach (var line in launcher.Split('\n').Where(l => l.Contains("Write-Host", StringComparison.Ordinal)))
+        {
+            line.Should().NotContain("$schedulerPassword");
+            // Presence only: the connection string may appear solely as an if-condition, never as printed text.
+            line.Replace("if ($SchedulerConnectionString)", "", StringComparison.Ordinal).Should().NotContain("$SchedulerConnectionString");
+        }
+
+        // The normal API identity is assigned once, from its own connection string, and never from the scheduler's.
+        Regex.Matches(launcher, @"\$env:ConnectionStrings__Postgres\s*=").Count.Should().Be(1);
+        launcher.Should().Contain("$env:ConnectionStrings__Postgres = $pgConnectionString");
+        launcher.Should().NotMatchRegex(@"ConnectionStrings__Postgres[^\n]*\$Scheduler", "the scheduler connection never replaces the API one");
+
+        // Child-only: the process-scope value is removed in the launch block's finally, whatever the API's exit.
+        var final = Regex.Match(launcher, @"(?s)\nfinally \{\n(.*?)\n\}\nexit \$apiExitCode").Groups[1].Value;
+        final.Should().Contain("[Environment]::SetEnvironmentVariable($SchedulerConnectionVar, $null, 'Process')",
+            "the calling session must not retain the scheduler connection");
+
+        // The .env allowlist never imports a scheduler secret.
+        Regex.Match(launcher, @"(?s)\$AllowedEnvKeys = @\((.*?)\)").Groups[1].Value.Should().NotContainEquivalentOf("SCHEDULER");
+    }
+
+    [Fact]
+    public void SchedulerCredential_IsNeverPrinted_Committed_OrKeptInConfiguration()
+    {
+        var root = RepoRoot();
+        var tool = File.ReadAllText(Path.Combine(root, "scripts", "scheduler-db-credential.ps1")).Replace("\r\n", "\n");
+        tool.Should().Contain("$Role        = 'orqentra_scheduler'", "the role is a literal, never a parameter");
+        tool.Should().Contain("Export-Clixml", "the password is stored only as a DPAPI SecureString");
+        // Every interpolated message text: a password variable may appear only as an if-condition, never as text.
+        foreach (var line in tool.Split('\n').Where(l => Regex.IsMatch(l, @"Write-(Host|Output|Verbose|Warning|Information)|Stop-SchedulerTool\s")))
+            foreach (Match literal in Regex.Matches(line, @"""[^""]*"""))
+                literal.Value.Should().NotMatchRegex(@"\$(pw|old|stored|Password|OwnerPw|alter)\b(?!\s*\))",
+                    "the tool never prints a password: {0}", line.Trim());
+
+        // No credential file, secret assignment or literal scheduler connection string anywhere in the repository.
+        foreach (var file in RepositoryFiles(root))
+        {
+            Path.GetFileName(file).Should().NotStartWith(".orqentra-pg-scheduler", "a DPAPI store is never committed ({0})", file);
+            var ext = Path.GetExtension(file);
+            if (ext is not (".ps1" or ".json" or ".yml" or ".yaml" or ".env" or ".example" or ".md" or ".cs" or ".ts" or ".sql" or ".txt" or "")) continue;
+            if (Path.GetFileName(file) == nameof(SchedulerDatabaseAuthorityGuardTests) + ".cs") continue;   // holds the patterns themselves
+            var text = File.ReadAllText(file);
+            text.Should().NotMatchRegex(@"ORQENTRA_PG_SCHEDULER_PASSWORD\s*[=:]\s*['""]?[A-Za-z0-9_.~-]{8,}", "no scheduler password is committed ({0})", file);
+            text.Should().NotMatchRegex(@"Username=orqentra_scheduler;Password=(?!SENTINEL)[^$;\s]", "no literal scheduler connection string ({0})", file);
+        }
+
+        foreach (var env in Directory.EnumerateFiles(Path.Combine(root, "infra", "docker"), ".env*"))
+            File.ReadAllText(env).Should().NotContainEquivalentOf("SCHEDULER", "{0} holds no scheduler credential", Path.GetFileName(env));
+    }
+
+    private static IEnumerable<string> RepositoryFiles(string root)
+    {
+        var pending = new Stack<string>([root]);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            foreach (var file in Directory.EnumerateFiles(dir)) yield return file;
+            foreach (var sub in Directory.EnumerateDirectories(dir))
+                if (Path.GetFileName(sub) is not (".git" or "node_modules" or "bin" or "obj" or "dist" or ".vs" or "TestResults" or "coverage"))
+                    pending.Push(sub);
+        }
     }
 
     [Fact]
