@@ -199,9 +199,19 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > start the API or ingest outside the next authorized step: the API launcher builds F3, and an ingest restart is only
 > a resume of the pre-F4 image (valid ONLY while no barrier exists). Full record: docs/06, "E6-P2A".
 >
-> **WHAT IS NEXT?** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN** (NOT STARTED). **It
-> requires separate, explicit authorization**, which nothing here grants, and must follow the E6-P1 order (steps 9–12)
-> and gates. **P2C — F5 activation + the connector smoke — stays BLOCKED** until the barrier is captured and drained.
+> Then **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN — DONE** (2026-10-03). **THE
+> BARRIER IS CROSSED.** **LIVE STATE NOW:** V042 APPLIED; fence owner and inert F5 validate posture PROVISIONED;
+> **barrier CAPTURED + `BARRIER_DRAINED partitions=15 vacuous=12`** (`%USERPROFILE%\.orqentra-validate-raw-barrier.json`,
+> SHA-256 `95ce1450…8c6c` — the authoritative E6 boundary; never recapture, edit or delete it); **F4 ingest LIVE**
+> (`orqentra-ingest:local` = `1e4e5751…`); **IAM LIVE** (:3101) and **F3 API LIVE** (:5000), started in that order after
+> F4 was ready; scheduler disabled; **old pre-F5 validate RUNNING** (unchanged); **F5 NOT ACTIVE**; no connector smoke.
+> **The legacy pre-F4 ingest (`orqentra-ingest:pre-f4`) must NEVER run again in this cutover, and
+> `ingest-runtime.ps1 -Action rollback` is forbidden.** Failure posture: stop API + F4 ingest, keep the old validate,
+> preserve the barrier, fix forward. Full record: docs/06, "E6-P2B".
+>
+> **WHAT IS NEXT?** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END SMOKE + CUTOVER VERIFICATION** (NOT
+> STARTED). **It requires separate, explicit authorization**, which nothing here grants, and must follow the E6-P1
+> order (steps 13–17).
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
@@ -383,11 +393,11 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — database gate passed; barrier NOT captured
+           E6 real-development cutover        IN PROGRESS — barrier crossed + drained; F5 NOT active
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
              E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
-             E6-P2B barrier + F4 + F3 + drain NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-             E6-P2C F5 activation + smoke     BLOCKED — until the barrier is captured and drained
+             E6-P2B barrier + F4 + F3 + drain DONE — 2026-10-03, runtime-only (BARRIER_DRAINED; F4/F3 live)
+             E6-P2C F5 activation + smoke     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8502,9 +8512,15 @@ permissive placeholders.
     epoch backfill exact (hash = documented declaration SHA); application-data fingerprint identical;
     `orqentra_validate` provisioned + verified (exact F5 posture), INERT. Live: V042 APPLIED; API DOWN; legacy ingest
     STOPPED; old validate RUNNING; F3/F4/F5 NOT DEPLOYED; barrier NOT CAPTURED. Full record: docs/06, "E6-P2A".
-45. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
-    OLD-VALIDATE DRAIN** (NOT STARTED). P2C (F5 activation + connector smoke) stays BLOCKED until the barrier is
-    captured and drained.
+45. **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN — DONE** (2026-10-03, at `0000ad1`;
+    runtime operation; documentation-only commit `docs: record event type barrier and fenced ingress gate`). One live
+    barrier captured under a proven quiescent state (15 partitions, file SHA-256 `95ce1450…8c6c`); F4 ingest activated
+    (`1e4e5751…`, ready 09:01:46Z); IAM started by the operator (human-gated Vault CONFIRM; healthy 09:08:45Z); F3 API
+    started alone with the reviewed sequence (healthy 09:13:12Z, `PollingEnabled=false`); no connector activity (P2A
+    fingerprint identical); `BARRIER_DRAINED partitions=15 vacuous=12`; old validate unchanged; F5 inert. Legacy ingest
+    return path CLOSED. Full record: docs/06, "E6-P2B".
+46. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
+    SMOKE + CUTOVER VERIFICATION** (NOT STARTED).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

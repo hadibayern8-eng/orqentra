@@ -158,9 +158,13 @@ documentation-only commits do not move the functional baseline.
 >   PROVISIONED (exact posture); **V042 APPLIED** (`-target=042`, head 042, validate clean); catalog, RLS, functions and
 >   epoch backfill exact; application data fingerprint identical; `orqentra_validate` role / F5 grants / credential
 >   PROVISIONED BUT INERT. API DOWN; old validate RUNNING; F3/F4/F5 NOT DEPLOYED; barrier NOT CAPTURED; no smoke.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
->   OLD-VALIDATE DRAIN.** F5 activation (P2C) and the connector smoke stay BLOCKED until the barrier is captured and
->   drained.
+> - **DONE (barrier crossed, 2026-10-03):** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE
+>   DRAIN.** Barrier captured 09:00:23Z (15 partitions; file SHA-256 `95ce1450…8c6c`) and `BARRIER_DRAINED
+>   partitions=15 vacuous=12`; F4 ingest live (`1e4e5751…`, ready 09:01:46Z) → IAM (09:08:45Z) → F3 API (09:13:12Z);
+>   old pre-F5 validate unchanged and draining; no connector activity. Legacy pre-F4 ingest STOPPED and FORBIDDEN; F5
+>   NOT ACTIVE; smoke NOT RUN.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
+>   SMOKE + CUTOVER VERIFICATION.**
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -318,11 +322,11 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — database gate passed; barrier NOT captured
+           E6 real-development cutover        IN PROGRESS — barrier crossed + drained; F5 NOT active
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
              E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
-             E6-P2B barrier + F4 + F3 + drain NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
-             E6-P2C F5 activation + smoke     BLOCKED — until the barrier is captured and drained
+             E6-P2B barrier + F4 + F3 + drain DONE — 2026-10-03, runtime-only (BARRIER_DRAINED; F4/F3 live)
+             E6-P2C F5 activation + smoke     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -5172,9 +5176,20 @@ permissive placeholders.
     → exact F5 posture, scram login, 11 denials. **Live: V042 APPLIED; fence owner and validate role / grants /
     credential PROVISIONED (validate INERT); API DOWN; legacy ingest STOPPED; old validate RUNNING (unchanged); F3 /
     F4 / F5 NOT DEPLOYED; barrier NOT CAPTURED; no smoke / sync / discovery.** Full record: docs/06, "E6-P2A".
-45. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
-    OLD-VALIDATE DRAIN** (NOT STARTED). P2C (F5 activation + connector smoke) stays BLOCKED until the barrier is
-    captured and drained.
+45. **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN — DONE** (2026-10-03, at `0000ad1`;
+    runtime operation; documentation-only commit `docs: record event type barrier and fenced ingress gate`). Hard
+    quiescence gate passed; `validate-runtime.ps1 -Action barrier-capture` → 15 partitions at 09:00:23.588Z, file
+    SHA-256 `95ce145040ebb5ffffdefd2550fdbd3eabe046e7e90beb43d5ea78b7d1018c6c` (integrity hash `bafb2f2e…3d72`),
+    offsets = pre-capture log-ends; `ingest-runtime.ps1 -Action activate` → F4 image `1e4e5751…0339`, ready
+    09:01:46Z, anonymous 401, no history access, raw offsets unchanged; IAM started by the operator
+    (`start-local-dev.ps1 -SkipDockerStack -SkipFrontend`, human-gated CONFIRM; the orchestrator's 150 s port wait
+    expired before IAM finished building, so it never reached its API step) — healthy 09:08:45Z; F3 API started
+    alone via `api-token` + `api-db-credential load` + `run-api-local.ps1 -IamBaseUrl http://127.0.0.1:3101` — healthy
+    09:13:12Z, F3 literal in the binary, `PollingEnabled=false`. Order F4 → IAM → API proven. P2A data fingerprint
+    identical (no connector activity); `BARRIER_DRAINED partitions=15 vacuous=12`; old validate unchanged (same
+    container, same group member); F5 inert. Full record: docs/06, "E6-P2B".
+46. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
+    SMOKE + CUTOVER VERIFICATION** (NOT STARTED).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

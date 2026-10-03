@@ -493,6 +493,19 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   characters, `ErrorActionPreference = 'Stop'` on a native command) surfaced on a harmless `info` call and were fixed
   before any migrating call.
 
+### Live activation gates (E6-P2B)
+
+- **Prove the running binary, not just the health endpoint.** F4: the fence module inside the running image; F3: the
+  `X-Orqentra-Event-Type-Fence` literal searched as UTF-16 bytes at BOTH alignments in the freshly built DLL (an
+  even-offset-only decode missed it on the first check).
+- **Ordering is proven from timestamps of readiness**, not from command order: F4 ready 09:01:46Z < IAM healthy
+  09:08:45Z < API healthy 09:13:12Z.
+- **A "failed" orchestrator is not a failed service.** `start-local-dev.ps1` reported IAM as failed after its 150 s
+  port wait while IAM was still building; IAM's own log proved it started. Read the service's log and probe it before
+  re-running anything that mints credentials.
+- **No-activity is proven with the same fingerprint as the database gate** (identical 19 components after API start),
+  plus unchanged raw / DLQ offsets and the same consumer-group member id.
+
 ### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
 
 - **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**

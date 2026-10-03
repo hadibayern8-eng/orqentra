@@ -871,6 +871,13 @@ rotate-password | verify-role`):
   (`%USERPROFILE%\orqentra-backups`) and contains the database's data — treat it with the database's sensitivity;
   only its size and SHA-256 are recorded. Every credential (owner, Flyway, restore container) was read or generated in
   memory, forwarded to docker by name, and never printed.
+- **E6-P2B (2026-10-03, DONE): the barrier is crossed.** F4 ingest is live with its S5 authentication intact (anonymous
+  `POST /v1/events` → 401) and no history privilege; the F3 API is live with the scheduler disabled and no fence value in
+  its logs. The Vault IAM runtime token is human-gated (`mfa-transit` requires a typed CONFIRM) — the operator ran it;
+  automation must never answer that prompt. The barrier artifact holds only cluster id, topic pattern, group and
+  offsets (no broker address, no credential). Forbidden for the rest of E6: starting `orqentra-ingest:pre-f4` or
+  `:pre-s5` (`ingest-runtime.ps1 -Action rollback`), which would reintroduce an unfenced — and for `pre-s5`
+  unauthenticated — producer.
 - **H1d (DONE in committed source; the real-development fleet scan has since PASSED, 2026-10-02):** the fleet coverage
   preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
   READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —

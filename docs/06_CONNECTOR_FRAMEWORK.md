@@ -10454,3 +10454,81 @@ stays forbidden. The provisioned `orqentra_validate` is inert (no running servic
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE
 DRAIN** (E6-P1 order steps 9–12). F5 activation (P2C) and the connector smoke stay BLOCKED until the barrier is
 captured and drained.
+
+## E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN (DONE — BARRIER CROSSED)
+
+*Operational, separately authorized, 2026-10-03, at `0000ad1` (documentation-only record).*
+
+**Live state now:** V042 APPLIED; fence owner PROVISIONED; F5 `orqentra_validate` role / grants / credential
+PROVISIONED BUT INERT; **barrier CAPTURED + `BARRIER_DRAINED`**; **legacy pre-F4 ingest STOPPED and FORBIDDEN for the
+rest of this cutover attempt**; **F4 ingest DEPLOYED + READY**; **IAM RUNNING + READY**; **F3 API DEPLOYED + READY**;
+scheduler DISABLED; **old pre-F5 validate RUNNING + READY** (unchanged); **F5 NOT ACTIVE**; connector smoke, sync,
+backfill and discovery NOT RUN.
+
+**Sequence and evidence.**
+
+1. **Preconditions (read only):** `0000ad1` = `origin/main` = remote, 0/0, clean; migrations and the runtime /
+   barrier tools byte-identical to HEAD. Flyway 042, 0 failed, no V043; fence owner exact (owns the 5 functions, no
+   relation, no membership); `orqentra_validate` exact F5 column grants, no table-level grant; credential status
+   `consistent`; old validate `e486208d…` started 07:42:33Z with no `POSTGRES_*`, ready; no barrier artifact. (The
+   stopped legacy container shows `Exited (137)`: P2A's `compose stop` reached its 10 s grace and killed it; with the API
+   down it had no work.)
+2. **Hard quiescence gate:** nothing listening on 3001 / 5000 / 3010 / 3101; no API, IAM or node process; 0 running
+   containers for the ingest service or from `orqentra-ingest:local` / `:pre-f4`; 0 database sessions; scheduler only
+   inside the stopped API. Kafka cluster `0HiIGPWVTGef2LFn6Qw9Gg`, the 5 raw topics × 3 partitions, group
+   `orqentra-validate` Stable with 1 member; committed = log-end `erp/0` 185, `erp/1` 630, `erp/2` 183 (lag 0); 12
+   empty partitions with no committed offset.
+3. **The ONE live barrier:** `scripts/validate-runtime.ps1 -Action barrier-capture` → `BARRIER_CAPTURED partitions=15`
+   at **2026-10-03T09:00:23.588Z** → `%USERPROFILE%\.orqentra-validate-raw-barrier.json` (2,511 bytes). **File SHA-256
+   `95ce145040ebb5ffffdefd2550fdbd3eabe046e7e90beb43d5ea78b7d1018c6c`; internal integrity hash
+   `bafb2f2e349eed4776fce753ba29a2aa1b419fe22d2c3c1693502b6265a23d72`.** Parsed with the committed
+   `parseBarrierArtifact`: integrity OK, cluster / pattern / group exact, 15 partitions whose barrier offsets equal the
+   pre-capture log-ends exactly (`erp` 185 / 630 / 183, every other partition 0; `erp/1` log-start 609); no secret-like
+   field. Immediate `barrier-status`: `BARRIER_DRAINED partitions=15 vacuous=12`. **From this moment the legacy-ingest
+   return path is CLOSED.**
+4. **F4 ingest:** `scripts/ingest-runtime.ps1 -Action activate` (09:01:33–09:01:46Z) → `/health` 200, anonymous
+   `POST /v1/events` 401 (`WWW-Authenticate: Bearer`). Running image `sha256:1e4e5751a83950f628b51df52702cc92129fd5a4d3f364cd2ea54dcd51450339`
+   (`orqentra-ingest:local`; its layers came from the build cache of the identical E6-P1 rehearsal build — only
+   documentation changed between `e55c5bb` and HEAD), container started 09:01:41.86Z, healthy, ready, one replica;
+   `dist/events/event-type-fence.js` and the generation-reading binding lookup present; `POSTGRES_USER=orqentra_ingest`;
+   no startup error (the only warning is the tool's own anonymous probe). `orqentra_ingest` reads the generation
+   through its existing table SELECT and has NO history access. `orqentra-ingest:pre-f4` (`c8a17210…`) and `:pre-s5`
+   remain as references only; nothing runs from them. Raw log-end offsets unchanged after F4 started.
+5. **IAM:** started by the operator through `scripts/start-local-dev.ps1 -SkipDockerStack -SkipFrontend` in an
+   interactive terminal, because `bootstrap-local.ps1 -Action mfa-transit` is deliberately human-gated (`Type CONFIRM`)
+   — the agent never answers that prompt. The orchestrator reported "Nothing bound port 3101 within 150s" (the IAM
+   build took ~2.6 min) and stopped BEFORE its API step; IAM itself completed startup and has answered `/v1/health` 200
+   since **09:08:45.748Z** (node PID 8888 on 127.0.0.1:3101). Re-running the orchestrator was avoided: it would mint a
+   new IAM Vault token under the running IAM.
+6. **F3 API:** started on its own with the reviewed sequence in ONE detached process (a scratch wrapper, not
+   committed): `. bootstrap-local.ps1 -Action api-token -VaultAddress http://127.0.0.1:8210`; `. api-db-credential.ps1
+   -Action load`; `run-api-local.ps1 -Port 5000 -VaultAddress http://127.0.0.1:8210 -IamBaseUrl http://127.0.0.1:3101`
+   (the launcher loads the JWT public key and the service principal's API half itself and builds HEAD). OrqentraApi.dll
+   built 09:13:06.68Z; `dotnet` PID 9944 started 09:13:07.43Z, listening on 127.0.0.1:5000; **`/health` 200 at
+   09:13:12.04Z**, `/health/ready` 200; the binary carries the F3 `X-Orqentra-Event-Type-Fence` literal and
+   `ConnectorEventTypeFence`; log: `Odoo scheduler disabled (Odoo:PollingEnabled = false)`, empty stderr, no fence
+   identifier logged; one `orqentra_api` session on the V042 database.
+7. **Ordering pin:** F4 ready 09:01:46Z → IAM healthy 09:08:45Z → API healthy 09:13:12Z. **F4 was ready before the F3
+   API existed.**
+8. **No connector activity:** the P2A 19-component application-data fingerprint (connectors, declaration digest,
+   discovery, audit, sync runs / checkpoints / claims, Odoo sync state, Flyway, runtime roles / grants) is IDENTICAL
+   after IAM + API started; raw log-ends unchanged; `orqentra.dlq.pipeline` 0 / 0 / 226 unchanged; every connector
+   still at the epoch generation with one history row.
+9. **Drain:** final `barrier-status` → **`BARRIER_DRAINED partitions=15 vacuous=12`** (3 partitions with explicit
+   committed offsets ≥ barrier, 12 vacuous by the tool's own rule, 0 below the barrier, 0 unexpected). Group Stable,
+   the same member id as in E6-P1 (`orqentra-validate-c68e3806…`), committed = log-end 185 / 630 / 183, lag 0. Artifact
+   hash unchanged. No seek, reset, manual commit, dummy event or barrier edit.
+10. **F5 inert:** `orqentra_validate` posture and credential still `consistent`; the only validate container is the old
+    one (no `POSTGRES_*`, same start time); no F5 process exists.
+
+**Failure posture from now on (fix forward only):** stop the API and `docker compose … stop orqentra-ingest`, keep the
+old validate running, preserve the barrier artifact and V042. Never start `orqentra-ingest:pre-f4`, never run
+`ingest-runtime.ps1 -Action rollback`, never recapture / edit / delete the barrier, never reset the validate group's
+offsets.
+
+**Runtime processes (local development, detached):** IAM — wrapper PID 16104, node PID 8888, log
+`logs/local-dev/iam.out.log`; API — wrapper PID 6640, dotnet PID 9944, log `logs/local-dev/api-e6p2b.out.log`
+(untracked).
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END SMOKE +
+CUTOVER VERIFICATION** (E6-P1 order steps 13–17).
