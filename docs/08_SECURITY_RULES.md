@@ -878,6 +878,14 @@ rotate-password | verify-role`):
   offsets (no broker address, no credential). Forbidden for the rest of E6: starting `orqentra-ingest:pre-f4` or
   `:pre-s5` (`ingest-runtime.ps1 -Action rollback`), which would reintroduce an unfenced — and for `pre-s5`
   unauthenticated — producer.
+- **SI-1 — scheduler database authority (DONE 2026-10-03; NOT provisioned or applied live).** The approved authority
+  now exists in source: `orqentra_scheduler_bootstrap.sql` (refuses SUPERUSER / BYPASSRLS / CREATEDB / CREATEROLE /
+  REPLICATION / NOLOGIN / membership / ownership / any privilege outside the approved surface; never sets or reads a
+  password), V043 (the one role-scoped SELECT policy; refuses a missing or privileged role and a non-owner identity) and
+  `orqentra_scheduler_grants.sql` (exact four columns; refuses a drifted role or policy topology). Proven on disposable
+  PostgreSQL with real denials of every other column and table and every write, and with the API's tenant view
+  byte-identical before and after. Static guards forbid BYPASSRLS, SECURITY DEFINER, a password, a membership and any
+  extra grant in all three files. Until SI-2 / SI-3 the role has no credential and no runtime code uses it.
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,

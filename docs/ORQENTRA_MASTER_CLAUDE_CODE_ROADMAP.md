@@ -178,8 +178,14 @@ documentation-only commits do not move the functional baseline.
 >   persisted object (the policy) is required — migration number NOT reserved. Open decision D-SI-1 (disabled
 >   connectors at the gate). **IMPLEMENTATION NOT STARTED; `ListAllEnabledBySourceSystemAsync` FENCED;
 >   `Odoo:PollingEnabled = false`.** Record: docs/06, "Connector Scheduler Identity".
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority** (operator role
->   bootstrap + grant script, the prerequisite-first policy migration, a disposable real-PostgreSQL authority harness).
+> - **DONE + PUSHED (2026-10-03, source + disposable only):** **SI-1 — scheduler database authority.** Operator
+>   bootstrap `orqentra_scheduler_bootstrap.sql` (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION
+>   NOINHERIT, no password / membership / ownership); **V043** `orqentra_scheduler_fleet_select` (PERMISSIVE FOR SELECT TO
+>   `orqentra_scheduler` USING true; SHA-256 `bbd64487…266d`, FROZEN, prerequisite-first); grant script (exactly
+>   `connectors(id, organization_id, source_system, enabled)`); disposable harness 200 / 200; 10 guards; 24 + 2 mutation
+>   probes caught; full API aggregate 4242 / 0 failed. **V043 NOT APPLIED live; `orqentra_scheduler` NOT PROVISIONED
+>   live; no scheduler credential; enumeration FENCED; Polling DISABLED; D-SI-1 OPEN (required before SI-3).**
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-2 — scheduler credential + launcher.**
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -346,7 +352,9 @@ Event-type workstream
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
-  SI-1 scheduler database authority                        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+  SI-1 scheduler database authority                        DONE + PUSHED — V043 frozen in source, NOT applied live
+  SI-2 scheduler credential + launcher                     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+  D-SI-1 enabled connectors at the gate                    OPEN — required before SI-3
 Add Connector frontend workflow                             NOT STARTED (not approved)
 
 Developer tooling (outside Item 11):
@@ -5233,8 +5241,22 @@ permissive placeholders.
     readiness scoped to `PollingEnabled = true`; Polling = descriptor ∧ enabled ∧ verified. New persisted object
     required (policy) — number not reserved. Decision D-SI-1 (enabled at the gate) needs approval before SI-3. Slices
     SI-1 … SI-5. **Implementation NOT STARTED; fence closed; Polling disabled.**
-49. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority.** The Add Connector
-    frontend workflow remains NOT STARTED (not approved).
+49. **SI-1 — SCHEDULER DATABASE AUTHORITY — DONE + PUSHED** (2026-10-03, on `15757e0`; commit `feat: add scheduler
+    database authority`). `infra/docker/postgres/operator/orqentra_scheduler_bootstrap.sql` (exact role, refuses
+    dangerous drift, normalizes only INHERIT, tolerates an SI-2 password, ends with the posture contract);
+    `migrations/postgresql/V043__scheduler_enumeration_policy.sql` (SHA-256
+    `bbd644872fc3b685ddcda3344a7384ce98464ab0bd48f6ab083eede5b2fa266d`, FROZEN: non-owner refused, contract byte-for-byte,
+    V016 topology asserted, one `PERMISSIVE FOR SELECT TO orqentra_scheduler USING (true)` policy, post-asserted);
+    `infra/docker/postgres/operator/orqentra_scheduler_grants.sql` (requires both policies + forced RLS; exactly CONNECT,
+    USAGE, SELECT on four `connectors` columns). Proof: `scripts/test-scheduler-authority-harness.ps1` 200 / 200 (no-role
+    and wrong-role refusal, exact role + one V043, 30 columns and 29 tables denied by real probes, API / ingest views
+    identical before / after, policy / grant / role mutation matrices); `SchedulerDatabaseAuthorityGuardTests` 10;
+    24 static + 2 harness mutation probes caught; regression F2a 71, V042 214, H1d 32, F4 21, E1/F5 134, barrier 23, H1c
+    23 + Tenancy 392 / 0, E5 76, full API aggregate 4242 / 0 failed / 451 skips. Seven disposable harnesses pinned to
+    `-target=042`; the five 5433-cluster harnesses refuse at V043 until SI-5 (V042 precedent). **Nothing provisioned or
+    applied live; enumeration FENCED; Polling DISABLED; D-SI-1 OPEN.** Full record: docs/06, "SI-1".
+50. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-2 — scheduler credential + launcher.** D-SI-1 must be
+    decided before SI-3. The Add Connector frontend workflow remains NOT STARTED (not approved).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

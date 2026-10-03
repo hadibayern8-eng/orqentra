@@ -122,7 +122,8 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
         Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__"))
             .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(42, "V042 is the highest migration: no V043 exists");
+            .Max().Should().Be(43, "V043 (Connector Scheduler Identity SI-1, the scheduler policy) is the highest migration; "
+                + "it names no fence object (this scan proves it)");
 
         var sources = new[] { "services", "tools", "packages", "infra", "migrations" }
             .Select(d => Path.Combine(RepoRoot(), d))

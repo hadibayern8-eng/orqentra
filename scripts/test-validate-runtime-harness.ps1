@@ -255,7 +255,7 @@ services:
     Check 'the committed F2a bootstrap created the fence owner' ((OwnerSql ([IO.File]::ReadAllText($Bootstrap))).Exit -eq 0)
     $env:FLYWAY_PASSWORD = $OwnerPw
     $fw = & docker run --rm -e FLYWAY_PASSWORD --network $net -v "$RepoRoot\migrations\postgresql:/flyway/sql:ro" flyway/flyway:10 `
-        "-url=jdbc:postgresql://postgres:5432/orqentra" "-user=$Owner" '-connectRetries=10' 'migrate' 2>&1 | Out-String
+        "-url=jdbc:postgresql://postgres:5432/orqentra" "-user=$Owner" '-connectRetries=10' '-target=042' 'migrate' 2>&1 | Out-String
     Remove-Item Env:FLYWAY_PASSWORD
     Check 'Flyway V001 -> V042 applied (no V043)' ($fw -notmatch '(?m)^ERROR' -and (OwnerSql 'SELECT max(version) FROM flyway_schema_history WHERE success;').Out -eq '042')
     $seed = OwnerSql @"

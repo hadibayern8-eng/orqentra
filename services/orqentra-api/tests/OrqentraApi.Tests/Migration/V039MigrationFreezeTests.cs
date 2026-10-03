@@ -60,7 +60,8 @@ public sealed class V039MigrationFreezeTests
     /// <c>V041__event_type_declaration_seed_repair.sql</c> (data-only, owns the untouched V018 seed). The
     /// ordered successor sequence is now exactly V040 then V041; V040 keeps its frozen pin here, and V041
     /// is pinned by its own <c>V041MigrationTests</c>. The original reason for asserting the whole sequence
-    /// still holds: a V043 or higher, a placeholder, or a renamed V040/V041/V042 all fail this test.
+    /// still holds: a V044 or higher, a placeholder, or a renamed V040/V041/V042/V043 all fail this test (V043, the
+    /// scheduler enumeration policy, is pinned by its own SchedulerDatabaseAuthorityGuardTests).
     /// </para>
     ///
     ///
@@ -88,11 +89,12 @@ public sealed class V039MigrationFreezeTests
     /// </para>
     /// </summary>
     [Fact]
-    public void V039_IsFollowedOnlyByTheFrozenV040AndTheApprovedV041AndV042()
+    public void V039_IsFollowedOnlyByTheFrozenV040AndTheApprovedV041V042AndV043()
     {
         const string v040 = "V040__odoo_rls_policy_normalisation.sql";
         const string v041 = "V041__event_type_declaration_seed_repair.sql";
         const string v042 = "V042__event_type_fence_persistence.sql";
+        const string v043 = "V043__scheduler_enumeration_policy.sql";
 
         var successors = Directory
             .GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
@@ -101,9 +103,10 @@ public sealed class V039MigrationFreezeTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
 
-        successors.Should().Equal([v040, v041, v042],
+        successors.Should().Equal([v040, v041, v042, v043],
             "exactly V040 (Item 11, O5), V041 (the event-type declaration seed repair) and V042 (the event-type fence "
-            + "persistence, H1c-F2) may follow V039, and nothing may be reserved beyond them — no V043 or higher, no placeholder");
+            + "persistence, H1c-F2) and V043 (the scheduler enumeration policy, Connector Scheduler Identity SI-1) may follow "
+            + "V039, and nothing may be reserved beyond them — no V044 or higher, no placeholder");
 
         // FROZEN pin. V040 was applied to real development on 2026-09-24 and its checksum is recorded
         // in flyway_schema_history, so the file is immutable from that moment. Any correction is V041+.

@@ -170,7 +170,7 @@ try {
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flywayArgs = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                     '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
-                    "-url=jdbc:postgresql://${PgContainer}:5432/$Db", "-user=$Owner", '-connectRetries=10', 'migrate')
+                    "-url=jdbc:postgresql://${PgContainer}:5432/$Db", "-user=$Owner", '-connectRetries=10', '-target=042', 'migrate')
     $flywayOut = & docker @flywayArgs 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway chain applied without error' ($flywayOut -notmatch '(?m)^ERROR')

@@ -293,7 +293,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     $env:FLYWAY_PASSWORD = $OwnerPw
     $flyway2 = @('run', '--rm', '-e', 'FLYWAY_PASSWORD', '--network', $Network,
                  '-v', "$RepoRoot\migrations\postgresql:/flyway/sql:ro", 'flyway/flyway:10',
-                 "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner", '-connectRetries=10', 'migrate')
+                 "-url=jdbc:postgresql://${Container}:5432/$Db", "-user=$Owner", '-connectRetries=10', '-target=042', 'migrate')
     $flywayOut2 = & docker @flyway2 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway V042 applied without error' ($flywayOut2 -notmatch '(?m)^ERROR')

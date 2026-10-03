@@ -120,7 +120,8 @@ try {
     Write-Host '=== 0. Pre-flight (real development is never contacted) ===' -ForegroundColor Cyan
     foreach ($f in $Bootstrap, $GrantFile, $V042, $TestProj) { Check "present: $(Split-Path -Leaf $f)" (Test-Path -LiteralPath $f) }
     Check 'V042 is the frozen bytes' ((Get-FileHash -LiteralPath $V042 -Algorithm SHA256).Hash.ToLowerInvariant() -eq $V042Sha)
-    Check 'no V043 exists' (-not (Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V043*'))
+    # V043 (the Connector Scheduler Identity policy) exists since SI-1; this harness pins its chain to V042.
+    Check 'nothing beyond V043 exists (V044)' (-not (Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V044*'))
     if ($script:Failures -gt 0) { throw 'Pre-flight failed.' }
     Remove-Disposable
 
@@ -148,7 +149,7 @@ try {
     Check 'the committed F2a bootstrap created the fence owner' ($boot.ExitCode -eq 0) $boot.Output
     $env:FLYWAY_PASSWORD = $OwnerPw
     $fw = & docker run --rm -e FLYWAY_PASSWORD --network $Network -v "$RepoRoot\migrations\postgresql:/flyway/sql:ro" flyway/flyway:10 `
-        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' 'migrate' 2>&1 | ForEach-Object { "$_" } | Out-String
+        "-url=jdbc:postgresql://${Container}:5432/$Db" "-user=$Owner" '-connectRetries=10' '-target=042' 'migrate' 2>&1 | ForEach-Object { "$_" } | Out-String
     $env:FLYWAY_PASSWORD = $null
     Check 'Flyway applied without error' ($fw -notmatch '(?m)^ERROR')
     Check 'disposable head is V042' ((Q 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '042')

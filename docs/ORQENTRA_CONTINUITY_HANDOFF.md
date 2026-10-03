@@ -232,9 +232,18 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > product-wide change) is open. **Implementation NOT STARTED; `ListAllEnabledBySourceSystemAsync` stays FENCED;
 > `Odoo:PollingEnabled = false`.** Full design: docs/06, "Connector Scheduler Identity".
 >
-> **WHAT IS NEXT?** **SI-1 — scheduler database authority** (operator role bootstrap + grant script, the
-> prerequisite-first policy migration, a disposable authority harness). **It requires separate, explicit
-> authorization**, which nothing here grants.
+> Then **SI-1 — SCHEDULER DATABASE AUTHORITY — DONE + PUSHED** (2026-10-03, source + disposable only): the operator
+> bootstrap for `orqentra_scheduler`, **V043** (`orqentra_scheduler_fleet_select`, role-scoped `FOR SELECT … USING (true)`,
+> SHA-256 `bbd64487…266d`, FROZEN, prerequisite-first) and the exact four-column grant script, proven by
+> `scripts/test-scheduler-authority-harness.ps1` (200 / 200) and `SchedulerDatabaseAuthorityGuardTests`. **V043 is NOT
+> APPLIED to real development (head V042); `orqentra_scheduler` is NOT PROVISIONED live; no scheduler credential exists;
+> `ListAllEnabledBySourceSystemAsync` is still FENCED; `Odoo:PollingEnabled = false`; D-SI-1 is OPEN (required before
+> SI-3).** Any database migrated to the latest version now needs the scheduler bootstrap first: the five harnesses that
+> build databases on the shared local cluster (port 5433) refuse at V043 until the live bootstrap (SI-5); the disposable
+> harnesses pin `-target=042`. Full record: docs/06, "SI-1".
+>
+> **WHAT IS NEXT?** **SI-2 — scheduler credential + launcher.** **It requires separate, explicit authorization**, which
+> nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** *(Updated 2026-10-03 by the E6 closeout.)* Real-development event-type
 > enforcement IS ACTIVE since E6 (V042, fence owner, F3 / F4 / F5, `orqentra_validate`, H1b admission, H1c guarded
@@ -255,7 +264,7 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > **DB / MIGRATION STATE?** Real development's migration head is **V042** (event-type fence persistence, SHA-256
 > `5eca2401…5225`, Flyway checksum `-525464683`, applied 2026-10-03 by E6-P2A, forward-only); **V041**
 > (`b28eac28…3f38`, checksum `2139402412`) and **V040** (`b216879a…c440`) are frozen applied history beneath it. The
-> next migration number would be V043 — not reserved. `orqentra_ingest` exists with exactly `CONNECT`, `USAGE`
+> next migration in source is **V043** (Connector Scheduler Identity SI-1, `bbd64487…266d`, FROZEN, NOT applied to real development); the next free number is V044 — not reserved. `orqentra_ingest` exists with exactly `CONNECT`, `USAGE`
 > on `public` and `SELECT` on `connectors` (committed S2 script, provisioned by the S5 cutover);
 > `orqentra_event_type_fence` (NOLOGIN owner) and `orqentra_validate` (exact F5 posture, INERT) exist since E6-P2A.
 >
@@ -423,7 +432,9 @@ Event-type workstream
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
-  SI-1 scheduler database authority                        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+  SI-1 scheduler database authority                        DONE + PUSHED — V043 frozen in source, NOT applied live
+  SI-2 scheduler credential + launcher                     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+  D-SI-1 enabled connectors at the gate                    OPEN — required before SI-3
 Add Connector frontend workflow                             NOT STARTED (not approved)
 ```
 
@@ -8557,7 +8568,13 @@ permissive placeholders.
     pool, enumeration method deleted from the API repository, trusted hand-off to the gate + H1b, advisory leader
     lock, DPAPI credential, readiness scoped to Polling, truthful Polling. New persisted object (policy) required;
     number not reserved. D-SI-1 open. Slices SI-1 … SI-5. Implementation NOT STARTED.
-49. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority.**
+49. **SI-1 — SCHEDULER DATABASE AUTHORITY — DONE + PUSHED** (2026-10-03, on `15757e0`; commit `feat: add scheduler
+    database authority`). Bootstrap + V043 (SHA-256 `bbd644872fc3b685ddcda3344a7384ce98464ab0bd48f6ab083eede5b2fa266d`,
+    FROZEN) + grant script; harness 200 / 200; 10 guards; 24 + 2 mutation probes caught; regression green including
+    Tenancy 392 / 0 and the full API aggregate 4242 / 0. V043 NOT APPLIED live; role NOT PROVISIONED live; no credential;
+    enumeration FENCED; Polling DISABLED; D-SI-1 OPEN. Full record: docs/06, "SI-1".
+50. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-2 — scheduler credential + launcher.** D-SI-1 must be
+    decided before SI-3.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

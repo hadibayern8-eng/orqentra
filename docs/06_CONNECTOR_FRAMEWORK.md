@@ -10812,3 +10812,98 @@ reported while the scheduler is refused; enumeration failure reported as an empt
 | **SI-3 — scheduler runtime** | delete `ListAllEnabledBySourceSystemAsync`; the candidate source on the scheduler pool; startup posture check; leader lock; tenant hand-off; D-SI-1 implementation; outcome categories; capability truthfulness | SI-1, SI-2, **D-SI-1 approved** | `PollingEnabled = true` by default; any change to manual semantics beyond D-SI-1 |
 | **SI-4 — disposable end-to-end** | two tenants, two scheduler replicas, full pipeline, every mutation probe | SI-3 | real development |
 | **SI-5 — real-development cutover** | the rollout above | SI-4 + separate authorization | — |
+
+### SI-1 — SCHEDULER DATABASE AUTHORITY (DONE + PUSHED; NOT APPLIED / NOT PROVISIONED LIVE)
+
+*Implementation slice, 2026-10-03, on `15757e0`. Source, disposable PostgreSQL and documentation only — real
+development was not contacted. **V043 is created and FROZEN in source but NOT APPLIED to real development;
+`orqentra_scheduler` is NOT PROVISIONED live; no scheduler credential exists; `ListAllEnabledBySourceSystemAsync` stays
+an unconditional throw; `Odoo:PollingEnabled` stays `false`; D-SI-1 stays OPEN.***
+
+**Audit (pinned before writing).** `connectors` is owned by the migration identity, RLS ENABLED + FORCED, one policy:
+V016 `tenant_isolation` — PERMISSIVE, FOR ALL, `TO PUBLIC`, USING and WITH CHECK
+`organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid`. Runtime grants:
+`orqentra_api` (its committed matrix, table-level on `connectors`), `orqentra_ingest` (table-level SELECT on
+`connectors`), `orqentra_validate` (F5 column SELECT); schema `public` CREATE is not granted to runtime roles. Operator
+convention: role bootstrap and role-scoped privileges are operator scripts, never Flyway; a migration that depends on a
+role asserts it prerequisite-first (V042 / F2a).
+
+**Delivered.**
+
+| File | What it is |
+|---|---|
+| `infra/docker/postgres/operator/orqentra_scheduler_bootstrap.sql` | Creates `orqentra_scheduler` when absent — **LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT**, no password, no membership, no grant, owns nothing. On an existing role it REFUSES NOLOGIN, SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE, REPLICATION, any membership either way, any ownership, and any explicit privilege outside the approved surface (CONNECT on this database, USAGE on `public`, SELECT on the four columns); INHERIT is the one normalized drift. A password is tolerated and never read (SI-2 sets it). One transaction; idempotent; ends with the delimited **SCHEDULER ROLE POSTURE CONTRACT**. |
+| `migrations/postgresql/V043__scheduler_enumeration_policy.sql` | **SHA-256 `bbd644872fc3b685ddcda3344a7384ce98464ab0bd48f6ab083eede5b2fa266d`, FROZEN.** `SET LOCAL lock_timeout = '5s'`; refuses a non-owner identity; embeds the bootstrap's contract byte-for-byte (absent / wrong role → refused before any object); requires RLS ENABLED + FORCED and exactly the V016 `tenant_isolation` policy; creates **`orqentra_scheduler_fleet_select ON public.connectors AS PERMISSIVE FOR SELECT TO orqentra_scheduler USING (true)`**; post-asserts its exact shape, two policies, RLS still forced. No role, grant, table, function, trigger, index or data change; no fence object. |
+| `infra/docker/postgres/operator/orqentra_scheduler_grants.sql` | Requires the exact role (posture, no membership, owns nothing) and the exact V043 + V016 policies with RLS forced; then `GRANT CONNECT` (current database), `GRANT USAGE ON SCHEMA public`, `REVOKE CREATE`, `REVOKE ALL` on all tables / sequences / functions in `public`, and **`GRANT SELECT (id, organization_id, source_system, enabled) ON public.connectors`**; post-verifies the exact matrix (no table-level privilege, no other column, no write, no other relation, no sequence). Normalizing and idempotent; one transaction. |
+| `scripts/test-scheduler-authority-harness.ps1` | Disposable real-PostgreSQL proof (below). |
+| `SchedulerDatabaseAuthorityGuardTests` (+ four re-aimed pins) | Static guards (below). |
+
+**Rollout order (future, SI-5):** bootstrap → Flyway V043 → grant script → (SI-2) credential.
+
+**Disposable proof — `scripts/test-scheduler-authority-harness.ps1`: 200 / 200 checks** (labelled `postgres:16-alpine`,
+no published port, per-run passwords, the committed F2a / API / ingest / validate operator scripts applied unmodified,
+two organizations with Odoo enabled + disabled and Business Central enabled + disabled):
+- **A** no role → Flyway REFUSES V043; still V042; no V043 history row; no policy.
+- **B** V043 refuses SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE, REPLICATION, INHERIT, NOLOGIN, membership (member and
+  granted), an owned table and an owned function — nothing created; the real Flyway path refuses a BYPASSRLS role;
+  V043 run as `orqentra_api` (non-owner) is refused.
+- **C** bootstrap: exact posture, no password, owns nothing, holds nothing; idempotent (same oid); SUPERUSER / BYPASSRLS
+  / CREATEDB / CREATEROLE / REPLICATION / NOLOGIN / membership / ownership / unrelated grant drift refused with nothing
+  changed; INHERIT normalized; a password tolerated. The grant script refuses before V043. Flyway applies exactly V043
+  once; a second migrate applies nothing.
+- **D / E** grants → exactly the four SELECT columns, CONNECT, USAGE without CREATE, no sequence; bootstrap + grants
+  re-run idempotently; every runtime role's grants and posture byte-identical.
+- **F** as the literal `orqentra_scheduler` LOGIN over scram: all 5 rows / 2 organizations / the disabled and Business
+  Central rows, with AND without a tenant context; the future SI-3 filter (`odoo` ∧ `enabled`) yields 2; **all 30 other
+  connector columns DENIED** one by one (including `configuration`, `credential_ref`, `event_type_definitions`,
+  `event_type_fence_generation`); `SELECT *` DENIED; **all 29 other tables DENIED** (history, sync runs, discovery,
+  audit, …); INSERT / UPDATE / DELETE / TRUNCATE on `connectors`, writes to `audit_log` and the history, `CREATE TABLE`,
+  `SET ROLE orqentra_api` DENIED; nothing written.
+- **G** `orqentra_api` sees exactly what it saw before V043 (no context → 0 rows; organization A → only A's three);
+  `orqentra_ingest` likewise; the API cannot `SET ROLE orqentra_scheduler`; no membership exists; the validate F5 grant
+  script still passes.
+- **H** the policy is `r | permissive | {orqentra_scheduler} | true | no WITH CHECK`, excludes PUBLIC and every runtime
+  role; two policies; RLS forced; `tenant_isolation` byte-identical to before V043.
+- **I** non-vacuity: a PUBLIC policy WOULD let `orqentra_api` read all 5 rows. Policy mutations (PUBLIC, `+orqentra_api`,
+  `+orqentra_validate`, removed, FOR ALL, changed USING, an extra policy, `tenant_isolation` removed, NO FORCE, RLS
+  disabled) → the grant script refuses each, then passes after restore. Grant drift (table SELECT, extra column,
+  `configuration`, `credential_ref`, declaration, generation, INSERT, column UPDATE, DELETE, history SELECT, audit
+  SELECT, schema CREATE) → the bootstrap refuses each and the grant script normalizes each back to exact. Role drift
+  after V043 (BYPASSRLS, SUPERUSER, INHERIT, membership, ownership) → the grant script refuses each.
+
+**Static guards — `SchedulerDatabaseAuthorityGuardTests` (10):** V043 frozen at its hash and the highest migration;
+exactly the one role-scoped policy and no function / SECURITY DEFINER / role / grant / revoke / table / index / trigger /
+DML / RLS-disable / BYPASSRLS / fence object; the contract byte-identical to the bootstrap's; the bootstrap's exact
+`CREATE ROLE`, its only `ALTER ROLE … NOINHERIT`, no password / grant / definer / policy / ownership; the grant script's
+exact static grants and revokes, no secret column, BYPASSRLS, role or policy DDL; no other operator script names the
+role; and SI-1 scope — the fence still throws, `OdooSchedulerService.cs` byte-identical, no runtime reference to
+`orqentra_scheduler` / advisory locks / a `Scheduler` connection string, no scheduler credential tool or compose key,
+`PollingEnabled` false (appsettings, options default, launcher), Odoo / Business Central capabilities unchanged, and the
+ownership read still does not select `enabled` (D-SI-1 open). Re-aimed pins: `EventTypeFenceWiringGuardTests`,
+`EventTypeFenceRoleBootstrapGuardTests`, `EventTypeFencePersistenceGuardTests`, `V039MigrationFreezeTests` (V043 is the
+only successor of V042; no V044).
+
+**Mutation probes — all CAUGHT, every file restored byte-identically.** 24 static probes (V043: PUBLIC policy, BYPASSRLS,
+SECURITY DEFINER function, FOR ALL, table grant; bootstrap: BYPASSRLS, password, contract drift, membership; grants:
+`configuration`, table-level SELECT, write, history grant, policy check removed; another operator script granting the
+role; fence opened; scheduler runtime changed; `Scheduler` connection string; `PollingEnabled` true; advisory lock in
+runtime; D-SI-1 implemented; Business Central Polling; a V044; a scheduler credential tool). 2 harness probes: V043 `TO
+PUBLIC` → 14 harness failures (V043's own post-condition refuses it); the grant script adding `configuration` → 35
+failures (its own post-verification refuses it).
+
+**Harness pinning (V043 now needs its operator prerequisite).** The seven DISPOSABLE harnesses that migrated to "latest"
+and assert a V042 world now pin `-target=042` (declaration replacement, fleet coverage, ingest fence, validate contract
+RLS second stage, validate fence, validate runtime, fence persistence — including its `validate` calls); two of them
+re-aim their repository check to "no V044". The five harnesses that build databases on the shared local cluster
+(port 5433: connector-config migration and rehearsal, IAM RLS, ingest RLS, MFA proof) are unchanged and **refuse at V043
+until the separately authorized live bootstrap (SI-5)** — the same documented precedent as V042 before E6; creating the
+role on that cluster here would be live provisioning.
+
+**Regression (all disposable; real development untouched):** scheduler authority 200; F2a role 71; V042 persistence 214;
+H1d fleet coverage 32 (spec 11); F4 ingest fence 21; E1 / F5 validate grants 134; barrier + F4 → F5 23; H1c 23 (spec 18)
+with **every real-PostgreSQL Tenancy suite 392 passed / 0 failed** (11 env-gated skips, as at the H1 closeout); E5 compose
+runtime 76; **full API aggregate 4242 passed / 0 failed / 451 env-gated skips** (the H1 closeout's 4232 + the 10 new guards). The first aggregate run failed exactly one test — the declaration-fixture gate (`EveryFileThatSeedsAConnector_IsGated…`) correctly flagged the new harness as an unregistered connector seeder (its Business Central rows carried an Odoo type); the harness now seeds catalog-valid per-adapter declarations and is registered in `CatalogBackedFixtures` (5 rows), and both the gate and the harness (200 / 200) pass.
+
+**D-SI-1 remains OPEN** (refusing disabled connectors at the gate is a product-wide decision); it does not block SI-1 or
+SI-2 and must be resolved before SI-3. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-2 — scheduler credential +
+launcher.**

@@ -231,16 +231,18 @@ public sealed class EventTypeFenceWiringGuardTests
     }
 
     [Fact]
-    public void V042_IsUnchanged_AndNoV043Exists()
+    public void V042_IsUnchanged_AndOnlyTheSchedulerPolicyV043FollowsIt()
     {
         var migrations = Path.Combine(RepoRoot(), "migrations", "postgresql");
         Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(migrations, "V042__event_type_fence_persistence.sql"))))
             .ToLowerInvariant().Should().Be("5eca24010a0278c082f69197fee8ba7a411e31ccd169433d91da8eb6816b5225");
         // A .NET search pattern has no character classes ("V04[3-9]__*" matched nothing), so parse every version.
+        // Connector Scheduler Identity SI-1 added V043 (the role-scoped scheduler policy, pinned by
+        // SchedulerDatabaseAuthorityGuardTests); nothing touches the fence after V042, and nothing follows V043.
         Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__"))
             .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(42, "V042 is the highest migration: no V043 exists");
+            .Max().Should().Be(43, "V043 (the scheduler enumeration policy) is the highest migration: no V044 exists");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

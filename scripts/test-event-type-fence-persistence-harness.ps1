@@ -223,7 +223,7 @@ CREATE ROLE orqentra_fence_harness_parent NOLOGIN;
 
     Write-Host ''
     Write-Host '=== 3. V042 refuses without a safe prerequisite (fail closed, nothing created) ===' -ForegroundColor Cyan
-    $fw = Flyway $UpgradeDb @('migrate')
+    $fw = Flyway $UpgradeDb @('-target=042', 'migrate')
     Check 'missing fence owner: V042 is REFUSED' ($fw -match 'Prerequisite role orqentra_event_type_fence does not exist') (FlywayError $fw)
     Check 'missing fence owner: head stays V041 and no fence object exists' ((Head) -eq '041' -and (Q $NoFenceObjectsSql) -eq '0')
 
@@ -236,7 +236,7 @@ CREATE ROLE orqentra_fence_harness_parent NOLOGIN;
             @{ Name = 'a runtime role made its member'; Make = "CREATE ROLE $Role NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT; GRANT $Role TO orqentra_api"; Pattern = 'has a role membership' }
         )) {
         $null = Run $case.Make
-        $fw = Flyway $UpgradeDb @('migrate')
+        $fw = Flyway $UpgradeDb @('-target=042', 'migrate')
         Check "unsafe fence owner ($($case.Name)): V042 is REFUSED" ($fw -match $case.Pattern) (FlywayError $fw)
         Check "unsafe fence owner ($($case.Name)): head stays V041, no fence object" ((Head) -eq '041' -and (Q $NoFenceObjectsSql) -eq '0')
         $null = Run "REVOKE $Role FROM orqentra_api; REVOKE orqentra_fence_harness_parent FROM $Role; DROP ROLE $Role;"
@@ -255,12 +255,12 @@ CREATE ROLE orqentra_fence_harness_parent NOLOGIN;
     Write-Host ''
     Write-Host '=== 4. Bootstrap, then V042 (the approved prerequisite-first order) ===' -ForegroundColor Cyan
     Check 'the prerequisite has the exact F2a posture' ((Q $PostureSql) -eq $ExactPosture)
-    $fw = Flyway $UpgradeDb @('migrate')
+    $fw = Flyway $UpgradeDb @('-target=042', 'migrate')
     Check 'V041 -> V042 upgrade succeeds' ($fw -match 'now at version v042' -and $fw -notmatch '(?m)^ERROR') (FlywayError $fw)
     Check 'head is V042' ((Head) -eq '042')
-    $fw2 = Flyway $UpgradeDb @('migrate')
+    $fw2 = Flyway $UpgradeDb @('-target=042', 'migrate')
     Check 'second migrate is a no-op' ($fw2 -match 'is up to date\. No migration necessary' -and $fw2 -notmatch 'Migrating schema')
-    $fwv = Flyway $UpgradeDb @('validate')
+    $fwv = Flyway $UpgradeDb @('-target=042', 'validate')
     Check 'flyway validate passes' ($fwv -match 'Successfully validated' -and $fwv -notmatch '(?m)^ERROR')
     Check 'existing connector rows are byte-identical apart from the new column' ((Q 'SELECT md5(string_agg((to_jsonb(c) - ''event_type_fence_generation'')::text, ''|'' ORDER BY id)) FROM connectors c') -eq $connectorsBefore)
 
@@ -538,10 +538,10 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA fence_harness_evil TO PUBLIC;
     Write-Host '=== 18. Fresh chain V001 -> V042 (prerequisite present) ===' -ForegroundColor Cyan
     $null = Run "CREATE DATABASE $FreshDb OWNER $Owner;" 'postgres'
     foreach ($f in Get-ChildItem -LiteralPath $InitDir -Filter '*.sql' | Sort-Object Name) { $null = Run ([IO.File]::ReadAllText($f.FullName)) $FreshDb }
-    $fresh = Flyway $FreshDb @('migrate')
+    $fresh = Flyway $FreshDb @('-target=042', 'migrate')
     Check 'fresh V001 -> V042 succeeds' ($fresh -match 'now at version v042' -and $fresh -notmatch '(?m)^ERROR') (FlywayError $fresh)
     Check 'fresh: head V042, seed connector at generation 1 with one current history row' ((Head $FreshDb) -eq '042' -and (Q "SELECT string_agg(c.event_type_fence_generation || ':' || (SELECT count(*) FROM $History h WHERE h.connector_id = c.id AND h.superseded_at IS NULL), ',') FROM connectors c" $FreshDb) -eq '1:1')
-    $fv = Flyway $FreshDb @('validate')
+    $fv = Flyway $FreshDb @('-target=042', 'validate')
     Check 'fresh: flyway validate passes' ($fv -match 'Successfully validated' -and $fv -notmatch '(?m)^ERROR')
     Check 'fresh: the fence owner posture is still exact' ((Q $PostureSql $FreshDb) -eq $ExactPosture)
 }

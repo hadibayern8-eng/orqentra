@@ -506,6 +506,23 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **No-activity is proven with the same fingerprint as the database gate** (identical 19 components after API start),
   plus unchanged raw / DLQ offsets and the same consumer-group member id.
 
+### SI-1 — scheduler database authority: what was proven and how (2026-10-03)
+
+- **Database authority is proven with the literal role over a real login**, column by column and table by table from
+  the catalog (30 other connector columns, 29 other tables — each a real `permission denied`), never from grant metadata
+  alone; and the other runtime roles' views are captured BEFORE the migration and compared AFTER it.
+- **A prerequisite-first migration is refusal-tested by running its exact bytes** inside a rolled-back transaction for
+  each bad role, and once end to end through Flyway; a non-owner identity is refused too.
+- **Operator scripts prove both halves of drift handling:** what they REFUSE (dangerous role drift, foreign policies)
+  and what they NORMALIZE (grant drift), each restored and re-verified.
+- **A new migration that needs an operator prerequisite moves every "migrate to latest" harness:** disposable ones pin
+  the previous head (`-target=042`, including `flyway validate`); shared-cluster ones refuse until the live bootstrap —
+  and the repository pins that asserted "no V043" were re-aimed explicitly, not deleted.
+- **A new harness that seeds connectors joins the declaration-fixture gate** with catalog-valid per-adapter
+  declarations (the gate caught the first version).
+- **PowerShell probe runners:** `$ErrorActionPreference = 'Continue'` around native commands, and ASCII anchors — Windows
+  PowerShell 5.1 reads a BOM-less script as ANSI, so non-ASCII anchors silently fail to match.
+
 ### Connector Scheduler Identity — required proofs (design, 2026-10-03; to be implemented in SI-1 … SI-4)
 
 - **Authority on real PostgreSQL**, two tenants: `orqentra_api` (with and without context) never sees another
