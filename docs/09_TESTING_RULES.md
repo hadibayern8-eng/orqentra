@@ -506,6 +506,25 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **No-activity is proven with the same fingerprint as the database gate** (identical 19 components after API start),
   plus unchanged raw / DLQ offsets and the same consumer-group member id.
 
+### Connector Scheduler Identity — required proofs (design, 2026-10-03; to be implemented in SI-1 … SI-4)
+
+- **Authority on real PostgreSQL**, two tenants: `orqentra_api` (with and without context) never sees another
+  tenant's connector; `orqentra_scheduler` sees exactly the four allowed columns of every tenant and is denied every
+  other column (`configuration`, `credential_ref`, `event_type_definitions`, `event_type_fence_generation`), `SELECT *`,
+  the declaration history, every other table, every write and `SET ROLE`; the policy is `FOR SELECT TO
+  orqentra_scheduler` only.
+- **Routing and execution:** each candidate re-enters the gate under its own organization; H1b refusal → Vault 0 /
+  source 0 / no run row; `trigger = 'scheduled'` persisted; no HTTP path can mint `Scheduled`; disappearance →
+  `DISAPPEARED`; the D-SI-1 enabled rule; Vault never before H1b.
+- **Multi-replica:** two scheduler instances on one database → exactly one ticks; the lock is released at tick end and
+  on connection loss.
+- **Fail-closed:** an enumeration failure is a failed tick, never an empty fleet; a missing / drifted scheduler
+  credential refuses the scheduler while the API stays ready; Polling is reported only when enabled + verified.
+- **Mutation probes** (each must be caught): fence reopened for `orqentra_api`; policy widened to PUBLIC; table-level
+  or secret-column SELECT for the scheduler; a scheduler write; tenant routing bypassed; H1b skipped for `Scheduled`;
+  `Scheduled` forgeable; disabled connectors enumerated; leader lock removed; Polling advertised while refused;
+  enumeration error reported as empty; Vault reached before H1b.
+
 ### End-to-end live smoke (E6-P2C / R1)
 
 - **A green sync is not an event proof.** The first controlled sync returned `succeeded` with 0 published (52 / 52

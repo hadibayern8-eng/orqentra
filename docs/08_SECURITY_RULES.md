@@ -878,6 +878,18 @@ rotate-password | verify-role`):
   offsets (no broker address, no credential). Forbidden for the rest of E6: starting `orqentra-ingest:pre-f4` or
   `:pre-s5` (`ingest-runtime.ps1 -Action rollback`), which would reintroduce an unfenced — and for `pre-s5`
   unauthenticated — producer.
+- **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
+  enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
+  `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,
+  NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT, no membership, owns nothing — with column SELECT on
+  exactly `connectors(id, organization_id, source_system, enabled)` and one `FOR SELECT TO orqentra_scheduler` RLS
+  policy; no write, no other relation, no secret, configuration, declaration or history column. **Rejected:**
+  BYPASSRLS for any runtime role; any cross-tenant grant or policy for `orqentra_api`; a SECURITY DEFINER enumeration
+  function (extra definer surface and a second instance of the `orqentra_migrator` ownership-transfer debt for no
+  material gain). The scheduler credential is DPAPI-stored, loaded into its own connection string only when Polling
+  is enabled, and is used for enumeration and the advisory leader lock only; every execution runs as `orqentra_api`
+  under the candidate's organization through the gate and H1b. Scheduler logs carry ids, source and a closed outcome
+  category only. Full threat model: docs/06, "Connector Scheduler Identity".
 - **E6-P2C / R1 (2026-10-03) — E6 DONE + VERIFIED.** F5 validate is live with ONLY the `orqentra_validate` posture
   (`contract_database_verified`; activation re-ran `verify-role` with 11 denials). The controlled smokes were run by the
   operator through a single-use wrapper: the account password (and any MFA code) was typed by the operator, the access

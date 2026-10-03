@@ -10626,3 +10626,189 @@ already dispatched; exactly one benign source edit and one retry produced the re
 **Standing constraints after E6:** never run `ingest-runtime.ps1 -Action rollback` or any pre-F4 / pre-S5 ingest image;
 never recapture or edit the barrier; never reset the validate group's offsets; V042 is forward-only (corrections are
 V043+); `validate-runtime.ps1 -Action rollback` restores the permissive pre-E3 validate and is an emergency action only.
+
+## Connector Scheduler Identity — CURRENT-STATE AUDIT + SECURITY DESIGN (DESIGN COMPLETE; IMPLEMENTATION NOT STARTED)
+
+*Design / audit / documentation slice, 2026-10-03, at `03dc57f`. No production code, test, script, SQL, migration,
+compose or configuration changed; real development was not contacted. **`ListAllEnabledBySourceSystemAsync` remains
+FENCED and `Odoo:PollingEnabled` remains `false`.** V043 is not reserved.*
+
+### 1. Current truth (audited from source)
+
+- **Host:** `OdooSchedulerService : BackgroundService`, registered in `OrqentraApiServiceRegistration`
+  (`services.Configure<OdooPollingOptions>(…"Odoo")`, `services.AddHostedService<OdooSchedulerService>()`) — it runs
+  INSIDE the `orqentra-api` process. The approved service inventory has no scheduler service, and `orqentra-api` is
+  inventoried at 3–20 replicas.
+- **Switch / cadence:** `Odoo:PollingEnabled` (default `false` in `OdooPollingOptions`, both appsettings files, and
+  forced `false` by `run-api-local.ps1`); `PollingIntervalMinutes` 5; a 15 s startup delay; ticks are sequential
+  (`await TickAsync` then `Task.Delay(interval)`), so one process never overlaps its own ticks; connectors within a
+  tick run in parallel (`Task.WhenAll`); shutdown cancels through `stoppingToken`; a missed tick is simply the next one
+  (no catch-up).
+- **Call chain:** timer → `TickAsync` → `IConnectorRepository.ListAllEnabledBySourceSystemAsync("odoo")` **→ throws
+  `NotSupportedException` (the fence; `PostgresConnectorRepository`, unconditional — no config, user or environment
+  check)** → [unreachable below this point] → per candidate: in-process `ActiveSyncs` guard →
+  `ConnectorExecutionContext.ForOrganization(record.OrganizationId, record.ConnectorId, actor null, provenance System)`
+  → `IOdooConnectorService.SyncNowAsync(context, Trigger = Scheduled)` → `ConnectorOperationOrchestrator.RunAsync` →
+  `ResolveOperationalAsync` (the ONE ownership read, under `app.current_organization_id`, `WHERE c.id = @id AND
+  c.organization_id = @org_id`) → NotFound / Blocked / eligible → source-system identity check → `FreezePlanAsync`
+  (read-only) → H1b `coverage.AdmitAsync` → `OdooSyncExecutor.ExecuteAsync` → process-wide per-connector
+  `SemaphoreSlim` (`Wait(0)`, skip) → Vault → Odoo → per-record claim (`odoo_synced_records`) → F3 fenced dispatch → F4
+  → raw Kafka → F5. Everything below enumeration is already the shared, H1b-admitted funnel.
+- **Identity today:** the scheduler has NO identity of its own. It would use the API repository, i.e. the
+  `orqentra_api` connection string (`ConnectionStrings:Postgres`, a new `NpgsqlConnection` per call, pooled by
+  connection string). No HTTP or JWT identity participates (provenance `System`, null actor). There is no trusted
+  organization id before enumeration — enumeration is precisely what produces it.
+- **Why tenant identity cannot enumerate:** `connectors` has RLS ENABLED + FORCED with the single policy
+  `tenant_isolation` (`organization_id = app.current_organization_id`, V016). `orqentra_api` is NOSUPERUSER /
+  NOBYPASSRLS and only ever sets ONE organization from a validated JWT, so a fleet query sees one tenant (or none
+  without context). Fleet enumeration needs a cross-tenant READ that ordinary request handling must never acquire —
+  that is the privilege boundary this frontier owns. (The interface comment on `ListAllEnabledBySourceSystemAsync`
+  still says "Requires BYPASSRLS on the database role in production"; that comment is wrong under this design and is
+  removed with the method in SI-3.)
+- **What the scheduler reads:** only `ConnectorId` and `OrganizationId` of each enumerated record (plus the
+  `source_system` / `enabled` filter). Configuration, `credential_ref`, declaration, health and discovery are all read
+  later, tenant-scoped, by the gate.
+- **Trigger provenance:** `ConnectorSyncTrigger` is closed (`Manual`, `Scheduled`); `Scheduled` is minted only in
+  `OdooSchedulerService`; both HTTP sync routes build `Manual` server-side (the generic route takes no body); the
+  trigger persists as `trigger = 'scheduled'` on run rows (`odoo_sync_runs`, `connector_sync_runs`).
+- **Enabled:** the gate's ownership read does NOT select `enabled`, and no execution layer checks it — only F4 ingest's
+  binding refuses a disabled connector (403 per dispatch). A manual sync of a disabled connector is admitted, reads
+  Vault and the source, then fails every dispatch.
+- **Deletion race:** the gate's NotFound maps to `KeyNotFoundException`; the scheduler logs "disappeared between
+  enumeration and execution" (distinct from a blocked skip) — no run row, no cross-tenant leak.
+- **Cross-process duplication:** the overlap lock is process-local (`static ConcurrentDictionary<Guid, SemaphoreSlim>`).
+  No advisory lock exists for connectors (the only one in the API is organization creation). Across processes,
+  `odoo_synced_records` claims (lease + token) stop duplicate dispatch of one record version and the
+  `odoo_model_sync_state` version CAS stops stale watermark writes — so duplicate runs are wasteful, not
+  data-corrupting. Nothing makes the scheduler a singleton: with 3–20 replicas every replica would tick.
+- **Capability truth:** Odoo's descriptor statically declares `ConnectorCapabilities.Polling` although enumeration is
+  fenced — **untruthful today**. Business Central declares no `Polling` (`SupportedTransportModes = {polling}` is
+  registration metadata only, explicitly not an execution capability) — truthful.
+
+### 2. Recommended architecture
+
+| Aspect | Decision |
+|---|---|
+| **Host** | Stays in `orqentra-api` (no new service — the inventory has none). The hosted service does nothing unless `Odoo:PollingEnabled = true`. |
+| **Service identity** | Dedicated PostgreSQL role **`orqentra_scheduler`** (repository convention `orqentra_<service>`): **LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT**, no membership in either direction, owns nothing. |
+| **DB authority** | **Option A — dedicated LOGIN role + column grants + ONE role-scoped RLS policy.** `CONNECT` on the database, `USAGE` (not CREATE) on `public`, column `SELECT` on exactly `connectors(id, organization_id, source_system, enabled)`; no other relation, no sequence, no write. A permissive policy `FOR SELECT TO orqentra_scheduler USING (true)` on `connectors` (policies OR together, so it widens ROWS for this role only; the column grant bounds COLUMNS; `tenant_isolation` is untouched and still governs every other role). |
+| **Rejected** | **B (SECURITY DEFINER enumeration function):** its only gain is a row filter over ids that are not secret, at the cost of an owner role, a definer surface (search_path, PUBLIC EXECUTE) and a second instance of the open `orqentra_migrator` ownership-transfer debt. **C (BYPASSRLS, or a cross-tenant grant / policy for `orqentra_api`):** rejected outright — it would hand fleet enumeration to every request path. **D (IAM service tokens):** an HTTP identity for API → ingest; it carries no database authority and does not apply. |
+| **Enumeration projection** | One parameterized statement: `SELECT organization_id, id FROM connectors WHERE source_system = @source AND enabled = true ORDER BY organization_id, id` (source is a server constant, `'odoo'`). Returns identities only. No configuration, `credential_ref`, declaration, generation, health or discovery data — the column grant makes reading them impossible. |
+| **Code shape** | A new `IConnectorSchedulerCandidateSource` with its own connection factory bound to a SEPARATE connection string (`ConnectionStrings:Scheduler` → a separate Npgsql pool). `ListAllEnabledBySourceSystemAsync` is DELETED from `IConnectorRepository` and both implementations, so the API repository cannot enumerate at all — the fence becomes structural (absence), not a throw. |
+| **Tenant routing** | Candidate `(organization_id, connector_id)` → both parsed as non-empty GUIDs (anything else is a fault, never skipped silently) → `ConnectorExecutionContext.ForOrganization(org, connector, actor null, System)` → the EXISTING `SyncNowAsync` → the gate's ownership read under `app.current_organization_id = org` with `WHERE id AND organization_id` (re-proves the binding; a mismatch is NotFound) → source-system identity check (ordinal, against the persisted value) → `FreezePlanAsync` → H1b → executor. **The tenant boundary changes exactly once: at the candidate hand-off; from there on the identity is `orqentra_api` + one trusted organization.** |
+| **Privileged use ends early** | `orqentra_scheduler` is used ONLY for the enumeration statement and the leader lock. It never reads secrets or configuration, never calls Vault or a source, never evaluates eligibility or coverage, never writes health or run rows, never dispatches. |
+| **H1b** | Remains the sole admission authority. No second eligibility path; no Vault or source work before H1b; the scheduler never calls a dispatcher. |
+| **Trigger** | `Scheduled` stays minted only by the scheduler; run rows (`trigger = 'scheduled'`, `System` provenance, null actor) are sufficient provenance — **no new audit action**. |
+| **Multi-replica** | **Session-level advisory leader lock** on the scheduler's dedicated connection: at each tick `pg_try_advisory_lock(<fixed scheduler namespace>, <fixed key per source system>)`; a replica that does not get it skips the tick (outcome `OVERLAP`); the holder releases it explicitly at tick end, and PostgreSQL releases it on connection loss or crash. No persisted state. The in-process `ActiveSyncs` guard and the executor's semaphore stay. Residual (pre-existing, not scheduler-specific): a manual run on one replica and a scheduled run on another may overlap — correctness is held by the per-record claims and the watermark CAS; the cost is duplicate source reads. |
+| **Polling semantics** | `Polling` means "this deployment can actually execute scheduled runs for this adapter". The descriptor flag means "the adapter has a scheduler implementation"; the capabilities response reports Polling only when descriptor ∧ `PollingEnabled` ∧ scheduler identity verified. Business Central stays without Polling (no scheduler; separate decision required). |
+| **Readiness** | Independent scope (option C). `PollingEnabled = false`: no scheduler credential required, nothing checked, API readiness unaffected. `PollingEnabled = true`: at startup the scheduler verifies its posture (`session_user = current_user = orqentra_scheduler`, no super / BYPASSRLS, exact column grants, no write, policy present, `connectors` RLS forced) BEFORE its first tick; on failure it refuses to run (fail closed, logged), reports `scheduler: refused` in readiness detail, and Polling is reported false — manual API traffic keeps working. |
+| **Credential** | DPAPI CurrentUser store `%USERPROFILE%\.orqentra-pg-scheduler.xml`, provisioned by a new committed tool modelled on `validate-db-credential.ps1` (status / load / provision-role / rotate-password / verify-role; role literal; refuses an existing role; committed grant script as the only privilege source). `run-api-local.ps1` loads it into `ConnectionStrings__Scheduler` ONLY when `Odoo__PollingEnabled = true`; never argv, never `.env`. |
+| **Migration** | **NEW PERSISTED DATABASE OBJECT REQUIRED:** the role-scoped `SELECT` policy on `connectors`. Delivered by a future migration (number NOT reserved) using the F2a / V042 **prerequisite-first** pattern: the operator bootstrap creates `orqentra_scheduler` with its exact posture; the migration asserts that posture and refuses on absence or drift, then creates the policy. Column grants live in the committed operator grant script (repository convention: role-scoped privileges are operator-applied, never by Flyway). |
+
+### 3. Decisions recorded
+
+- **D-SI-1 — enabled semantics (requires approval before SI-3; does NOT block SI-1 / SI-2).** Enumeration filters
+  `enabled = true`, but a connector disabled between enumeration and admission would still be admitted (the gate
+  ignores `enabled`) and would read Vault and the source before F4 refuses each dispatch. Recommended: extend the ONE
+  ownership read with `enabled` and refuse a disabled connector at the gate with a new closed reason — for BOTH
+  triggers. That changes manual-sync semantics product-wide (today a manual sync of a disabled connector runs), so it
+  is a separate approval. Fallback if refused: refuse `Scheduled` only. Until decided, the fence stays closed.
+- **D-SI-2 — configuration / verification race:** none to add. Enumeration is candidate discovery only; the gate is
+  authoritative at execution start, with the existing one-observation semantics (pending mutation, revision equality,
+  schema, credential).
+- **D-SI-3 — deletion:** keep the current mapping (NotFound → `KeyNotFoundException` → `DISAPPEARED`, warning, no run
+  row). Any other exception stays an error, never a skip.
+
+### 4. Failure semantics
+
+| Case | Behavior |
+|---|---|
+| Scheduler credential missing / posture wrong (`PollingEnabled = true`) | Scheduler refuses to start ticking; readiness detail `scheduler: refused`; Polling reported false; API unaffected. |
+| Enumeration database failure | Tick FAILS (`INFRASTRUCTURE_FAILED`, closed kind, no exception text); never "0 connectors", never a successful tick. A partial result is impossible by construction (one statement, fully read or failed). |
+| Leader lock not acquired | `OVERLAP` (another replica owns the tick); not an error. |
+| Invalid candidate (non-GUID) | Fault (`INFRASTRUCTURE_FAILED`) for that candidate; never routed. |
+| Tenant context / gate infrastructure failure | Error for that connector; nothing below runs. |
+| Connector deleted | `DISAPPEARED`. |
+| Gate / H1b refusal | `SKIPPED_BY_ADMISSION` (log only, no run row — the existing rule). |
+| Vault / source failure after admission | `SOURCE_FAILED` with the existing run row and health semantics. |
+| Shutdown | Cancellation propagates; the leader lock dies with its connection. |
+
+**Log fields (only):** source system, connector id, organization id (existing operational policy), outcome category
+(`ENUMERATED` count, `STARTED`, `SKIPPED_BY_ADMISSION`, `DISAPPEARED`, `OVERLAP`, `SOURCE_FAILED`,
+`INFRASTRUCTURE_FAILED`), run id where one exists. Never configuration, `credential_ref`, credentials, declarations,
+fence generations, source records or exception text.
+
+### 5. Least-privilege matrix (target)
+
+| Actor | Object | Operation | Tenant scope | Reason |
+|---|---|---|---|---|
+| `orqentra_api` | tenant tables (unchanged) | existing grants | ONE organization via `app.current_organization_id` | request handling AND every scheduled execution after hand-off |
+| `orqentra_api` | fleet `connectors` | — (none; `tenant_isolation` only) | — | must never enumerate |
+| `orqentra_scheduler` | `connectors(id, organization_id, source_system, enabled)` | SELECT (column) | ALL organizations (role-scoped policy) | candidate enumeration |
+| `orqentra_scheduler` | `pg_try_advisory_lock` / `pg_advisory_unlock` | EXECUTE (PUBLIC default) | n/a | leader lock |
+| `orqentra_scheduler` | anything else | — | — | no configuration, `credential_ref`, declaration, history, health, run, claim or write |
+| `orqentra_ingest` | unchanged (table SELECT on `connectors`, RLS) | SELECT | one organization per request | binding |
+| `orqentra_validate` | unchanged (F5 column grants) | SELECT | one organization per event | contract |
+| `orqentra_event_type_fence` | unchanged | — | — | V042 owner |
+| `orqentra_dev` (migration / operator) | role bootstrap, grant script, policy migration | DDL / GRANT | n/a | provisioning only |
+
+### 6. Threat model
+
+| Threat | Mitigation |
+|---|---|
+| Compromised request identity enumerates the fleet | `orqentra_api` gains nothing; the method no longer exists on its repository; the policy is `TO orqentra_scheduler` only. |
+| Leaked scheduler credential | Reads only four non-secret columns; no writes; no secrets; DPAPI-stored; rotation via `rotate-password`; revocation = drop the policy / revoke the column grant. |
+| SQL injection | One parameterized statement; source is a server constant; no SECURITY DEFINER, so no search_path attack surface. |
+| Forged organization | Organization comes only from the privileged enumeration result, never from input; the gate re-proves `(id, organization_id)` under RLS. |
+| Cross-tenant connector-id confusion | The gate's `WHERE id AND organization_id` under that tenant's RLS context; mismatch = NotFound. |
+| Source-system spoofing | Filter by constant + the orchestrator's ordinal persisted-source check. |
+| Duplicate execution across replicas | Advisory leader lock + in-process guards; record claims + watermark CAS for correctness. |
+| Disabled-connector race | D-SI-1. |
+| Scheduler enabled before posture is ready | Startup posture check fails closed; rollout enables Polling last. |
+| Polling claimed but not runnable | Effective capability = descriptor ∧ enabled ∧ verified (tests). |
+
+### 7. Rollout (future; nothing executed)
+
+1. Operator bootstrap of `orqentra_scheduler` (exact posture). 2. The policy migration (asserts the role). 3. The
+committed grant script (column grants). 4. `provision-role` / `verify-role` (credential). 5. Deploy the SI-3 build with
+`PollingEnabled = false` (scheduler inert; manual sync unchanged). 6. Verify posture, readiness detail and the
+capability report (Polling false). 7. Set `PollingEnabled = true` on ONE replica / instance; verify posture check and
+leader lock. 8. One controlled scheduled tick on real development (one connector, evidence as in E6). 9. Fleet-coverage
+gate.
+
+**Rollback:** `Odoo:PollingEnabled = false` + restart — scheduling stops; manual sync is untouched. Emergency: revoke
+the column grant or drop the role-scoped policy (enumeration then returns nothing for the scheduler — it fails closed,
+never widens). No data rollback: the scheduler writes nothing of its own.
+
+### 8. Permanent test matrix (for the implementation)
+
+- **Authority (real PostgreSQL, disposable):** `orqentra_api` with and without context cannot see other tenants'
+  connectors; `orqentra_scheduler` sees all tenants' four columns; it is denied `configuration`, `credential_ref`,
+  `event_type_definitions`, `event_type_fence_generation`, `SELECT *`, the history table, every other table, every
+  write, `SET ROLE`; catalog posture exact; the policy is `FOR SELECT TO orqentra_scheduler` and nothing else.
+- **Tenancy:** two organizations, several Odoo connectors each plus a Business Central one → exactly the enabled Odoo
+  identities, ordered; each execution re-enters the gate under its own organization; zero cross-tenant execution.
+- **Execution:** H1b refusal → Vault 0 / source 0 / no run row; `trigger = 'scheduled'` persisted exactly; no HTTP
+  path can produce `Scheduled` (guard); disappearance → `DISAPPEARED`; overlap skip; disabled race per D-SI-1.
+- **Multi-replica:** two scheduler instances against one database → exactly one ticks; the lock is released after
+  the tick and on connection kill.
+- **Capability:** Odoo Polling reported only when enabled + verified; Business Central never.
+- **Failure:** enumeration error → failed tick, not empty; missing credential → refused, API ready.
+- **Security / privacy:** credential and connection-string canaries absent from logs; BYPASSRLS / table-wide grant /
+  write grant on either role caught by posture guards.
+
+**Mutation probes (to be run, all must be caught):** fence reopened on `orqentra_api` (method restored or policy
+widened to PUBLIC); scheduler gets table-level SELECT; scheduler gets `configuration` / `credential_ref`; scheduler gets
+a write; tenant routing bypassed (scheduler executes with its own identity); H1b skipped for `Scheduled`; `Scheduled`
+accepted from a request; disabled connectors enumerated contrary to the final rule; leader lock removed; Polling
+reported while the scheduler is refused; enumeration failure reported as an empty fleet; Vault reached before H1b.
+
+### 9. Implementation slices (each keeps the fence closed until its prerequisites are verified)
+
+| Slice | Scope | Prerequisites | Forbidden |
+|---|---|---|---|
+| **SI-1 — scheduler database authority** | operator bootstrap + grant script for `orqentra_scheduler`; the prerequisite-first policy migration (number assigned then); disposable real-PostgreSQL authority / RLS / mutation harness | this design | any runtime code, credential tool, live provisioning |
+| **SI-2 — scheduler credential + launcher wiring** | DPAPI credential tool; `run-api-local.ps1` loads `ConnectionStrings__Scheduler` only when Polling is enabled; hermetic + disposable proofs | SI-1 | enabling Polling; live provisioning |
+| **SI-3 — scheduler runtime** | delete `ListAllEnabledBySourceSystemAsync`; the candidate source on the scheduler pool; startup posture check; leader lock; tenant hand-off; D-SI-1 implementation; outcome categories; capability truthfulness | SI-1, SI-2, **D-SI-1 approved** | `PollingEnabled = true` by default; any change to manual semantics beyond D-SI-1 |
+| **SI-4 — disposable end-to-end** | two tenants, two scheduler replicas, full pipeline, every mutation probe | SI-3 | real development |
+| **SI-5 — real-development cutover** | the rollout above | SI-4 + separate authorization | — |

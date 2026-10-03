@@ -170,8 +170,16 @@ documentation-only commits do not move the functional baseline.
 >   to ClickHouse; DLQ / 409 delta 0; fresh `fleet-coverage` exit 0 (COVERED 1); barrier unchanged + drained.
 > - **DONE + VERIFIED:** **E6 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER.** V042, the fence owner, F3, F4 and F5
 >   are LIVE in real development; legacy pre-F4 ingest retired; old validate inactive; scheduler disabled.
-> - **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity** (separate
->   security frontier, NOT STARTED). Not started by E6.
+> - **DESIGN COMPLETE (2026-10-03, documentation only):** **Connector Scheduler Identity — audit + security design.**
+>   Dedicated `orqentra_scheduler` LOGIN role (NOBYPASSRLS, NOINHERIT) with column SELECT on
+>   `connectors(id, organization_id, source_system, enabled)` and ONE role-scoped `FOR SELECT` RLS policy; a separate
+>   scheduler pool; identities only, then hand-off to the existing tenant-scoped gate + H1b; advisory leader lock for
+>   3–20 API replicas; Polling reported only when enabled + verified. SECURITY DEFINER and BYPASSRLS rejected. A new
+>   persisted object (the policy) is required — migration number NOT reserved. Open decision D-SI-1 (disabled
+>   connectors at the gate). **IMPLEMENTATION NOT STARTED; `ListAllEnabledBySourceSystemAsync` FENCED;
+>   `Odoo:PollingEnabled = false`.** Record: docs/06, "Connector Scheduler Identity".
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority** (operator role
+>   bootstrap + grant script, the prerequisite-first policy migration, a disposable real-PostgreSQL authority harness).
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -337,7 +345,8 @@ Event-type workstream
              E6-P2C-R1 source edit + retry    DONE — 1 Odoo edit + 1 retry: 2 fenced events end to end
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
-Connector Scheduler Identity (separate security frontier)   NOT STARTED
+Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
+  SI-1 scheduler database authority                        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Add Connector frontend workflow                             NOT STARTED (not approved)
 
 Developer tooling (outside Item 11):
@@ -5212,8 +5221,20 @@ permissive placeholders.
     and 409 delta 0; no fence / declaration / credential in logs; declaration and history unchanged; fresh
     `fleet-coverage` exit 0 (rows 1, COVERED 1); barrier `95ce1450…8c6c` unchanged + drained. Full record: docs/06,
     "E6-P2C" and "E6-P2C-R1".
-48. **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity** (separate
-    security frontier, NOT STARTED). The Add Connector frontend workflow remains NOT STARTED (not approved).
+48. **CONNECTOR SCHEDULER IDENTITY — CURRENT-STATE AUDIT + SECURITY DESIGN — DESIGN COMPLETE** (2026-10-03, at
+    `03dc57f`; documentation-only commit `docs: design connector scheduler identity`). Audit: the scheduler runs inside
+    `orqentra-api` (3–20 replicas), has no identity of its own, reads only `(organization_id, connector_id)` from
+    enumeration, and everything below the fence is already the shared H1b-admitted funnel; the overlap lock is
+    process-local and no singleton exists; the gate ignores `enabled`; Odoo's static `Polling` claim is untruthful.
+    Design: `orqentra_scheduler` (LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT)
+    with column SELECT on four `connectors` columns + one role-scoped SELECT policy (Option A; SECURITY DEFINER and
+    BYPASSRLS rejected); separate `ConnectionStrings:Scheduler` pool; `ListAllEnabledBySourceSystemAsync` deleted from
+    the API repository; trusted hand-off to the existing gate; session advisory leader lock; DPAPI credential tool;
+    readiness scoped to `PollingEnabled = true`; Polling = descriptor ∧ enabled ∧ verified. New persisted object
+    required (policy) — number not reserved. Decision D-SI-1 (enabled at the gate) needs approval before SI-3. Slices
+    SI-1 … SI-5. **Implementation NOT STARTED; fence closed; Polling disabled.**
+49. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority.** The Add Connector
+    frontend workflow remains NOT STARTED (not approved).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

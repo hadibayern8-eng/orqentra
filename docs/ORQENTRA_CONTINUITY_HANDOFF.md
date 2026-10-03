@@ -224,8 +224,17 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > constraints: never `ingest-runtime.ps1 -Action rollback` or a pre-F4 / pre-S5 ingest image; never recapture or edit
 > the barrier; never reset the validate group; V042 is forward-only. Full record: docs/06, "E6-P2C" / "E6-P2C-R1".
 >
-> **WHAT IS NEXT?** The next existing roadmap frontier is **Connector Scheduler Identity** (separate security
-> frontier, NOT STARTED). **It requires separate, explicit authorization**, which nothing here grants.
+> Then **CONNECTOR SCHEDULER IDENTITY — AUDIT + SECURITY DESIGN — DESIGN COMPLETE** (2026-10-03, documentation only):
+> a dedicated `orqentra_scheduler` LOGIN role (NOBYPASSRLS) with column SELECT on
+> `connectors(id, organization_id, source_system, enabled)` and one role-scoped SELECT RLS policy, its own pool,
+> identities-only enumeration handed to the existing tenant-scoped gate + H1b, an advisory leader lock for multiple
+> API replicas, and truthful Polling reporting. Decision D-SI-1 (should the gate refuse disabled connectors — a
+> product-wide change) is open. **Implementation NOT STARTED; `ListAllEnabledBySourceSystemAsync` stays FENCED;
+> `Odoo:PollingEnabled = false`.** Full design: docs/06, "Connector Scheduler Identity".
+>
+> **WHAT IS NEXT?** **SI-1 — scheduler database authority** (operator role bootstrap + grant script, the
+> prerequisite-first policy migration, a disposable authority harness). **It requires separate, explicit
+> authorization**, which nothing here grants.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** *(Updated 2026-10-03 by the E6 closeout.)* Real-development event-type
 > enforcement IS ACTIVE since E6 (V042, fence owner, F3 / F4 / F5, `orqentra_validate`, H1b admission, H1c guarded
@@ -413,7 +422,8 @@ Event-type workstream
              E6-P2C-R1 source edit + retry    DONE — 1 Odoo edit + 1 retry: 2 fenced events end to end
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
-Connector Scheduler Identity (separate security frontier)   NOT STARTED
+Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
+  SI-1 scheduler database authority                        NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Add Connector frontend workflow                             NOT STARTED (not approved)
 ```
 
@@ -8541,8 +8551,13 @@ permissive placeholders.
     one retry (run `3dc9b90d…`) → 2 events (template + variant 3), ingest 202 × 2, fence header present on both raw
     records, F5 validated both (generation-history index scan), downstream through ClickHouse, DLQ / 409 delta 0, no
     leakage, declaration / history unchanged, fresh `fleet-coverage` exit 0, barrier unchanged. Full record: docs/06.
-48. **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity**
-    (separate security frontier, NOT STARTED).
+48. **CONNECTOR SCHEDULER IDENTITY — AUDIT + SECURITY DESIGN — DESIGN COMPLETE** (2026-10-03, at `03dc57f`;
+    documentation-only commit `docs: design connector scheduler identity`). Option A (dedicated `orqentra_scheduler`
+    LOGIN role, four-column SELECT, one role-scoped SELECT policy; SECURITY DEFINER and BYPASSRLS rejected), separate
+    pool, enumeration method deleted from the API repository, trusted hand-off to the gate + H1b, advisory leader
+    lock, DPAPI credential, readiness scoped to Polling, truthful Polling. New persisted object (policy) required;
+    number not reserved. D-SI-1 open. Slices SI-1 … SI-5. Implementation NOT STARTED.
+49. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-1 — scheduler database authority.**
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream
