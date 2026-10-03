@@ -478,6 +478,21 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
   E6-P1 rehearsal's first run reported three false failures this way (the printed verdicts were correct) and passed
   only after the wrapper was fixed and the WHOLE rehearsal was rerun.
 
+### Live database gates (E6-P2A)
+
+- **A backup is a file until a restore proves it.** The pre-V042 dump was restored into a disposable container (no
+  published port) and the SAME safe fingerprint query run on both sides; only the role / grant components (not
+  restored by `--no-owner --no-privileges`) were excluded, and that exclusion was stated.
+- **Fingerprint application data, not secrets.** The P2A fingerprint covers non-secret connector control columns
+  (including `updated_at`), the declaration's digest and entry count, discovery / audit / sync counts and Flyway ≤ the
+  previous head — never configuration content — and was compared before and after the migration; the expected V042
+  additions are verified separately by catalog queries.
+- **Never exercise a trigger on live data to prove it.** V042's triggers were verified from the catalog and the
+  disposable rehearsal; the live declaration was not touched.
+- **Dry-check helper scripts before the live call.** Two helper defects (a single-element `switch` splatted as
+  characters, `ErrorActionPreference = 'Stop'` on a native command) surfaced on a harmless `info` call and were fixed
+  before any migrating call.
+
 ### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
 
 - **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**

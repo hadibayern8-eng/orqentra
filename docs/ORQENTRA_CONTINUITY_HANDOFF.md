@@ -190,10 +190,18 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > DEPLOYED legacy images passed 63/63. The exact P2 order, the stop / rollback boundaries and the FORBIDDEN actions
 > (notably `ingest-runtime.ps1 -Action rollback`, which restores the pre-AUTHENTICATION image) are in docs/06, "E6-P1".
 >
-> **WHAT IS NEXT?** **E6-P2 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER EXECUTION** (NOT STARTED). **It requires
-> separate, explicit authorization**, which nothing here grants, and must follow the E6-P1 order and gates. Until it
-> runs: V042 is NOT APPLIED; the fence owner and the F5 validate posture are NOT PROVISIONED; F3/F4/F5 are NOT
-> DEPLOYED; no raw-Kafka barrier is captured.
+> Then **E6-P2A — QUIESCE + BACKUP + V042 + INERT VALIDATE POSTURE — DONE** (2026-10-03, the first live-mutating E6
+> step). **LIVE STATE NOW: V042 APPLIED (head 042); `orqentra_event_type_fence` PROVISIONED; `orqentra_validate` role,
+> F5 grants and DPAPI credential PROVISIONED BUT INERT; API DOWN; legacy ingest STOPPED (container kept, image retained
+> as `orqentra-ingest:pre-f4`); old pre-E3 validate RUNNING, unchanged (`orqentra-validate:pre-e3` snapshot exists);
+> F3 / F4 / F5 NOT DEPLOYED; raw-Kafka barrier NOT CAPTURED; no connector smoke.** Pre-V042 backup
+> `%USERPROFILE%\orqentra-backups\orqentra-pre-v042-<ts>.dump` (SHA-256 `7ff3f198…3f26e`), restore-proven. Do NOT
+> start the API or ingest outside the next authorized step: the API launcher builds F3, and an ingest restart is only
+> a resume of the pre-F4 image (valid ONLY while no barrier exists). Full record: docs/06, "E6-P2A".
+>
+> **WHAT IS NEXT?** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE DRAIN** (NOT STARTED). **It
+> requires separate, explicit authorization**, which nothing here grants, and must follow the E6-P1 order (steps 9–12)
+> and gates. **P2C — F5 activation + the connector smoke — stays BLOCKED** until the barrier is captured and drained.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
 > deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
@@ -213,10 +221,12 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > **WHAT IS NOT STARTED?** Connector Scheduler Identity; the Add Connector frontend workflow (not
 > approved); connector suites beyond Odoo and Business Central; the downstream platform services.
 >
-> **DB / MIGRATION STATE?** Real development's migration head is **V041** (data-only, SHA-256
-> `b28eac28…3f38`, Flyway checksum `2139402412`, applied 2026-09-30); **V040** (`b216879a…c440`) is frozen
-> applied history beneath it. The next migration number would be V042 — not reserved. `orqentra_ingest` exists with exactly `CONNECT`, `USAGE`
-> on `public` and `SELECT` on `connectors` (committed S2 script, provisioned by the S5 cutover).
+> **DB / MIGRATION STATE?** Real development's migration head is **V042** (event-type fence persistence, SHA-256
+> `5eca2401…5225`, Flyway checksum `-525464683`, applied 2026-10-03 by E6-P2A, forward-only); **V041**
+> (`b28eac28…3f38`, checksum `2139402412`) and **V040** (`b216879a…c440`) are frozen applied history beneath it. The
+> next migration number would be V043 — not reserved. `orqentra_ingest` exists with exactly `CONNECT`, `USAGE`
+> on `public` and `SELECT` on `connectors` (committed S2 script, provisioned by the S5 cutover);
+> `orqentra_event_type_fence` (NOLOGIN owner) and `orqentra_validate` (exact F5 posture, INERT) exist since E6-P2A.
 >
 > **KNOWN DEBT?** The S1b carried items (IAM `sub`/`org`/`role` truthiness validation; the `JWT_EXPIRES_IN`
 > string/ms hazard; the duplicate `ARGON2_OPTIONS`; IAM lint unavailable; the `IDX10205` / `IDX10223`
@@ -228,7 +238,9 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > file is kept as dated history.)*
 **Previous checkpoints:** `d90d5c9` (Phase C+1-B), `770eee3` (Phase D6), `c6c05af` (PRE-D6; not part of the connector D-series), `7ba0891` (post-D5 security hardening, not part of the connector D-series), `da1e184` (Phase D5; the D5-C real-Odoo cutover followed as a runtime/database operation with no source commit), `da3958d` (Phase D4), `a49b24b` (Phase D3D-C), `25c868a` (Phase D3D-B), `8ec0c3c` (Phase D3C-C), `d37eb32` (Phase D3C-B), `77c2dcc` (Phase D3B), `29ad7ef` (Phase D2), `2010f01` (Phase D1), `e3e045a` (Phase D0), `d1c16f2` (Phase C2), `fcf64d1` (Phase C1), `c6c0d12` (Phase B), `6747337` (Phase A), `e3dc777` (local startup hardening).
 
-**REAL DEVELOPMENT DATABASE IS AT FLYWAY V041** (V041 applied 2026-09-30: data-only event-type
+**REAL DEVELOPMENT DATABASE IS AT FLYWAY V042** since E6-P2A (2026-10-03; V042 `5eca2401…5225`, checksum
+`-525464683`, FROZEN and forward-only). *(Superseded heading, kept as history: "AT FLYWAY V041".)* Beneath it:
+**V041** (V041 applied 2026-09-30: data-only event-type
 declaration seed repair, SHA-256 `b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38`, Flyway
 checksum `2139402412`, committed in `0523356`). Beneath it, six connector-era migrations are applied to
 `orqentra` and are **FROZEN FOREVER**:
@@ -371,9 +383,11 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — nothing mutated yet
+           E6 real-development cutover        IN PROGRESS — database gate passed; barrier NOT captured
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
-             E6-P2 cutover execution          NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
+             E6-P2B barrier + F4 + F3 + drain NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2C F5 activation + smoke     BLOCKED — until the barrier is captured and drained
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8480,8 +8494,17 @@ permissive placeholders.
     capture, ingest rollback = stop and fix forward; a legacy restart after capture retires the barrier; a validate
     publish error during the drain is a STOP. Still NOT APPLIED / NOT PROVISIONED / NOT DEPLOYED / NOT CAPTURED.
     Full record: docs/06, "E6-P1".
-44. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER
-    EXECUTION** (NOT STARTED).
+44. **E6-P2A — QUIESCE + BACKUP + V042 + INERT VALIDATE POSTURE — DONE** (2026-10-03, at `2a17209`; runtime
+    operation; documentation-only commit `docs: record event type cutover database gate`). Legacy ingest stopped and
+    quiescence proven; `pre-e3` / `pre-f4` references retained without restart; pre-V042 backup (552,949 bytes,
+    SHA-256 `7ff3f198…3f26e`) restore-proven in a disposable container; F2a owner bootstrap (idempotent, exact
+    posture); Flyway 10.22.0 `-target=042 migrate` once, pre/post validate clean; V042 catalog, RLS, functions and
+    epoch backfill exact (hash = documented declaration SHA); application-data fingerprint identical;
+    `orqentra_validate` provisioned + verified (exact F5 posture), INERT. Live: V042 APPLIED; API DOWN; legacy ingest
+    STOPPED; old validate RUNNING; F3/F4/F5 NOT DEPLOYED; barrier NOT CAPTURED. Full record: docs/06, "E6-P2A".
+45. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
+    OLD-VALIDATE DRAIN** (NOT STARTED). P2C (F5 activation + connector smoke) stays BLOCKED until the barrier is
+    captured and drained.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

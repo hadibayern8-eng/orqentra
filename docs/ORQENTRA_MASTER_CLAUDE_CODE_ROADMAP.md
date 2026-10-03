@@ -152,8 +152,15 @@ documentation-only commits do not move the functional baseline.
 >   matches the F2 ownership model; every P2 command exists; disposable order rehearsal 63/63. Still: V042 NOT APPLIED,
 >   fence owner and F5 validate posture NOT PROVISIONED, F3/F4/F5 NOT DEPLOYED, no barrier captured. Execution order,
 >   stop / rollback boundaries and the forbidden actions: docs/06, "E6-P1".
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER
->   EXECUTION.**
+> - **DONE (first live-mutating E6 step, 2026-10-03):** **E6-P2A — QUIESCE + BACKUP + V042 + INERT VALIDATE
+>   POSTURE.** Legacy ingest STOPPED (container kept; `orqentra-ingest:pre-f4` retained); `orqentra-validate:pre-e3`
+>   snapshot; pre-V042 `pg_dump -Fc` (552,949 bytes, SHA-256 `7ff3f198…3f26e`) restore-proven; fence owner
+>   PROVISIONED (exact posture); **V042 APPLIED** (`-target=042`, head 042, validate clean); catalog, RLS, functions and
+>   epoch backfill exact; application data fingerprint identical; `orqentra_validate` role / F5 grants / credential
+>   PROVISIONED BUT INERT. API DOWN; old validate RUNNING; F3/F4/F5 NOT DEPLOYED; barrier NOT CAPTURED; no smoke.
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
+>   OLD-VALIDATE DRAIN.** F5 activation (P2C) and the connector smoke stay BLOCKED until the barrier is captured and
+>   drained.
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -311,9 +318,11 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — nothing mutated yet
+           E6 real-development cutover        IN PROGRESS — database gate passed; barrier NOT captured
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
-             E6-P2 cutover execution          NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
+             E6-P2B barrier + F4 + F3 + drain NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2C F5 activation + smoke     BLOCKED — until the barrier is captured and drained
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -5149,8 +5158,23 @@ permissive placeholders.
     stop-and-fix-forward; a legacy restart after capture retires the barrier; the pre-E3 validate marks dedup before
     publishing, so a publish error during the drain is a STOP. Still: V042 NOT APPLIED; fence owner and F5 validate
     posture NOT PROVISIONED; F3/F4/F5 NOT DEPLOYED; no barrier captured. Full record: docs/06, "E6-P1".
-44. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER
-    EXECUTION** (NOT STARTED).
+44. **E6-P2A — QUIESCE + BACKUP + V042 + INERT VALIDATE POSTURE — DONE** (2026-10-03, at `2a17209`; runtime
+    operation; documentation-only commit `docs: record event type cutover database gate`). Identity re-proven; legacy
+    ingest stopped (base compose files; the auth overlay's secret interpolation refuses even `stop`) and quiescence
+    proven by process / port / session / offset observation; `orqentra-validate:pre-e3` snapshot and
+    `orqentra-ingest:pre-f4` tag (no restart); pre-V042 `pg_dump -Fc` 552,949 bytes, SHA-256 `7ff3f198…3f26e`, outside
+    the repository, restored into a disposable container (head 041, 17 data components identical); committed F2a
+    bootstrap (twice, idempotent; exact NOLOGIN posture); Flyway 10.22.0 pre-validate → `-target=042 migrate` (one
+    migration, checksum `-525464683`) → post-validate clean; live catalog = F2 contract (column, PK / FK / current-row
+    index, RLS enabled + forced, five owner-owned functions, no PUBLIC EXECUTE, no runtime history privilege); epoch
+    backfill 1 connector / 1 current generation-1 row, hash = the documented declaration SHA; 19-component
+    application-data fingerprint identical before / after; `validate-db-credential.ps1 provision-role` + `verify-role`
+    → exact F5 posture, scram login, 11 denials. **Live: V042 APPLIED; fence owner and validate role / grants /
+    credential PROVISIONED (validate INERT); API DOWN; legacy ingest STOPPED; old validate RUNNING (unchanged); F3 /
+    F4 / F5 NOT DEPLOYED; barrier NOT CAPTURED; no smoke / sync / discovery.** Full record: docs/06, "E6-P2A".
+45. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API +
+    OLD-VALIDATE DRAIN** (NOT STARTED). P2C (F5 activation + connector smoke) stays BLOCKED until the barrier is
+    captured and drained.
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -10363,3 +10363,94 @@ side effect: building the preflight tool rebuilt the API's Release output as a p
 
 **E6-P1 READ-ONLY CUTOVER PREFLIGHT PASSED. NEXT: E6-P2 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER EXECUTION —
 requires separate explicit authorization.**
+
+## E6-P2A — QUIESCE + BACKUP + V042 + INERT VALIDATE POSTURE (DONE — FIRST LIVE-MUTATING E6 STEP)
+
+*Operational, separately authorized, 2026-10-03, at `2a17209` (documentation-only record). It deliberately stopped at
+the last checkpoint BEFORE the raw-Kafka barrier.*
+
+**Live state now:** **V042 APPLIED** (head 042); **fence owner PROVISIONED**; **F5 `orqentra_validate` role, grants and
+credential PROVISIONED BUT INERT**; **API DOWN**; **legacy ingest STOPPED**; **old (pre-E3 / pre-F5) validate RUNNING**;
+**F3 / F4 / F5 NOT DEPLOYED**; **barrier NOT CAPTURED**; no connector smoke, sync, backfill or discovery refresh.
+
+**Sequence (each step verified before the next).**
+
+1. **Baseline + identity, before any mutation.** `2a17209` = `origin/main` = remote, 0/0, clean; V040 / V041 / V042
+   hashes exact, no V043; the F2a / F5 operator SQL and the E5 tools byte-identical to HEAD. Live identity identical to
+   E6-P1 (database `orqentra`, system id `7649818963451138082`, head 041, Kafka cluster `0HiIGPWVTGef2LFn6Qw9Gg`,
+   compose project `docker`, ingest `c8a17210…` running as the one raw producer, API / IAM down, 0 client sessions,
+   raw lag 0).
+2. **Legacy ingest stopped:** `docker compose --env-file .env -f docker-compose.yml -f docker-compose.override.yml stop
+   orqentra-ingest` from `infra/docker`. (Naming `docker-compose.ingest-auth.yml` too is refused by compose — the
+   overlay's `${…:?}` secret interpolation is evaluated even for `stop` — so the base files are used, the same set the
+   runtime tools use to address the container; nothing changed on that refusal.) Proven: `State.Running=false`
+   (`exited`, restart policy `unless-stopped` keeps it stopped), no container for the service, nothing listening on
+   3001 or 5000, no API / node process, 0 `orqentra_ingest` / `orqentra_api` sessions, raw log-end offsets unchanged.
+3. **Retention references (no restart):** `validate-runtime.ps1 -Action snapshot` → `orqentra-validate:pre-e3` =
+   `sha256:e486208d…f4738af5` (the deployed old validate); `docker tag` of `sha256:c8a17210…aa1c5971` →
+   `orqentra-ingest:pre-f4` (the authenticated pre-F4 image; reference only).
+4. **Safe pre-V042 fingerprint** — 19 components: connector count, a control digest over non-secret connector columns
+   (ids, source, type, enabled, health, failures, configuration revisions, sync / error timestamps, `updated_at`,
+   counters, transport, pending mutation), the declaration digest and entry count (never printed), discovery snapshot
+   counts (33 / 0), `audit_log` count (324) and latest timestamp, sync runs / checkpoints / claims, Odoo sync runs /
+   model state / synced records, organizations, Flyway ≤ V041, runtime role and grant digests. Configuration content
+   was not hashed.
+5. **Backup:** `pg_dump -Fc` of `orqentra` inside `orqentra-postgres` as the owner, copied to
+   `%USERPROFILE%\orqentra-backups\orqentra-pre-v042-<UTC timestamp>.dump` (outside the repository, not tracked), the
+   in-container copy removed; **552,949 bytes, SHA-256
+   `7ff3f198020a49cb67de7ec3893831bb22eed434a8ad61d989533615beb3f26e`**; 71 GB free on that volume.
+6. **Restore proof:** a disposable `postgres:16-alpine` (no published port, own label, per-run password never printed),
+   `pg_restore --no-owner --no-privileges --exit-on-error` exit 0; head 041, 0 failed rows, no V042 artifact; all 17
+   data components of the fingerprint identical to live (the two role / grant digests are excluded because roles are
+   not restored); container removed.
+7. **Fence owner:** the committed `orqentra_event_type_fence_grants.sql` piped to `psql -U orqentra_dev -d orqentra -v
+   ON_ERROR_STOP=1` in `orqentra-postgres` — exit 0; a second (idempotency) run exit 0. Posture: NOLOGIN, NOSUPERUSER,
+   NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT, no password, no membership, owned nothing, no
+   grant, no schema CREATE (USAGE only through PUBLIC).
+8. **Flyway** (OSS 10.22.0, `docker run --rm -e FLYWAY_PASSWORD --network host -v …\migrations\postgresql:/flyway/sql:ro
+   flyway/flyway:10 -url=jdbc:postgresql://localhost:5433/orqentra -user=orqentra_dev`, the password forwarded by
+   name from memory): `info` → V042 the only pending; pre-`validate -ignoreMigrationPatterns=*:pending` → 43 validated;
+   **`-target=042 migrate` → "Successfully applied 1 migration … now at version v042" (252 ms)**; post-`validate` (no
+   ignore flag) → 43 validated. History: 042 checksum `-525464683`, success, installed by `orqentra_dev`; 0 failed;
+   no V043. No down-migration was attempted.
+9. **V042 catalog (live):** `connectors.event_type_fence_generation` bigint NOT NULL DEFAULT 1 CHECK `>= 1`; history
+   table with PK `(organization_id, connector_id, fence_generation)`, composite FK to `connectors(organization_id, id)`
+   (NO ACTION), the partial unique current-row index `WHERE superseded_at IS NULL`, the generation / SHA-256 / chronology
+   CHECKs; RLS ENABLED + FORCED, permissive `tenant_isolation` policy on `app.current_organization_id`; five
+   `event_type_fence_*` functions owned by `orqentra_event_type_fence`, `search_path=pg_catalog`, no PUBLIC EXECUTE,
+   the two connector trigger functions SECURITY DEFINER; triggers `event_type_fence_classify` (BEFORE) /
+   `event_type_fence_record` (AFTER) on `connectors` and `event_type_fence_guard` on the history; the owner holds exactly
+   history SELECT / INSERT / UPDATE, owns 5 functions and no relation, no schema CREATE; no runtime role holds any
+   history privilege. Checked from the catalog only — no live declaration was changed to exercise a trigger.
+10. **Epoch backfill:** 1 connector at generation 1; 1 history row, current, generation 1, 0 superseded; binding parity
+    (organization / connector) true, no orphan; the copied declaration equals the stored one and its hash equals V042's
+    canonical hash — which is the documented live declaration SHA (`b6e74a7a…f126`). Nothing printed.
+11. **Application data after V042:** all 19 fingerprint components IDENTICAL (including `connectors.updated_at`). The
+    only changes are V042's: the column, the history table + one row, the functions / triggers / policy, the owner's
+    grants, the Flyway row.
+12. **Validate posture (inert):** `scripts/validate-db-credential.ps1 -Action provision-role` (credential stored
+    DPAPI-encrypted first; role created; committed F5 grant script applied unmodified; exact posture; scram direct login
+    over the container network address; 11 denials incl. the current declaration, the current generation, `SELECT *`
+    on both tables, writes and role escalation; wrong password refused) and `-Action verify-role` (same proof) both exit
+    0; `status -IncludeDatabase` = consistent. Catalog cross-check: LOGIN, every other attribute false, no membership,
+    owns nothing, column SELECT exactly `connectors(id, organization_id, source_system)` and history
+    `(organization_id, connector_id, fence_generation, event_type_definitions)`, no table-level privilege, no sequence
+    right, no schema CREATE.
+13. **End state:** old validate is the same container (`e486208d…`, same start time), no `POSTGRES_*` in its
+    environment, `/health/ready` ready; group `orqentra-validate` Stable, committed = log-end (185 / 630 / 183), lag
+    0; raw log-end offsets unchanged; 8 consumer groups (unchanged); no barrier artifact; nothing listening on 3001 /
+    5000; 0 client sessions.
+
+**Operator notes.** (a) Two scratch-helper defects were caught before they touched anything: a PowerShell
+single-element `switch` result splatted as characters (Flyway rejected the argument), and `$ErrorActionPreference =
+'Stop'` turning native stderr into a terminating error — both fixed before the first Flyway call reached the database.
+(b) The exit code is captured before output filtering (the E6-P1 lesson).
+
+**Stop boundary now:** V042 is forward-only. Because NO barrier exists yet, the retained authenticated pre-F4 ingest
+(`orqentra-ingest:pre-f4`, still the `:local` image and the stopped container) remains a valid resume target on V042 —
+by `docker compose … start orqentra-ingest` only, under separate authorization; `ingest-runtime.ps1 -Action rollback`
+stays forbidden. The provisioned `orqentra_validate` is inert (no running service uses it).
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: E6-P2B — LIVE RAW-KAFKA BARRIER + F4 INGEST + F3 API + OLD-VALIDATE
+DRAIN** (E6-P1 order steps 9–12). F5 activation (P2C) and the connector smoke stay BLOCKED until the barrier is
+captured and drained.

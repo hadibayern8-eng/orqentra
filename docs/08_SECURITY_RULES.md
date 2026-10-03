@@ -862,6 +862,15 @@ rotate-password | verify-role`):
   event_type_definitions)`, no table-level SELECT, no write. **Security-relevant constraint:**
   `scripts/ingest-runtime.ps1 -Action rollback` restores `orqentra-ingest:pre-s5`, the pre-AUTHENTICATION image; it
   is forbidden for E6 (it would reopen anonymous ingest AND reintroduce an unfenced producer).
+- **E6-P2A (2026-10-03, DONE): the live database authority now exists, inert.** `orqentra_event_type_fence`: NOLOGIN,
+  NOSUPERUSER, NOBYPASSRLS, NOINHERIT, no password, no membership, owns exactly the five V042 functions, holds only
+  history SELECT / INSERT / UPDATE, no schema CREATE. `orqentra_validate`: exactly the F5 posture above, proven by
+  `verify-role` (scram direct login over the container network address, 11 denials, wrong password refused); its
+  password exists only in the DPAPI store `%USERPROFILE%\.orqentra-pg-validate.xml` and is used by NO running
+  service until P2C. No runtime role holds any history privilege. The pre-V042 backup lives outside the repository
+  (`%USERPROFILE%\orqentra-backups`) and contains the database's data — treat it with the database's sensitivity;
+  only its size and SHA-256 are recorded. Every credential (owner, Flyway, restore container) was read or generated in
+  memory, forwarded to docker by name, and never printed.
 - **H1d (DONE in committed source; the real-development fleet scan has since PASSED, 2026-10-02):** the fleet coverage
   preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
   READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —
