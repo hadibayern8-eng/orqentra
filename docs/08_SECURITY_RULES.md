@@ -906,7 +906,18 @@ rotate-password | verify-role`):
   before it. No caller can override it (no force flag exists or may be added). Fleet enumeration keeps filtering
   `enabled = true` and is NOT authority: a disable after enumeration is refused at admission. Ingest's F4
   disabled-binding refusal stays as independent defense in depth and must not be weakened. Already-admitted runs are
-  not cancelled; their later dispatches are refused by ingest.
+  not cancelled; their later dispatches are refused by ingest. **IMPLEMENTED by SI-3 (2026-10-04).**
+- **SI-3 — scheduler runtime (DONE 2026-10-04; Polling OFF by default; NOT provisioned or enabled live).** The cross-tenant
+  read exists ONLY behind the dedicated `orqentra_scheduler` login: an unpooled data source built by the scheduler itself
+  (never registered in DI, never reachable from a controller, request service or repository), refused before connecting
+  unless the configured username is exactly `orqentra_scheduler`, and verified (session/current user, the exact SI-1
+  posture read as itself, the four-column read) at startup and on every leader tick — any failure refuses the scheduler,
+  with NO fallback identity, while manual traffic continues. Its statements are server constants: identity pair only,
+  `source_system = 'odoo'` bound from a constant, `enabled = true`. Authority ends at the identity pair: every candidate
+  re-enters the tenant-scoped H1b funnel as `orqentra_api` under its own organization. Multi-replica safety is a
+  session-level advisory lock on one connection for the whole tick (released in `finally`; a lost connection stops the
+  tick). Logs carry only ids, closed outcomes and closed reasons — never configuration, `credential_ref`, connection
+  strings, declarations, fence generations or exception text. `orqentra_api` gained nothing (no context → 0 fleet rows).
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,

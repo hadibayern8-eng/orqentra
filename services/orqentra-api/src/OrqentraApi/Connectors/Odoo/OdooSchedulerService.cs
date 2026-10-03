@@ -1,184 +1,365 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
 using OrqentraApi.Connectors.Framework;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo.Outbound;
+using OrqentraApi.Connectors.Scheduling;
 
 namespace OrqentraApi.Connectors.Odoo;
 
-/// <summary>
-/// Background service that polls enabled Odoo connectors on a fixed interval.
-///
-/// IT RESOLVES IDENTITY AND NOTHING ELSE. Its whole job is to decide WHICH connectors to sync and
-/// then call the shared funnel. It holds no secret store, no credential resolver, no eligibility
-/// service, no execution resolver and no executor — so there is no path here that can read a
-/// credential, decide a connector is runnable, or execute one.
-///
-/// THE PRE-EXECUTION VAULT CHECK IS GONE (B-3). It used to resolve a credential reference and call
-/// <c>HasSecretAsync</c> for every enumerated connector on every tick, BEFORE anything had decided
-/// the connector was eligible. That inverted the ordering the platform enforces everywhere else: a
-/// connector blocked by a pending secret mutation, an unverified epoch or an unsupported schema had
-/// its secret read anyway, once per tick, forever. Vault is now reached only AFTER the generic gate
-/// admits the run and the overlap lock is held.
-///
-/// It also decided policy it had no business deciding. "No API key and mock polling disabled" meant
-/// SKIP, which duplicated — and could disagree with — the eligibility gate's own CredentialInvalid
-/// answer, and the mock branch it guarded has been unreachable dead code all along.
-///
-/// SCHEDULED EXECUTION IS GENUINELY NON-HTTP, so it records
-/// <see cref="ConnectorRequestProvenance.System"/> and a null actor. That is the truthful value: there
-/// is no request to describe. No <c>IHttpContextAccessor</c>, no <c>HttpContext</c>, no invented
-/// request metadata.
-///
-/// ENUMERATION REMAINS FENCED. <c>ListAllEnabledBySourceSystemAsync</c> throws
-/// <see cref="NotSupportedException"/> because cross-tenant enumeration still has no scheduler
-/// identity, and <c>Odoo:PollingEnabled</c> is off by default. This slice corrects execution BELOW
-/// enumeration; it does not open the fence.
-///
-/// Overlap prevention is two-layered and deliberately so: <see cref="ActiveSyncs"/> suppresses
-/// duplicate ticks within this service, and the executor's own process-wide lock is what actually
-/// serialises a scheduled run against a concurrent HTTP one.
-/// </summary>
-public sealed class OdooSchedulerService(
-    IServiceScopeFactory scopeFactory,
-    IOptions<OdooPollingOptions> options,
-    ILogger<OdooSchedulerService> logger) : BackgroundService
+/// <summary>What one scheduler tick did. Closed categories only — never configuration, credentials or exception text.</summary>
+public enum SchedulerTickOutcome
 {
+    /// <summary>Polling is disabled, or the scheduler identity is not verified: nothing was attempted.</summary>
+    NotRunning,
+
+    /// <summary>Another instance holds the leader lock. Normal multi-replica behavior; nothing was enumerated.</summary>
+    NotLeader,
+
+    /// <summary>Leader: the fleet was enumerated and every candidate was handed to the shared funnel.</summary>
+    Completed,
+
+    /// <summary>The scheduler identity, the leader connection or the fleet read failed. NEVER an empty fleet.</summary>
+    InfrastructureFailed,
+
+    /// <summary>Shutdown: no candidate was started after cancellation was observed.</summary>
+    Cancelled,
+}
+
+/// <summary>What happened to one candidate. <c>STARTED</c> means the shared funnel admitted and ran it.</summary>
+public enum SchedulerCandidateOutcome
+{
+    Started,
+    SkippedByAdmission,
+    Disappeared,
+    Overlap,
+    SourceFailed,
+}
+
+public sealed record SchedulerCandidateReport(
+    Guid OrganizationId, Guid ConnectorId, SchedulerCandidateOutcome Outcome, string? Reason = null);
+
+public sealed record SchedulerTickReport(
+    SchedulerTickOutcome Outcome, IReadOnlyList<SchedulerCandidateReport> Candidates, string? Reason = null)
+{
+    internal static SchedulerTickReport Of(SchedulerTickOutcome outcome, string? reason = null) => new(outcome, [], reason);
+}
+
+/// <summary>
+/// The Odoo background scheduler (Connector Scheduler Identity, SI-3).
+///
+/// POLLING OFF IS FREE. With <c>Odoo:PollingEnabled = false</c> (the committed default) this service reads no
+/// <c>ConnectionStrings:Scheduler</c>, builds no data source, opens no connection, takes no lock and never ticks; manual
+/// API traffic needs nothing from it.
+///
+/// POLLING ON, FAIL CLOSED. It builds the DEDICATED <c>orqentra_scheduler</c> authority — which is NOT in the container —
+/// and proves the login and its exact SI-1 posture before the first tick. A missing, wrong or drifted identity refuses
+/// the scheduler (readiness reports it; Polling is not advertised) while the API keeps serving. No fallback identity.
+///
+/// ONE TICK = ONE LEADER CONNECTION. A session-level advisory try-lock (SchedulerDatabaseContract) on one scheduler connection; a replica
+/// that does not get it skips the whole tick (<see cref="SchedulerTickOutcome.NotLeader"/>) without enumerating. The
+/// leader re-proves its posture on that connection, enumerates (identities only), and then processes EVERY candidate
+/// SEQUENTIALLY, re-checking before each one that its session still holds the lock — a lost connection stops the tick
+/// and no further candidate starts. The lock is released (and the unpooled connection closed) in <c>finally</c>, only
+/// after every candidate has finished.
+///
+/// AUTHORITY ENDS AT THE IDENTITY PAIR. Each candidate re-enters the ordinary tenant-scoped funnel —
+/// <c>IOdooConnectorService.SyncNowAsync</c> with a System context for THAT organization and connector and
+/// <see cref="ConnectorSyncTrigger.Scheduled"/>, minted here and nowhere else. H1b is the sole admission authority
+/// (binding, state, D-SI-1 disabled, coverage), then the lock, Vault, the run row, the source and dispatch. This service
+/// holds no secret store, eligibility service, executor, dispatcher or configuration resolver.
+/// </summary>
+public sealed class OdooSchedulerService : BackgroundService
+{
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly OdooPollingOptions _options;
+    private readonly SchedulerRuntimeStatus _status;
+    private readonly ILogger<OdooSchedulerService> _logger;
+    private readonly Func<SchedulerAuthorityCreation> _authorityFactory;
+    private ISchedulerFleetAuthority? _authority;
+
     public readonly ConcurrentDictionary<Guid, byte> ActiveSyncs = new();
+
+    /// <summary>Production: the authority comes from <c>ConnectionStrings:Scheduler</c>, read only when polling is on.</summary>
+    public OdooSchedulerService(
+        IServiceScopeFactory scopeFactory,
+        IOptions<OdooPollingOptions> options,
+        IConfiguration configuration,
+        SchedulerRuntimeStatus status,
+        ILogger<OdooSchedulerService> logger)
+        : this(scopeFactory, options, status, logger, () => PostgresSchedulerFleetAuthority.Create(configuration))
+    {
+    }
+
+    /// <summary>The authority factory is the one seam: tests supply a disposable-database or fake authority.</summary>
+    public OdooSchedulerService(
+        IServiceScopeFactory scopeFactory,
+        IOptions<OdooPollingOptions> options,
+        SchedulerRuntimeStatus status,
+        ILogger<OdooSchedulerService> logger,
+        Func<SchedulerAuthorityCreation> authorityFactory)
+    {
+        _scopeFactory = scopeFactory;
+        _options = options.Value;
+        _status = status;
+        _logger = logger;
+        _authorityFactory = authorityFactory;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var opts = options.Value;
-        if (!opts.PollingEnabled)
-        {
-            logger.LogInformation(
-                "Odoo scheduler disabled (Odoo:PollingEnabled = false). " +
-                "Set to true and restart to enable automatic polling.");
+        if (!await InitializeAsync(stoppingToken))
             return;
-        }
 
-        var interval = TimeSpan.FromMinutes(opts.PollingIntervalMinutes);
-        // EnableMockPolling is deliberately NOT reported: the scheduler no longer consults it, and the
-        // mock path it used to gate is unreachable dead code. Advertising a mode that cannot occur
-        // would be the log describing work the service does not do.
-        logger.LogInformation("Odoo scheduler started — interval={Interval}", interval);
+        var interval = TimeSpan.FromMinutes(_options.PollingIntervalMinutes);
+        _logger.LogInformation("Odoo scheduler started — interval={Interval}", interval);
 
-        // Brief startup delay so the API is fully initialized before first tick.
-        await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
-
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            await TickAsync(stoppingToken);
-
-            try { await Task.Delay(interval, stoppingToken); }
-            catch (OperationCanceledException) { break; }
-        }
-    }
-
-    public async Task TickAsync(CancellationToken ct)
-    {
-        using var scope = scopeFactory.CreateScope();
-        var repo = scope.ServiceProvider.GetRequiredService<IConnectorRepository>();
-
-        IReadOnlyList<OrqentraApi.Connectors.Models.ConnectorRecord> connectors;
         try
         {
-            connectors = await repo.ListAllEnabledBySourceSystemAsync("odoo", ct);
+            // Brief startup delay so the API is fully initialized before the first tick.
+            await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                await TickAsync(stoppingToken);
+                await Task.Delay(interval, stoppingToken);
+            }
         }
-        // O2c: NO EXCEPTION OBJECT. A repository failure here is a database exception whose text and
-        // inner detail belong to Npgsql, not to this connector.
-        catch (Exception ex)
-        {
-            logger.LogError(
-                "Odoo scheduler: failed to list connectors — skipping tick kind={Kind}",
-                OdooFailure.FromException(ex).Kind);
-            return;
-        }
-
-        if (connectors.Count == 0)
-        {
-            logger.LogDebug("Odoo scheduler: no enabled Odoo connectors found");
-            return;
-        }
-
-        logger.LogInformation(
-            "Odoo scheduler tick: {Count} enabled Odoo connector(s)", connectors.Count);
-
-        var tasks = connectors.Select(c => SyncConnectorAsync(c, ct)).ToList();
-        await Task.WhenAll(tasks);
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    private async Task SyncConnectorAsync(
-        OrqentraApi.Connectors.Models.ConnectorRecord connector, CancellationToken ct)
+    /// <summary>
+    /// Polling off → <see cref="SchedulerRuntimeState.Disabled"/>, and NOTHING is built or opened. Polling on → build the
+    /// dedicated authority and prove it; true only when verified. Idempotent once verified.
+    /// </summary>
+    public async Task<bool> InitializeAsync(CancellationToken ct)
     {
-        var connectorId = connector.ConnectorId;
+        if (!_options.PollingEnabled)
+        {
+            _status.MarkDisabled();
+            _logger.LogInformation(
+                "Odoo scheduler disabled (Odoo:PollingEnabled = false). The scheduler identity is not used.");
+            return false;
+        }
 
-        // Prevent overlapping runs for the same connector.
+        if (_authority is not null && _status.State == SchedulerRuntimeState.Verified)
+            return true;
+
+        _status.MarkPending();
+        var creation = _authorityFactory();
+        if (creation.Authority is null)
+        {
+            _status.MarkRefused(creation.Reason ?? SchedulerReasons.NotConfigured);
+            _logger.LogError(
+                "Odoo scheduler REFUSED: the orqentra_scheduler identity is not usable reason={Reason}. " +
+                "No scheduled sync will run and no other identity is used in its place.", _status.Reason);
+            return false;
+        }
+
+        var verification = await creation.Authority.VerifyAsync(ct);
+        if (!verification.Verified)
+        {
+            await creation.Authority.DisposeAsync();
+            _status.MarkRefused(verification.Reason ?? SchedulerReasons.QueryFailed);
+            _logger.LogError(
+                "Odoo scheduler REFUSED: the orqentra_scheduler identity did not verify reason={Reason}. " +
+                "No scheduled sync will run and no other identity is used in its place.", _status.Reason);
+            return false;
+        }
+
+        _authority = creation.Authority;
+        _status.MarkVerified();
+        _logger.LogInformation("Odoo scheduler identity verified (orqentra_scheduler, exact SI-1 posture)");
+        return true;
+    }
+
+    public async Task<SchedulerTickReport> TickAsync(CancellationToken ct)
+    {
+        var authority = _authority;
+        if (!_options.PollingEnabled || authority is null || _status.State == SchedulerRuntimeState.Disabled)
+            return SchedulerTickReport.Of(SchedulerTickOutcome.NotRunning);
+
+        if (ct.IsCancellationRequested)
+            return SchedulerTickReport.Of(SchedulerTickOutcome.Cancelled);
+
+        ISchedulerLeadership? leadership;
+        try
+        {
+            leadership = await authority.TryAcquireLeadershipAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return SchedulerTickReport.Of(SchedulerTickOutcome.Cancelled);
+        }
+        catch (Exception)
+        {
+            // O2c: no exception object — Npgsql text belongs to the driver, not to this log.
+            _status.MarkRefused(SchedulerReasons.Unreachable);
+            _logger.LogError("Odoo scheduler tick INFRASTRUCTURE_FAILED stage=leader_lock");
+            return SchedulerTickReport.Of(SchedulerTickOutcome.InfrastructureFailed, "leader_lock");
+        }
+
+        if (leadership is null)
+        {
+            _logger.LogDebug("Odoo scheduler tick OVERLAP: another instance leads this tick");
+            return SchedulerTickReport.Of(SchedulerTickOutcome.NotLeader);
+        }
+
+        await using (leadership)
+        {
+            var posture = await leadership.VerifyAsync(ct);
+            if (!posture.Verified)
+            {
+                _status.MarkRefused(posture.Reason ?? SchedulerReasons.PostureMismatch);
+                _logger.LogError("Odoo scheduler tick INFRASTRUCTURE_FAILED stage=posture reason={Reason}", _status.Reason);
+                return SchedulerTickReport.Of(SchedulerTickOutcome.InfrastructureFailed, "posture");
+            }
+            _status.MarkVerified();
+
+            IReadOnlyList<SchedulerCandidate> candidates;
+            try
+            {
+                candidates = await leadership.EnumerateOdooCandidatesAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return SchedulerTickReport.Of(SchedulerTickOutcome.Cancelled);
+            }
+            catch (Exception)
+            {
+                // NEVER "0 connectors": a failed read is a failed tick. No connector health is touched.
+                _logger.LogError("Odoo scheduler tick INFRASTRUCTURE_FAILED stage=enumeration");
+                return SchedulerTickReport.Of(SchedulerTickOutcome.InfrastructureFailed, "enumeration");
+            }
+
+            _logger.LogInformation("Odoo scheduler tick ENUMERATED count={Count}", candidates.Count);
+
+            var reports = new List<SchedulerCandidateReport>(candidates.Count);
+            foreach (var candidate in candidates)
+            {
+                if (ct.IsCancellationRequested)
+                    return new SchedulerTickReport(SchedulerTickOutcome.Cancelled, reports);
+
+                try
+                {
+                    // The leader connection must still hold the lock BEFORE anything else starts. A lost connection
+                    // ends the tick here: no reacquisition, no resumption from an uncertain position.
+                    await leadership.EnsureLeadershipHeldAsync(ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return new SchedulerTickReport(SchedulerTickOutcome.Cancelled, reports);
+                }
+                catch (Exception)
+                {
+                    _logger.LogError("Odoo scheduler tick INFRASTRUCTURE_FAILED stage=leadership started={Started}", reports.Count);
+                    return new SchedulerTickReport(SchedulerTickOutcome.InfrastructureFailed, reports, "leadership");
+                }
+
+                var report = await RunCandidateAsync(candidate, ct);
+                reports.Add(report);
+                if (report.Reason == "cancelled")
+                    return new SchedulerTickReport(SchedulerTickOutcome.Cancelled, reports);
+            }
+
+            return new SchedulerTickReport(SchedulerTickOutcome.Completed, reports);
+        }
+    }
+
+    private async Task<SchedulerCandidateReport> RunCandidateAsync(SchedulerCandidate candidate, CancellationToken ct)
+    {
+        var connectorId = candidate.ConnectorId;
+        var organizationId = candidate.OrganizationId.ToString("D");
+
+        // Overlap within this service (a tick that outlived the interval).
         if (!ActiveSyncs.TryAdd(connectorId, 0))
-        {
-            logger.LogInformation(
-                "Odoo scheduler: connector_id={ConnectorId} is already syncing — skipping this tick",
-                connectorId);
-            return;
-        }
+            return Report(candidate, SchedulerCandidateOutcome.Overlap, "already_running");
 
         try
         {
-            using var scope = scopeFactory.CreateScope();
+            using var scope = _scopeFactory.CreateScope();
             var svc = scope.ServiceProvider.GetRequiredService<IOdooConnectorService>();
 
-            // THE TRUTHFUL NON-HTTP CONTEXT. No actor, because no user asked for this; System
-            // provenance, because there is no request to describe. connectorId is passed EXPLICITLY:
-            // this call previously discarded the instance the scheduler had already selected and
-            // keyed its overlap guard on, so for an organization owning two Odoo connectors both
-            // loop iterations re-resolved to whichever row came back first — one instance synced
-            // twice, the other never, while the log lines still reported the loop's connector id.
+            // THE TRUSTED HAND-OFF: the organization and connector come only from the scheduler's own read; the System
+            // context has no actor; the tenant binding is RE-PROVEN by H1b's tenant-scoped ownership read below.
             var context = ConnectorExecutionContext.ForOrganization(
-                connector.OrganizationId,
-                connectorId,
-                actorUserId: null,
-                provenance: ConnectorRequestProvenance.System);
+                organizationId, connectorId, actorUserId: null, provenance: ConnectorRequestProvenance.System);
 
-            logger.LogInformation(
-                "Odoo scheduler: syncing connector_id={ConnectorId} org={OrgId}",
-                connectorId, connector.OrganizationId);
-
-            // Scheduled is minted HERE and is the only trigger this service can produce. Eligibility,
-            // the overlap lock and Vault all happen below this call, in that order.
+            // Scheduled is minted HERE and is the only trigger this service can produce.
             var result = await svc.SyncNowAsync(
-                context,
-                new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled },
-                ct);
+                context, new ConnectorSyncRequest { Trigger = ConnectorSyncTrigger.Scheduled }, ct);
 
-            logger.LogInformation(
-                "Odoo scheduler: connector_id={ConnectorId} status={Status} " +
-                "dispatched={Dispatched} skipped={Skipped} failed={Failed}",
-                connectorId, result.Status,
-                result.EventsDispatched, result.DuplicatesSkipped, result.FailedRecords);
+            if (result.BlockedReason is { } blocked)
+                return Report(candidate, SchedulerCandidateOutcome.SkippedByAdmission, blocked);
+            if (string.Equals(result.Status, "skipped", StringComparison.Ordinal))
+                return Report(candidate, SchedulerCandidateOutcome.Overlap, "already_running");
+            if (string.Equals(result.Status, "failed", StringComparison.Ordinal))
+                return Report(candidate, SchedulerCandidateOutcome.SourceFailed, "run_failed");
+            return Report(candidate, SchedulerCandidateOutcome.Started, result.Status);
+        }
+        catch (ConnectorDisabledException)
+        {
+            // D-SI-1: disabled after enumeration (or never re-enabled). Refused by H1b before Vault, run row, source or
+            // dispatch. A skip, not a failure: no health, no error.
+            return Report(candidate, SchedulerCandidateOutcome.SkippedByAdmission, ConnectorDisabledException.SkipReason);
+        }
+        catch (ConnectorEventTypeCoverageIncompleteException)
+        {
+            return Report(candidate, SchedulerCandidateOutcome.SkippedByAdmission, "coverage_incomplete");
         }
         catch (KeyNotFoundException)
         {
-            // THE CONNECTOR DISAPPEARED between enumeration and execution. Deliberately NOT logged as
-            // an ordinary eligibility block: a deleted connector is a different fact from a connector
-            // waiting for an operator, and collapsing the two would hide a deletion race inside the
-            // routine "skipped" noise of every tick.
-            logger.LogWarning(
-                "Odoo scheduler: connector_id={ConnectorId} org={OrgId} disappeared between "
-                + "enumeration and execution — nothing was run for it",
-                connectorId, connector.OrganizationId);
+            // Deleted between enumeration and admission (D-SI-3). Nothing ran for it.
+            return Report(candidate, SchedulerCandidateOutcome.Disappeared, "not_found");
         }
-        // O2c: NO EXCEPTION OBJECT, AND THIS IS THE WIDEST OF THE SEVEN. It wraps the ENTIRE per-connector
-        // execution — eligibility, Vault, the Odoo clients, ingest dispatch and every repository write — so it
-        // can receive literally any exception the sync path produces. Proving that set safe would mean proving
-        // every current and future exception in it safe, which is the opposite of a structural argument.
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutdown, not a source failure: reported without an error log, and the tick stops here.
+            return new SchedulerCandidateReport(candidate.OrganizationId, candidate.ConnectorId,
+                SchedulerCandidateOutcome.SourceFailed, "cancelled");
+        }
+        // O2c: NO EXCEPTION OBJECT. It wraps the entire per-connector execution, so it can receive any exception the
+        // sync path produces; only the closed failure kind is logged.
         catch (Exception ex)
         {
-            logger.LogError(
-                "Odoo scheduler: unhandled error for connector_id={ConnectorId} kind={Kind}",
-                connectorId, OdooFailure.FromException(ex).Kind);
+            return Report(candidate, SchedulerCandidateOutcome.SourceFailed, OdooFailure.FromException(ex).Kind.ToString());
         }
         finally
         {
             ActiveSyncs.TryRemove(connectorId, out _);
+        }
+    }
+
+    private SchedulerCandidateReport Report(SchedulerCandidate candidate, SchedulerCandidateOutcome outcome, string? reason)
+    {
+        // Safe operational facts only: ids, closed outcome, closed reason.
+        if (outcome is SchedulerCandidateOutcome.SourceFailed)
+            _logger.LogError(
+                "Odoo scheduler candidate {Outcome} connector_id={ConnectorId} org={OrgId} reason={Reason}",
+                "SOURCE_FAILED", candidate.ConnectorId, candidate.OrganizationId, reason);
+        else
+            _logger.LogInformation(
+                "Odoo scheduler candidate {Outcome} connector_id={ConnectorId} org={OrgId} reason={Reason}",
+                OutcomeLabel(outcome), candidate.ConnectorId, candidate.OrganizationId, reason);
+        return new SchedulerCandidateReport(candidate.OrganizationId, candidate.ConnectorId, outcome, reason);
+    }
+
+    private static string OutcomeLabel(SchedulerCandidateOutcome outcome) => outcome switch
+    {
+        SchedulerCandidateOutcome.Started => "STARTED",
+        SchedulerCandidateOutcome.SkippedByAdmission => "SKIPPED_BY_ADMISSION",
+        SchedulerCandidateOutcome.Disappeared => "DISAPPEARED",
+        SchedulerCandidateOutcome.Overlap => "OVERLAP",
+        _ => "SOURCE_FAILED",
+    };
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        if (_authority is { } authority)
+        {
+            _authority = null;
+            await authority.DisposeAsync();
         }
     }
 }

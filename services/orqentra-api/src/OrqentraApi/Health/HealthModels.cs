@@ -32,10 +32,16 @@ public static class HealthReasons
     public const string LagCritical      = "lag_above_critical";
     public const string ServiceUnhealthy = "service_unhealthy";
 
+    // Connector Scheduler Identity (SI-3): the scheduler identity's closed reasons, beside the shared ones above.
+    public const string Pending          = "pending";
+    public const string WrongIdentity    = "wrong_identity";
+    public const string PostureMismatch  = "posture_mismatch";
+
     private static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     {
         Unreachable, Timeout, AuthFailed, Sealed, Uninitialized, QueryFailed,
-        NotConfigured, NoActiveConsumer, LagWarning, LagCritical, ServiceUnhealthy
+        NotConfigured, NoActiveConsumer, LagWarning, LagCritical, ServiceUnhealthy,
+        Pending, WrongIdentity, PostureMismatch,
     };
 
     /// <summary>Defence in depth: anything not in the vocabulary collapses to a generic code.</summary>

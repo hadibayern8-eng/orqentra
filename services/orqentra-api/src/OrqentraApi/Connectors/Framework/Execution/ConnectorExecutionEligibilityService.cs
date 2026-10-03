@@ -258,7 +258,10 @@ public sealed class ConnectorExecutionEligibilityService<TConfiguration>(
             declaration: StrictEventTypeDeclaration.Parse(row.EventTypeDefinitionsJson),
             // Runtime Event-Type H1c-F3: the fence generation from THIS SAME row read, frozen for the run. A null or
             // non-positive value is corruption V042 rules out and fails closed here (never "assume 1").
-            eventTypeFence: ConnectorEventTypeFence.FromPersisted(row.EventTypeFenceGeneration));
+            eventTypeFence: ConnectorEventTypeFence.FromPersisted(row.EventTypeFenceGeneration),
+            // D-SI-1: the kill-switch from THIS SAME row read. Absent is disabled (fail closed). Not judged here: the gate
+            // is shared with non-emitting operations, and only an EMITTING plan is refused for it (the orchestrator).
+            enabled: row.Enabled == true);
     }
 
     private CredentialReference? TryCredential(ConnectorOwnershipRow row)

@@ -12,9 +12,10 @@ namespace OrqentraApi.Tests.Migration;
 /// (role and policy refusals, the four-column read, every denial, the API's unchanged tenant view, and the policy /
 /// grant / role mutation matrices). These guards pin what the harness cannot: that the committed files keep their exact
 /// shape, that V043 is frozen, that its prerequisite contract is the bootstrap's byte-for-byte, that nothing in the
-/// three files can grow BYPASSRLS, a SECURITY DEFINER function, a password or an extra grant — and that SI-1 did NOT
-/// start SI-2 / SI-3 (no runtime enumeration, pool, connection string, credential tool, leader lock, D-SI-1 or Polling
-/// change).
+/// three files can grow BYPASSRLS, a SECURITY DEFINER function, a password or an extra grant. The SI-1 scope pins were
+/// re-aimed by SI-3 (2026-10-04), which delivered the runtime: the scheduler identity, pool, leader lock and fleet read
+/// live ONLY in <c>Connectors/Scheduling</c>; the request repository has no fleet method; D-SI-1 is implemented in the
+/// one ownership read; Polling stays declared by Odoo and is reported only when executable.
 /// </summary>
 public sealed class SchedulerDatabaseAuthorityGuardTests
 {
@@ -151,33 +152,42 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
         }
     }
 
-    // ── SI-1 scope: nothing of SI-2 / SI-3 exists yet ───────────────────────────────────────────────────
+    // ── SI-1 scope, re-aimed by SI-3: the runtime exists, and ONLY where it belongs ──────────────────────
 
     [Fact]
-    public void TheCrossTenantEnumerationFence_IsStillAnUnconditionalThrow()
+    public void TheRequestRepository_HasNoFleetRead_TheFleetReadIsTheSchedulerIdentitysAlone()
     {
         var repository = File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "PostgresConnectorRepository.cs"));
-        Regex.IsMatch(repository,
-                @"(?s)public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync\(\s*string sourceSystem, CancellationToken ct = default\)\s*=> throw new NotSupportedException\(")
-            .Should().BeTrue("SI-1 does not open the enumeration fence");
-        Sha256(Path.Combine(ApiSource(), "Connectors", "Odoo", "OdooSchedulerService.cs"))
-            .Should().Be("5161188b1baee83774decccbc994a5b7f8da3905b87d1f60b465b46b3142997f", "SI-1 changes no scheduler runtime");
+        repository.Should().NotContain("public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync",
+            "SI-3 deleted the fenced method instead of re-enabling it on the RLS-bound orqentra_api repository");
+        File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "IConnectorRepository.cs"))
+            .Should().NotContain("ListAllEnabledBySourceSystemAsync(");
+
+        var contract = File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "Scheduling", "SchedulerDatabaseContract.cs"));
+        contract.Should().Contain("WHERE c.source_system = @source_system AND c.enabled = true");
+        contract.Should().Contain("public const string Role = \"orqentra_scheduler\";");
     }
 
     [Fact]
     public void NoRuntimeCode_NamesTheSchedulerIdentity_OrHoldsALeaderLock()
     {
+        // SI-3: the identity, the connection string and the leader lock exist ONLY in Connectors/Scheduling (as code —
+        // comments elsewhere may name the role). Nothing else reads ConnectionStrings:Scheduler or takes an advisory lock.
+        var scheduling = Path.Combine(ApiSource(), "Connectors", "Scheduling");
         var runtime = Directory.EnumerateFiles(ApiSource(), "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
-                     && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"))
+                     && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                     && !f.StartsWith(scheduling, StringComparison.Ordinal))
             .ToList();
         runtime.Should().NotBeEmpty("anti-vacuity: the scan must see the API sources");
-        foreach (var token in new[] { "orqentra_scheduler", "pg_try_advisory_lock", "pg_advisory_lock", "ConnectionStrings:Scheduler", "GetConnectionString(\"Scheduler\")" })
+        foreach (var token in new[] { "\"orqentra_scheduler\"", "pg_try_advisory_lock", "pg_advisory_lock(", "ConnectionStrings:Scheduler\"", "GetConnectionString(\"Scheduler\")" })
         {
             runtime.Where(f => File.ReadAllText(f).Contains(token, StringComparison.Ordinal))
                 .Select(f => Path.GetRelativePath(RepoRoot(), f))
-                .Should().BeEmpty("SI-1 adds no scheduler runtime: '{0}' belongs to SI-2 / SI-3", token);
+                .Should().BeEmpty("'{0}' belongs to Connectors/Scheduling only", token);
         }
+        Directory.EnumerateFiles(scheduling, "*.cs").Select(Path.GetFileName).Order(StringComparer.Ordinal).Should().Equal(
+            "PostgresSchedulerFleetAuthority.cs", "SchedulerDatabaseContract.cs", "SchedulerRuntimeStatus.cs");
     }
 
     [Fact]
@@ -197,8 +207,9 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
         // SI-2: the scheduler scripts are exactly the credential tool and the two disposable harnesses.
         Directory.EnumerateFiles(Path.Combine(RepoRoot(), "scripts"), "*.ps1").Select(Path.GetFileName)
             .Where(n => n!.Contains("scheduler", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal)
-            .Should().Equal(["scheduler-db-credential.ps1", "test-scheduler-authority-harness.ps1", "test-scheduler-credential-harness.ps1"],
-                "SI-2 adds only the credential tool and its disposable harness");
+            .Should().Equal(["scheduler-db-credential.ps1", "test-scheduler-authority-harness.ps1", "test-scheduler-credential-harness.ps1",
+                    "test-scheduler-runtime-harness.ps1"],
+                "SI-2 added the credential tool and its harness; SI-3 adds only its disposable runtime harness");
 
         foreach (var compose in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "infra", "docker"), "docker-compose*.yml"))
             File.ReadAllText(compose).Should().NotContain("orqentra_scheduler", "{0} gains no scheduler identity", Path.GetFileName(compose));
@@ -296,15 +307,15 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
     {
         var odoo = File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "Odoo", "OdooConnectorAdapter.cs"));
         odoo.Should().Contain("| ConnectorCapabilities.Polling,",
-            "Odoo's descriptor is unchanged in SI-1 (making Polling truthful is SI-3, pinned by ProductionCompositionTests)");
+            "Odoo's descriptor still DECLARES Polling; SI-3 reports it only when executable (ConnectorCapabilitiesResponse)");
         var bc = File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "Dynamics365BusinessCentral", "BusinessCentralConnectorAdapter.cs"));
         bc.Should().NotContain("ConnectorCapabilities.Polling", "Business Central stays without Polling");
 
-        // D-SI-1 is OPEN: the gate's ONE ownership read still does not select `enabled`.
+        // D-SI-1 is IMPLEMENTED (SI-3): the gate's ONE ownership read selects `enabled`, in the same statement.
         var repository = File.ReadAllText(Path.Combine(ApiSource(), "Connectors", "PostgresConnectorRepository.cs"));
         var ownership = Regex.Match(repository, @"(?s)SELECT c\.source_system,\s*c\.credential_ref,.*?FROM connectors c").Value;
         ownership.Should().NotBeEmpty("anti-vacuity: the ownership statement must be found");
-        ownership.Should().NotContain("enabled", "D-SI-1 (refusing disabled connectors at the gate) is not implemented in SI-1");
+        ownership.Should().Contain("c.enabled", "D-SI-1: the kill-switch comes from the one ownership observation");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────────────────────────────

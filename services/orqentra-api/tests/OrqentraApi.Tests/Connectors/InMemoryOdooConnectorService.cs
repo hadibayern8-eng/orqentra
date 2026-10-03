@@ -75,6 +75,12 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
         string organizationId, CancellationToken ct = default)
         => Task.FromResult(_connector?.ConnectorId ?? StubConnectorId);
 
+    /// <summary>
+    /// SI-3 scheduler tests: what the shared funnel does for a given connector — throw (a D-SI-1 refusal, a
+    /// disappeared connector, a source fault) or answer a specific result. Null = the ordinary success below.
+    /// </summary>
+    public Func<ConnectorExecutionContext, OdooSyncResult?>? SyncBehavior { get; set; }
+
     public Task<OdooSyncResult> SyncNowAsync(
         ConnectorExecutionContext context, ConnectorSyncRequest request,
         CancellationToken ct = default)
@@ -82,6 +88,8 @@ public sealed class InMemoryOdooConnectorService : IOdooConnectorService
         SyncContexts.Add(context);
         SyncCalls.Add((context.OrganizationId, request.Trigger));
         SyncConnectorIds.Add(context.ConnectorId ?? Guid.Empty);
+        if (SyncBehavior?.Invoke(context) is { } scripted)
+            return Task.FromResult(scripted);
         var result = new OdooSyncResult(
             SyncRunId:         StubRunId,
             EventsDispatched:  3,

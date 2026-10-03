@@ -115,6 +115,9 @@ public sealed class StubConfigurationRepository : IConnectorConfigurationReposit
             // Runtime Event-Type H1b: the record's stored declaration, as the real single-statement read returns it.
             EventTypeDefinitionsJson = CoverageTestSupport.DeclarationJson(record?.EventTypeDefinitions),
             EventTypeFenceGeneration = EventTypeFenceGeneration,
+            // D-SI-1: the record's own flag, as the real single-statement read returns it (a stub row with no record is
+            // an enabled connector, as every row created through the API starts).
+            Enabled = record?.Enabled ?? true,
         });
     }
 

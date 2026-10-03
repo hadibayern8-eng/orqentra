@@ -112,6 +112,8 @@ public sealed class LegacyBackedConfigurationRepository(InMemoryConnectorReposit
             // Runtime Event-Type H1b: the record's stored declaration, as the real single-statement read returns it.
             EventTypeDefinitionsJson = CoverageTestSupport.DeclarationJson(record.EventTypeDefinitions),
             EventTypeFenceGeneration = EventTypeFenceGeneration,
+            // D-SI-1: the record's own flag, as the real single-statement read returns it.
+            Enabled = record.Enabled,
         };
     }
 

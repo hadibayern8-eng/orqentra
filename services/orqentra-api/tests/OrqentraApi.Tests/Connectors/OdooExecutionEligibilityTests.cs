@@ -296,13 +296,13 @@ public sealed class OdooExecutionEligibilityTests
                      typeof(OdooBackfillExecutor),
                  })
         {
-            type.GetConstructors().Single().GetParameters()
+            type.GetConstructors().SelectMany(c => c.GetParameters())
                 .Select(p => p.ParameterType)
                 .Should().NotContain(typeof(IOdooExecutionConfigurationResolver),
                     $"{type.Name} is operational: its admission belongs to the generic gate alone");
         }
 
-        typeof(OdooSchedulerService).GetConstructors().Single().GetParameters()
+        typeof(OdooSchedulerService).GetConstructors().SelectMany(c => c.GetParameters())
             .Select(p => p.ParameterType)
             .Should().NotContain(typeof(IConnectorConfigurationRepository),
                 "the scheduler inherits the gate by delegating; giving it its own would bypass it");

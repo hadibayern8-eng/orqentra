@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc.Filters;
 using OrqentraApi.Common;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Secrets;
 
@@ -96,6 +97,12 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger)
             // the stored declaration. Distinct from the per-event pipeline code CONNECTOR_UNKNOWN_EVENT_TYPE.
             ConnectorEventTypeCoverageIncompleteException cov => (StatusCodes.Status409Conflict,
                 [new ApiError(cov.ErrorCode, cov.Message)]),
+
+            // D-SI-1. A NEW emitting execution of a DISABLED connector, refused at admission before any credential read,
+            // source call, run row or dispatch. 409 for the same reason as coverage: the connector's STATE conflicts with
+            // the operation. Fixed message — nothing about the connector beyond "disabled".
+            ConnectorDisabledException dis => (StatusCodes.Status409Conflict,
+                [new ApiError(dis.ErrorCode, dis.Message)]),
 
             // RUNTIME EVENT-TYPE H1c. A PUT whose event_type_definitions would no longer cover what the connector's
             // CURRENT NORMAL plan can emit. The same code and status as the run refusal (D-H1-2); nothing was written.

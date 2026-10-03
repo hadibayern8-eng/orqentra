@@ -61,7 +61,7 @@ public sealed class EventTypeFenceWiringGuardTests
     {
         var repository = Src("Connectors", "PostgresConnectorRepository.cs");
         Regex.IsMatch(repository,
-                @"c\.event_type_fence_generation\s+AS event_type_fence_generation,\s+c\.event_type_definitions::text\s+AS event_type_definitions\s+FROM connectors c\s+WHERE c\.id = @id AND c\.organization_id = @org_id")
+                @"c\.event_type_fence_generation\s+AS event_type_fence_generation,\s+c\.event_type_definitions::text\s+AS event_type_definitions,\s+c\.enabled\s+AS enabled\s+FROM connectors c\s+WHERE c\.id = @id AND c\.organization_id = @org_id")
             .Should().BeTrue("the generation and the declaration are ONE row observation");
         // H1c: the declaration replacement reads the generation ONLY as its compare-and-set token, inside its own locked
         // transaction (the lock read and the trigger's RETURNING) - it never makes a fence and never writes it.

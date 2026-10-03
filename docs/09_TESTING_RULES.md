@@ -544,7 +544,26 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Shared-5433 suites:** unchanged from SI-1 — the five harnesses that build databases on the shared local cluster
   still refuse at V043 until the live bootstrap (SI-5); no SI-2 suite uses that cluster.
 
-### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; to be implemented in SI-3)
+### SI-3 — scheduler runtime + D-SI-1: what was proven and how (2026-10-04)
+
+- **A gated real-PostgreSQL suite with its own disposable builder.** `Tenancy/SchedulerRuntimeRlsTests` runs only when
+  `ORQENTRA_SCHEDULER_TEST_CONNSTRING` (the literal `orqentra_scheduler`, an `rls_test` database) and both RLS connection
+  strings are set; `scripts/test-scheduler-runtime-harness.ps1` builds that database in the approved order (F2a → V042 →
+  scheduler bootstrap → V043 → committed grants → the SI-2 tool's `provision-credential` into a temporary store) and is
+  the only place it runs. In the ordinary aggregate the suite is an environment-gated skip.
+- **Leadership is proven with two real authorities on one database:** concurrent acquisition yields exactly one leader;
+  `pg_locks` shows the lock held during every candidate and gone afterwards; a non-leader tick enumerates and starts
+  nothing; exception and cancellation release it; terminating the leader's backend stops the tick before the next
+  candidate.
+- **Races are made deterministic by wrapping the REAL leadership,** not by sleeping: the wrapper runs an action (disable
+  through the ordinary tenant-scoped `ConnectorService`, or a delete) immediately before candidate N starts, and snapshots
+  the source-side counters before candidate N+1, so "zero Vault / source / dispatch for the refused one" is exact.
+- **Polling-off no-touch is observed from the database:** with the REAL scheduler connection string configured but polling
+  off, `pg_stat_activity` shows no `orqentra_scheduler` session and `pg_locks` no leader lock.
+- **D-SI-1 behaviour runs over the real chain** (eligibility service, orchestrator, executors) with counting doubles;
+  structural guards pin the single `enabled` read and its position inside the emitting branch.
+
+### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; implemented in SI-3)
 
 Each with Vault, source client, run-row writer, dispatcher and health writer spies asserting ZERO calls on refusal:
 - **Manual:** Odoo sync, Odoo backfill (rebuild, force-republish, dry run) and Business Central sync of a disabled

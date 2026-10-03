@@ -168,20 +168,9 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
         return result;
     }
 
-    // Cross-tenant connector enumeration is UNCONDITIONALLY rejected.
-    //
-    // This path previously read connectors across every tenant and depended on a BYPASSRLS
-    // database role. That is incompatible with the non-superuser, non-BYPASSRLS orqentra_api
-    // runtime role and unsafe under real Row-Level Security. The fence is deliberately
-    // unconditional: it does not consult configuration, the current database user, or the
-    // environment, so it cannot be re-enabled by changing settings later. Cross-tenant polling
-    // must be owned by a dedicated scheduler service/identity, which is deferred.
-    public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(
-        string sourceSystem, CancellationToken ct = default)
-        => throw new NotSupportedException(
-            "Cross-tenant connector enumeration (ListAllEnabledBySourceSystemAsync) is disabled: " +
-            "cross-tenant scheduler enumeration is deferred pending a dedicated scheduler " +
-            "service/identity. The resource API runtime role must never read connectors across tenants.");
+    // NO CROSS-TENANT ENUMERATION. The former fenced method (it threw unconditionally, because this repository runs as
+    // the RLS-bound orqentra_api) was DELETED by SI-3 rather than re-enabled: the fleet is read only by the dedicated
+    // orqentra_scheduler identity (Connectors/Scheduling), which this repository never connects as.
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -443,7 +432,8 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
                    c.ues_mapping -> '_odoo_runtime_legacy'  AS legacy_hint,
                    c.ues_mapping -> '_odoo_runtime_generic' AS generic_hint,
                    c.event_type_fence_generation            AS event_type_fence_generation,
-                   c.event_type_definitions::text           AS event_type_definitions
+                   c.event_type_definitions::text           AS event_type_definitions,
+                   c.enabled                                AS enabled
               FROM connectors c
              WHERE c.id = @id AND c.organization_id = @org_id";
         cmd.Parameters.AddWithValue("@id", NpgsqlDbType.Uuid, connectorId);
@@ -485,6 +475,10 @@ public sealed class PostgresConnectorRepository(IConfiguration config)
             EventTypeDefinitionsJson = reader.IsDBNull(reader.GetOrdinal("event_type_definitions"))
                 ? null
                 : reader.GetString(reader.GetOrdinal("event_type_definitions")),
+            // D-SI-1: the kill-switch from THIS statement (NOT NULL in the schema; null would fail closed anyway).
+            Enabled = reader.IsDBNull(reader.GetOrdinal("enabled"))
+                ? null
+                : reader.GetBoolean(reader.GetOrdinal("enabled")),
         };
     }
 

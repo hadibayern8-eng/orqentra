@@ -110,6 +110,13 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
     /// </summary>
     internal ConnectorEventTypeFence? EventTypeFence { get; private init; }
 
+    /// <summary>
+    /// D-SI-1 — whether the connector is ENABLED, from the SAME ownership-row read as <see cref="Declaration"/>. Populated
+    /// only when eligible; an absent value is false (fail closed). INTERNAL: consumed only by the orchestrator, which
+    /// refuses an EMITTING plan of a disabled connector — non-emitting operations never consult it.
+    /// </summary>
+    internal bool Enabled { get; private init; }
+
     public bool IsEligible => Eligibility == ConnectorExecutionEligibility.Eligible;
 
     internal static ConnectorExecutionResolution<TConfiguration> NotFound() =>
@@ -126,7 +133,8 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
 
     internal static ConnectorExecutionResolution<TConfiguration> Eligible(
         TConfiguration configuration, long revision, int? schemaVersion, bool canVerify,
-        string sourceSystem, StrictEventTypeDeclaration declaration, ConnectorEventTypeFence eventTypeFence) =>
+        string sourceSystem, StrictEventTypeDeclaration declaration, ConnectorEventTypeFence eventTypeFence,
+        bool enabled) =>
         new()
         {
             Eligibility = ConnectorExecutionEligibility.Eligible,
@@ -137,5 +145,6 @@ public sealed record ConnectorExecutionResolution<TConfiguration>
             SourceSystem = sourceSystem,
             Declaration = declaration,
             EventTypeFence = eventTypeFence,
+            Enabled = enabled,
         };
 }

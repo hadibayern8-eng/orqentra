@@ -141,6 +141,15 @@ public sealed record ConnectorOwnershipRow
     /// </summary>
     public long? EventTypeFenceGeneration { get; init; }
 
+    /// <summary>
+    /// D-SI-1 — the connector's <c>enabled</c> flag, read in this SAME statement, so the disabled-connector kill-switch
+    /// is decided on the same row observation as every other admission fact. No second read exists for it.
+    ///
+    /// FAIL-CLOSED WHEN ABSENT. The production repository always sets it. A row built for another purpose may leave it
+    /// null, which admission treats as DISABLED — such a row can never begin an emitting run.
+    /// </summary>
+    public bool? Enabled { get; init; }
+
     public bool HasLegacySnapshot => LegacySnapshot is not null;
 
     /// <summary>

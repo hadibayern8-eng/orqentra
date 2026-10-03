@@ -11041,6 +11041,8 @@ authorization.)*
 
 ### D-SI-1 decision — disabled connector admission (APPROVED 2026-10-03; decision only, NOT IMPLEMENTED)
 
+*(Update 2026-10-04: IMPLEMENTED by SI-3 exactly as decided below — see "SI-3".)*
+
 Commit `docs: resolve disabled connector admission` (documentation only, on `a93a107`). No runtime, SQL, test,
 configuration or migration change; V043 frozen (`bbd64487…266d`) and not applied live; no V044; real development not
 contacted; enumeration FENCED; Polling DISABLED.
@@ -11150,3 +11152,127 @@ operations unaffected; re-enable admits; backfill audit written first and nothin
 | active-run `enabled` polling added | one-ownership-read-per-run guard |
 
 **Persistence.** None required: `enabled` already exists and the scheduler's four-column grant already includes it.
+
+### SI-3 — scheduler runtime wiring (DONE + PUSHED, 2026-10-04; source + disposable only; D-SI-1 IMPLEMENTED)
+
+Commit `feat: wire secure connector scheduler runtime`. **Nothing was provisioned, applied, enabled or started in real
+development:** V043 is NOT APPLIED live (`bbd64487…266d`, frozen), `orqentra_scheduler` and its credential do NOT exist
+live, `Odoo:PollingEnabled = false` in both appsettings, no live scheduler tick, no live connector run, no API restart. No
+migration, no V044, no new persistence.
+
+**Audit (before editing).** `OdooSchedulerService` enumerated through `IConnectorRepository.ListAllEnabledBySourceSystemAsync`
+(an unconditional `NotSupportedException` on the RLS-bound `orqentra_api` repository) and ran candidates in parallel
+(`Task.WhenAll`); the hosted service was registered unconditionally and returned immediately with polling off; readiness
+covered Postgres / Vault / ClickHouse; the capabilities response reported the descriptor verbatim (Odoo always listed
+`polling`); the one existing advisory lock is the organization-name `pg_advisory_xact_lock` (namespace 1_869_573_998).
+
+**Architecture.**
+- **Dedicated identity, outside the request graph.** `Connectors/Scheduling/PostgresSchedulerFleetAuthority` — an
+  UNPOOLED `NpgsqlDataSource` (`ApplicationName = orqentra-scheduler`) built from `ConnectionStrings:Scheduler` by
+  `OdooSchedulerService` itself, and only after it has seen `Odoo:PollingEnabled = true`. It is NOT registered in DI (a
+  structural guard proves no controller, request service or repository constructor can take it, and that the container
+  holds neither it nor any `NpgsqlDataSource`). The container holds only `SchedulerRuntimeStatus` — a state and a closed
+  reason, no connection. The request repository approach was REJECTED: implementing the old method on
+  `PostgresConnectorRepository` would have put a cross-tenant read on the request contract, so the method was DELETED.
+- **Identity, fail closed, no fallback.** Refused before connecting unless the configured username is exactly
+  `orqentra_scheduler` (`wrong_identity`; `not_configured` when absent). Then, on a real connection: `session_user =
+  current_user = orqentra_scheduler`, the SI-1 posture statement (byte-identical to the SI-2 tool's, read as the
+  scheduler itself — no owner credential at runtime) must equal `t|f|f|f|f|f|f|0|0|t|t|f|f|enabled,id,organization_id,source_system|0|0|0|t|t|t|2`,
+  and the four granted columns are read for real. Startup failure → `Refused` (`posture_mismatch`, `auth_failed`,
+  `unreachable`, …), no tick ever runs, Polling is not advertised, readiness reports it; the API itself keeps serving.
+- **Leader lock.** `pg_try_advisory_lock(1330795859, 1)` (two-int form; 0x4F525153 "ORQS", key 1 = Odoo; distinct from
+  the organization-name namespace and, being two-int, from every one-bigint key). Held on ONE scheduler connection for the
+  WHOLE tick: acquire → re-prove the posture on that connection → enumerate → for each candidate, confirm via `pg_locks`
+  that THIS session still holds the lock, then run it → `finally`: `pg_advisory_unlock` and physical close (unpooled, so a
+  lock can never survive on a pooled connection). Not leader → `NOT_LEADER`, nothing enumerated, nothing logged as a
+  failure. A lost leader connection → `INFRASTRUCTURE_FAILED` (`leadership`), no further candidate, no reacquisition.
+- **Fleet read.** `SELECT c.organization_id, c.id FROM public.connectors c WHERE c.source_system = @source_system AND
+  c.enabled = true ORDER BY c.organization_id, c.id`, the parameter bound ONLY from the constant `odoo`. An empty identity
+  fails the whole read. A failed read is `INFRASTRUCTURE_FAILED` (`enumeration`) — never an empty fleet — with no health
+  write.
+- **Hand-off.** Candidates run SEQUENTIALLY (the executor already serialised per connector; sequential makes "no new
+  candidate after the lock is lost or cancellation is requested" exact). Each one: a System context for exactly that
+  organization (from the scheduler's own read) and connector, `ConnectorSyncTrigger.Scheduled` (minted only here; no
+  controller can produce it), into `IOdooConnectorService.SyncNowAsync` → the generic orchestrator → H1b. The scheduler
+  holds no secret store, eligibility service, executor, dispatcher or resolver; the privileged identity is never used for
+  H1b, configuration, Vault, run rows, health, dispatch or source access.
+- **Outcomes** (closed; ids, outcome and reason only in logs): `STARTED`, `SKIPPED_BY_ADMISSION` (gate state reason,
+  `connector_disabled`, `coverage_incomplete`), `DISAPPEARED`, `OVERLAP`, `SOURCE_FAILED` (closed failure kind); tick:
+  `NOT_RUNNING`, `NOT_LEADER`, `COMPLETED`, `INFRASTRUCTURE_FAILED`, `CANCELLED`.
+- **D-SI-1.** `GetOwnershipRowAsync` selects `c.enabled` in its single statement; `ConnectorOwnershipRow.Enabled` (null =
+  disabled, fail closed); the resolution carries it internally; `ConnectorOperationOrchestrator` refuses inside the
+  existing `plan.Emits` branch, after the read-only freeze and before coverage — `ConnectorDisabledException` (not an
+  `InvalidOperationException` / `ArgumentException`), mapped by `GlobalExceptionFilter` to 409 `CONNECTOR_DISABLED` with the
+  fixed message. Precedence exactly as approved; `reset_sync_state`, discovery and test-connection unaffected; no health,
+  no run row, no new audit; the backfill request audit still first.
+- **Truthful Polling.** `ConnectorCapabilitiesResponse.EffectiveCapabilities(declared, pollingExecutable)` removes
+  `Polling` unless `SchedulerRuntimeStatus.IsPollingExecutable(sourceSystem)` (Verified ∧ `odoo`); it never adds it, the
+  descriptor is never mutated, `SupportedTransportModes` is unchanged, and Business Central never lists it.
+- **Readiness.** `SchedulerReadinessProbe` (`scheduler_database_verified`) is registered ONLY with polling on; it reads
+  the status (opens nothing): healthy when verified, else unhealthy with `pending` / the refusal reason.
+
+**Proof.**
+- Unit / structural: `OdooSchedulerServiceTests` (fake authority: polling-off no-touch, fail-closed initialization,
+  leader / non-leader, lock held through every candidate, leadership loss, posture drift at the tick, enumeration failure,
+  cancellation, trusted hand-off, outcome classification); `SchedulerRuntimeStructureTests` (fleet SQL, server-owned
+  filter, lock shape, posture statement = SI-2 tool's, DI isolation, scheduler reaches only the funnel, no controller mints
+  Scheduled, Business Central has no scheduler, the single `enabled` read and its position); D-SI-1 over the real chain in
+  `ExecutionAdmissionCoverageTests` (Manual and Scheduled sync; rebuild / force-republish / dry run; `reset_sync_state`
+  allowed; disabled + under-declared = disabled; disabled + unverified / pending = the earlier state refusal; re-enable;
+  409 through the filter) and Business Central over its real API host (409, zero run / Vault / vendor / ingest / health,
+  foreign 404, re-enable, discovery still allowed); capabilities endpoint (no `polling` by default; listed only while
+  verified; never for Business Central).
+- Disposable PostgreSQL: `scripts/test-scheduler-runtime-harness.ps1` 28 / 28 (30 / 30 with `-FullTenancy`) — F2a → V042 → scheduler bootstrap → V043 →
+  committed API + scheduler grants → the SI-2 tool's `provision-credential` (temporary store), then
+  `SchedulerRuntimeRlsTests` 14 / 14: the exact enabled-Odoo fleet of both tenants; `orqentra_api` still sees no fleet;
+  identity / wrong identity / wrong password / unreachable / wrong database; posture drift refused at verification and at
+  the leader tick (restored to exact); one leader of two authorities; two schedulers ticking concurrently (leader
+  enumerates and starts every candidate with the lock visibly held; the other `NOT_LEADER` with zero work; the other leads
+  after release); exception and cancellation release the lock; a terminated leader backend stops the tick; through the
+  REAL H1b path, disable-after-enumeration → `SKIPPED_BY_ADMISSION` / `connector_disabled` with Vault 0, source 0, dispatch
+  0, run row 0 and health unchanged, delete-after-enumeration → `DISAPPEARED`; manual sync of a disabled connector → 409
+  (foreign 404, re-enable admits); the production host with polling OFF opens no scheduler session even with the real
+  connection string configured, and with polling ON is verified / ready / advertises Polling, or — wrong identity, missing
+  string, wrong password — refused, not ready, no Polling, manual traffic served. Every real-PostgreSQL Tenancy suite on
+  the same V043 database: 406 passed / 0 failed / 11 env-gated skips.
+
+**Mutation probes — 25, all CAUGHT, every file restored byte-identically:**
+
+| mutation | catching test | result |
+|---|---|---|
+| scheduler uses API DB pool | SchedulerRuntimeStructureTests (LeaderLock…, OnlyTheSchedulerReadsTheSchedulerConnectionString) | CAUGHT, restored |
+| ordinary API gets scheduler pool | SchedulerRuntimeStructureTests.TheContainer_HoldsNoSchedulerAuthority_OnlyItsVerdict | CAUGHT, restored |
+| fleet query SELECT * | SchedulerRuntimeStructureTests.FleetQuery_… | CAUGHT, restored |
+| enabled filter removed | FleetQuery_… + SchedulerDatabaseAuthorityGuardTests | CAUGHT, restored |
+| source filter removed | FleetQuery_… + SchedulerDatabaseAuthorityGuardTests | CAUGHT, restored |
+| source filter caller-controlled | FleetQuery_… (server-constant binding) | CAUGHT, restored |
+| scheduler returns credential / configuration | FleetQuery_… | CAUGHT, restored |
+| tenant hand-off removed | OdooSchedulerServiceTests.EachCandidate_ReEnters… + InstanceSafeContractTests | CAUGHT, restored |
+| scheduler calls executor directly | OdooSchedulerServiceTests (hand-off, cancellation, leadership loss) | CAUGHT, restored |
+| Scheduled trigger client-forgeable | SchedulerRuntimeStructureTests + BusinessCentralSyncApiTests | CAUGHT, restored |
+| enabled omitted from the H1b read | SchedulerRuntimeStructureTests + EventTypeCoverage/Fence wiring guards + SI-1 guard | CAUGHT, restored |
+| disabled check removed | ExecutionAdmissionCoverageTests (D-SI-1) + BusinessCentralSyncApiTests | CAUGHT, restored |
+| disabled check after Vault | ExecutionAdmissionCoverageTests (Vault / source / run-row spies) + BC API | CAUGHT, restored |
+| disabled manual path allowed | ExecutionAdmissionCoverageTests + BC API + orchestrator guards | CAUGHT, restored |
+| Business Central disabled allowed | BusinessCentralSyncApiTests + orchestrator guards | CAUGHT, restored |
+| reset_sync_state incorrectly blocked | ExecutionAdmissionCoverageTests.ADisabledConnector_ResetSyncState… + BC discovery | CAUGHT, restored |
+| leader lock removed | SchedulerRuntimeRlsTests.OfTwoInstances_ExactlyOneLeads… (disposable PostgreSQL) | CAUGHT, restored |
+| transaction-level lock substituted | SchedulerRuntimeStructureTests.LeaderLock_IsSessionLevel… | CAUGHT, restored |
+| lock connection returned before the tick completes | OdooSchedulerServiceTests (lease refuses use after release; lock state recorded per candidate) | CAUGHT, restored |
+| non-leader still enumerates | OdooSchedulerServiceTests.NonLeader_SkipsTheWholeTick_WithoutEnumerating | CAUGHT, restored |
+| Polling false opens the scheduler DB | OdooSchedulerServiceTests.PollingOff_NeverBuildsTheAuthority… | CAUGHT, restored |
+| Polling capability always advertised | ConnectorCapabilitiesEndpointTests + SchedulerRuntimeStructureTests | CAUGHT, restored |
+| Business Central Polling advertised | SchedulerRuntimeStructureTests.BusinessCentral_HasNoScheduler… + SI-1 guard | CAUGHT, restored |
+| V043 modified | SchedulerDatabaseAuthorityGuardTests.V043_IsFrozen… | CAUGHT, restored |
+| V044 created | V043 freeze + V039MigrationFreezeTests + V042 guard | CAUGHT, restored |
+
+Two probe findings were fixed in the tests before closure: (1) releasing the lease right after enumeration was first MISSED — the unit test asserted inside the fake funnel, where the scheduler's per-candidate isolation swallowed the assertion, and the fake lease kept answering after release; the test now records state and asserts after the tick, and the fake refuses use after release (then CAUGHT). (2) With the lock removed, the disposable concurrency test HUNG (its failing assertion left the leader blocked); it now always releases in `finally` and bounds every wait, and the probe fails cleanly.
+
+**Regression:** full API aggregate **4272 passed / 0 failed / 465 env-gated skips** (the 14 SchedulerRuntimeRlsTests are among the skips there and run in the disposable harness); SI-3 harness 28 / 28 and 30 / 30 with `-FullTenancy` (every real-PostgreSQL Tenancy suite on V043: 406 passed / 0 failed / 11 env-gated skips — one pin re-aimed: `DeclarationReplacementRlsTests` now accepts V042 or V043); SI-2 credential harness 98 / 98; SI-1 authority harness 200 / 200; H1c declaration-replacement harness 22 / 22; H1d fleet-coverage harness 32 / 32; launcher 121 / 121; validate credential 101 / 0; API credential 15 / 0; ingest credential 47 / 0; `test-start-local-dev` 80 / 0; orqentra-ingest `src/auth` (connector binding, including the disabled-binding refusal) 250 passed / 53 skipped.
+
+**Shared-5433 suites:** unchanged — the five harnesses that build databases on the shared local cluster still refuse at
+V043 until the live bootstrap (SI-5); not run; their behaviour on a V043 database is covered by the SI-3 harness's full
+Tenancy sweep (406 passed / 0 failed / 11 env-gated skips) and the SI-1 / SI-2 harnesses.
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-4 — scheduler disposable end-to-end.** SI-5 (real-development
+cutover) remains BLOCKED. Polling stays disabled by default.

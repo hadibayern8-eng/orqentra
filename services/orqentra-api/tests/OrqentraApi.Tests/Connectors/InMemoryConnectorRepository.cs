@@ -60,16 +60,6 @@ public sealed class InMemoryConnectorRepository : IConnectorRepository, IConnect
         return Task.FromResult(record);
     }
 
-    public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(
-        string sourceSystem, CancellationToken ct = default)
-    {
-        IReadOnlyList<ConnectorRecord> result = _store.Values
-            .Where(c => c.SourceSystem == sourceSystem && c.Enabled)
-            .OrderBy(c => c.CreatedAt)
-            .ToList();
-        return Task.FromResult(result);
-    }
-
     // -- IConnectorHealthWriter ------------------------------------------------
 
     public Task<bool> RecordSourceReachableAsync(

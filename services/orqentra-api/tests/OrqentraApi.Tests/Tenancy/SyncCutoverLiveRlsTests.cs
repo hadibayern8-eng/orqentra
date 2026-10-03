@@ -445,21 +445,20 @@ public sealed class SyncCutoverLiveRlsTests
     }
 
     /// <summary>
-    /// AND THE FENCE IS STILL SHUT. Asserted so this suite cannot be read as evidence that scheduler
-    /// enumeration became available.
+    /// AND THE REQUEST GRAPH STILL HAS NO FLEET READ. SI-3 opened enumeration ONLY through the dedicated scheduler
+    /// identity, which the container does not hold: the request repository has no cross-tenant method, and the
+    /// scheduler's data source cannot be resolved from the live host.
     /// </summary>
     [RequiresRlsTestDatabaseFact]
-    public async Task SchedulerEnumeration_RemainsFenced()
+    public void SchedulerEnumeration_IsNotReachableFromTheRequestGraph()
     {
         using var factory = new SyncLiveRlsFactory();
         using var scope = factory.Services.CreateScope();
         var repo = scope.ServiceProvider.GetRequiredService<IConnectorRepository>();
 
-        var act = async () => await repo.ListAllEnabledBySourceSystemAsync("odoo");
-
-        await act.Should().ThrowAsync<NotSupportedException>(
-            "cross-tenant enumeration still has no dedicated scheduler identity; this slice " +
-            "corrects execution BELOW enumeration and deliberately does not open the fence");
+        repo.GetType().GetMethod("ListAllEnabledBySourceSystemAsync").Should().BeNull();
+        scope.ServiceProvider.GetService<OrqentraApi.Connectors.Scheduling.ISchedulerFleetAuthority>().Should().BeNull();
+        scope.ServiceProvider.GetService<OrqentraApi.Connectors.Scheduling.PostgresSchedulerFleetAuthority>().Should().BeNull();
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────

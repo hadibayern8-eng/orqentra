@@ -400,6 +400,67 @@ public sealed class BusinessCentralSyncApiTests
         host.Ingest.Events.Should().BeEmpty();
     }
 
+    // ── D-SI-1: the generic disabled-connector kill-switch applies to Business Central too ─────
+
+    /// <summary>
+    /// D-SI-1 is generic H1b semantics, not an Odoo rule: a DISABLED Business Central connector's sync is refused at
+    /// admission with 409 CONNECTOR_DISABLED — before BeginRun, Vault, Entra, Business Central and ingest, with no health.
+    /// Another tenant's disabled connector stays 404; re-enabling admits the next sync normally.
+    /// </summary>
+    [Fact]
+    public async Task ADisabledConnector_IsRefused409_BeforeAnyRunVaultVendorDispatchOrHealth_AndReEnableAdmits()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var record = (await host.Connectors.FindAsync(id, OrgA))!;
+        record.Enabled = false;
+        await host.Connectors.UpdateAsync(record);
+        var client = host.Factory.CreateClientForOrg(OrgA);
+
+        var response = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using (var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var error = document.RootElement.GetProperty("errors")[0];
+            error.GetProperty("code").GetString().Should().Be("CONNECTOR_DISABLED");
+            error.GetProperty("message").GetString().Should().Be(
+                "This connector is disabled. Enable it before running a sync or backfill.");
+        }
+        host.SyncState.Runs.Should().BeEmpty("no run row");
+        host.Http.CallCount.Should().Be(0, "no Entra token request, no Business Central call");
+        host.Vault.GetSecretCallCount.Should().Be(0, "no client-secret read");
+        host.Ingest.Events.Should().BeEmpty("no dispatch");
+        host.Health.Observations.Should().BeEmpty("a disabled refusal is not a health observation");
+
+        (await host.Factory.CreateClientForOrg(OrgB).PostAsync($"/v1/connectors/{id}/sync", null)).StatusCode
+            .Should().Be(HttpStatusCode.NotFound, "tenant binding precedes any state-specific answer");
+
+        record.Enabled = true;
+        await host.Connectors.UpdateAsync(record);
+        ScriptSync(host);
+        var admitted = await client.PostAsync($"/v1/connectors/{id}/sync", null);
+        admitted.StatusCode.Should().Be(HttpStatusCode.OK);
+        host.SyncState.Runs.Should().NotBeEmpty("re-enabled: the next admission proceeds normally");
+    }
+
+    /// <summary>Business Central discovery is non-emitting: a disabled connector can still be rediscovered.</summary>
+    [Fact]
+    public async Task ADisabledConnector_CanStillRunDiscovery_BecauseItEmitsNothing()
+    {
+        using var host = StartHost();
+        var id = await SeedConnectorAsync(host, OrgA);
+        var record = (await host.Connectors.FindAsync(id, OrgA))!;
+        record.Enabled = false;
+        await host.Connectors.UpdateAsync(record);
+
+        var response = await host.Factory.CreateClientForOrg(OrgA).PostAsync($"/v1/connectors/{id}/discovery", null);
+
+        var body = await response.Content.ReadAsStringAsync();
+        body.Should().NotContain("CONNECTOR_DISABLED", "discovery is non-emitting: D-SI-1 does not apply to it");
+        host.Http.CallCount.Should().BeGreaterThan(0, "admission passed and discovery reached the vendor boundary: {0}", body);
+    }
+
     // ── Admission ─────────────────────────────────────────────────────────────
 
     [Fact]

@@ -42,7 +42,9 @@ public sealed class EventTypeCoverageWiringGuardTests
         Count(code, "coverage.AdmitAsync(").Should().Be(1, "coverage is decided exactly once per run");
         Count(code, "executor.ExecuteAsync(").Should().Be(1);
 
-        code.Should().MatchRegex(@"if \(plan\.Emits\)\s*await coverage\.AdmitAsync\(context, resolution\.Declaration!, plan\.Producible!, ct\);",
+        // D-SI-1 (SI-3) sits INSIDE the same emitting branch, immediately before coverage: a disabled connector's
+        // emitting plan is refused first; every other emitting plan is still admitted against the same declaration.
+        code.Should().MatchRegex(@"if \(plan\.Emits\)\s*\{(?:\s*//[^\n]*)*\s*if \(!resolution\.Enabled\)\s*throw new ConnectorDisabledException\(\);\s*await coverage\.AdmitAsync\(context, resolution\.Declaration!, plan\.Producible!, ct\);\s*\}",
             "every EMITTING plan is admitted against the declaration from the SAME eligibility read");
         code.Should().Contain("executor.ExecuteAsync(context, resolution.Configuration, plan.Request, resolution.EventTypeFence!, ct)",
             "the executor receives the FROZEN request and (H1c-F3) the fence from the SAME eligibility read, never the caller's original");
@@ -59,7 +61,7 @@ public sealed class EventTypeCoverageWiringGuardTests
         Count(eligibility, "GetOwnershipRowAsync(").Should().Be(1, "no second connector read exists for coverage");
 
         Read("Connectors/PostgresConnectorRepository.cs").Should().MatchRegex(
-            @"c\.event_type_definitions::text\s+AS event_type_definitions\s+FROM connectors c\s+WHERE c\.id = @id AND c\.organization_id = @org_id",
+            @"c\.event_type_definitions::text\s+AS event_type_definitions,\s+c\.enabled\s+AS enabled\s+FROM connectors c\s+WHERE c\.id = @id AND c\.organization_id = @org_id",
             "the declaration is read in the same single, tenant-scoped ownership statement");
     }
 
@@ -206,6 +208,9 @@ public sealed class EventTypeCoverageWiringGuardTests
             [@"\bConnectorEventTypeCoverageIncompleteException\b"] =
             [
                 "Connectors/Framework/EventTypeCoverage/ConnectorEventTypeCoverageAdmission.cs",
+                // SI-3: the scheduler CLASSIFIES the refusal (SKIPPED_BY_ADMISSION / coverage_incomplete) — it never
+                // decides coverage; the orchestrator below it already did.
+                "Connectors/Odoo/OdooSchedulerService.cs",
                 "Filters/GlobalExceptionFilter.cs",
             ],
             [@"\bConnectorDeclarationCoverageIncompleteException\b"] =

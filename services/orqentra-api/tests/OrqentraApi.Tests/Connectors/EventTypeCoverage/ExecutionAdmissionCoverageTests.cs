@@ -218,6 +218,131 @@ public sealed class ExecutionAdmissionCoverageTests
         rig.Dispatcher.Events.Should().BeEmpty("nor dispatches");
     }
 
+    // â”€â”€ D-SI-1: a disabled connector cannot begin a new EMITTING execution â”€â”€â”€â”€
+
+    [Theory]
+    [InlineData(ConnectorSyncTrigger.Manual)]
+    [InlineData(ConnectorSyncTrigger.Scheduled)]
+    public async Task ADisabledConnector_SyncIsRefusedAtAdmission_BeforeCoverageVaultRunRowSourceAndDispatch(ConnectorSyncTrigger trigger)
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        rig.Source.Put("sale.order", 1, StatefulOdooSource.Utc("2026-01-01 10:00:00"));
+        await rig.SetEnabledAsync(false);
+
+        var act = () => rig.RunAsync(trigger);
+
+        var refusal = (await act.Should().ThrowAsync<ConnectorDisabledException>()).Which;
+        refusal.ErrorCode.Should().Be("CONNECTOR_DISABLED");
+        refusal.Message.Should().Be("This connector is disabled. Enable it before running a sync or backfill.");
+        rig.Admission.Calls.Should().Be(0, "disabled is decided BEFORE coverage");
+        rig.AssertNoSourceWork();
+        rig.Health.Calls.Should().BeEmpty("an operator decision is not a source observation: no health at all");
+        rig.Configuration.OwnershipReads.Should().Be(1, "enabled came from the ONE ownership read");
+    }
+
+    [Theory]
+    [InlineData(ConnectorBackfillMode.RebuildMissing, false)]
+    [InlineData(ConnectorBackfillMode.RebuildMissing, true)]
+    [InlineData(ConnectorBackfillMode.ForceRepublish, false)]
+    [InlineData(ConnectorBackfillMode.ForceRepublish, true)]
+    public async Task ADisabledConnector_EmittingBackfillIsRefused_DryRunIncluded(ConnectorBackfillMode mode, bool dryRun)
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        await rig.SetEnabledAsync(false);
+
+        var act = () => rig.BackfillAsync(mode, dryRun, "sale.order");
+
+        await act.Should().ThrowAsync<ConnectorDisabledException>();
+        rig.Admission.Calls.Should().Be(0);
+        rig.AssertNoSourceWork();
+        rig.Health.Calls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ADisabledConnector_ResetSyncState_IsStillAllowed_BecauseItEmitsNothing()
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        await rig.SetEnabledAsync(false);
+
+        var run = await rig.BackfillAsync(ConnectorBackfillMode.ResetSyncState, "sale.order");
+
+        run.Ran.Should().BeTrue("D-SI-1 refuses only EMITTING plans; reset_sync_state's frozen plan emits nothing");
+        rig.Secrets.HasSecretCallCount.Should().Be(0);
+        rig.Clients.CreateCalls.Should().Be(0);
+        rig.Dispatcher.Events.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DisabledAndUnderDeclared_IsDisabled_NotACoverageRefusal()
+    {
+        var rig = await SyncRig.CreateAsync([Definition("sale_order_created")]);
+        await rig.SetEnabledAsync(false);
+
+        await rig.Invoking(r => r.RunAsync()).Should().ThrowAsync<ConnectorDisabledException>(
+            "precedence: disabled is refused before coverage is evaluated");
+        rig.Health.Calls.Should().BeEmpty("no configuration_fault either: coverage never ran");
+    }
+
+    [Fact]
+    public async Task DisabledAndUnverified_GetsTheExistingEarlierStateRefusal()
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        await rig.SetEnabledAsync(false);
+        rig.Configuration.SetColumns(ConnectorId, 6, schemaVersion: OdooConfigurationProvider.CurrentSchemaVersion,
+            verifiedRevision: 5, pending: null);
+
+        var run = await rig.RunAsync();
+
+        run.Ran.Should().BeFalse();
+        run.BlockedReason.Should().Be(ConnectorExecutionBlockedReason.NotVerified,
+            "the gate's state refusals precede the disabled check, in their existing order");
+        rig.AssertNoSourceWork();
+    }
+
+    [Fact]
+    public async Task DisabledWithAPendingSecretMutation_GetsRecoveryRequired()
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        await rig.SetEnabledAsync(false);
+        rig.Configuration.SetColumns(ConnectorId, 5, schemaVersion: OdooConfigurationProvider.CurrentSchemaVersion,
+            verifiedRevision: 5, pending: Guid.NewGuid());
+
+        (await rig.RunAsync()).BlockedReason.Should().Be(ConnectorExecutionBlockedReason.RecoveryRequired);
+        rig.AssertNoSourceWork();
+    }
+
+    [Fact]
+    public async Task ReEnabled_TheNextAdmissionProceedsNormally()
+    {
+        var rig = await SyncRig.CreateAsync(CoverageTestSupport.SaleOrderFallbackDefinitions());
+        rig.Source.Put("sale.order", 1, StatefulOdooSource.Utc("2026-01-01 10:00:00"));
+        await rig.SetEnabledAsync(false);
+        await rig.Invoking(r => r.RunAsync()).Should().ThrowAsync<ConnectorDisabledException>();
+
+        await rig.SetEnabledAsync(true);
+        var run = await rig.RunAsync();
+
+        run.Ran.Should().BeTrue();
+        rig.Admission.Calls.Should().Be(1);
+        rig.Secrets.HasSecretCallCount.Should().BeGreaterThan(0, "an enabled connector proceeds to its normal source work");
+    }
+
+    [Fact]
+    public void TheDisabledRefusal_Is409ConnectorDisabled_ThroughTheGlobalFilter()
+    {
+        var filter = new GlobalExceptionFilter(NullLogger<GlobalExceptionFilter>.Instance);
+        var context = new ExceptionContext(
+            new ActionContext(new DefaultHttpContext(), new RouteData(), new ActionDescriptor()), [])
+        { Exception = new ConnectorDisabledException() };
+        filter.OnException(context);
+
+        var result = context.Result.Should().BeOfType<ObjectResult>().Subject;
+        result.StatusCode.Should().Be(409);
+        var error = result.Value.Should().BeOfType<ApiResponse<object>>().Subject.Errors!.Should().ContainSingle().Subject;
+        error.Code.Should().Be("CONNECTOR_DISABLED").And.NotBe("CONFLICT");
+        error.Message.Should().Be("This connector is disabled. Enable it before running a sync or backfill.");
+    }
+
     // â”€â”€ the API contract â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     [Fact]
@@ -308,6 +433,16 @@ public sealed class ExecutionAdmissionCoverageTests
         public required RecordingRawEventDispatcher Dispatcher { get; init; }
         public required CoverageHealthRecorder Health { get; init; }
         public required CountingAdmission Admission { get; init; }
+        public required InMemoryConnectorRepository Connectors { get; init; }
+        public required LegacyBackedConfigurationRepository Configuration { get; init; }
+
+        /// <summary>D-SI-1: flips the connector's `enabled`, which the ONE ownership read reports.</summary>
+        public async Task SetEnabledAsync(bool enabled)
+        {
+            var record = (await Connectors.FindAsync(ConnectorId, OrgId))!;
+            record.Enabled = enabled;
+            await Connectors.UpdateAsync(record);
+        }
         public required IConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult> Sync { get; init; }
         public required IConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult> Backfill { get; init; }
 
@@ -317,10 +452,13 @@ public sealed class ExecutionAdmissionCoverageTests
             => Sync.RunAsync(Context(), new OdooSyncExecution { Request = new ConnectorSyncRequest { Trigger = trigger } });
 
         public Task<ConnectorOperationalRun<OdooBackfillResult>> BackfillAsync(ConnectorBackfillMode mode, params string[] models)
+            => BackfillAsync(mode, dryRun: false, models);
+
+        public Task<ConnectorOperationalRun<OdooBackfillResult>> BackfillAsync(ConnectorBackfillMode mode, bool dryRun, params string[] models)
             => Backfill.RunAsync(Context(), new OdooBackfillExecution
             {
                 Mode = mode,
-                DryRun = false,
+                DryRun = dryRun,
                 Plan = new OdooBackfillPlan
                 {
                     Models = models,
@@ -396,6 +534,7 @@ public sealed class ExecutionAdmissionCoverageTests
             {
                 Source = source, Clients = clients, Secrets = secrets, History = history, Discovery = discovery,
                 Dispatcher = dispatcher, Health = health, Admission = admission,
+                Connectors = connectors, Configuration = configuration,
                 Sync = new ConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooSyncExecution, OdooSyncResult>(
                     eligibility, syncExecutor, admission),
                 Backfill = new ConnectorOperationOrchestrator<OdooRuntimeConfiguration, OdooBackfillExecution, OdooBackfillResult>(

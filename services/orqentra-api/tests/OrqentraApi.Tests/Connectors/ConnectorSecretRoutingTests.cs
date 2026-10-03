@@ -360,8 +360,6 @@ public sealed class ConnectorSecretRoutingTests
         public Task<ConnectorRecord> UpdateAsync(ConnectorRecord r, CancellationToken ct = default) => Task.FromResult(r);
         public Task<IReadOnlyList<ConnectorRecord>> ListByOrgAsync(string o, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<ConnectorRecord>>([]);
-        public Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(string s, CancellationToken ct = default)
-            => throw new NotSupportedException();
     }
 
     /// <summary>

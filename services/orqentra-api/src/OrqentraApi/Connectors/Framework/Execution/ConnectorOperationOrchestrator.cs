@@ -20,11 +20,13 @@ namespace OrqentraApi.Connectors.Framework.Execution;
 ///   2. blocked or not found -> return          ← the executor is never reached
 ///   3. ordinal source-identity check           ← before any source code runs
 ///   4. FREEZE the run plan                     ← read-only; no Vault, vendor, run row or mutation
-///   5. EVENT-TYPE COVERAGE (Runtime H1b)       ← an emitting plan must be covered by the declaration
+///   5. DISABLED (D-SI-1)                       ← an emitting plan of a disabled connector is refused here
+///                                                (409 CONNECTOR_DISABLED), from the flag read in step 1
+///   6. EVENT-TYPE COVERAGE (Runtime H1b)       ← an emitting plan must be covered by the declaration
 ///                                                read in step 1, or the run is refused here (409)
-///   6. run the source executor                 ← with the APPROVED configuration and the FROZEN request
+///   7. run the source executor                 ← with the APPROVED configuration and the FROZEN request
 ///
-/// There is no step 7. NOTHING IS RE-READ AFTER THE GATE — no second ownership read, no
+/// There is no step 8. NOTHING IS RE-READ AFTER THE GATE — no second ownership read, no
 /// configuration re-fetch, no post-execution compare-and-set. See the start-time admission note
 /// below for why that is correct here and not merely convenient.
 ///
@@ -152,7 +154,18 @@ public sealed class ConnectorOperationOrchestrator<TConfiguration, TRequest, TRe
         // An emitting plan whose producible types are not all declared is refused here, whole (D-H1-1),
         // with 409 CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE and a configuration fault — never a DLQ record.
         if (plan.Emits)
+        {
+            // ── D-SI-1: A DISABLED CONNECTOR CANNOT BEGIN A NEW EMITTING EXECUTION ──────────────
+            // `enabled` came from the SAME ownership-row read as every other admission fact — no second read, no
+            // cache, no caller-supplied value. Decided only now because whether the run EMITS is a property of the
+            // frozen plan (backfill's reset_sync_state is non-emitting), and the freeze above is read-only. Before
+            // coverage, Vault, the run row, the source and dispatch; Manual and Scheduled alike; no override exists.
+            // The run is NOT re-checked after admission: a disable during a run affects only new admissions.
+            if (!resolution.Enabled)
+                throw new ConnectorDisabledException();
+
             await coverage.AdmitAsync(context, resolution.Declaration!, plan.Producible!, ct);
+        }
 
         // ── ADMITTED. Only now may source code run, and only with the approved value ──
         // The configuration handed over is the EXACT instance the gate approved, and the request is the

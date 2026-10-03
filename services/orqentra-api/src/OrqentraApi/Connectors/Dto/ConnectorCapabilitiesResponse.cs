@@ -14,9 +14,14 @@ namespace OrqentraApi.Connectors.Dto;
 /// framework. Adding one to the enum makes it appear here automatically, and an adapter that stops
 /// declaring one makes it disappear.
 ///
-/// Only DECLARED capabilities are listed. Odoo therefore reports test_connection, discovery, sync,
-/// incremental_sync, backfill and polling — and simply does not list webhook or grpc_streaming,
-/// which it does not implement.
+/// Only DECLARED capabilities are listed — webhook and grpc_streaming never appear for an adapter that
+/// does not implement them.
+///
+/// POLLING IS RUNTIME-GATED (Connector Scheduler Identity, SI-3). <c>polling</c> means "this deployment can
+/// actually execute scheduled runs for this connector": it is listed only when the adapter declares it AND
+/// <c>Odoo:PollingEnabled</c> is true AND the scheduler's dedicated identity is verified. The descriptor is
+/// never mutated; the effective set is computed per response from <c>pollingExecutable</c>, which depends on
+/// process state only — never on the tenant, the connector's configuration or a secret.
 ///
 /// No implementation class name is exposed, and nothing here requires reading a credential.
 /// </summary>
@@ -36,15 +41,22 @@ public sealed class ConnectorCapabilitiesResponse
     public IReadOnlyList<string> Capabilities { get; init; } = [];
 
     public static ConnectorCapabilitiesResponse From(
-        ConnectorRecord connector, ConnectorAdapterDescriptor descriptor) => new()
+        ConnectorRecord connector, ConnectorAdapterDescriptor descriptor, bool pollingExecutable) => new()
     {
         ConnectorId = connector.ConnectorId,
         // From the DESCRIPTOR, not the record: these describe the adapter that would execute, and
         // for a resolved connector they are the same value by construction.
         SourceSystem = descriptor.SourceSystem,
         ConnectorType = descriptor.ConnectorType,
-        Capabilities = DescribeCapabilities(descriptor.Capabilities),
+        Capabilities = DescribeCapabilities(EffectiveCapabilities(descriptor.Capabilities, pollingExecutable)),
     };
+
+    /// <summary>
+    /// Polling = descriptor ∧ executable. Every other flag is reported exactly as declared. Never ADDS Polling: an
+    /// adapter that does not declare it (Business Central) cannot gain it from runtime state.
+    /// </summary>
+    public static ConnectorCapabilities EffectiveCapabilities(ConnectorCapabilities declared, bool pollingExecutable)
+        => pollingExecutable ? declared : declared & ~ConnectorCapabilities.Polling;
 
     private static IReadOnlyList<string> DescribeCapabilities(ConnectorCapabilities capabilities)
         => Enum.GetValues<ConnectorCapabilities>()

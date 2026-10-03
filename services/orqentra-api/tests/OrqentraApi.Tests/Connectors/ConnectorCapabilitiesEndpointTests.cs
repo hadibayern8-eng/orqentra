@@ -6,6 +6,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Scheduling;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Tests.Connectors;
@@ -81,11 +85,53 @@ public sealed class ConnectorCapabilitiesEndpointTests(ApiWebApplicationFactory 
         var capabilities = data.GetProperty("capabilities")
             .EnumerateArray().Select(e => e.GetString()).ToList();
 
-        // Exactly what Phase A proved Odoo implements — and nothing it does not.
+        // Exactly what Odoo implements — and nothing it does not. SI-3: NO `polling`, because the test host runs with
+        // Odoo:PollingEnabled = false, so no scheduled run can happen in this process (truthful Polling).
         capabilities.Should().BeEquivalentTo(
-            "test_connection", "discovery", "sync", "incremental_sync", "backfill", "polling");
+            "test_connection", "discovery", "sync", "incremental_sync", "backfill");
         capabilities.Should().NotContain("webhook");
         capabilities.Should().NotContain("grpc_streaming");
+    }
+
+    /// <summary>
+    /// SI-3 TRUTHFUL POLLING: `polling` appears only while the scheduler's dedicated identity is VERIFIED in this process,
+    /// and disappears again when it is not — never for Business Central, which has no scheduler.
+    /// </summary>
+    [Fact]
+    public async Task Polling_IsListed_OnlyWhileTheSchedulerIsVerified_AndNeverForBusinessCentral()
+    {
+        var odoo = SeedConnector(OrgA);
+        var bc = SeedConnector(OrgA, "dynamics365_business_central");
+        var client = factory.CreateClientForOrg(OrgA);
+        var status = factory.Services.GetRequiredService<SchedulerRuntimeStatus>();
+
+        async Task<List<string?>> Caps(Guid id)
+        {
+            var data = await ReadDataAsync(await client.GetAsync($"/v1/connectors/{id}/capabilities"));
+            return data.GetProperty("capabilities").EnumerateArray().Select(e => e.GetString()).ToList();
+        }
+
+        OdooSchedulerService Scheduler(bool enabled, SchedulerVerification verification) => new(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new OdooPollingOptions { PollingEnabled = enabled }),
+            status, NullLogger<OdooSchedulerService>.Instance,
+            () => new SchedulerAuthorityCreation(new FakeSchedulerAuthority { VerifyResult = verification }, null));
+
+        try
+        {
+            (await Scheduler(true, SchedulerVerification.Ok()).InitializeAsync(CancellationToken.None)).Should().BeTrue();
+            (await Caps(odoo.ConnectorId)).Should().Contain("polling");
+            (await Caps(bc.ConnectorId)).Should().NotContain("polling");
+
+            (await Scheduler(true, SchedulerVerification.Refused(SchedulerReasons.PostureMismatch))
+                .InitializeAsync(CancellationToken.None)).Should().BeFalse();
+            (await Caps(odoo.ConnectorId)).Should().NotContain("polling", "a refused scheduler identity cannot run anything");
+        }
+        finally
+        {
+            await Scheduler(false, SchedulerVerification.Ok()).InitializeAsync(CancellationToken.None);
+        }
+        (await Caps(odoo.ConnectorId)).Should().NotContain("polling");
     }
 
     [Fact]

@@ -301,7 +301,14 @@ an emitting plan of a disabled connector is refused after the read-only plan fre
 row, source calls and dispatch, with a typed exception that does NOT derive from `InvalidOperationException` (so no
 route-level `CONFLICT` / `BACKFILL_FAILED` catch can swallow it) mapped to 409 `CONNECTOR_DISABLED`. Non-emitting plans
 (discovery, `reset_sync_state`) and test-connection never consult `enabled`. No health write, no run row, no new audit
-action on the refusal; no mid-run `enabled` polling.
+action on the refusal; no mid-run `enabled` polling. **SI-3 (DONE 2026-10-04) implemented all of this** and the scheduler
+runtime: the fleet is read ONLY through `Connectors/Scheduling` (`PostgresSchedulerFleetAuthority`, the dedicated
+`orqentra_scheduler` data source that is deliberately NOT registered in DI — only the connection-free
+`SchedulerRuntimeStatus` verdict is); `IConnectorRepository` has no cross-tenant method; the scheduler holds no secret
+store, eligibility service, executor, dispatcher or resolver and reaches execution only through
+`IOdooConnectorService.SyncNowAsync` with `ConnectorSyncTrigger.Scheduled`; candidates run sequentially under one
+session-level leader lock held for the whole tick. Never add a second `enabled` read, a scheduler-side eligibility check,
+a pooled scheduler connection, or a request-graph path to the scheduler authority.
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —

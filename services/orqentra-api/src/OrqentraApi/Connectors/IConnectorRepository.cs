@@ -19,10 +19,8 @@ public interface IConnectorRepository
     /// <summary>Persists mutations to an existing record. Caller must have already verified ownership.</summary>
     Task<ConnectorRecord> UpdateAsync(ConnectorRecord record, CancellationToken ct = default);
 
-    /// <summary>
-    /// Returns all enabled connectors with the given source_system across all organizations.
-    /// Used by the background scheduler. Requires BYPASSRLS on the database role in production.
-    /// </summary>
-    Task<IReadOnlyList<ConnectorRecord>> ListAllEnabledBySourceSystemAsync(
-        string sourceSystem, CancellationToken ct = default);
+    // NO CROSS-TENANT ENUMERATION (Connector Scheduler Identity, SI-3). The request repository runs as orqentra_api
+    // under one tenant's RLS context and has no fleet method at all: ListAllEnabledBySourceSystemAsync was DELETED,
+    // not re-enabled. Fleet candidates come only from the dedicated scheduler identity
+    // (Connectors/Scheduling/PostgresSchedulerFleetAuthority), which nothing in the request graph can resolve.
 }

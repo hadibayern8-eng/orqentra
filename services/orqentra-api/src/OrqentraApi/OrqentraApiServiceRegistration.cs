@@ -19,6 +19,7 @@ using OrqentraApi.Health;
 using OrqentraApi.Health.Platform;
 using OrqentraApi.Connectors.Odoo;
 using OrqentraApi.Connectors.Odoo.Outbound;
+using OrqentraApi.Connectors.Scheduling;
 using OrqentraApi.Events;
 using OrqentraApi.Filters;
 using OrqentraApi.Middleware;
@@ -583,9 +584,20 @@ public static class OrqentraApiServiceRegistration
         services.AddSingleton<IConnectorConfigurationProvider, BusinessCentralConfigurationProvider>();
         services.AddSingleton<IConnectorConfigurationProviderResolver, ConnectorConfigurationProviderResolver>();
 
-        // Odoo background scheduler — disabled by default; enable via Odoo:PollingEnabled = true.
+        // ── Odoo background scheduler (Connector Scheduler Identity, SI-3) ──────────────────
+        // Disabled by default (Odoo:PollingEnabled = false). The scheduler's DEDICATED orqentra_scheduler data source is
+        // deliberately NOT registered: OdooSchedulerService builds it from ConnectionStrings:Scheduler only when polling
+        // is on, and owns it — so no controller, request service or repository can resolve the cross-tenant read. The
+        // container holds only SchedulerRuntimeStatus (a verdict, no connection), which readiness and the capability
+        // endpoint read.
         services.Configure<OdooPollingOptions>(configuration.GetSection("Odoo"));
-        services.AddHostedService<OdooSchedulerService>();
+        services.AddSingleton<SchedulerRuntimeStatus>();
+        services.AddHostedService(sp => new OdooSchedulerService(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<IOptions<OdooPollingOptions>>(),
+            configuration,
+            sp.GetRequiredService<SchedulerRuntimeStatus>(),
+            sp.GetRequiredService<ILogger<OdooSchedulerService>>()));
 
         // ── ClickHouse event store ────────────────────────────────────────────────────
         // Reads CLICKHOUSE_* env vars (flat names) for compatibility with the Docker Compose
@@ -612,6 +624,10 @@ public static class OrqentraApiServiceRegistration
         services.AddScoped<IReadinessProbe, PostgresReadinessProbe>();
         services.AddScoped<IReadinessProbe, VaultReadinessProbe>();
         services.AddScoped<IReadinessProbe, ClickHouseReadinessProbe>();
+        // SI-3: with polling ON the scheduler identity is part of readiness (a Polling=true API must not claim ready
+        // while scheduling cannot safely execute). With polling OFF the probe is not registered at all.
+        if (configuration.GetValue<bool>("Odoo:PollingEnabled"))
+            services.AddScoped<IReadinessProbe, SchedulerReadinessProbe>();
         services.AddScoped<ReadinessService>();
 
         services.Configure<PlatformHealthOptions>(opts =>

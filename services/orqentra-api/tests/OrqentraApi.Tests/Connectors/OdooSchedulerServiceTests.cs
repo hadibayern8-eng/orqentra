@@ -4,387 +4,418 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using OrqentraApi.Connectors;
-using OrqentraApi.Connectors.Models;
+using OrqentraApi.Connectors.Framework.EventTypeCoverage;
+using OrqentraApi.Connectors.Framework.Execution;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Scheduling;
 using OrqentraApi.Secrets;
 
 namespace OrqentraApi.Tests.Connectors;
 
 /// <summary>
-/// Unit tests for OdooSchedulerService.
-/// Uses a real IServiceScopeFactory built from a ServiceCollection so scoped
-/// resolution works correctly, while all external dependencies are in-memory fakes.
-/// TickAsync is called directly (bypassing the timer loop) to test scheduling logic.
+/// OdooSchedulerService (Connector Scheduler Identity, SI-3) over a FAKE fleet authority and a fake shared funnel.
+/// The real authority — the dedicated orqentra_scheduler login, the leader lock and the fleet statement — is proven
+/// against disposable PostgreSQL in <c>SchedulerRuntimeRlsTests</c>; these tests pin the service's own decisions:
+/// polling-off no-touch, fail-closed initialization, leader/non-leader, the per-candidate classification, the
+/// trusted hand-off, and that no candidate starts after leadership is lost or cancellation is requested.
 /// </summary>
 public sealed class OdooSchedulerServiceTests
 {
-    private const string OrgId = "00000000-0000-0000-0000-000000000001";
+    private static readonly Guid OrgA = Guid.Parse("00000000-0000-0000-0000-000000000001");
+    private static readonly Guid OrgB = Guid.Parse("00000000-0000-0000-0000-000000000002");
 
-    // ── Builder helpers ───────────────────────────────────────────────────────
-
-    private static (OdooSchedulerService scheduler,
-        InMemoryConnectorRepository repo,
-        InMemoryOdooConnectorService odooSvc,
-        CountingSchedulerSecretStore secretStore)
-        BuildScheduler(
-            bool pollingEnabled   = true,
-            bool enableMockPolling = false,
-            int intervalMinutes   = 5)
+    private static (OdooSchedulerService Scheduler, FakeSchedulerAuthority Authority, InMemoryOdooConnectorService Funnel,
+        CountingSchedulerSecretStore Vault, SchedulerRuntimeStatus Status, Func<int> FactoryCalls)
+        Build(bool pollingEnabled = true, FakeSchedulerAuthority? authority = null, string? refuseCreation = null)
     {
-        var repo        = new InMemoryConnectorRepository();
-        var odooSvc     = new InMemoryOdooConnectorService();
-        // COUNTING, so "the scheduler touched Vault zero times" is an assertion and not an assumption.
-        var secretStore = new CountingSchedulerSecretStore();
-
+        var funnel = new InMemoryOdooConnectorService();
+        var vault = new CountingSchedulerSecretStore();
         var services = new ServiceCollection();
-        services.AddSingleton<IConnectorRepository>(repo);
-        services.AddSingleton<IOdooConnectorService>(odooSvc);
-        services.AddSingleton<ISecretStore>(secretStore);
-        services.AddSingleton<IConfiguration>(OrqentraApi.Tests.Secrets.TestVaultConfig.Build());
+        services.AddSingleton<IOdooConnectorService>(funnel);
+        services.AddSingleton<ISecretStore>(vault);
         var provider = services.BuildServiceProvider();
 
-        var opts = Options.Create(new OdooPollingOptions
-        {
-            PollingEnabled        = pollingEnabled,
-            PollingIntervalMinutes = intervalMinutes,
-            EnableMockPolling     = enableMockPolling,
-        });
-
+        var fake = authority ?? new FakeSchedulerAuthority();
+        var status = new SchedulerRuntimeStatus();
+        var calls = 0;
         var scheduler = new OdooSchedulerService(
             provider.GetRequiredService<IServiceScopeFactory>(),
-            opts,
-            NullLogger<OdooSchedulerService>.Instance);
-
-        return (scheduler, repo, odooSvc, secretStore);
+            Options.Create(new OdooPollingOptions { PollingEnabled = pollingEnabled }),
+            status,
+            NullLogger<OdooSchedulerService>.Instance,
+            () =>
+            {
+                calls++;
+                return refuseCreation is null ? new SchedulerAuthorityCreation(fake, null) : SchedulerAuthorityCreation.Refused(refuseCreation);
+            });
+        return (scheduler, fake, funnel, vault, status, () => calls);
     }
 
-    private static async Task<Guid> SeedEnabledOdooConnectorAsync(
-        InMemoryConnectorRepository repo, string orgId = OrgId)
+    private static async Task<(OdooSchedulerService, FakeSchedulerAuthority, InMemoryOdooConnectorService, CountingSchedulerSecretStore)>
+        ReadyAsync(params SchedulerCandidate[] candidates)
     {
-        var record = new ConnectorRecord
-        {
-            ConnectorId    = Guid.NewGuid(),
-            OrganizationId = orgId,
-            ConnectorType  = "erp",
-            SourceSystem   = "odoo",
-            CredentialRef  = "",
-            AuthMethod     = "api_key",
-            TransportMode  = "polling",
-            PollingIntervalSec = 300,
-            Version        = "17.0",
-            Enabled        = true,
-            CreatedAt      = DateTimeOffset.UtcNow,
-            UpdatedAt      = DateTimeOffset.UtcNow,
-        };
-        await repo.CreateAsync(record);
-        return record.ConnectorId;
+        var (scheduler, authority, funnel, vault, _, _) = Build();
+        authority.Candidates.AddRange(candidates);
+        (await scheduler.InitializeAsync(CancellationToken.None)).Should().BeTrue();
+        return (scheduler, authority, funnel, vault);
     }
 
-    private static async Task<Guid> SeedDisabledOdooConnectorAsync(
-        InMemoryConnectorRepository repo, string orgId = OrgId)
-    {
-        var record = new ConnectorRecord
-        {
-            ConnectorId    = Guid.NewGuid(),
-            OrganizationId = orgId,
-            ConnectorType  = "erp",
-            SourceSystem   = "odoo",
-            CredentialRef  = "",
-            AuthMethod     = "api_key",
-            TransportMode  = "polling",
-            PollingIntervalSec = 300,
-            Version        = "17.0",
-            Enabled        = false,
-            CreatedAt      = DateTimeOffset.UtcNow,
-            UpdatedAt      = DateTimeOffset.UtcNow,
-        };
-        await repo.CreateAsync(record);
-        return record.ConnectorId;
-    }
-
-    // ── Enabled connector discovery ───────────────────────────────────────────
+    // ── Polling off: nothing is built, opened, verified or ticked ────────────────────────────
 
     [Fact]
-    public async Task Scheduler_CallsSyncNow_ForEnabledOdooConnector()
+    public async Task PollingOff_NeverBuildsTheAuthority_NeverTicks_AndReportsDisabled()
     {
-        var (scheduler, repo, odooSvc, secretStore) = BuildScheduler(enableMockPolling: true);
-        await SeedEnabledOdooConnectorAsync(repo);
+        var (scheduler, authority, funnel, vault, status, factoryCalls) = Build(pollingEnabled: false);
 
-        await scheduler.TickAsync(CancellationToken.None);
+        (await scheduler.InitializeAsync(CancellationToken.None)).Should().BeFalse();
+        var tick = await scheduler.TickAsync(CancellationToken.None);
 
-        odooSvc.SyncCalls.Should().HaveCount(1);
+        factoryCalls().Should().Be(0, "polling off never reads ConnectionStrings:Scheduler nor builds a data source");
+        authority.Verifications.Should().Be(0);
+        authority.Acquisitions.Should().Be(0, "no leader lock is attempted");
+        authority.Enumerations.Should().Be(0);
+        tick.Outcome.Should().Be(SchedulerTickOutcome.NotRunning);
+        funnel.SyncCalls.Should().BeEmpty();
+        vault.Calls.Should().Be(0);
+        status.State.Should().Be(SchedulerRuntimeState.Disabled);
+        status.IsPollingExecutable("odoo").Should().BeFalse();
     }
 
-    [Fact]
-    public async Task Scheduler_SyncsWithScheduledTrigger()
-    {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedEnabledOdooConnectorAsync(repo);
+    // ── Polling on: fail closed before any tick ──────────────────────────────────────────────
 
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == ConnectorSyncTrigger.Scheduled);
-    }
-
-    [Fact]
-    public async Task Scheduler_SyncsWithCorrectOrgId()
-    {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedEnabledOdooConnectorAsync(repo, OrgId);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().ContainSingle(c => c.OrgId == OrgId);
-    }
-
-    [Fact]
-    public async Task Scheduler_SyncsMultipleEnabledConnectors()
-    {
-        var org2 = "00000000-0000-0000-0000-000000000002";
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedEnabledOdooConnectorAsync(repo, OrgId);
-        await SeedEnabledOdooConnectorAsync(repo, org2);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().HaveCount(2);
-        odooSvc.SyncCalls.Select(c => c.OrgId).Should().BeEquivalentTo([OrgId, org2]);
-    }
-
-    // ── Disabled connector skip ───────────────────────────────────────────────
-
-    [Fact]
-    public async Task Scheduler_SkipsDisabledConnectors()
-    {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedDisabledOdooConnectorAsync(repo);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().BeEmpty();
-    }
-
-    [Fact]
-    public async Task Scheduler_SkipsDisabledButSyncsEnabled_WhenBothExist()
-    {
-        var org2 = "00000000-0000-0000-0000-000000000002";
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedDisabledOdooConnectorAsync(repo, OrgId);
-        await SeedEnabledOdooConnectorAsync(repo, org2);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().ContainSingle(c => c.OrgId == org2);
-    }
-
-    // ── No connectors ─────────────────────────────────────────────────────────
-
-    [Fact]
-    public async Task Scheduler_DoesNothing_WhenNoConnectors()
-    {
-        var (scheduler, _, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().BeEmpty();
-    }
-
-    // ── B-3: no Vault work before eligibility ─────────────────────────────────
-
-    /// <summary>
-    /// THE SCHEDULER NO LONGER DECIDES CREDENTIAL POLICY, AND NO LONGER TOUCHES VAULT.
-    ///
-    /// It used to resolve a credential reference and call <c>HasSecretAsync</c> for EVERY enumerated
-    /// connector on EVERY tick, before anything had decided the connector was eligible — so a connector
-    /// blocked by a pending secret mutation, an unverified epoch or an unsupported schema had its secret
-    /// read anyway, forever, on a timer. It then applied its own policy on the answer: "no key and mock
-    /// polling off means skip", which duplicated and could disagree with the gate's own
-    /// CredentialInvalid verdict, and gated a mock branch that has been unreachable all along.
-    ///
-    /// Now it delegates unconditionally and the GATE decides. Vault is reached only after admission and
-    /// after the overlap lock is held, inside the executor.
-    ///
-    /// These two cases replace tests that asserted the old skip and the fictional mock run. Both are
-    /// written from the SAME rig with opposite EnableMockPolling values to show the flag no longer
-    /// changes anything the scheduler does.
-    /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Scheduler_DelegatesRegardlessOfCredentialState_AndNeverTouchesVault(
-        bool enableMockPolling)
+    [InlineData(SchedulerReasons.NotConfigured)]
+    [InlineData(SchedulerReasons.WrongIdentity)]
+    public async Task PollingOn_UnusableConfiguration_RefusesTheScheduler_WithNoFallback(string reason)
     {
-        var (scheduler, repo, odooSvc, secretStore) = BuildScheduler(enableMockPolling: enableMockPolling);
-        await SeedEnabledOdooConnectorAsync(repo);     // deliberately NO api_key in the store
+        var (scheduler, authority, funnel, _, status, _) = Build(refuseCreation: reason);
 
-        await scheduler.TickAsync(CancellationToken.None);
+        (await scheduler.InitializeAsync(CancellationToken.None)).Should().BeFalse();
+        (await scheduler.TickAsync(CancellationToken.None)).Outcome.Should().Be(SchedulerTickOutcome.NotRunning);
 
-        odooSvc.SyncCalls.Should().HaveCount(1,
-            "the scheduler delegates and lets the generic gate decide runnability — it no longer " +
-            "pre-judges a connector on whether a secret happens to be present");
-
-        secretStore.Calls.Should().Be(0,
-            "B-3: NO Vault work may happen before eligibility. Reading a secret for a connector " +
-            "nobody has admitted is the ordering inversion this removed");
+        status.State.Should().Be(SchedulerRuntimeState.Refused);
+        status.Reason.Should().Be(reason);
+        status.IsPollingExecutable("odoo").Should().BeFalse();
+        authority.Acquisitions.Should().Be(0);
+        funnel.SyncCalls.Should().BeEmpty();
     }
 
-    /// <summary>
-    /// EnableMockPolling is now inert in this service. Pinned so a future reader does not restore a
-    /// pre-check to "make the flag work again": the mock path it gated cannot run at all.
-    /// </summary>
-    [Fact]
-    public async Task EnableMockPolling_ChangesNothingTheSchedulerDoes()
+    [Theory]
+    [InlineData(SchedulerReasons.PostureMismatch)]
+    [InlineData(SchedulerReasons.Unreachable)]
+    [InlineData(SchedulerReasons.AuthFailed)]
+    public async Task PollingOn_FailedVerification_RefusesTheScheduler_AndDisposesTheAuthority(string reason)
     {
-        var (offScheduler, offRepo, offSvc, _) = BuildScheduler(enableMockPolling: false);
-        await SeedEnabledOdooConnectorAsync(offRepo);
-        await offScheduler.TickAsync(CancellationToken.None);
+        var authority = new FakeSchedulerAuthority { VerifyResult = SchedulerVerification.Refused(reason) };
+        var (scheduler, _, funnel, _, status, _) = Build(authority: authority);
 
-        var (onScheduler, onRepo, onSvc, _) = BuildScheduler(enableMockPolling: true);
-        await SeedEnabledOdooConnectorAsync(onRepo);
-        await onScheduler.TickAsync(CancellationToken.None);
+        (await scheduler.InitializeAsync(CancellationToken.None)).Should().BeFalse();
+        (await scheduler.TickAsync(CancellationToken.None)).Outcome.Should().Be(SchedulerTickOutcome.NotRunning);
 
-        offSvc.SyncCalls.Count.Should().Be(onSvc.SyncCalls.Count);
-        offSvc.SyncCalls.Should().AllSatisfy(c =>
-            c.Trigger.Should().Be(ConnectorSyncTrigger.Scheduled));
-        onSvc.SyncCalls.Should().AllSatisfy(c =>
-            c.Trigger.Should().Be(ConnectorSyncTrigger.Scheduled));
-    }
-
-    /// <summary>
-    /// THE SCHEDULED CONTEXT, AS THE SERVICE ACTUALLY RECEIVES IT. A structural guard proves the
-    /// source text; this proves the value that arrives.
-    /// </summary>
-    [Fact]
-    public async Task Scheduler_SendsASystemContextWithNoActorAndTheEnumeratedConnector()
-    {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler();
-        var connectorId = await SeedEnabledOdooConnectorAsync(repo);
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        var context = odooSvc.SyncContexts.Should().ContainSingle().Subject;
-        context.OrganizationId.Should().Be(OrgId);
-        context.ConnectorId.Should().Be(connectorId,
-            "the context must name the instance the scheduler enumerated");
-        context.ActorUserId.Should().BeNull("no user asked for a scheduled run");
-        context.Provenance.Should().Be(ConnectorRequestProvenance.System,
-            "scheduled execution is genuinely non-HTTP; inventing request metadata would be a lie");
-        context.Provenance.RequestId.Should().BeNull();
-        context.Provenance.IpAddress.Should().BeNull();
+        status.State.Should().Be(SchedulerRuntimeState.Refused);
+        status.Reason.Should().Be(reason);
+        authority.Disposed.Should().BeTrue();
+        authority.Acquisitions.Should().Be(0);
+        funnel.SyncCalls.Should().BeEmpty();
     }
 
     [Fact]
-    public async Task Scheduler_RunsRealSync_WhenApiKeyPresent_RegardlessOfMockFlag()
+    public async Task PollingOn_Verified_MakesPollingExecutable_ForOdooOnly()
     {
-        var (scheduler, repo, odooSvc, secretStore) =
-            BuildScheduler(enableMockPolling: false);
-        var connectorId = await SeedEnabledOdooConnectorAsync(repo);
+        var (scheduler, _, _, _, status, _) = Build();
+        (await scheduler.InitializeAsync(CancellationToken.None)).Should().BeTrue();
 
-        // Establish the connector's credential reference (normally done by ConfigureAsync)
-        // before storing the secret, so the scheduler's lookup of connector.CredentialRef
-        // resolves to the same reference used here.
-        var reference = CredentialReference.Create("development", Guid.Parse(OrgId), connectorId);
-        var connector = (await repo.ListByOrgAsync(OrgId)).First(c => c.ConnectorId == connectorId);
-        connector.CredentialRef = reference.ToString();
-        await repo.UpdateAsync(connector);
-
-        await secretStore.StoreSecretAsync(reference, "api_key", "real-api-key");
-
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().HaveCount(1,
-            "real API key is present so sync should run even with EnableMockPolling=false");
+        status.State.Should().Be(SchedulerRuntimeState.Verified);
+        status.IsPollingExecutable("odoo").Should().BeTrue();
+        status.IsPollingExecutable("dynamics365_business_central").Should().BeFalse("Business Central has no scheduler");
+        status.IsPollingExecutable("Odoo").Should().BeFalse("ordinal, exact");
     }
 
-    // ── Overlap prevention ────────────────────────────────────────────────────
+    // ── Leadership ──────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public async Task Scheduler_SkipsConnector_WhenAlreadyActiveInActiveSyncs()
+    public async Task NonLeader_SkipsTheWholeTick_WithoutEnumerating()
     {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        var connectorId = await SeedEnabledOdooConnectorAsync(repo);
+        var (scheduler, authority, funnel, _) = await ReadyAsync(new SchedulerCandidate(OrgA, Guid.NewGuid()));
+        authority.IsLeader = false;
 
-        // Pre-populate the active-syncs set to simulate an in-progress run.
-        scheduler.ActiveSyncs.TryAdd(connectorId, 0);
+        var tick = await scheduler.TickAsync(CancellationToken.None);
 
-        await scheduler.TickAsync(CancellationToken.None);
-
-        odooSvc.SyncCalls.Should().BeEmpty(
-            "connector is already locked in ActiveSyncs — tick should skip it");
+        tick.Outcome.Should().Be(SchedulerTickOutcome.NotLeader);
+        authority.Enumerations.Should().Be(0);
+        authority.LeadershipVerifications.Should().Be(0);
+        funnel.SyncCalls.Should().BeEmpty();
     }
 
     [Fact]
-    public async Task Scheduler_ClearsActiveSyncs_AfterSyncCompletes()
+    public async Task Leader_HoldsLeadershipUntilEveryCandidateFinished_ThenReleasesIt()
     {
-        var (scheduler, repo, odooSvc, _) = BuildScheduler(enableMockPolling: true);
-        var connectorId = await SeedEnabledOdooConnectorAsync(repo);
+        var c1 = new SchedulerCandidate(OrgA, Guid.NewGuid());
+        var c2 = new SchedulerCandidate(OrgB, Guid.NewGuid());
+        var (scheduler, authority, funnel, _) = await ReadyAsync(c1, c2);
+        // Recorded, not asserted, inside the funnel: the scheduler isolates per-candidate exceptions, so an assertion
+        // thrown there would be swallowed as a source failure and prove nothing.
+        var releasedDuringCandidates = new List<bool>();
+        funnel.SyncBehavior = _ => { releasedDuringCandidates.Add(authority.LeadershipReleased); return null; };
 
-        await scheduler.TickAsync(CancellationToken.None);
+        var tick = await scheduler.TickAsync(CancellationToken.None);
 
-        scheduler.ActiveSyncs.ContainsKey(connectorId).Should().BeFalse(
-            "active sync slot must be released after completion");
+        releasedDuringCandidates.Should().Equal([false, false], "the lock is held while every candidate runs");
+        tick.Candidates.Should().OnlyContain(c => c.Outcome == SchedulerCandidateOutcome.Started);
+        tick.Outcome.Should().Be(SchedulerTickOutcome.Completed);
+        authority.LeadershipReleased.Should().BeTrue();
+        authority.LeadershipChecks.Should().Be(2, "leadership is re-checked before EACH candidate starts");
+        authority.LeadershipVerifications.Should().Be(1, "the posture is re-proven on the tick's own connection");
     }
 
-    // ── Scheduled trigger vs manual trigger ──────────────────────────────────
+    [Fact]
+    public async Task LeadershipLost_StopsTheTick_NoFurtherCandidateStarts_AndTheLeaseIsReleased()
+    {
+        var (scheduler, authority, funnel, _) = await ReadyAsync(
+            new SchedulerCandidate(OrgA, Guid.NewGuid()), new SchedulerCandidate(OrgA, Guid.NewGuid()),
+            new SchedulerCandidate(OrgB, Guid.NewGuid()));
+        authority.LoseLeadershipAfterChecks = 1;
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.InfrastructureFailed);
+        tick.Reason.Should().Be("leadership");
+        funnel.SyncCalls.Should().HaveCount(1, "the first candidate ran; nothing started after the lock was lost");
+        authority.LeadershipReleased.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LeaderPostureDrift_FailsTheTick_BeforeEnumeration_AndRefusesPolling()
+    {
+        var (scheduler, authority, funnel, _) = await ReadyAsync(new SchedulerCandidate(OrgA, Guid.NewGuid()));
+        authority.LeadershipVerifyResult = SchedulerVerification.Refused(SchedulerReasons.PostureMismatch);
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.InfrastructureFailed);
+        authority.Enumerations.Should().Be(0);
+        funnel.SyncCalls.Should().BeEmpty();
+        authority.LeadershipReleased.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task EnumerationFailure_IsATickFailure_NeverAnEmptyFleet()
+    {
+        var (scheduler, authority, funnel, vault) = await ReadyAsync(new SchedulerCandidate(OrgA, Guid.NewGuid()));
+        authority.EnumerationThrows = true;
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.InfrastructureFailed);
+        tick.Reason.Should().Be("enumeration");
+        funnel.SyncCalls.Should().BeEmpty();
+        vault.Calls.Should().Be(0);
+        authority.LeadershipReleased.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LeaderLockInfrastructureFailure_IsATickFailure()
+    {
+        var (scheduler, authority, funnel, _) = await ReadyAsync(new SchedulerCandidate(OrgA, Guid.NewGuid()));
+        authority.AcquireThrows = true;
+
+        (await scheduler.TickAsync(CancellationToken.None)).Outcome.Should().Be(SchedulerTickOutcome.InfrastructureFailed);
+        funnel.SyncCalls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Cancellation_StartsNoFurtherCandidate_AndReleasesLeadership()
+    {
+        using var cts = new CancellationTokenSource();
+        var (scheduler, authority, funnel, _) = await ReadyAsync(
+            new SchedulerCandidate(OrgA, Guid.NewGuid()), new SchedulerCandidate(OrgB, Guid.NewGuid()));
+        funnel.SyncBehavior = _ => { cts.Cancel(); return null; };
+
+        var tick = await scheduler.TickAsync(cts.Token);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.Cancelled);
+        funnel.SyncCalls.Should().HaveCount(1);
+        authority.LeadershipReleased.Should().BeTrue();
+    }
+
+    // ── The trusted hand-off into the shared funnel ──────────────────────────────────────────
+
+    [Fact]
+    public async Task EachCandidate_ReEntersTheSharedFunnel_AsScheduled_WithASystemContextForItsOwnTenant()
+    {
+        var a = new SchedulerCandidate(OrgA, Guid.NewGuid());
+        var b = new SchedulerCandidate(OrgB, Guid.NewGuid());
+        var (scheduler, _, funnel, vault) = await ReadyAsync(a, b);
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Candidates.Select(c => c.Outcome).Should().AllBeEquivalentTo(SchedulerCandidateOutcome.Started);
+        funnel.SyncCalls.Should().AllSatisfy(c => c.Trigger.Should().Be(ConnectorSyncTrigger.Scheduled));
+        funnel.SyncContexts.Select(c => (c.OrganizationId, c.ConnectorId)).Should().Equal(
+            (OrgA.ToString("D"), a.ConnectorId), (OrgB.ToString("D"), b.ConnectorId));
+        funnel.SyncContexts.Should().AllSatisfy(c =>
+        {
+            c.ActorUserId.Should().BeNull();
+            c.Provenance.Should().Be(ConnectorRequestProvenance.System);
+        });
+        vault.Calls.Should().Be(0, "the scheduler itself never touches Vault — only the admitted executor does");
+    }
+
+    [Fact]
+    public async Task DisabledAfterEnumeration_IsSkippedByAdmission_AndTheTickContinues()
+    {
+        var disabled = new SchedulerCandidate(OrgA, Guid.NewGuid());
+        var other = new SchedulerCandidate(OrgB, Guid.NewGuid());
+        var (scheduler, _, funnel, _) = await ReadyAsync(disabled, other);
+        funnel.SyncBehavior = ctx => ctx.ConnectorId == disabled.ConnectorId ? throw new ConnectorDisabledException() : null;
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.Completed);
+        tick.Candidates[0].Should().Be(new SchedulerCandidateReport(
+            OrgA, disabled.ConnectorId, SchedulerCandidateOutcome.SkippedByAdmission, "connector_disabled"));
+        tick.Candidates[1].Outcome.Should().Be(SchedulerCandidateOutcome.Started);
+    }
+
+    [Fact]
+    public async Task OutcomeClassification_IsClosed_AndPerCandidate()
+    {
+        var ids = Enumerable.Range(0, 6).Select(_ => new SchedulerCandidate(OrgA, Guid.NewGuid())).ToArray();
+        var (scheduler, _, funnel, _) = await ReadyAsync(ids);
+        funnel.SyncBehavior = ctx =>
+        {
+            var i = Array.FindIndex(ids, c => c.ConnectorId == ctx.ConnectorId);
+            return i switch
+            {
+                0 => throw new KeyNotFoundException("gone"),
+                1 => throw new ConnectorEventTypeCoverageIncompleteException(
+                         new EventTypeCoverageResult
+                         {
+                             Outcome = EventTypeCoverageOutcome.MissingDeclarationTypes,
+                             MissingEventTypes = ["sale_order_created"],
+                         }),
+                2 => new OdooSyncResult(Guid.NewGuid(), 0, "blocked", "skipped", DateTimeOffset.UtcNow, BlockedReason: "not_verified"),
+                3 => throw new HttpRequestException("source down"),
+                4 => new OdooSyncResult(Guid.NewGuid(), 0, "real", "skipped", DateTimeOffset.UtcNow),
+                _ => null,
+            };
+        };
+
+        var tick = await scheduler.TickAsync(CancellationToken.None);
+
+        tick.Outcome.Should().Be(SchedulerTickOutcome.Completed, "one candidate's failure never aborts the others");
+        tick.Candidates.Select(c => (c.Outcome, c.Reason)).Take(3).Should().Equal(
+            (SchedulerCandidateOutcome.Disappeared, "not_found"),
+            (SchedulerCandidateOutcome.SkippedByAdmission, "coverage_incomplete"),
+            (SchedulerCandidateOutcome.SkippedByAdmission, "not_verified"));
+        tick.Candidates[3].Outcome.Should().Be(SchedulerCandidateOutcome.SourceFailed);
+        tick.Candidates[4].Outcome.Should().Be(SchedulerCandidateOutcome.Overlap);
+        tick.Candidates[5].Outcome.Should().Be(SchedulerCandidateOutcome.Started);
+    }
+
+    [Fact]
+    public async Task ActiveSyncs_Overlap_SkipsTheCandidate_AndIsReleasedAfterwards()
+    {
+        var c = new SchedulerCandidate(OrgA, Guid.NewGuid());
+        var (scheduler, _, funnel, _) = await ReadyAsync(c);
+        scheduler.ActiveSyncs.TryAdd(c.ConnectorId, 0);
+
+        (await scheduler.TickAsync(CancellationToken.None)).Candidates.Single().Outcome
+            .Should().Be(SchedulerCandidateOutcome.Overlap);
+        funnel.SyncCalls.Should().BeEmpty();
+
+        scheduler.ActiveSyncs.TryRemove(c.ConnectorId, out _);
+        await scheduler.TickAsync(CancellationToken.None);
+        scheduler.ActiveSyncs.ContainsKey(c.ConnectorId).Should().BeFalse();
+    }
 
     [Fact]
     public async Task ManualSyncNow_UsesTriggerManual()
     {
-        // This is tested indirectly: OdooConnectorServiceTests already verify that
-        // SyncNow with no trigger argument defaults to "manual" in the history record.
-        // Here we just verify InMemoryOdooConnectorService records the trigger correctly.
         var odooSvc = new InMemoryOdooConnectorService();
-
-        await odooSvc.SyncNowAsync("org-test");  // no trigger argument — defaults to Manual
-
+        await odooSvc.SyncNowAsync("org-test");
         odooSvc.SyncCalls.Should().ContainSingle(c => c.Trigger == ConnectorSyncTrigger.Manual);
     }
 }
 
+/// <summary>A scripted fleet authority: counts every verification, acquisition, check and enumeration.</summary>
+internal sealed class FakeSchedulerAuthority : ISchedulerFleetAuthority
+{
+    public List<SchedulerCandidate> Candidates { get; } = [];
+    public SchedulerVerification VerifyResult { get; set; } = SchedulerVerification.Ok();
+    public SchedulerVerification LeadershipVerifyResult { get; set; } = SchedulerVerification.Ok();
+    public bool IsLeader { get; set; } = true;
+    public bool AcquireThrows { get; set; }
+    public bool EnumerationThrows { get; set; }
+    public int? LoseLeadershipAfterChecks { get; set; }
 
-/// <summary>
-/// Counts every secret-store call so a test can assert the scheduler performs NONE. A plain
-/// InMemorySecretStore would let "the scheduler no longer touches Vault" pass vacuously.
-/// </summary>
-internal sealed class CountingSchedulerSecretStore : OrqentraApi.Secrets.ISecretStore
+    public int Verifications { get; private set; }
+    public int Acquisitions { get; private set; }
+    public int Enumerations { get; set; }
+    public int LeadershipChecks { get; set; }
+    public int LeadershipVerifications { get; set; }
+    public bool LeadershipReleased { get; set; }
+    public bool Disposed { get; private set; }
+
+    public Task<SchedulerVerification> VerifyAsync(CancellationToken ct) { Verifications++; return Task.FromResult(VerifyResult); }
+
+    public Task<ISchedulerLeadership?> TryAcquireLeadershipAsync(CancellationToken ct)
+    {
+        Acquisitions++;
+        if (AcquireThrows) throw new InvalidOperationException("connection refused");
+        LeadershipReleased = false;
+        return Task.FromResult<ISchedulerLeadership?>(IsLeader ? new Lease(this) : null);
+    }
+
+    public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+
+    private sealed class Lease(FakeSchedulerAuthority owner) : ISchedulerLeadership
+    {
+        public Task<SchedulerVerification> VerifyAsync(CancellationToken ct)
+        {
+            owner.LeadershipVerifications++;
+            return Task.FromResult(owner.LeadershipVerifyResult);
+        }
+
+        public Task<IReadOnlyList<SchedulerCandidate>> EnumerateOdooCandidatesAsync(CancellationToken ct)
+        {
+            owner.Enumerations++;
+            if (owner.EnumerationThrows) throw new InvalidOperationException("fleet read failed");
+            return Task.FromResult<IReadOnlyList<SchedulerCandidate>>(owner.Candidates.ToList());
+        }
+
+        public Task EnsureLeadershipHeldAsync(CancellationToken ct)
+        {
+            // A released lease is a closed connection: it can no longer prove anything.
+            if (owner.LeadershipReleased) throw new ObjectDisposedException("lease");
+            owner.LeadershipChecks++;
+            if (owner.LoseLeadershipAfterChecks is { } n && owner.LeadershipChecks > n)
+                throw new SchedulerLeadershipLostException();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync() { owner.LeadershipReleased = true; return ValueTask.CompletedTask; }
+    }
+}
+
+/// <summary>Counts every secret-store call so "the scheduler never touches Vault" is an assertion.</summary>
+internal sealed class CountingSchedulerSecretStore : ISecretStore
 {
     public int Calls { get; private set; }
 
-    public Task<bool> HasSecretAsync(
-        OrqentraApi.Secrets.CredentialReference reference, string key, CancellationToken ct = default)
-    {
-        Calls++;
-        return Task.FromResult(false);
-    }
+    public Task<bool> HasSecretAsync(CredentialReference reference, string key, CancellationToken ct = default)
+    { Calls++; return Task.FromResult(false); }
 
-    public Task<string?> GetSecretAsync(
-        OrqentraApi.Secrets.CredentialReference reference, string key, CancellationToken ct = default)
-    {
-        Calls++;
-        return Task.FromResult<string?>(null);
-    }
+    public Task<string?> GetSecretAsync(CredentialReference reference, string key, CancellationToken ct = default)
+    { Calls++; return Task.FromResult<string?>(null); }
 
-    public Task StoreSecretAsync(
-        OrqentraApi.Secrets.CredentialReference reference, string key, string value,
-        CancellationToken ct = default)
-    {
-        Calls++;
-        return Task.CompletedTask;
-    }
+    public Task StoreSecretAsync(CredentialReference reference, string key, string value, CancellationToken ct = default)
+    { Calls++; return Task.CompletedTask; }
 
     public Task ApplySecretChangesAsync(
-        OrqentraApi.Secrets.CredentialReference reference,
-        IReadOnlyList<OrqentraApi.Secrets.SecretFieldChange> changes, CancellationToken ct = default)
-    {
-        Calls++;
-        return Task.CompletedTask;
-    }
+        CredentialReference reference, IReadOnlyList<SecretFieldChange> changes, CancellationToken ct = default)
+    { Calls++; return Task.CompletedTask; }
 
-    public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(
-        OrqentraApi.Secrets.CredentialReference reference, CancellationToken ct = default)
-    {
-        Calls++;
-        return Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal));
-    }
+    public Task<IReadOnlySet<string>> GetConfiguredSecretKeysAsync(CredentialReference reference, CancellationToken ct = default)
+    { Calls++; return Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal)); }
 }

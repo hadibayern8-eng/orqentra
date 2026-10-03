@@ -6,6 +6,7 @@ using OrqentraApi.Connectors;
 using OrqentraApi.Connectors.Dto;
 using OrqentraApi.Connectors.Framework;
 using OrqentraApi.Connectors.Odoo;
+using OrqentraApi.Connectors.Scheduling;
 using OrqentraApi.Events;
 using OrqentraApi.Middleware;
 
@@ -21,7 +22,8 @@ public sealed class ConnectorsController(
     IConnectorService connectors,
     IConnectorAdapterResolver adapters,
     IEventRepository eventRepository,
-    IOdooSyncHistoryRepository syncHistory) : ControllerBase
+    IOdooSyncHistoryRepository syncHistory,
+    SchedulerRuntimeStatus scheduler) : ControllerBase
 {
     /// <summary>
     /// Returns all connectors for the organization, which is taken from the caller's validated
@@ -182,7 +184,11 @@ public sealed class ConnectorsController(
         }
 
         return Ok(ResponseHelper.Ok(
-            ConnectorCapabilitiesResponse.From(record, adapter.Descriptor), HttpContext));
+            // SI-3: Polling is reported only when the scheduler can actually run this source in this process — a
+            // process-level verdict, never tenant data, configuration or a secret.
+            ConnectorCapabilitiesResponse.From(
+                record, adapter.Descriptor, scheduler.IsPollingExecutable(adapter.Descriptor.SourceSystem)),
+            HttpContext));
     }
 
     [HttpGet("{id:guid}/health")]

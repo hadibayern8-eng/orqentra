@@ -171,15 +171,20 @@ public sealed class ConnectorContractSafetyTests
             "must not give any adapter a direct path to Kafka or the event store");
     }
 
-    // ── 16. The cross-tenant scheduler fence is untouched ─────────────────────────────────────
+    // ── 16. Cross-tenant enumeration is unreachable from the request contract and the framework ──
 
     [Fact]
     public void CrossTenantEnumeration_RemainsFencedAndUnreachableFromTheFramework()
     {
-        // The fence itself still exists on the repository contract.
-        typeof(IConnectorRepository)
-            .GetMethod(nameof(IConnectorRepository.ListAllEnabledBySourceSystemAsync))
-            .Should().NotBeNull();
+        // SI-3: the request repository contract has NO cross-tenant method at all (the fenced one was deleted, not
+        // re-enabled); the fleet is read only by the dedicated scheduler identity, outside the request graph.
+        typeof(IConnectorRepository).GetMethod("ListAllEnabledBySourceSystemAsync").Should().BeNull();
+        typeof(IConnectorRepository).GetMethods()
+            .Where(m => m.GetParameters().All(p => p.Name != "organizationId" && p.ParameterType != typeof(OrqentraApi.Connectors.Models.ConnectorRecord)))
+            .Where(m => m.ReturnType.IsGenericType
+                && m.ReturnType.GetGenericArguments().Any(a => a.Name.Contains("ConnectorRecord", StringComparison.Ordinal)))
+            .Select(m => m.Name)
+            .Should().BeEmpty("no request-repository method returns connector records without an organization");
 
         // And the generic framework offers no alternative route to it: nothing in the framework
         // takes a bare source system and returns connector records across tenants.

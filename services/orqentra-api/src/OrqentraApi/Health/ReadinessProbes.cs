@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using OrqentraApi.Events;
 using OrqentraApi.Secrets;
+using OrqentraApi.Connectors.Scheduling;
 
 namespace OrqentraApi.Health;
 
@@ -69,6 +70,29 @@ public sealed class PostgresReadinessProbe(IConfiguration configuration, IOption
             await cmd.ExecuteScalarAsync(token);
             return null;
         }, ct);
+}
+
+/// <summary>
+/// Connector Scheduler Identity (SI-3) — registered ONLY when <c>Odoo:PollingEnabled</c> is true. Reports the scheduler's
+/// own verdict on its dedicated <c>orqentra_scheduler</c> identity (login, exact SI-1 posture, four-column fleet read),
+/// proven by the scheduler at startup and re-proven on every leader tick.
+///
+/// IT OPENS NOTHING. It reads <see cref="SchedulerRuntimeStatus"/> — a state and a closed reason — so a readiness request
+/// can never reach the scheduler's connection string, data source or cross-tenant read. Pending and refused are both
+/// NOT ready: a Polling=true API does not claim ready while scheduling cannot safely execute.
+/// </summary>
+public sealed class SchedulerReadinessProbe(SchedulerRuntimeStatus status) : IReadinessProbe
+{
+    public string Name => "scheduler_database_verified";
+
+    public Task<ReadinessCheck> CheckAsync(CancellationToken ct)
+        => ProbeRunner.RunAsync(Name, TimeSpan.FromSeconds(1), _ => Task.FromResult(status.State switch
+        {
+            SchedulerRuntimeState.Verified => (string?)null,
+            SchedulerRuntimeState.Pending  => HealthReasons.Pending,
+            SchedulerRuntimeState.Disabled => HealthReasons.NotConfigured,
+            _                              => status.Reason ?? HealthReasons.QueryFailed,
+        }), ct);
 }
 
 /// <summary>

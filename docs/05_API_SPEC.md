@@ -279,7 +279,7 @@ declaration. Both backfill routes answer 409 (the legacy route's 400 `BACKFILL_F
 only). A refused backfill's `backfill_started` request audit is still written, before eligibility. Distinct from
 `CONNECTOR_UNKNOWN_EVENT_TYPE`, which is validate's per-event pipeline refusal. Registered in `contracts/error-codes.md`.
 
-**Disabled connector refusal (D-SI-1 — APPROVED 2026-10-03; NOT YET IMPLEMENTED, delivered by SI-3).** A connector whose
+**Disabled connector refusal (D-SI-1 — APPROVED 2026-10-03; IMPLEMENTED by SI-3, 2026-10-04).** A connector whose
 `enabled` is `false` cannot begin a new EMITTING execution. `POST /v1/connectors/{id}/sync` (Odoo and Business Central),
 the legacy `POST /v1/connectors/odoo/sync-now`, and both backfill routes in `rebuild_missing_events` / `force_republish`
 mode (dry run included) will answer **409 `CONNECTOR_DISABLED`** with the fixed message *"This connector is disabled.
@@ -291,7 +291,17 @@ a missing or another tenant's connector (never "disabled") → the existing stat
 `CONNECTOR_DISABLED`** → 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`. NOT affected while disabled:
 `POST .../test-connection`, `POST .../discovery`, backfill `reset_sync_state` (emits nothing), `PUT /v1/connectors/{id}`
 and configuration routes, `POST .../enable` / `POST .../disable`, secret recovery and every read / history route. Until
-SI-3 ships, a manual sync of a disabled connector still runs and ingest refuses each of its dispatches.
+SI-3 shipped (2026-10-04), a manual sync of a disabled connector ran and ingest refused each of its dispatches; it is
+now refused at admission as above.
+
+**Truthful Polling + scheduler readiness (Connector Scheduler Identity SI-3, 2026-10-04).** `GET
+/v1/connectors/{id}/capabilities` lists `polling` only when the adapter declares it (Odoo) AND `Odoo:PollingEnabled` is
+true AND the scheduler's dedicated `orqentra_scheduler` identity is verified in this process; with the committed default
+(polling off) Odoo reports `["backfill", "discovery", "incremental_sync", "sync", "test_connection"]`. Business Central
+never lists it. `GET /health/ready` gains the check `scheduler_database_verified` ONLY when polling is enabled: healthy
+when verified; otherwise unhealthy with a closed reason (`pending`, `not_configured`, `wrong_identity`, `auth_failed`,
+`unreachable`, `posture_mismatch`) — never a connection string or credential. No route, request field, header or query can
+select the scheduler identity, a tenant for scheduling, or the `scheduled` trigger.
 
 **Declaration replacement guard (Runtime Event-Type H1c — committed source; DEPLOYED to real development by E6, 2026-10-03).** `PUT /v1/connectors/{id}`
 without `event_type_definitions` is unchanged (no coverage check, no fence effect, no declaration audit). With it, in

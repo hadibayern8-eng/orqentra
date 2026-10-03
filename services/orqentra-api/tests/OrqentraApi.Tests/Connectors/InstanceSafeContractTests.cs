@@ -252,8 +252,11 @@ public sealed class InstanceSafeContractTests
         // while another never synced, and the logs still named the loop's connector.
         schedulerSource.Should().Contain("ConnectorExecutionContext.ForOrganization(",
             "the scheduler builds a trusted context for the instance it enumerated");
-        schedulerSource.Should().Contain("connector.OrganizationId,\n                connectorId,",
+        schedulerSource.Should().Contain("organizationId, connectorId, actorUserId: null",
             "that context must carry the ENUMERATED connector id, not just the organization");
+        schedulerSource.Should().Contain("var connectorId = candidate.ConnectorId;")
+            .And.Contain("var organizationId = candidate.OrganizationId.ToString(\"D\");",
+                "both halves of the identity come from the scheduler's own fleet read");
         schedulerSource.Should().Contain("actorUserId: null",
             "no user asked for a scheduled run, and inventing an actor would falsify attribution");
         schedulerSource.Should().Contain("provenance: ConnectorRequestProvenance.System",
