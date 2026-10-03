@@ -10713,6 +10713,8 @@ FENCED and `Odoo:PollingEnabled` remains `false`.** V043 is not reserved.*
   ownership read with `enabled` and refuse a disabled connector at the gate with a new closed reason — for BOTH
   triggers. That changes manual-sync semantics product-wide (today a manual sync of a disabled connector runs), so it
   is a separate approval. Fallback if refused: refuse `Scheduled` only. Until decided, the fence stays closed.
+  *(Resolved 2026-10-03: D-SI-1 is APPROVED for BOTH triggers — see "D-SI-1 decision" below. The `Scheduled`-only
+  fallback was not needed.)*
 - **D-SI-2 — configuration / verification race:** none to add. Enumeration is candidate discovery only; the gate is
   authoritative at execution start, with the existing one-observation semantics (pending mutation, revision equality,
   schema, credential).
@@ -11034,3 +11036,117 @@ authority harness (200) and this harness (98). No SI-2 suite uses that cluster.
 
 **D-SI-1 remains OPEN.** It did not block SI-2. **SI-3 — scheduler runtime wiring is BLOCKED until D-SI-1 is explicitly
 approved**, and then requires separate authorization.
+*(Superseded 2026-10-03: D-SI-1 is APPROVED — see below. SI-3 is NEXT, not started, and requires separate
+authorization.)*
+
+### D-SI-1 decision — disabled connector admission (APPROVED 2026-10-03; decision only, NOT IMPLEMENTED)
+
+Commit `docs: resolve disabled connector admission` (documentation only, on `a93a107`). No runtime, SQL, test,
+configuration or migration change; V043 frozen (`bbd64487…266d`) and not applied live; no V044; real development not
+contacted; enumeration FENCED; Polling DISABLED.
+
+**Decision.** `connectors.enabled = false` is the authoritative kill-switch for NEW EMITTING connector executions: **a
+disabled connector cannot begin a new emitting execution.** It applies generically — Manual and Scheduled, every adapter
+on the emitting funnel (Odoo sync, Odoo backfill `rebuild_missing_events` / `force_republish` including dry run,
+Business Central sync). It is not "don't schedule": no caller can override it, and no force operation exists or is
+added.
+
+**Audit — current truth (at `a93a107`).**
+
+| Aspect | Today |
+|---|---|
+| Field | `connectors.enabled boolean`; `ConnectorRecord.Enabled`; exposed read-only as `enabled` on connector responses. Set only by `POST /v1/connectors/{id}/enable` / `/disable` (ConnectorManage); `DisableAsync` also sets `health_status = 'disabled'`, `EnableAsync` sets `'healthy'`. `PUT /v1/connectors/{id}` does not touch it. |
+| H1b gate | `ConnectorExecutionEligibilityService` reads ONE row (`PostgresConnectorRepository.GetOwnershipRowAsync`, tenant-bound under RLS) and checks pending mutation → provider → configuration → schema → latch / revision → credential reference. **`enabled` is not selected and not checked.** |
+| Manual sync | Runs for a disabled connector (Odoo and Business Central). Ingest then refuses every dispatch (F4 binding `connector_disabled` → opaque 403 → dispatcher `ProtocolFailed`). Vault and the source ARE reached first. |
+| Scheduler | `OdooSchedulerService` would enumerate `enabled = true` (fenced) and call `SyncNowAsync(Scheduled)`; nothing re-checks `enabled`. A coverage refusal currently falls into its generic `catch (Exception)` as an error. |
+| Backfill | `OdooBackfillService`: validate → resolve frozen plan → fail-closed `backfill_started` audit → gate. `reset_sync_state` freezes a NON-emitting plan. Disabled is not checked. |
+| Business Central | Same orchestrator, same gate, no `enabled` check; no backfill; no Polling. |
+| Run rows | Created only inside executors after admission: Odoo sync takes its lock, checks Vault presence, then `StartRunAsync`; Business Central `BeginRunAsync` before Vault; backfill writes no sync-run row. No run row on any refusal. |
+| Health | Refusals touch no health. The health writer already absorbs every observation for a `disabled` connector (no-op). |
+| Ingest | `ConnectorBindingRejection.ConnectorDisabled` (`row.enabled !== true`) → 403, checked after tenant binding and before source-system match. |
+| Vocabulary | `CONNECTOR_DISABLED` is registered (`contracts/error-codes.md`, 422) and declared in `packages/shared-types`, but **no service produces it**. API execution refusals: H1b coverage → 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` (typed exception, uniform on every emitting route); state refusals keep per-route shapes (Odoo sync 200 `status: skipped` + `blocked_reason`; Business Central sync `status: failed`; backfill `InvalidOperationException` → 409 `CONFLICT` generic / 400 `BACKFILL_FAILED` legacy). There is no `CONNECTOR_NOT_READY`. |
+| UI | `OdooActionRow` "Sync now" is gated only on in-flight actions, not on `enabled`; no enable / disable control is wired in the dashboard. |
+| Tests | `ConnectorHealthWriterTests` / `ConnectorHealthWriterRlsTests` record the open finding; `SchedulerDatabaseAuthorityGuardTests.PollingCapabilityAndDSI1_AreUnchanged` pins that the ownership read does not select `enabled`. |
+
+**Placement (SI-3 implements; nothing here is implemented).**
+1. `GetOwnershipRowAsync` selects `c.enabled` in its existing single statement; `ConnectorOwnershipRow` carries it; the
+   resolution carries it internally (like `Declaration` / `EventTypeFence`) on the eligible branch. **No second read,
+   no pre-check, no cache, no scheduler-only read.**
+2. In `ConnectorOperationOrchestrator.RunAsync`, inside the existing `plan.Emits` branch and BEFORE coverage:
+   `if (!resolution.Enabled) throw new ConnectorDisabledException()`. Order becomes: gate (tenant-bound read → NotFound →
+   state refusals) → source identity → read-only plan freeze → **disabled** → coverage → executor (lock, Vault, run row,
+   source, dispatch).
+3. Why after the freeze and not straight after the read: whether a run EMITS is decided by the frozen plan
+   (`reset_sync_state` is `NonEmitting` within the same backfill operation), and the freeze is read-only by contract —
+   no Vault, vendor, run row, claim or cursor. Why after the gate's state refusals: the gate is shared with non-emitting
+   discovery and must stay unchanged; disabled is, like coverage, an emitting-plan admission fact. The invariant that
+   matters — no Vault / source / dispatch / run row / health for a disabled connector — holds either way.
+4. `ConnectorDisabledException` derives from `Exception`, NOT `InvalidOperationException` (the legacy backfill route's
+   `catch (InvalidOperationException)` → 400 must not swallow it; the filter's generic `CONFLICT` must not either), and
+   `GlobalExceptionFilter` maps it beside the coverage exception.
+
+**Wire contract.** Manual HTTP: **409**, code **`CONNECTOR_DISABLED`** (the existing registered code — no second
+equivalent code), fixed message *"This connector is disabled. Enable it before running a sync or backfill."*; no
+connector state beyond "disabled". Uniform on `POST /v1/connectors/{id}/sync` (Odoo, Business Central), legacy
+`POST /v1/connectors/odoo/sync-now`, and both backfill routes. 409 rather than the registry's never-produced 422 because
+the request is well-formed and the connector's STATE conflicts with it — exactly the reasoning and status of the H1b
+sibling `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`, which already returns 409 uniformly from these routes; the registry
+row is re-aimed in this commit. Scheduled: outcome **`SKIPPED_BY_ADMISSION`**, closed reason **`connector_disabled`**,
+log only — never `SOURCE_FAILED` / `INFRASTRUCTURE_FAILED` (SI-3 also maps the coverage exception to
+`SKIPPED_BY_ADMISSION` / `coverage_incomplete`, replacing today's generic error branch). Health: unchanged (no status,
+no failure counter, no `last_error`). Run row: none on any path. Audit: no new action; backfill's `backfill_started`
+request audit stays BEFORE admission as accepted; sync paths audit nothing, as today; one closed log line.
+
+**Refusal precedence (deterministic).** authorization (ConnectorOperate; backfill ConnectorManage) → [backfill: mode
+validation, plan resolution, `backfill_started` audit] → missing OR another tenant's connector → **404** (never
+reveals "disabled") → existing state refusals in the gate's existing order with their existing shapes:
+`recovery_required` → `credential_invalid` (no provider) → `unconfigured` → `schema_unsupported` → `not_verified` →
+`credential_invalid` → [plan freeze; a read failure is a 500] → **409 `CONNECTOR_DISABLED`** (emitting plans only) →
+409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE` → execution. Within the tenant `enabled` is already visible on
+`GET /v1/connectors/{id}`, so the order discloses nothing new.
+
+**Non-emitting operations while disabled (unchanged).** Test-connection: YES (desired-for-verification intent,
+separate orchestrator; the recovery path before re-enable). Discovery: YES (non-emitting plan; writes only a snapshot).
+Backfill `reset_sync_state`: YES (non-emitting; still ConnectorManage, audited and state-gated). Configuration /
+`PUT` / declaration replacement / secret recovery: YES. Enable / disable: YES (ConnectorManage; needs no scheduler
+credential or fleet authority). Reads / history / logs / health: YES. Delete: unchanged.
+
+**Races.** Disable after enumeration → refused at that candidate's admission (Vault 0, source 0, dispatch 0, run row
+0, `SKIPPED_BY_ADMISSION`). Enable after enumeration → that tick does not run it; a later tick may; no catch-up. Disable
+during an ALREADY ADMITTED run → **new admissions only**; no mid-run `enabled` polling; its later dispatches are
+refused by ingest (403 → `ProtocolFailed`, records not marked permanently failed) and the run finishes under the
+existing status policy while the health writer absorbs its observations. Not redesigned here. Manual request while
+disabled → 409. Re-enable then manual → ordinary admission.
+
+**Unchanged by this decision.** SI-3 enumeration STILL filters `enabled = true` (fewer candidates; H1b is the race
+defense, not a replacement). The advisory leader lock ignores `enabled`. Ingest keeps its own disabled-binding refusal
+(F4 is not weakened). Business Central gets the generic rule and still NO scheduled Polling. Tenant binding precedes
+every state-specific answer. UI: SI-3 should disable / hide "Sync now" for a disabled connector as a usability
+follow-up; the backend stays authoritative and the UI is not a security prerequisite.
+
+**SI-3 test plan.** Manual (Odoo sync, backfill rebuild / force-republish / dry run, Business Central sync; generic and
+legacy routes) → 409, Vault / source / dispatch / run row / health spies 0; scheduled race on real PostgreSQL
+(enumerate → disable → admit → `SKIPPED_BY_ADMISSION`); tenancy (foreign disabled = 404 = missing); precedence
+(disabled + pending / unverified → state refusal; disabled + under-declared → `CONNECTOR_DISABLED`); non-emitting
+operations unaffected; re-enable admits; backfill audit written first and nothing after; one ownership read per run (no
+`enabled` read after admission); ingest disabled-binding tests unchanged.
+
+**Non-vacuity plan (SI-3 mutation probes).**
+
+| Mutation | Catching future test |
+|---|---|
+| `enabled` not selected by the ownership read | ownership-statement guard + manual refusal test |
+| `enabled` read by a second query | single-read guard (no other execution-path statement selects `enabled`) |
+| manual path ignores disabled | manual 409 test (generic + legacy) |
+| scheduled path ignores disabled | scheduled-race real-PostgreSQL test |
+| Vault reached before the refusal | Vault spy = 0 |
+| source reached before the refusal | source-client spy = 0 |
+| dispatch reached before the refusal | dispatcher spy = 0 |
+| tenant binding reordered after the disabled test | foreign-disabled = 404 test |
+| enumeration `enabled` filter removed | scheduler enumeration statement guard + harness |
+| ingest disabled check removed | existing ingest `connector-binding` unit + integration tests |
+| Business Central omitted | Business Central manual refusal test |
+| backfill audit ordering broken | `backfill_started`-before-refusal test |
+| active-run `enabled` polling added | one-ownership-read-per-run guard |
+
+**Persistence.** None required: `enabled` already exists and the scheduler's four-column grant already includes it.

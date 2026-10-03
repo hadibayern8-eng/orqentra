@@ -544,6 +544,25 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Shared-5433 suites:** unchanged from SI-1 — the five harnesses that build databases on the shared local cluster
   still refuse at V043 until the live bootstrap (SI-5); no SI-2 suite uses that cluster.
 
+### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; to be implemented in SI-3)
+
+Each with Vault, source client, run-row writer, dispatcher and health writer spies asserting ZERO calls on refusal:
+- **Manual:** Odoo sync, Odoo backfill (rebuild, force-republish, dry run) and Business Central sync of a disabled
+  connector → 409 `CONNECTOR_DISABLED` on the generic and legacy routes; no run row; health untouched.
+- **Scheduled race (real PostgreSQL):** enumerate while enabled → disable → `SyncNowAsync` with `Scheduled` → refused
+  from the ownership read → outcome `SKIPPED_BY_ADMISSION` / `connector_disabled`; never `SOURCE_FAILED` /
+  `INFRASTRUCTURE_FAILED`.
+- **Tenancy:** another tenant's disabled connector is 404, identical to a missing one.
+- **Precedence:** disabled + pending mutation / unverified / unconfigured → the existing state refusal; disabled +
+  under-declared → `CONNECTOR_DISABLED`, not coverage.
+- **Non-emitting:** test-connection, discovery and `reset_sync_state` of a disabled connector behave exactly as when
+  enabled; enable / disable / PUT remain usable.
+- **Re-enable:** disabled → enabled → the next admission succeeds normally; the enable-race tick does not run it.
+- **Backfill audit:** `backfill_started` is written before the refusal and nothing after it.
+- **Active run:** no `enabled` read after admission (structural guard: one ownership read per run).
+- **Ingest:** F4's disabled-binding refusal still present and still 403 (existing ingest tests stay).
+- **One read:** `enabled` comes from `GetOwnershipRowAsync`; no other execution-path query selects it.
+
 ### Connector Scheduler Identity — required proofs (design, 2026-10-03; to be implemented in SI-1 … SI-4)
 
 - **Authority on real PostgreSQL**, two tenants: `orqentra_api` (with and without context) never sees another

@@ -189,7 +189,9 @@ documentation-only commits do not move the functional baseline.
 >   harness 98 / 98; launcher tests 121 / 121; guards 12; 21 mutation probes caught; full API aggregate 4244 / 0 failed.
 >   **V043 NOT APPLIED live; `orqentra_scheduler` and its credential NOT PROVISIONED live; enumeration FENCED; Polling
 >   DISABLED; no scheduler pool / leader lock; D-SI-1 OPEN.**
-> - **BLOCKED until D-SI-1 is explicitly approved:** **SI-3 — scheduler runtime wiring** (then separate authorization).
+> - **APPROVED (2026-10-03, decision only):** **D-SI-1 — disabled connector admission — APPROVED** (2026-10-03; decision / documentation only, commit `docs: resolve disabled connector admission`; NOTHING IMPLEMENTED). `connectors.enabled = false` is the authoritative kill-switch for NEW emitting executions: a disabled connector cannot begin a new emitting execution — Manual or Scheduled, Odoo sync, Odoo backfill (rebuild / force-republish, dry run included) and Business Central sync alike. SI-3 will carry `enabled` on the ONE H1b ownership read (`GetOwnershipRowAsync`, no second read) and refuse in the operational orchestrator after the read-only plan freeze, when the plan emits, BEFORE coverage, Vault, run row, source and dispatch: HTTP **409 `CONNECTOR_DISABLED`** (the existing registered code, status re-aimed from 422; no producer exists today), scheduler outcome `SKIPPED_BY_ADMISSION` / `connector_disabled`; no health change, no run row, no new audit action (backfill's `backfill_started` request audit stays first). Non-emitting operations stay available while disabled (test-connection, discovery, `reset_sync_state`, configuration, enable / disable, reads). Already-admitted runs are not cancelled; enumeration keeps `enabled = true`; ingest keeps its own disabled-binding refusal. Record: docs/06, "D-SI-1 decision".
+> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-3 — scheduler runtime wiring** (NOT STARTED).
+>   `ListAllEnabledBySourceSystemAsync` stays FENCED and Odoo Polling stays DISABLED until SI-3 is implemented and verified.
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -358,8 +360,8 @@ downstream platform services — NOT STARTED. The S6 closeout opened no next num
 Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
   SI-1 scheduler database authority                        DONE + PUSHED — V043 frozen in source, NOT applied live
   SI-2 scheduler credential + launcher                     DONE + PUSHED — tooling only; credential NOT provisioned live
-  SI-3 scheduler runtime wiring                            BLOCKED until D-SI-1 is approved
-  D-SI-1 enabled connectors at the gate                    OPEN — required before SI-3
+  D-SI-1 disabled connector admission                      APPROVED — 2026-10-03 (decision only; not implemented)
+  SI-3 scheduler runtime wiring                            NEXT — NOT STARTED; REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Add Connector frontend workflow                             NOT STARTED (not approved)
 
 Developer tooling (outside Item 11):
@@ -5267,8 +5269,10 @@ permissive placeholders.
     unreachable database and corrupt store); `scripts/test-run-api-local.ps1` 121 / 121; `SchedulerDatabaseAuthorityGuardTests`
     12; 21 mutation probes caught; full API aggregate 4244 / 0 failed. **Nothing provisioned or applied live; enumeration
     FENCED; Polling DISABLED; D-SI-1 OPEN.** Full record: docs/06, "SI-2".
-51. **BLOCKED — D-SI-1 must be explicitly approved first:** **SI-3 — scheduler runtime wiring** (separate
-    authorization). The Add Connector frontend workflow remains NOT STARTED (not approved).
+51. **D-SI-1 — disabled connector admission — APPROVED** (2026-10-03; decision / documentation only, commit `docs: resolve disabled connector admission`; NOTHING IMPLEMENTED). `connectors.enabled = false` is the authoritative kill-switch for NEW emitting executions: a disabled connector cannot begin a new emitting execution — Manual or Scheduled, Odoo sync, Odoo backfill (rebuild / force-republish, dry run included) and Business Central sync alike. SI-3 will carry `enabled` on the ONE H1b ownership read (`GetOwnershipRowAsync`, no second read) and refuse in the operational orchestrator after the read-only plan freeze, when the plan emits, BEFORE coverage, Vault, run row, source and dispatch: HTTP **409 `CONNECTOR_DISABLED`** (the existing registered code, status re-aimed from 422; no producer exists today), scheduler outcome `SKIPPED_BY_ADMISSION` / `connector_disabled`; no health change, no run row, no new audit action (backfill's `backfill_started` request audit stays first). Non-emitting operations stay available while disabled (test-connection, discovery, `reset_sync_state`, configuration, enable / disable, reads). Already-admitted runs are not cancelled; enumeration keeps `enabled = true`; ingest keeps its own disabled-binding refusal. Full record: docs/06, "D-SI-1 decision".
+52. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-3 — scheduler runtime wiring** (NOT STARTED). Enumeration
+    FENCED, Polling DISABLED, V043 frozen and NOT APPLIED live until then. The Add Connector frontend workflow remains NOT
+    STARTED (not approved).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

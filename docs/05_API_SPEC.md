@@ -279,6 +279,20 @@ declaration. Both backfill routes answer 409 (the legacy route's 400 `BACKFILL_F
 only). A refused backfill's `backfill_started` request audit is still written, before eligibility. Distinct from
 `CONNECTOR_UNKNOWN_EVENT_TYPE`, which is validate's per-event pipeline refusal. Registered in `contracts/error-codes.md`.
 
+**Disabled connector refusal (D-SI-1 — APPROVED 2026-10-03; NOT YET IMPLEMENTED, delivered by SI-3).** A connector whose
+`enabled` is `false` cannot begin a new EMITTING execution. `POST /v1/connectors/{id}/sync` (Odoo and Business Central),
+the legacy `POST /v1/connectors/odoo/sync-now`, and both backfill routes in `rebuild_missing_events` / `force_republish`
+mode (dry run included) will answer **409 `CONNECTOR_DISABLED`** with the fixed message *"This connector is disabled.
+Enable it before running a sync or backfill."* — before any credential read, source call, run row, claim or dispatch,
+with no health change. Both backfill routes answer 409 (never the legacy 400 `BACKFILL_FAILED`), and a refused
+backfill's `backfill_started` request audit is still written first. Precedence on these routes: authorization → 404 for
+a missing or another tenant's connector (never "disabled") → the existing state refusals with their existing shapes
+(`recovery_required`, `credential_invalid`, `unconfigured`, `schema_unsupported`, `not_verified`) → **409
+`CONNECTOR_DISABLED`** → 409 `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`. NOT affected while disabled:
+`POST .../test-connection`, `POST .../discovery`, backfill `reset_sync_state` (emits nothing), `PUT /v1/connectors/{id}`
+and configuration routes, `POST .../enable` / `POST .../disable`, secret recovery and every read / history route. Until
+SI-3 ships, a manual sync of a disabled connector still runs and ingest refuses each of its dispatches.
+
 **Declaration replacement guard (Runtime Event-Type H1c — committed source; DEPLOYED to real development by E6, 2026-10-03).** `PUT /v1/connectors/{id}`
 without `event_type_definitions` is unchanged (no coverage check, no fence effect, no declaration audit). With it, in
 order: the existing 422 validation (shape, catalog, required types) — still 422; then coverage against the connector's

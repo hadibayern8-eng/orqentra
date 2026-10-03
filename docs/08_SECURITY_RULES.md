@@ -898,6 +898,15 @@ rotate-password | verify-role`):
   credential, failure stops the launch BEFORE the API child exists with no fallback identity, and
   `ConnectionStrings__Scheduler` is set in the child's process environment only and removed afterwards. With polling
   off (today) the credential is neither read nor decrypted, and a stray inherited scheduler secret is stripped.
+- **D-SI-1 — disabled connector admission (APPROVED 2026-10-03; implemented in SI-3).** `connectors.enabled = false` is
+  an authoritative EXECUTION KILL-SWITCH: a disabled connector cannot begin a new emitting execution, Manual or
+  Scheduled, for every adapter. The check uses the SAME tenant-bound ownership observation as the rest of H1b (tenant
+  binding first, so another tenant's connector is 404 and never reveals "disabled"), and refuses before Vault, vendor
+  clients, source calls and dispatch; backfill's `backfill_started` request audit is the only side effect allowed
+  before it. No caller can override it (no force flag exists or may be added). Fleet enumeration keeps filtering
+  `enabled = true` and is NOT authority: a disable after enumeration is refused at admission. Ingest's F4
+  disabled-binding refusal stays as independent defense in depth and must not be weakened. Already-admitted runs are
+  not cancelled; their later dispatches are refused by ingest.
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,

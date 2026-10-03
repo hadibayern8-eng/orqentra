@@ -247,8 +247,11 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `%USERPROFILE%\.orqentra-pg-scheduler.xml` exists); V043 is NOT APPLIED live; enumeration FENCED; Polling DISABLED, so
 > the launcher never touches the scheduler credential today.**
 >
-> **WHAT IS NEXT?** **D-SI-1 must be explicitly decided.** **SI-3 — scheduler runtime wiring is BLOCKED until D-SI-1 is
-> approved**, and then requires separate, explicit authorization, which nothing here grants.
+> Then **D-SI-1 — disabled connector admission — APPROVED** (2026-10-03; decision / documentation only, commit `docs: resolve disabled connector admission`; NOTHING IMPLEMENTED). `connectors.enabled = false` is the authoritative kill-switch for NEW emitting executions: a disabled connector cannot begin a new emitting execution — Manual or Scheduled, Odoo sync, Odoo backfill (rebuild / force-republish, dry run included) and Business Central sync alike. SI-3 will carry `enabled` on the ONE H1b ownership read (`GetOwnershipRowAsync`, no second read) and refuse in the operational orchestrator after the read-only plan freeze, when the plan emits, BEFORE coverage, Vault, run row, source and dispatch: HTTP **409 `CONNECTOR_DISABLED`** (the existing registered code, status re-aimed from 422; no producer exists today), scheduler outcome `SKIPPED_BY_ADMISSION` / `connector_disabled`; no health change, no run row, no new audit action (backfill's `backfill_started` request audit stays first). Non-emitting operations stay available while disabled (test-connection, discovery, `reset_sync_state`, configuration, enable / disable, reads). Already-admitted runs are not cancelled; enumeration keeps `enabled = true`; ingest keeps its own disabled-binding refusal. Full record: docs/06, "D-SI-1 decision".
+>
+> **WHAT IS NEXT?** **SI-3 — scheduler runtime wiring** (NOT STARTED). **It requires separate, explicit authorization**,
+> which nothing here grants. Until it is implemented and verified, `ListAllEnabledBySourceSystemAsync` stays FENCED,
+> `Odoo:PollingEnabled = false`, V043 stays frozen and unapplied live, and `orqentra_scheduler` is not provisioned live.
 >
 > **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** *(Updated 2026-10-03 by the E6 closeout.)* Real-development event-type
 > enforcement IS ACTIVE since E6 (V042, fence owner, F3 / F4 / F5, `orqentra_validate`, H1b admission, H1c guarded
@@ -439,8 +442,8 @@ downstream platform services — NOT STARTED. The S6 closeout opened no next num
 Connector Scheduler Identity (separate security frontier)   DESIGN COMPLETE (2026-10-03); IMPLEMENTATION NOT STARTED
   SI-1 scheduler database authority                        DONE + PUSHED — V043 frozen in source, NOT applied live
   SI-2 scheduler credential + launcher                     DONE + PUSHED — tooling only; credential NOT provisioned live
-  SI-3 scheduler runtime wiring                            BLOCKED until D-SI-1 is approved
-  D-SI-1 enabled connectors at the gate                    OPEN — required before SI-3
+  D-SI-1 disabled connector admission                      APPROVED — 2026-10-03 (decision only; not implemented)
+  SI-3 scheduler runtime wiring                            NEXT — NOT STARTED; REQUIRES SEPARATE EXPLICIT AUTHORIZATION
 Add Connector frontend workflow                             NOT STARTED (not approved)
 ```
 
@@ -8582,7 +8585,8 @@ permissive placeholders.
 50. **SI-2 — scheduler credential + launcher — DONE + PUSHED** (2026-10-03, source + disposable only; commit `feat: add scheduler database credential tooling`). `scripts/scheduler-db-credential.ps1` (literal role `orqentra_scheduler`; actions status / load / provision-credential / rotate-password / verify-role / verify-login; 48-character CSPRNG password stored FIRST as a DPAPI CLIXML at `%USERPROFILE%\.orqentra-pg-scheduler.xml`, then `ALTER ROLE … PASSWORD` on stdin with statement logging off; refuses an absent role, any SI-1 posture drift and a database without V043; only the password changes; scram direct-login proof with denials) and the Polling-aware `scripts/run-api-local.ps1` (Polling off: the scheduler credential is never read, decrypted or contacted and `ConnectionStrings__Scheduler` is never set; Polling on: `verify-login` must pass in a child with no owner credential, else the API is NOT started and no other identity is substituted; the connection is set for the API child only and removed afterwards; `ConnectionStrings__Postgres` stays `orqentra_api`). Harness 98 / 98; launcher tests 121 / 121; guards 12; 21 mutation probes caught;
     full API aggregate 4244 / 0 failed. Credential NOT PROVISIONED live; V043 NOT APPLIED live; enumeration FENCED; Polling
     DISABLED; D-SI-1 OPEN. Full record: docs/06, "SI-2".
-51. **BLOCKED — D-SI-1 must be explicitly approved first:** **SI-3 — scheduler runtime wiring.**
+51. **D-SI-1 — disabled connector admission — APPROVED** (2026-10-03; decision / documentation only, commit `docs: resolve disabled connector admission`; NOTHING IMPLEMENTED). `connectors.enabled = false` is the authoritative kill-switch for NEW emitting executions: a disabled connector cannot begin a new emitting execution — Manual or Scheduled, Odoo sync, Odoo backfill (rebuild / force-republish, dry run included) and Business Central sync alike. SI-3 will carry `enabled` on the ONE H1b ownership read (`GetOwnershipRowAsync`, no second read) and refuse in the operational orchestrator after the read-only plan freeze, when the plan emits, BEFORE coverage, Vault, run row, source and dispatch: HTTP **409 `CONNECTOR_DISABLED`** (the existing registered code, status re-aimed from 422; no producer exists today), scheduler outcome `SKIPPED_BY_ADMISSION` / `connector_disabled`; no health change, no run row, no new audit action (backfill's `backfill_started` request audit stays first). Non-emitting operations stay available while disabled (test-connection, discovery, `reset_sync_state`, configuration, enable / disable, reads). Already-admitted runs are not cancelled; enumeration keeps `enabled = true`; ingest keeps its own disabled-binding refusal. Full record: docs/06, "D-SI-1 decision".
+52. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **SI-3 — scheduler runtime wiring** (NOT STARTED).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

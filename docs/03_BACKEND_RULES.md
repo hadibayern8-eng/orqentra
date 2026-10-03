@@ -293,7 +293,15 @@ calculations; a new Odoo mapper branch must update that adapter's `EmittableEven
 `scripts/scheduler-db-credential.ps1` and the Polling-aware launcher, which sets `ConnectionStrings__Scheduler` for the
 API child ONLY when `Odoo:PollingEnabled` is effectively true and `verify-login` has passed. **No C# code reads
 `ConnectionStrings:Scheduler` yet** (SI-3); a backend change must never fall back from that connection to
-`ConnectionStrings:Postgres` (or the reverse) — the two identities and pools stay separate.
+`ConnectionStrings:Postgres` (or the reverse) — the two identities and pools stay separate. **D-SI-1 (APPROVED
+2026-10-03, implemented in SI-3): a disabled connector cannot begin a new emitting execution.** The rule lives in the
+generic operational orchestrator, never in a source service, a controller or the scheduler: `enabled` is projected from
+the SAME `GetOwnershipRowAsync` observation as every other admission fact (no second read, no cache, no pre-check), and
+an emitting plan of a disabled connector is refused after the read-only plan freeze and BEFORE coverage, Vault, the run
+row, source calls and dispatch, with a typed exception that does NOT derive from `InvalidOperationException` (so no
+route-level `CONFLICT` / `BACKFILL_FAILED` catch can swallow it) mapped to 409 `CONNECTOR_DISABLED`. Non-emitting plans
+(discovery, `reset_sync_state`) and test-connection never consult `enabled`. No health write, no run row, no new audit
+action on the refusal; no mid-run `enabled` polling.
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
