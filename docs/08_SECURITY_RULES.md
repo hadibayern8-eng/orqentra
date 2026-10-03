@@ -849,6 +849,19 @@ rotate-password | verify-role`):
   oracle; no BYPASSRLS runtime role; validate history access column-scoped (no table-level SELECT, no write); no
   runtime history writer; no allow-all declaration; no barrier bypass. Live provisioning (fence owner, V042, validate
   F5 grants and credential) and activation are E6 only.
+- **E6-P1 (2026-10-03, read only, PASSED; nothing provisioned).** Every live read went through the container's own
+  owner environment or in-memory credentials forwarded by name — no password, connection string, token, credential
+  reference, connector configuration, declaration, raw payload or fence generation was printed or recorded; the
+  cluster id, PostgreSQL system identifier, image IDs and organization / connector ids are recorded as safe operator
+  metadata. Live: `orqentra_ingest` LOGIN / NOSUPERUSER / NOBYPASSRLS / NOINHERIT with table-level `SELECT` on
+  `connectors` only; `orqentra_validate` and `orqentra_event_type_fence` absent; no validate credential store and no
+  barrier artifact under `%USERPROFILE%`. The final validate posture E6-P2 must reach (and `verify-role` proves) is
+  LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, no ownership, column
+  `SELECT` on exactly `connectors(id, organization_id, source_system)` and
+  `connector_event_type_declaration_generations(organization_id, connector_id, fence_generation,
+  event_type_definitions)`, no table-level SELECT, no write. **Security-relevant constraint:**
+  `scripts/ingest-runtime.ps1 -Action rollback` restores `orqentra-ingest:pre-s5`, the pre-AUTHENTICATION image; it
+  is forbidden for E6 (it would reopen anonymous ingest AND reintroduce an unfenced producer).
 - **H1d (DONE in committed source; the real-development fleet scan has since PASSED, 2026-10-02):** the fleet coverage
   preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
   READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —

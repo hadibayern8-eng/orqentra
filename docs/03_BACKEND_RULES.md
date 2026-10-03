@@ -287,6 +287,8 @@ provides the pure authority in `Connectors/Framework/EventTypeCoverage/` and the
 calculations; a new Odoo mapper branch must update that adapter's `EmittableEventTypes` or CI fails. See docs/06 →
 "Runtime Event-Type H1 — Discovery / Declaration Coverage Guard".
 
+**E6 cutover discipline (E6-P1 preflight PASSED 2026-10-03; nothing deployed).** The fenced chain is activated in real development only through the committed tools and in the E6-P1 order (docs/06, "E6-P1"): legacy emission frozen (API stopped, `orqentra-ingest` stopped) → fence owner → V042 → inert validate role → barrier → F4 ingest → F3 API → pre-F5 drain → F5 validate. A component is never activated alone or out of that order; the API is launched from the working tree, so ANY API launch after `34f4f4a` is the F3 API and must not be paired with a pre-F4 ingest once a barrier exists. `scripts/ingest-runtime.ps1 -Action rollback` restores the pre-AUTHENTICATION image and is forbidden for E6.
+
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
 the service does not start without a valid value, and there is no default. `TimeProvider.System`, the

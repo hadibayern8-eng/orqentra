@@ -462,6 +462,22 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Generated gate drivers are code too**: a driver line that never launched its harness (e.g. a path mangled into
   an escape sequence) is NOT a result — rerun that harness from a verified command and record both facts.
 
+### Operational preflights and order rehearsals (E6-P1)
+
+- **Prove the deployed version from the artifact, not a timestamp.** The local images carry no commit label; E6-P1
+  identified pre-F4 ingest and pre-E3 validate by immutable image ID plus the presence / absence of the slice's
+  compiled code inside the image (read-only `docker exec`).
+- **Rehearse with the DEPLOYED legacy images.** The disposable E6 order rehearsal ran the real-development ingest and
+  validate images by image ID (read-only use) beside HEAD builds under throwaway tags — never retagging `:local` — so
+  the "old validate drains fenced records" and "legacy ingest ignores the fence header" facts were proved on the
+  exact binaries P2 will drain with.
+- **A no-mutation proof must be non-vacuous.** A before/after fingerprint that came back empty on both sides proves
+  nothing (E6-P1's first wrapper did exactly that); record it as such and take a working fingerprint instead.
+- **Read the exit code before filtering the output.** In PowerShell, `$LASTEXITCODE` read after a pipeline ending in
+  `Select-Object -First N` is unreliable; capture the native output into a variable, read the code, then filter. The
+  E6-P1 rehearsal's first run reported three false failures this way (the printed verdicts were correct) and passed
+  only after the wrapper was fixed and the WHOLE rehearsal was rerun.
+
 ### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
 
 - **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**
