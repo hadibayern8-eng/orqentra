@@ -878,6 +878,14 @@ rotate-password | verify-role`):
   offsets (no broker address, no credential). Forbidden for the rest of E6: starting `orqentra-ingest:pre-f4` or
   `:pre-s5` (`ingest-runtime.ps1 -Action rollback`), which would reintroduce an unfenced — and for `pre-s5`
   unauthenticated — producer.
+- **E6-P2C / R1 (2026-10-03) — E6 DONE + VERIFIED.** F5 validate is live with ONLY the `orqentra_validate` posture
+  (`contract_database_verified`; activation re-ran `verify-role` with 11 denials). The controlled smokes were run by the
+  operator through a single-use wrapper: the account password (and any MFA code) was typed by the operator, the access
+  token stayed in memory and was never printed or written, and the agent never answered a credential prompt. Proven on
+  live traffic: no fence value, declaration, configuration, credential or payload in API / ingest / validate logs;
+  the fence header names were inspected with a non-committing, header-names-only read (no consumer group created). A
+  failed login is not written to `audit_log`; successful logins are (`auth.login.success`). Organization display names
+  are selectors, not authority — the `…0001` rename to `Int` changed the login company name, not any identity.
 - **H1d (DONE in committed source; the real-development fleet scan has since PASSED, 2026-10-02):** the fleet coverage
   preflight is read-only by construction and by PostgreSQL (one `REPEATABLE READ` transaction with `SET TRANSACTION
   READ ONLY` confirmed; writes refused `25006`), fleet identity only (a restricted RLS-scoped identity is refused —

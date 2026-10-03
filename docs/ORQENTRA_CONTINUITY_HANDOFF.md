@@ -11,7 +11,9 @@ the enforcement **design** (`6663ca5`; D1–D4 approved), then **E1** — the va
 decision core, then **E3** — enforcement MOUNTED in validate's source (verified), then **E4** — classify's
 declaration placeholder and synonym retired (validate is the sole declaration authority in source), then **E5** —
 the validate credential + runtime tooling, proven only in disposable infrastructure (NOT DEPLOYED; real-development
-`orqentra_validate` NOT PROVISIONED; real-development enforcement NOT ACTIVE; NEXT **H1**; E6 BLOCKED until H1).\
+`orqentra_validate` NOT PROVISIONED; real-development enforcement NOT ACTIVE; NEXT **H1**; E6 BLOCKED until H1).
+*(Update: H1 DONE + VERIFIED; **E6 — the real-development runtime event-type cutover — DONE + VERIFIED 2026-10-03**:
+enforcement is ACTIVE in real development; see START HERE.)*\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
 **Current functional implementation baseline:** *(Superseded by the event-type workstream: the latest functional commit is `ce3d51a` (H1d), followed by the tests-only `e069f88` and documentation commits; RUNTIME EVENT-TYPE H1 is DONE + VERIFIED — see ledger item 42.)* Previously: the E5 commit `feat: add validate runtime credential tooling` (read its SHA from `git log`), on `7818f4d203b883e4d255d561bf9b03490aeb6be5 refactor: retire classify event type contract placeholder` (E4), on `1b8b77497a114ac14614e7d6c0bb07e000045d9b docs: close e3 validation gate`, on `f699bfd789293752501fea494cd4eba6b4f0ad18 feat: enforce event type contracts in validate` (E3), on `4030b567ee807c13b5814663c1cf647d6426b174 feat: add validate event contract core` (E2), on `a437d038e97c0ad5bd12c06eaac9bc75302ccc09 feat: add validate contract read authority` (E1), on `6663ca5 docs: plan runtime event type enforcement`, on … `052335620a0f88ac0912c8acb03d6921d4b640fd fix: repair event type declaration seed state`, on `5cd03bf docs: reconcile project status through event type preflight`, on `ec07849 feat: add event type declaration preflight` (all PUSHED)\
@@ -209,18 +211,28 @@ authenticated-ingest cutover (2026-09-29) is recorded in the tracked `docs/06_CO
 > `ingest-runtime.ps1 -Action rollback` is forbidden.** Failure posture: stop API + F4 ingest, keep the old validate,
 > preserve the barrier, fix forward. Full record: docs/06, "E6-P2B".
 >
-> **WHAT IS NEXT?** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END SMOKE + CUTOVER VERIFICATION** (NOT
-> STARTED). **It requires separate, explicit authorization**, which nothing here grants, and must follow the E6-P1
-> order (steps 13–17).
+> Then **E6-P2C** — F5 validate ACTIVATED (`5b15aa14…`, `orqentra_validate`, `contract_database_verified`), but the one
+> smoke published 0 events (52 / 52 source records already dispatched) → BLOCKED; then **E6-P2C-R1** — one benign
+> operator edit in Odoo (`product.template` 3, Internal Notes) and one retry produced 2 fenced events, accepted by F4,
+> validated by F5 against the generation history and stored downstream; DLQ / 409 delta 0; fresh `fleet-coverage`
+> exit 0. **E6 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER — DONE + VERIFIED (2026-10-03).**
 >
-> **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** Real-development event-type enforcement is NOT ACTIVE: E3/E4 are not
-> deployed; real-development `orqentra_validate`, its credential and its grants are NOT PROVISIONED; the E5 tools have
-> never been run against real development. H1a and H1b are DONE (run admission guarded in committed source); H1c
-> (declaration replacement / in-flight narrowing — the F1–F5 fence, the guarded replacement PUT, its audit and the
-> discovery coverage report are DONE in committed source, NOT DEPLOYED); H1d is implemented and its real-data
-> scan PASSED (2026-10-02); the first H1 closeout was BLOCKED by two test-determinism failures, remediated; the
-> closeout RERUN PASSED — **RUNTIME EVENT-TYPE H1 is DONE + VERIFIED** (not deployed). The E6 real-development
-> cutover is NEXT (NOT STARTED; separate authorization).
+> **LIVE STATE NOW:** V042 + fence owner live; F3 API, F4 ingest and F5 validate live (`orqentra_validate`); barrier
+> `95ce1450…8c6c` preserved + `BARRIER_DRAINED`; legacy pre-F4 ingest retired; old pre-E3 validate inactive (image kept
+> as `orqentra-validate:pre-e3`); IAM on :3101, API on :5000 (local processes); scheduler disabled. Organization
+> `…0001` is displayed as `Int` (an intentional operator rename; IAM logins use that company name). Standing
+> constraints: never `ingest-runtime.ps1 -Action rollback` or a pre-F4 / pre-S5 ingest image; never recapture or edit
+> the barrier; never reset the validate group; V042 is forward-only. Full record: docs/06, "E6-P2C" / "E6-P2C-R1".
+>
+> **WHAT IS NEXT?** The next existing roadmap frontier is **Connector Scheduler Identity** (separate security
+> frontier, NOT STARTED). **It requires separate, explicit authorization**, which nothing here grants.
+>
+> **WHAT IS NOT ACTIVE / NOT DONE / BLOCKED?** *(Updated 2026-10-03 by the E6 closeout.)* Real-development event-type
+> enforcement IS ACTIVE since E6 (V042, fence owner, F3 / F4 / F5, `orqentra_validate`, H1b admission, H1c guarded
+> replacement, H1d fleet gate). Still NOT deployed: classify's E4 build (the running classify keeps its pre-E4
+> always-permissive placeholder — harmless, validate is the sole authority). Scheduled connector execution remains
+> blocked by Connector Scheduler Identity (NOT STARTED). *(Superseded: "Real-development event-type enforcement is NOT
+> ACTIVE … The E6 real-development cutover is NEXT" — true until 2026-10-03.)*
 >
 > **KNOWN TEST-ENVIRONMENT DEBT (recorded with E2).** Without the development stack, a single-process
 > `OrqentraApi.Tests` run can be aborted by a native `AccessViolationException` in librdkafka
@@ -393,11 +405,12 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — barrier crossed + drained; F5 NOT active
+           E6 real-development cutover        DONE + VERIFIED — 2026-10-03 (F3/F4/F5 live; fleet gate exit 0)
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
              E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
              E6-P2B barrier + F4 + F3 + drain DONE — 2026-10-03, runtime-only (BARRIER_DRAINED; F4/F3 live)
-             E6-P2C F5 activation + smoke     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2C F5 activation + smoke     F5 LIVE; smoke INCONCLUSIVE (0 events: 52/52 already dispatched)
+             E6-P2C-R1 source edit + retry    DONE — 1 Odoo edit + 1 retry: 2 fenced events end to end
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -8519,8 +8532,17 @@ permissive placeholders.
     started alone with the reviewed sequence (healthy 09:13:12Z, `PollingEnabled=false`); no connector activity (P2A
     fingerprint identical); `BARRIER_DRAINED partitions=15 vacuous=12`; old validate unchanged; F5 inert. Legacy ingest
     return path CLOSED. Full record: docs/06, "E6-P2B".
-46. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
-    SMOKE + CUTOVER VERIFICATION** (NOT STARTED).
+46. **E6-P2C — F5 ACTIVATED; SMOKE INCONCLUSIVE** (2026-10-03, at `242668f`; no commit): F5 `5b15aa14…` live as
+    `orqentra_validate` with `contract_database_verified` (activation enforced the drained barrier and exact posture);
+    the one sync (run `a065ec0c…`) published 0 events — 52 / 52 already dispatched. A first wrapper launch failed at
+    IAM login before any sync (V018 company name vs. the operator's rename of `…0001` to `Int`; no credential change).
+47. **E6-P2C-R1 — SINGLE SOURCE EDIT + SINGLE RETRY — DONE; E6 DONE + VERIFIED** (2026-10-03; documentation-only
+    commit `docs: close event type runtime cutover`): one operator edit (Odoo `product.template` 3, Internal Notes) +
+    one retry (run `3dc9b90d…`) → 2 events (template + variant 3), ingest 202 × 2, fence header present on both raw
+    records, F5 validated both (generation-history index scan), downstream through ClickHouse, DLQ / 409 delta 0, no
+    leakage, declaration / history unchanged, fresh `fleet-coverage` exit 0, barrier unchanged. Full record: docs/06.
+48. **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity**
+    (separate security frontier, NOT STARTED).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

@@ -163,8 +163,15 @@ documentation-only commits do not move the functional baseline.
 >   partitions=15 vacuous=12`; F4 ingest live (`1e4e5751…`, ready 09:01:46Z) → IAM (09:08:45Z) → F3 API (09:13:12Z);
 >   old pre-F5 validate unchanged and draining; no connector activity. Legacy pre-F4 ingest STOPPED and FORBIDDEN; F5
 >   NOT ACTIVE; smoke NOT RUN.
-> - **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
->   SMOKE + CUTOVER VERIFICATION.**
+> - **BLOCKED → fixed forward (2026-10-03):** **E6-P2C** — F5 activated (`5b15aa14…`, `contract_database_verified`,
+>   barrier enforced); the one smoke succeeded but published 0 events (52 / 52 already dispatched).
+> - **DONE + VERIFIED:** **E6-P2C-R1** — one benign operator edit (Odoo `product.template` 3, Internal Notes) + one
+>   retry: 2 fenced events (header present) accepted by F4 (202), validated by F5 against generation history, delivered
+>   to ClickHouse; DLQ / 409 delta 0; fresh `fleet-coverage` exit 0 (COVERED 1); barrier unchanged + drained.
+> - **DONE + VERIFIED:** **E6 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER.** V042, the fence owner, F3, F4 and F5
+>   are LIVE in real development; legacy pre-F4 ingest retired; old validate inactive; scheduler disabled.
+> - **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity** (separate
+>   security frontier, NOT STARTED). Not started by E6.
 > - **NOT STARTED:** Connector Scheduler Identity; the Add Connector frontend workflow (not approved).
 >
 > See **CURRENT LEDGER — Item 12 closeout, Platform Pipeline Hardening and the event-type workstream** at
@@ -322,11 +329,12 @@ Event-type workstream
            H1d real-data fleet scan           PASSED — 2026-10-02, read only, exit 0, rows_examined=1, COVERED=1
            H1e closeout                       DONE + VERIFIED — rerun at e069f88, zero assertion failures (first attempt BLOCKED, remediated)
            RUNTIME EVENT-TYPE H1              DONE + VERIFIED (source / disposable; NOT DEPLOYED)
-           E6 real-development cutover        IN PROGRESS — barrier crossed + drained; F5 NOT active
+           E6 real-development cutover        DONE + VERIFIED — 2026-10-03 (F3/F4/F5 live; fleet gate exit 0)
              E6-P1 read-only preflight        PASSED — 2026-10-03, at e55c5bb (documentation-only record)
              E6-P2A quiesce + backup + V042   DONE — 2026-10-03, runtime-only (V042 live; validate role inert)
              E6-P2B barrier + F4 + F3 + drain DONE — 2026-10-03, runtime-only (BARRIER_DRAINED; F4/F3 live)
-             E6-P2C F5 activation + smoke     NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION
+             E6-P2C F5 activation + smoke     F5 LIVE; smoke INCONCLUSIVE (0 events: 52/52 already dispatched)
+             E6-P2C-R1 source edit + retry    DONE — 1 Odoo edit + 1 retry: 2 fenced events end to end
 Remaining platform scope: connector suites (ERP / collaboration / IT / industrial) and the
 downstream platform services — NOT STARTED. The S6 closeout opened no next numbered phase.
 Connector Scheduler Identity (separate security frontier)   NOT STARTED
@@ -5188,8 +5196,24 @@ permissive placeholders.
     09:13:12Z, F3 literal in the binary, `PollingEnabled=false`. Order F4 → IAM → API proven. P2A data fingerprint
     identical (no connector activity); `BARRIER_DRAINED partitions=15 vacuous=12`; old validate unchanged (same
     container, same group member); F5 inert. Full record: docs/06, "E6-P2B".
-46. **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END
-    SMOKE + CUTOVER VERIFICATION** (NOT STARTED).
+46. **E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED SMOKE — F5 LIVE, SMOKE INCONCLUSIVE** (2026-10-03, at `242668f`;
+    no commit). `validate-runtime.ps1 -Action activate` (barrier `BARRIER_DRAINED` enforced, `verify-role` exact) →
+    F5 `5b15aa14…b094`, `POSTGRES_USER=orqentra_validate`, `contract_database_verified`, one new group member. The
+    operator-run single-use smoke first failed at IAM login (the wrapper used the V018 company name; organization
+    `…0001` had been renamed `Int` — accepted operator state; no credential change), then sent the one sync: run
+    `a065ec0c…`, 52 fetched / 0 published / 52 duplicates → BLOCKED — CONTROLLED SMOKE PRODUCED NO EVENT.
+47. **E6-P2C-R1 — CONTROLLED SMOKE DATA PREPARATION + SINGLE RETRY — DONE; E6 DONE + VERIFIED** (2026-10-03, at
+    `242668f`; documentation-only commit `docs: close event type runtime cutover`). Emission audit: incremental
+    `write_date` windows (30 min overlap) and the `…:recordId:eventType:writeDate` claim key → any saved edit yields a
+    new key. One operator edit (Odoo `product.template` 3, Internal Notes, saved once; `product_snapshot` declared in
+    generation 1) + one retry (run `3dc9b90d…`): 52 fetched / 2 published / 50 duplicates; ingest 2 × 202; both raw
+    records carry `event_type_fence_generation` (names-only, non-committing read); F5 validated both (history index
+    scan at 11:08:43.317Z); validated / classified / resolved / normalized +2, ClickHouse write, all groups lag 0; DLQ
+    and 409 delta 0; no fence / declaration / credential in logs; declaration and history unchanged; fresh
+    `fleet-coverage` exit 0 (rows 1, COVERED 1); barrier `95ce1450…8c6c` unchanged + drained. Full record: docs/06,
+    "E6-P2C" and "E6-P2C-R1".
+48. **NEXT EXISTING FRONTIER — REQUIRES SEPARATE EXPLICIT AUTHORIZATION:** **Connector Scheduler Identity** (separate
+    security frontier, NOT STARTED). The Add Connector frontend workflow remains NOT STARTED (not approved).
 
 **Still NOT STARTED:** Connector Scheduler Identity (separate security frontier); the Add Connector
 frontend workflow (not approved); connector suites beyond Odoo and Business Central; the downstream

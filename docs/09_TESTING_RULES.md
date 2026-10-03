@@ -506,6 +506,21 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **No-activity is proven with the same fingerprint as the database gate** (identical 19 components after API start),
   plus unchanged raw / DLQ offsets and the same consumer-group member id.
 
+### End-to-end live smoke (E6-P2C / R1)
+
+- **A green sync is not an event proof.** The first controlled sync returned `succeeded` with 0 published (52 / 52
+  already dispatched) and was recorded as INCONCLUSIVE, not passed. Require `events_published > 0` AND matching deltas
+  on every hop (raw, validated, classified, resolved, normalized, store commit) before calling a chain proven.
+- **Prepare source data by reading the dedup key, not by guessing.** The Odoo key includes `writeDate`; one benign,
+  operator-made edit (a product's Internal Notes) was enough, and its effect (template + variant) was explained from
+  source before it was observed.
+- **Prove a runtime lookup from the database's own statistics when logs are deliberately silent:** the history
+  table's `last_idx_scan` landed ~40 ms after the dispatch.
+- **Inspect Kafka without becoming a consumer:** assign mode, auto-commit off, header names only, and confirm the
+  consumer-group list is unchanged afterwards.
+- **Single-use operator wrappers:** a marker written just before the one request makes a second run refuse; a failure
+  before the request (e.g. login) leaves the allowance unused.
+
 ### Real timers, real brokers: determinism rules (H1 test-determinism remediation)
 
 - **A test whose outcome is a real wall-clock race belongs in the non-parallel `WallClockTiming` collection**

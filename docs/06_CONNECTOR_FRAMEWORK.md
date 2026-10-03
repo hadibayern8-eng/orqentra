@@ -10532,3 +10532,97 @@ offsets.
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED END-TO-END SMOKE +
 CUTOVER VERIFICATION** (E6-P1 order steps 13–17).
+
+## E6-P2C — F5 VALIDATE ACTIVATION + CONTROLLED SMOKE (first smoke INCONCLUSIVE: 0 events)
+
+*Operational, separately authorized, 2026-10-03, at `242668f`. No commit was made by this attempt.*
+
+1. **Preconditions:** live state = the P2B record (barrier `95ce1450…8c6c`, `BARRIER_DRAINED partitions=15 vacuous=12`,
+   integrity OK; Flyway 042; fence owner and `orqentra_validate` exact; credential consistent; F4 / IAM / F3 ready; old
+   validate unchanged). One `auth.login.success` (admin, organization `…0001`) at 09:24:13Z after P2B — an IAM login,
+   not connector activity.
+2. **F5 activation:** `scripts/validate-runtime.ps1 -Action activate` (09:30:17–09:33:47Z) printed `BARRIER_DRAINED`,
+   passed `verify-role` (exact F5 posture, scram login, 11 denials), rebuilt ONLY validate from HEAD with the reviewed
+   overlay and required `contract_database_verified`. Running image `sha256:5b15aa142120acbf8ba5fcafe3e2fef5581f4a69dbd37e731f534c18bccbb094`
+   (built 09:32:47Z; `dist/contract/` present, the old `dist/connector/` placeholder gone), container started
+   09:33:19.34Z, `POSTGRES_USER=orqentra_validate`; one group member (`orqentra-validate-a066996e…`, all 15 partitions;
+   the old member `c68e3806…` gone), lag 0; no startup error. `orqentra-validate:pre-e3` retained (rollback evidence).
+   Post-activation `barrier-status` still `BARRIER_DRAINED`; DLQ unchanged.
+3. **Smoke attempt 1:** the operator ran a one-shot wrapper (password typed by the operator; no token printed; single
+   use). Its first launch failed at IAM login (`AUTH_TOKEN_INVALID`) BEFORE any sync: the wrapper hard-coded the V018
+   seed company name `Integration Test Org`, but organization `…0001` had been renamed to `Int` through the GUI (an
+   accepted operator change; IAM resolves the company name before the password). The wrapper was corrected (company
+   name only); no credential, account or IAM data was changed. The one sync then ran: request
+   `e6p2c-smoke-d93803e8c56f`, run `a065ec0c-cbc5-4082-8836-16262e1e18f4`, HTTP 200 `succeeded`, **52 fetched / 0
+   published / 52 duplicates / 0 failed**. Ingest received no `POST /v1/events`; every Kafka offset was unchanged.
+   **Result: E6-P2C BLOCKED — CONTROLLED SMOKE PRODUCED NO EVENT** (every source record had already been dispatched).
+   F5 stayed live (healthy; no rollback needed).
+
+## E6-P2C-R1 — CONTROLLED SMOKE DATA PREPARATION + SINGLE RETRY (DONE) → E6 DONE + VERIFIED
+
+*Separately authorized fix-forward, 2026-10-03, at `242668f`.*
+
+**Emission audit (committed source + persisted state).** The Odoo normal sync is incremental per model:
+`BuildSearchDomain` reads `write_date >= watermark − 30 min` (`WatermarkOverlap`), and each row's claim key is
+`SHA-256(org:connector:odoo:model:recordId:eventType:writeDate)` in `odoo_synced_records`. The first smoke re-read 52
+rows inside the overlap windows of 10 models (`account.move` 8, `account.move.line` 18, `account.payment` 3,
+`product.product` 1, `product.template` 1, `res.partner` 2, `sale.order` 7, `sale.order.line` 6, `stock.move` 3,
+`stock.picking` 3; 4 models empty), every one with an already-dispatched key. Any saved Odoo edit gives the record a
+new `write_date`, so it falls inside the next window AND produces a new key. Chosen target: `product.template` id 3
+(the most recently written test product). `OdooProductTemplateAdapter` always emits exactly one type,
+`product_snapshot` — declared in both the current declaration and the generation-1 history row (checked as booleans) —
+and carries no personal data; the field `description` ("Internal Notes") has no sales, stock or accounting effect and
+was left in place.
+
+**Human source change:** the operator saved ONE edit — the Internal Notes of product template 3 — once, through the
+Odoo UI. Claude made no Odoo change and requested no credential. (The new `write_date` was not read independently:
+that needs the vendor credential; the sync outcome is the verification.)
+
+**The single retry** (preconditions re-proven: barrier unchanged + drained, all services ready, F5
+`contract_database_verified`, scheduler disabled, 0 claims / running syncs, declaration, configuration and discovery
+unchanged): a fresh single-use wrapper → request `e6p2c-r1-retry-7fac884e935b`, run
+`3dc9b90d-6927-4d04-a53b-85e094af974c`, HTTP 200 `succeeded` (11:08:35.72–11:08:46.12Z), **52 fetched / 2 published /
+50 duplicates / 0 failed** — `product.template` id 3 and its variant `product.product` id 3 (Odoo propagated the
+write), both now `dispatched` in `odoo_synced_records`.
+
+**Chain proof.**
+- **H1b / F3:** admission passed (no `CONNECTOR_EVENT_TYPE_COVERAGE_INCOMPLETE`; source work ran); the running API
+  binary carries the F3 header literal; the API log has 0 fence identifiers and 0 `FenceRejected` / 409 / coverage
+  markers; the orchestrator dispatches every row with the run's one frozen fence (never re-read).
+- **F4:** ingest received exactly two authenticated `POST /v1/events`, both **202**, both "Published to
+  orqentra.raw.events.erp"; raw `erp/1` 630 → 632. A non-committing read of exactly those two records (assign mode,
+  `enable.auto.commit=false`, header NAMES only; the consumer-group list stayed at 8) shows
+  `schema_version, organization_id, request_id, service_name, produced_at, event_id, event_type_fence_generation` on
+  both. No 409.
+- **F5:** validate logged "Event validated and published" twice; `orqentra.pipeline.validated` +2; the history
+  table's last index scan is 11:08:43.317Z — ~40 ms after the second dispatch — i.e. the one generation-bound lookup
+  by `(organization_id, connector_id, fence_generation)` (the API and ingest read only `connectors`). No
+  `ENVELOPE_HEADER_*`, `CONNECTOR_UNKNOWN_EVENT_TYPE`, `fence_generation_unknown`, undeclared or unusable result, no
+  database error.
+- **Downstream:** classified +2, resolved +2, normalized +2; validate / classify / resolve / enrich lag 0;
+  `orqentra-store-normalized` committed through 423 (lag 0) after "Batch written to ClickHouse" (join window timed out
+  to null anomaly fields — the normal path without an anomaly result).
+- **DLQ:** `orqentra.dlq.pipeline` 0 / 0 / 226 and `orqentra.dlq.ingest` 0 / 0 / 0 before and after — delta 0.
+- **Privacy:** in the smoke window, ingest / validate / API logs contain 0 fence header names or values, 0 declaration
+  text, 0 authorization material; no response carried a fence.
+- **Integrity:** Flyway 042, no V043; fence owner and validate grants exact; credential `consistent`; declaration
+  digest, configuration, discovery (33 / 0) and the history row (1 current, epoch generation, hash `b6e74a7a…`)
+  unchanged. Changed only by normal sync: connector sync timestamps, +1 run, model sync state, +2 synced records, +1
+  login audit.
+- **Fresh `fleet-coverage`** (committed tool built at `242668f`, read only): **exit 0, rows 1, COVERED 1**, every other
+  status 0; the 19-component fingerprint identical before and after.
+- **Barrier:** `95ce1450…8c6c`, integrity OK, 15 partitions, cluster / pattern / group unchanged, `BARRIER_DRAINED`;
+  never recaptured, edited or deleted. `orqentra-ingest:pre-f4` / `:pre-s5` and `orqentra-validate:pre-e3` retained as
+  images only; nothing runs from them.
+
+**E6 — REAL-DEVELOPMENT RUNTIME EVENT-TYPE CUTOVER — DONE + VERIFIED (2026-10-03).** Live in real development: V042 and
+`orqentra_event_type_fence`; H1b admission and F3 frozen fencing in the API; F4 current-generation enforcement and raw
+generation stamping in ingest; F5 generation-bound immutable-history enforcement in validate as `orqentra_validate`
+(`contract_database_verified`); the H1c guarded declaration replacement; the H1d fleet gate (exit 0). The barrier is
+preserved and drained; the legacy pre-F4 ingest is retired (its return path closed for this cutover); the old validate
+is inactive; the scheduler stays disabled. The first smoke was inconclusive because 52 / 52 source records were
+already dispatched; exactly one benign source edit and one retry produced the real fenced event proof.
+
+**Standing constraints after E6:** never run `ingest-runtime.ps1 -Action rollback` or any pre-F4 / pre-S5 ingest image;
+never recapture or edit the barrier; never reset the validate group's offsets; V042 is forward-only (corrections are
+V043+); `validate-runtime.ps1 -Action rollback` restores the permissive pre-E3 validate and is an emergency action only.
