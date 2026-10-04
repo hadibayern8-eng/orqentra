@@ -93,7 +93,7 @@ describe('AddConnectorDialog — opening', () => {
 describe('AddConnectorDialog — the server catalog is the only type list', () => {
   it('renders exactly the returned entries, in the returned order, labelled by display_name', async () => {
     await open();
-    const radios = await screen.findAllByRole('radio');
+    const radios = await screen.findAllByRole('radio', { hidden: true });
     expect(radios.map(r => r.getAttribute('value'))).toEqual(['zeta_system', 'alpha_system']);
     expect(screen.getByLabelText(/Zeta Source/)).toBeInTheDocument();
     expect(screen.getByLabelText(/Alpha Source/)).toBeInTheDocument();
@@ -103,7 +103,7 @@ describe('AddConnectorDialog — the server catalog is the only type list', () =
   it('renders a type no frontend adapter component exists for, without crashing or dropping it', async () => {
     vi.mocked(fetchConnectorTypes).mockResolvedValue([...CATALOG, type('future_registered_system', 'Future System')]);
     await open();
-    expect(await screen.findAllByRole('radio')).toHaveLength(3);
+    expect(await screen.findAllByRole('radio', { hidden: true })).toHaveLength(3);
     expect(screen.getByLabelText(/Future System/)).toBeInTheDocument();
   });
 
@@ -125,12 +125,14 @@ describe('AddConnectorDialog — the server catalog is the only type list', () =
   });
 
   it('selects with the keyboard', async () => {
+    // Radios located with { hidden: true }: under a loaded full-suite run Tabster may still have the surface aria-hidden
+    // (the jsdom artifact described above). The behaviour asserted — arrow-key selection — is unaffected.
     const user = await open();
-    const first = (await screen.findAllByRole('radio'))[0];
+    const first = (await screen.findAllByRole('radio', { hidden: true }))[0];
     first.focus();
     await user.keyboard('{ArrowDown}');
     await waitFor(() =>
-      expect(screen.getAllByRole('radio').filter(r => (r as HTMLInputElement).checked)).toHaveLength(1));
+      expect(screen.getAllByRole('radio', { hidden: true }).filter(r => (r as HTMLInputElement).checked)).toHaveLength(1));
   });
 });
 
@@ -140,14 +142,14 @@ describe('AddConnectorDialog — loading, empty and error states', () => {
     await open();
     const status = await screen.findByTestId('connector-types-loading');
     expect(status).toHaveAttribute('role', 'status');
-    expect(screen.queryAllByRole('radio')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio', { hidden: true })).toHaveLength(0);
   });
 
   it('shows a safe empty state for an empty catalog, never synthetic choices', async () => {
     vi.mocked(fetchConnectorTypes).mockResolvedValue([]);
     await open();
     expect(await screen.findByText('No connector types are currently available.')).toBeInTheDocument();
-    expect(screen.queryAllByRole('radio')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio', { hidden: true })).toHaveLength(0);
     expect(screen.queryByTestId('connector-types-error')).not.toBeInTheDocument();
   });
 
@@ -159,11 +161,11 @@ describe('AddConnectorDialog — loading, empty and error states', () => {
     const error = await screen.findByTestId('connector-types-error');
     expect(error).toHaveAttribute('role', 'alert');
     expect(error).toHaveTextContent('Connector types could not be loaded. Try again.');
-    expect(screen.queryAllByRole('radio')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio', { hidden: true })).toHaveLength(0);
     expect(screen.getByRole('dialog', { hidden: true })).toBeInTheDocument();
 
     await user.click(screen.getByTestId('connector-types-retry'));
-    expect(await screen.findAllByRole('radio')).toHaveLength(2);
+    expect(await screen.findAllByRole('radio', { hidden: true })).toHaveLength(2);
     expect(fetchConnectorTypes).toHaveBeenCalledTimes(2);
   });
 
@@ -179,7 +181,7 @@ describe('AddConnectorDialog — loading, empty and error states', () => {
     await open();
     expect(await screen.findByTestId('connector-types-error')).toHaveTextContent("You don't have permission to perform this action.");
     expect(screen.queryByTestId('connector-types-retry')).not.toBeInTheDocument();
-    expect(screen.queryAllByRole('radio')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio', { hidden: true })).toHaveLength(0);
     expect(fetchConnectorTypes).toHaveBeenCalledTimes(1);
   });
 
@@ -187,7 +189,7 @@ describe('AddConnectorDialog — loading, empty and error states', () => {
     vi.mocked(fetchConnectorTypes).mockRejectedValue(new ApiError('Request failed: 401', 401));
     await open();
     expect(await screen.findByTestId('connector-types-error')).toBeInTheDocument();
-    expect(screen.queryAllByRole('radio')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio', { hidden: true })).toHaveLength(0);
   });
 });
 
@@ -222,7 +224,7 @@ describe('AddConnectorDialog — closing', () => {
 });
 
 describe('AddConnectorDialog — scope and security', () => {
-  it('collects nothing: no text, password, checkbox or organization control in the dialog', async () => {
+  it('the TYPE step collects nothing: no text, password, checkbox or organization control in the dialog', async () => {
     await open();
     const dialog = await screen.findByRole('dialog', { hidden: true });
     await screen.findByTestId('connector-type-options');
@@ -231,8 +233,10 @@ describe('AddConnectorDialog — scope and security', () => {
     expect(within(dialog).queryAllByRole('combobox')).toHaveLength(0);
     expect(dialog.querySelectorAll('input[type="password"]')).toHaveLength(0);
     expect(within(dialog).queryByText(/organization|secret|password|api key|credential/i)).not.toBeInTheDocument();
-    // No create / continue action exists until registration does (AF-2).
-    expect(within(dialog).queryByRole('button', { name: /create|continue|next|save/i })).not.toBeInTheDocument();
+    // AF-2: the TYPE step's only forward action is Next — disabled until a type is chosen, and it persists nothing.
+    // Create belongs to the registration review (see AddConnectorWorkflow.test.tsx).
+    expect(within(dialog).queryByRole('button', { name: /create|continue|save/i, hidden: true })).not.toBeInTheDocument();
+    expect(screen.getByTestId('add-connector-next')).toBeDisabled();
   });
 
   it('writes nothing to browser storage', async () => {
@@ -243,7 +247,9 @@ describe('AddConnectorDialog — scope and security', () => {
     local.mockRestore();
   });
 
-  it('the AF-1 source never registers, configures, loads by source_system or stores anything', () => {
+  it('the dialog source itself sends no request, configures nothing directly, loads by source_system or stores anything', () => {
+    // AF-2 registers through the typed client (connectorRegistrationApi) and configures through the existing panel; the
+    // dialog file still carries no HTTP method, configuration call, dynamic import, storage or adapter literal.
     for (const file of ['src/components/AddConnectorDialog.tsx', 'src/services/connectorTypesApi.ts']) {
       const text = readFileSync(resolve(process.cwd(), file), 'utf8');
       expect(text).not.toMatch(/apiSend|method:\s*'(POST|PUT|PATCH|DELETE)'|saveConfiguration|\/configuration/);

@@ -1318,3 +1318,11 @@ trigger is a guard nobody knows still works.
 - **AC-0 registration catalog (2026-10-04).** `GET /v1/connector-types` is `ConnectorManage`-only product metadata:
   no tenant, connector, credential, Vault, configuration, secret, health, fence or scheduler data, and no database, Vault or
   source access (tripwire-tested). It cannot widen or narrow registration: validation never reads the catalog profile.
+
+- **AF-2 Add Connector registration (2026-10-04).** The browser never supplies `credential_ref`, an organization or any
+  server-owned field: the POST body is built field by field from the server catalog entry and pinned against the backend DTO.
+  There is no credential / Vault-path / organization input. Secrets are entered only in the existing write-only configuration
+  editor (one coordinated PUT with If-Match; plaintext dropped on save and on every close; never stored in browser storage,
+  the URL, history or logs — tested). Registration is never auto-retried (no idempotency key exists); an uncertain result is
+  shown as uncertain. No client-side delete or rollback exists. `ConnectorManage` remains the boundary; the flow renders only
+  for `canManage`.

@@ -11835,3 +11835,60 @@ V043 live + frozen; V044 absent; live Odoo Polling operational with checked-in d
   mutation probes caught. Fluent dialog focus ENTRY is asserted structurally in jsdom (focus trap engaged) and is part of the AF-5 real-browser closeout; focus RETURN is asserted directly. `GlobalSearch.test.tsx` hangs at clean HEAD too (pre-existing, unrelated to AF-1).
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-2 — Add Connector registration + configuration.**
+
+### AF-2 — Add Connector registration + configuration (DONE + PUSHED, 2026-10-04; frontend only)
+
+*No backend production, contract, migration, scheduler or live change: POST /v1/connectors, RegisterConnectorRequest,
+registration validation, the AC-0 catalog, the configuration API, Vault contracts and permissions are untouched. Connector
+Scheduler Identity stays DONE + VERIFIED; V043 live + frozen; V044 absent; live Odoo Polling operational with checked-in
+defaults false.*
+
+- **Flow:** `components/AddConnectorDialog.tsx` — TYPE (AF-1, unchanged guarantees) → **Next** → REVIEW → **Create** →
+  CONFIGURE. Before Create nothing persists; Back and Close are free.
+- **Review (the selected catalog entry is the only source):** connector type and `display_name` (type description only — no
+  instance name is invented); auth / transport: exactly one offered value is shown as "set by the platform", several require a
+  labelled radio choice among the offered values, none refuses the entry; polling interval: the catalog's
+  `default_polling_interval_sec`, shown read-only and sent only with the `polling` transport (registration metadata, not the
+  executable Polling capability); version / backfill / incremental sync shown from `registration_defaults`; retry and rate
+  limits sent as the catalog's objects ("Platform defaults"); event types: a fieldset of checkboxes — `initial_event_type_definitions`
+  (and every `required_event_types` entry) checked + disabled with a visible "(included by default)" / "(required)" label,
+  the other declarable types unchecked and explicitly addable; no free-text, JSON, organization or credential input.
+- **Request:** `connectors/connectorRegistration.ts` builds the body field by field from the entry (never a spread of it):
+  `connector_type, source_system, auth_method, transport_mode, polling_interval_sec?, event_type_definitions` (the catalog's
+  own definition objects), `ues_mapping, retry_policy, rate_limit_policy, version, backfill_supported,
+  incremental_sync_supported`. Never `credential_ref`, `organization_id`, `connector_id`, `enabled`, health or timestamps.
+  `types/connectorRegistration.ts` is pinned by `ConnectorRegistrationFrontendContractTests` (⊆ the DTO, every `[Required]`
+  field present, no `credential_ref`). An inconsistent entry (no auth / transport, a required type it does not describe,
+  polling without an interval, an empty declaration) is refused in the review, not repaired.
+- **Create:** `services/connectorRegistrationApi.ts` → `registerConnector()` — one `apiFetch` POST, no retry in the module
+  (the shared transport's single resend after a 401 is the only resend; a 401 is answered before the handler runs).
+  Outcomes: created (201 with a `connector_id`); refused (4xx except 408 — nothing created); UNKNOWN (network failure, 5xx,
+  408, or a 201 whose body names no connector). The dialog: a synchronous in-flight guard plus a focusable-disabled Create
+  ("Creating…", `role="status"` spinner), Back / Close disabled and Esc ignored while in flight; 422 / 400 → review kept with
+  the server's validation messages in a `role="alert"` summary; 403 → the shared not-permitted message, Create blocked; 401
+  → "session could not be confirmed"; 409 → fixed conflict copy (no raw server text); UNKNOWN → "We could not confirm whether
+  the connector was created …", the list is refreshed, and the dialog offers only Close (no Back / Create) — the user
+  inspects the persisted list before any new attempt. Same-source instances are valid, so nothing is inferred from
+  `source_system`.
+- **Configure:** after 201 the page's `reload` refreshes the list (the connector is visible and recoverable even if
+  configuration fails), the Add dialog closes, and — once its surface has unmounted, one task later so the focus manager has
+  processed the removed modal — the existing `ConnectorConfigurationPanel` opens for the RETURNED `connector_id` (keyed by
+  it). The panel gained optional controlled props (`open`, `onOpenChange`, `hideTrigger`, `intro`); its default
+  self-triggered mode and every configuration rule are unchanged: schema-driven fields, ETag / If-Match, one coordinated PUT
+  of values + secret actions, write-only Retain / Set / Clear, plaintext dropped on save and on ANY close (now also when a
+  controlling caller closes it), recovery / ownership / conflict states as before. A save refreshes the list again.
+- **Partial creation:** closing the editor without saving → "The connector was created. You can finish configuration from
+  its connector row."; after a save → "… created and its configuration saved. It has not been tested …" (never
+  "Verified" / "Connected" unless the backend state says so). A failed save leaves the editor open with the panel's own
+  error; no delete, rollback or second POST exists anywhere in the flow. Nothing is written to browser storage, the URL or
+  history; after a reload, recovery is the row's ordinary Configure.
+- **Not in AF-2:** Test Connection, Discovery, declaration repair (AF-3); capability-driven action rows (AF-4). Existing row
+  actions are unchanged.
+- **Tests:** `AddConnectorWorkflow.test.tsx` (review, Odoo / Business Central / foreign exact bodies, locked initial /
+  required types, explicit optional addition, double click and Enter+click → one POST, 422 / 400 / 403 / 401 / 409, UNKNOWN
+  outcome, 201 → editor for the returned id, coordinated save, failure / cancel after create, secret privacy, two same-source
+  connectors, remount, source guards); `connectorRegistration.test.ts`; `connectorRegistrationApi.test.ts`;
+  `ConnectorConfigurationPanelControlled.test.tsx`; `ConnectorsPageAddFlow.test.tsx`; backend
+  `ConnectorRegistrationFrontendContractTests`. 31 / 31 mutation probes caught.
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-3 — Add Connector verification + discovery + declaration.**

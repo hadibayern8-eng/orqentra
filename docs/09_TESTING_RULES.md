@@ -1392,3 +1392,27 @@ field becoming user-controlled; a partial creation shown as rolled back.
   ENTRY is part of the AF-5 browser / accessibility closeout. Verified stable: 8 consecutive full frontend runs, 635 / 635.
 - **Known pre-existing issue:** `src/__tests__/components/GlobalSearch.test.tsx` never completes (reproduced at clean HEAD
   with AF-1 stashed); the full web-dashboard run is therefore reported per file until it is fixed separately.
+
+### AF-2 — what was proven and how (2026-10-04)
+
+- Request bodies are asserted EXACTLY against production-shaped Odoo / Business Central entries AND a foreign entry whose
+  every value differs (auth, transports, interval, policies, version, event names), so any frontend constant fails; event
+  definitions are asserted to be the catalog's own objects (`toBe`). The backend pins the TS request type against
+  `RegisterConnectorRequest`.
+- One activation = one POST is tested with double click and Enter + click while pending; the UNKNOWN outcome with a settle
+  wait and a POST count of one; partial creation via save failure, cancel and remount; multi-instance via two same-source
+  creations, asserting every configuration read / write targets the returned id.
+- jsdom note: the focus manager (Tabster) never activates a modal in this jsdom setup (user-event's patched `focus()`
+  defeats its programmatic-focus detection), and ~100 ms after any focus inside the editor it pulls focus to the page's first
+  focusable element. Configuration text is therefore entered with change events in the AF-2 tests; real-browser focus is the
+  AF-5 closeout. AF-1 radio queries now all use `{ hidden: true }` (a load-dependent aria-hidden flake was seen once in a full
+  run; its zero-count checks are also stronger this way).
+- Mutation probes (31, all caught, all restored): organization_id / credential_ref in the body; hard-coded defaults /
+  interval / Odoo event names; initial type removable; required type unlocked; free-text event accepted; every declarable type
+  pre-selected; first auth auto-selected; double submit; retry after UNKNOWN (dialog) and after network failure (client); 5xx
+  reported as refused; UNKNOWN claiming "not created"; no refresh after 201; source_system as created identity; first id
+  reused for a second connector; secret in localStorage; secret logged; secret retained after a controlled close; automatic
+  DELETE; rollback copy; Test Connection / Discovery / Sync / Backfill calls; organization / credential inputs; wizard state in
+  sessionStorage; editor opened while the Add dialog is still open.
+- **Still pre-existing:** `GlobalSearch.test.tsx` hangs (re-confirmed with a 150 s timeout); the full web-dashboard run is
+  reported excluding it — 44 files / 695 tests, 3 consecutive green runs.

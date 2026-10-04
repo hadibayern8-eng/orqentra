@@ -57,6 +57,16 @@ interface Props {
   connectorId: string;
   /** Refreshes the surrounding connector view after a successful save. */
   onSaved?: () => void;
+  /**
+   * AF-2 — optional CONTROLLED opening, for a caller that opens this editor itself (the Add Connector workflow, right
+   * after registration). Omitted, the panel owns its open state and its Configure button exactly as before.
+   */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Renders no Configure button: the caller opens the editor. */
+  hideTrigger?: boolean;
+  /** A caller-supplied, non-sensitive note shown at the top of the editor. */
+  intro?: string;
 }
 
 /** A secret field's pending intent plus, for `set` only, the value the user just typed. */
@@ -65,10 +75,13 @@ interface SecretDraft {
   value: string;
 }
 
-export function ConnectorConfigurationPanel({ connectorId, onSaved }: Props) {
+export function ConnectorConfigurationPanel({
+  connectorId, onSaved, open: controlledOpen, onOpenChange, hideTrigger = false, intro,
+}: Props) {
   const styles = useStyles();
 
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -130,6 +143,11 @@ export function ConnectorConfigurationPanel({ connectorId, onSaved }: Props) {
   useEffect(() => {
     if (open) void load();
   }, [open, load]);
+
+  // However the editor closes — its own Close / Esc, or a controlling caller — no typed secret outlives it.
+  useEffect(() => {
+    if (!open) clearSecretDrafts();
+  }, [open, clearSecretDrafts]);
 
   const uiState = configuration ? configurationUiState(configuration) : null;
 
@@ -358,112 +376,131 @@ export function ConnectorConfigurationPanel({ connectorId, onSaved }: Props) {
     ? [...new Set(schema.fields.map(f => f.group ?? 'Configuration'))]
     : [];
 
+  function handleOpenChange(nextOpen: boolean) {
+    setUncontrolledOpen(nextOpen);
+    onOpenChange?.(nextOpen);
+    if (!nextOpen) {
+      // Leaving the dialog drops any typed secret immediately.
+      clearSecretDrafts();
+      setSuccess(false);
+      setSaveError(null);
+    }
+  }
+
+  const surface = (
+    <DialogSurface>
+      <DialogBody>
+        <DialogTitle>Connector configuration</DialogTitle>
+        <DialogContent>
+          {intro ? (
+            <MessageBar intent="info">
+              <MessageBarBody data-testid="config-intro">{intro}</MessageBarBody>
+            </MessageBar>
+          ) : null}
+
+          {loading ? <Spinner label="Loading configuration…" /> : null}
+
+          {loadError ? (
+            <MessageBar intent="error">
+              <MessageBarBody data-testid="config-load-error">{loadError}</MessageBarBody>
+            </MessageBar>
+          ) : null}
+
+          {configuration && uiState ? (
+            <>
+              <div className={styles.stateRow}>
+                <Badge
+                  appearance="filled"
+                  color={
+                    uiState.tone === 'warning'
+                      ? 'warning'
+                      : uiState.tone === 'info'
+                        ? 'informative'
+                        : 'success'
+                  }
+                  data-testid="config-adoption-state"
+                >
+                  {adoptionStateLabel(configuration.adoption_state)}
+                </Badge>
+              </div>
+
+              <MessageBar intent={uiState.tone === 'warning' ? 'warning' : 'info'}>
+                <MessageBarBody data-testid="config-state-headline">
+                  {uiState.headline}
+                  {uiState.detail ? ` — ${uiState.detail}` : ''}
+                </MessageBarBody>
+              </MessageBar>
+
+              {secretStatusMessage(configuration) ? (
+                <MessageBar intent="warning">
+                  <MessageBarBody data-testid="config-secret-status">
+                    {secretStatusMessage(configuration)}
+                  </MessageBarBody>
+                </MessageBar>
+              ) : null}
+
+              {saveError ? (
+                <MessageBar intent="error">
+                  <MessageBarBody data-testid="config-save-error">{saveError}</MessageBarBody>
+                </MessageBar>
+              ) : null}
+
+              {success ? (
+                <MessageBar intent="success">
+                  <MessageBarBody data-testid="config-save-success">
+                    Configuration saved.
+                  </MessageBarBody>
+                </MessageBar>
+              ) : null}
+
+              <div className={styles.form}>
+                {groups.map(group => (
+                  <div key={group} className={styles.group}>
+                    <span className={styles.groupTitle}>{group}</span>
+                    {schema?.fields
+                      .filter(f => (f.group ?? 'Configuration') === group)
+                      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+                      .map(renderField)}
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </DialogContent>
+        <DialogActions>
+          <DialogTrigger disableButtonEnhancement>
+            <Button appearance="secondary">Close</Button>
+          </DialogTrigger>
+          <Button
+            appearance="primary"
+            disabled={!uiState?.editable || saving || loading}
+            data-testid="config-save"
+            onClick={handleSave}
+          >
+            {saving ? <Spinner size="tiny" /> : 'Save'}
+          </Button>
+        </DialogActions>
+      </DialogBody>
+    </DialogSurface>
+  );
+
+  // A caller that opens the editor itself (AF-2) gets no Configure button; the row keeps its trigger.
+  if (hideTrigger) {
+    return (
+      <Dialog open={open} onOpenChange={(_, d) => handleOpenChange(d.open)}>
+        {surface}
+      </Dialog>
+    );
+  }
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(_, d) => {
-        setOpen(d.open);
-        if (!d.open) {
-          // Leaving the dialog drops any typed secret immediately.
-          clearSecretDrafts();
-          setSuccess(false);
-          setSaveError(null);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={(_, d) => handleOpenChange(d.open)}>
       <DialogTrigger disableButtonEnhancement>
         <Button appearance="secondary" icon={<SettingsRegular />} data-testid="configure-connector">
           Configure
         </Button>
       </DialogTrigger>
-      <DialogSurface>
-        <DialogBody>
-          <DialogTitle>Connector configuration</DialogTitle>
-          <DialogContent>
-            {loading ? <Spinner label="Loading configuration…" /> : null}
-
-            {loadError ? (
-              <MessageBar intent="error">
-                <MessageBarBody data-testid="config-load-error">{loadError}</MessageBarBody>
-              </MessageBar>
-            ) : null}
-
-            {configuration && uiState ? (
-              <>
-                <div className={styles.stateRow}>
-                  <Badge
-                    appearance="filled"
-                    color={
-                      uiState.tone === 'warning'
-                        ? 'warning'
-                        : uiState.tone === 'info'
-                          ? 'informative'
-                          : 'success'
-                    }
-                    data-testid="config-adoption-state"
-                  >
-                    {adoptionStateLabel(configuration.adoption_state)}
-                  </Badge>
-                </div>
-
-                <MessageBar intent={uiState.tone === 'warning' ? 'warning' : 'info'}>
-                  <MessageBarBody data-testid="config-state-headline">
-                    {uiState.headline}
-                    {uiState.detail ? ` — ${uiState.detail}` : ''}
-                  </MessageBarBody>
-                </MessageBar>
-
-                {secretStatusMessage(configuration) ? (
-                  <MessageBar intent="warning">
-                    <MessageBarBody data-testid="config-secret-status">
-                      {secretStatusMessage(configuration)}
-                    </MessageBarBody>
-                  </MessageBar>
-                ) : null}
-
-                {saveError ? (
-                  <MessageBar intent="error">
-                    <MessageBarBody data-testid="config-save-error">{saveError}</MessageBarBody>
-                  </MessageBar>
-                ) : null}
-
-                {success ? (
-                  <MessageBar intent="success">
-                    <MessageBarBody data-testid="config-save-success">
-                      Configuration saved.
-                    </MessageBarBody>
-                  </MessageBar>
-                ) : null}
-
-                <div className={styles.form}>
-                  {groups.map(group => (
-                    <div key={group} className={styles.group}>
-                      <span className={styles.groupTitle}>{group}</span>
-                      {schema?.fields
-                        .filter(f => (f.group ?? 'Configuration') === group)
-                        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-                        .map(renderField)}
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : null}
-          </DialogContent>
-          <DialogActions>
-            <DialogTrigger disableButtonEnhancement>
-              <Button appearance="secondary">Close</Button>
-            </DialogTrigger>
-            <Button
-              appearance="primary"
-              disabled={!uiState?.editable || saving || loading}
-              data-testid="config-save"
-              onClick={handleSave}
-            >
-              {saving ? <Spinner size="tiny" /> : 'Save'}
-            </Button>
-          </DialogActions>
-        </DialogBody>
-      </DialogSurface>
+      {surface}
     </Dialog>
   );
 }

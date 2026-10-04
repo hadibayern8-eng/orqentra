@@ -175,9 +175,11 @@ export function ConnectorsPage() {
       <div className={styles.toolbar}>
         <Text className={styles.sectionTitle}>Installed Connectors</Text>
         {/* Registration is a ConnectorManage route, so it is not part of a non-admin's interface: the
-            entry point is ABSENT for every other role, not disabled. AF-1: it opens the server-catalog
-            type choice; nothing is created yet. The API remains the authorization boundary. */}
-        {canManage && <AddConnectorDialog />}
+            entry point is ABSENT for every other role, not disabled. AF-1/AF-2: catalog type choice,
+            registration review, Create, then the generic configuration editor for the returned
+            connector_id. Every list refresh goes through the page's one loader. The API remains the
+            authorization boundary. */}
+        {canManage && <AddConnectorDialog onConnectorsChanged={reload} />}
       </div>
 
       {loading && (

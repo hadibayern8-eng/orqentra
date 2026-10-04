@@ -1,18 +1,30 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Badge, Button, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
+  Badge, Button, Checkbox, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
   DialogTrigger, MessageBar, MessageBarBody, Radio, RadioGroup, Spinner, Text, makeStyles, tokens,
 } from '@fluentui/react-components';
 import { AddRegular } from '@fluentui/react-icons';
 import { ApiError, messageForStatus } from '@/auth/apiClient';
 import { fetchConnectorTypes } from '@/services/connectorTypesApi';
+import {
+  ConnectorRegistrationRejectedError, registerConnector,
+} from '@/services/connectorRegistrationApi';
+import { buildRegistrationRequest, planRegistration } from '@/connectors/connectorRegistration';
+import { ConnectorConfigurationPanel } from '@/components/ConnectorConfigurationPanel';
 import type { ConnectorType } from '@/types/connectorType';
 
 const useStyles = makeStyles({
+  root: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', maxWidth: '100%' },
+  notice: { maxWidth: 'min(520px, calc(100vw - 32px))' },
   surface: { maxWidth: 'min(560px, calc(100vw - 32px))' },
   content: { display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '60vh', overflowY: 'auto' },
   option: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', overflowWrap: 'anywhere' },
   muted: { color: tokens.colorNeutralForeground3 },
+  section: { display: 'flex', flexDirection: 'column', gap: '4px', margin: 0, padding: 0, border: 'none' },
+  sectionTitle: { fontWeight: tokens.fontWeightSemibold },
+  facts: { display: 'grid', gridTemplateColumns: 'max-content 1fr', columnGap: '12px', rowGap: '4px', margin: 0 },
+  factValue: { margin: 0, overflowWrap: 'anywhere' },
+  details: { margin: '4px 0 0', paddingLeft: '20px' },
 });
 
 type CatalogState =
@@ -20,27 +32,78 @@ type CatalogState =
   | { kind: 'ready'; types: ConnectorType[] }
   | { kind: 'error'; message: string; retryable: boolean };
 
+type Step = 'type' | 'review' | 'uncertain';
+
+interface CreateError {
+  message: string;
+  details: string[];
+}
+
+interface Props {
+  /** Re-reads the connector list through the page's existing loader. */
+  onConnectorsChanged?: () => void;
+}
+
+const UNCERTAIN_MESSAGE =
+  'We could not confirm whether the connector was created: the server did not give a usable answer, so the ' +
+  'connector may or may not exist. The connector list has been refreshed. Check it before adding another ' +
+  'connector, so you do not create a duplicate.';
+
 /**
- * AF-1 — ADD CONNECTOR: ENTRY + TYPE CHOICE.
+ * ADD CONNECTOR — AF-1 TYPE CHOICE + AF-2 REGISTRATION AND CONFIGURATION.
  *
- * Opens the approved Fluent dialog, reads the server's registration catalog (`GET /v1/connector-types`) and lets an
- * administrator choose ONE connector type. Nothing is created: there is no registration request, no configuration and
- * no secret field in this step, and no forward action until registration exists (AF-2).
+ * TYPE → REVIEW → CREATE → CONFIGURE, and nothing after it: Test Connection, Discovery and declaration repair are AF-3.
  *
- * THE CATALOG IS THE ONLY TYPE LIST. Every entry the server returns is offered, in the server's order; nothing is added,
- * dropped or re-sorted, and a type this bundle has never heard of renders like any other. `source_system` is the TYPE's
- * identity — the option value and list key here — and is never a module path, a component lookup or a connector-instance
- * identity (existing connectors stay keyed by `connector_id`).
+ * THE CATALOG IS THE ONLY TYPE LIST AND THE ONLY REGISTRATION SOURCE. Every entry `GET /v1/connector-types` returns is
+ * offered in the server's order. The review shows what the selected entry says and lets the user choose only among the
+ * values it offers; the POST body is built from that entry alone (see connectors/connectorRegistration). `source_system`
+ * is the TYPE's identity — never a module path, and never used to find a connector INSTANCE.
  *
- * The selection lives only in this component's memory and is dropped when the dialog closes. The caller renders this
- * only for `canManage`; the API (`ConnectorManage`) remains the authorization boundary.
+ * CREATE IS THE FIRST PERSISTENT MUTATION. Until then, closing changes nothing. One activation sends one POST; nothing
+ * retries it. After a 201 the connector EXISTS — there is no client-side undo and no delete — so the workflow refreshes
+ * the list (the connector is visible and recoverable from its row), then opens the existing generic configuration editor
+ * for the returned `connector_id`, as a separate dialog after this one closes. When the server's answer is unusable the
+ * outcome is reported as UNKNOWN, the list is refreshed, and this dialog offers no further Create.
+ *
+ * Nothing is kept outside component memory: recovery after a reload is the connector list and its row's Configure.
+ * The caller renders this only for `canManage`; the API (`ConnectorManage`) remains the authorization boundary.
  */
-export function AddConnectorDialog() {
+export function AddConnectorDialog({ onConnectorsChanged }: Props) {
   const styles = useStyles();
   const [open, setOpen] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [catalog, setCatalog] = useState<CatalogState>({ kind: 'loading' });
   const [selected, setSelected] = useState<string>('');
+  const [step, setStep] = useState<Step>('type');
+
+  const [authMethod, setAuthMethod] = useState('');
+  const [transportMode, setTransportMode] = useState('');
+  const [optionalEventTypes, setOptionalEventTypes] = useState<ReadonlySet<string>>(new Set());
+
+  const [creating, setCreating] = useState(false);
+  // Synchronous guard: a second click or Enter in the same tick must not reach registerConnector.
+  const inFlight = useRef(false);
+  const [createError, setCreateError] = useState<CreateError | null>(null);
+  const [createRefused, setCreateRefused] = useState(false);
+
+  // After a 201: the connector this workflow created, by the id the SERVER returned.
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [configureOpen, setConfigureOpen] = useState(false);
+  const [configurationSaved, setConfigurationSaved] = useState(false);
+  const [notice, setNotice] = useState<{ intent: 'info' | 'warning' | 'success'; text: string } | null>(null);
+  // The configuration editor opens only once the Add dialog's surface has UNMOUNTED — never two modals at once — and
+  // one task later, so the focus manager (Tabster, which tracks modal surfaces through DOM mutations) has processed the
+  // removal of the Add modal before the editor takes focus; otherwise it can treat focus in the editor as focus outside
+  // the active modal and pull it back to the page. A navigation deferral, not a retry: it can never re-send anything.
+  const configureWhenClosed = useRef(false);
+  const openTimer = useRef<number | undefined>(undefined);
+  const addSurfaceRef = useCallback((surface: HTMLDivElement | null) => {
+    if (surface === null && configureWhenClosed.current) {
+      configureWhenClosed.current = false;
+      openTimer.current = window.setTimeout(() => setConfigureOpen(true), 0);
+    }
+  }, []);
+  useEffect(() => () => window.clearTimeout(openTimer.current), []);
 
   useEffect(() => {
     if (!open) return;
@@ -59,84 +122,379 @@ export function AddConnectorDialog() {
     return () => { current = false; };
   }, [open, attempt]);
 
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(_, d) => {
-        setOpen(d.open);
-        if (!d.open) {
-          // Closing discards everything: the next open starts clean.
-          setSelected('');
-          setCatalog({ kind: 'loading' });
+  // The chosen catalog ENTRY (a type), looked up in the catalog response only.
+  const selectedType = catalog.kind === 'ready'
+    ? catalog.types.find(t => t.source_system === selected) ?? null
+    : null;
+  const plan = useMemo(() => (selectedType ? planRegistration(selectedType) : null), [selectedType]);
+  const draft = selectedType && plan
+    ? buildRegistrationRequest(selectedType, plan, { authMethod, transportMode, optionalEventTypes })
+    : null;
+
+  function resetWorkflow() {
+    setSelected('');
+    setCatalog({ kind: 'loading' });
+    setStep('type');
+    setAuthMethod('');
+    setTransportMode('');
+    setOptionalEventTypes(new Set());
+    setCreateError(null);
+    setCreateRefused(false);
+  }
+
+  function closeAddDialog() {
+    setOpen(false);
+    resetWorkflow();
+  }
+
+  function goToReview() {
+    if (!selectedType) return;
+    // One offered value is the server's decision and is shown read-only; several require an explicit choice.
+    setAuthMethod(selectedType.auth_methods.length === 1 ? selectedType.auth_methods[0] : '');
+    setTransportMode(selectedType.transport_modes.length === 1 ? selectedType.transport_modes[0] : '');
+    setOptionalEventTypes(new Set());
+    setCreateError(null);
+    setCreateRefused(false);
+    setStep('review');
+  }
+
+  function toggleOptional(eventType: string, checked: boolean) {
+    setOptionalEventTypes(prev => new Set(
+      checked ? [...prev, eventType] : [...prev].filter(e => e !== eventType),
+    ));
+  }
+
+  async function create() {
+    if (inFlight.current || !draft || !draft.ok || createRefused) return;
+    inFlight.current = true;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const created = await registerConnector(draft.request);
+      // The connector now EXISTS. Everything below is navigation; nothing here can undo the POST.
+      onConnectorsChanged?.();
+      setCreatedId(created.connector_id);
+      setConfigurationSaved(false);
+      setNotice(null);
+      configureWhenClosed.current = true;
+      closeAddDialog();
+    } catch (err) {
+      if (err instanceof ConnectorRegistrationRejectedError) {
+        if (err.status === 403) {
+          setCreateError({ message: messageForStatus(403), details: [] });
+          setCreateRefused(true);
+        } else if (err.status === 401) {
+          setCreateError({
+            message: 'Your session could not be confirmed, so the connector was not created. Sign in again, then retry.',
+            details: [],
+          });
+        } else if (err.status === 400 || err.status === 422) {
+          setCreateError({
+            message: 'The connector was not created. The server did not accept this registration:',
+            details: err.errors.map(e => e.message).filter(m => typeof m === 'string' && m.length > 0),
+          });
+        } else if (err.status === 409) {
+          setCreateError({
+            message: 'The connector was not created because the request conflicts with the current state. Review it and try again.',
+            details: [],
+          });
+        } else {
+          setCreateError({ message: 'The connector was not created. Try again.', details: [] });
         }
-      }}
-    >
-      <DialogTrigger disableButtonEnhancement>
-        <Button appearance="primary" icon={<AddRegular />} data-testid="add-connector">
-          Add Connector
-        </Button>
-      </DialogTrigger>
-      <DialogSurface className={styles.surface} aria-describedby="add-connector-description">
-        <DialogBody>
-          <DialogTitle>Add Connector</DialogTitle>
-          <DialogContent className={styles.content}>
-            <Text id="add-connector-description">Choose the system you want to connect.</Text>
+      } else {
+        // Unknown outcome: never claim it was not created, never resend. Show the persisted truth instead.
+        onConnectorsChanged?.();
+        setStep('uncertain');
+      }
+    } finally {
+      inFlight.current = false;
+      setCreating(false);
+    }
+  }
 
-            {catalog.kind === 'loading' && (
-              <div role="status" data-testid="connector-types-loading">
-                <Spinner size="small" label="Loading connector types…" />
-              </div>
-            )}
+  function closeConfiguration() {
+    setConfigureOpen(false);
+    setNotice(configurationSaved
+      ? {
+        intent: 'success',
+        text: 'The connector was created and its configuration saved. It has not been tested; ' +
+          'you can manage it from its connector row.',
+      }
+      : { intent: 'info', text: 'The connector was created. You can finish configuration from its connector row.' });
+  }
 
-            {catalog.kind === 'error' && (
-              <MessageBar intent="error" role="alert" data-testid="connector-types-error">
-                <MessageBarBody>{catalog.message}</MessageBarBody>
-              </MessageBar>
-            )}
+  const reviewBlocked = !draft || !draft.ok || createRefused;
+  const description = step === 'type'
+    ? 'Choose the system you want to connect.'
+    : step === 'review' && selectedType
+      ? `Review how the new ${selectedType.display_name} connector will be registered. Nothing is created until you select Create.`
+      : 'The result of the last Create is not known.';
 
-            {catalog.kind === 'ready' && catalog.types.length === 0 && (
-              <Text role="status" className={styles.muted} data-testid="connector-types-empty">
-                No connector types are currently available.
-              </Text>
-            )}
+  return (
+    <div className={styles.root}>
+      <Dialog
+        open={open}
+        onOpenChange={(_, d) => {
+          // While the one POST is in flight the dialog stays open: its outcome must be shown, not lost.
+          if (!d.open && inFlight.current) return;
+          if (d.open) {
+            setNotice(null);
+            setOpen(true);
+          } else {
+            if (step === 'uncertain') {
+              setNotice({ intent: 'warning', text: 'Check the connector list before adding another connector.' });
+            }
+            closeAddDialog();
+          }
+        }}
+      >
+        <DialogTrigger disableButtonEnhancement>
+          <Button appearance="primary" icon={<AddRegular />} data-testid="add-connector">
+            Add Connector
+          </Button>
+        </DialogTrigger>
+        <DialogSurface ref={addSurfaceRef} className={styles.surface} aria-describedby="add-connector-description">
+          <DialogBody>
+            <DialogTitle>Add Connector</DialogTitle>
+            <DialogContent className={styles.content}>
+              <Text id="add-connector-description">{description}</Text>
 
-            {catalog.kind === 'ready' && catalog.types.length > 0 && (
-              <RadioGroup
-                aria-label="Connector type"
-                value={selected}
-                onChange={(_, d) => setSelected(d.value)}
-                data-testid="connector-type-options"
-              >
-                {catalog.types.map(t => (
-                  <Radio
-                    key={t.source_system}
-                    value={t.source_system}
-                    data-testid={`connector-type-option-${t.source_system}`}
-                    label={
-                      <span className={styles.option}>
-                        <span>{t.display_name}</span>
-                        <Badge appearance="ghost" color="brand" style={{ textTransform: 'uppercase' }}>
-                          {t.connector_type.replace(/_/g, ' ')}
-                        </Badge>
-                      </span>
-                    }
-                  />
-                ))}
-              </RadioGroup>
-            )}
-          </DialogContent>
-          <DialogActions>
-            {catalog.kind === 'error' && catalog.retryable && (
-              <Button appearance="secondary" onClick={() => setAttempt(a => a + 1)} data-testid="connector-types-retry">
-                Retry
-              </Button>
-            )}
-            <DialogTrigger disableButtonEnhancement>
-              <Button appearance="secondary" data-testid="add-connector-close">Close</Button>
-            </DialogTrigger>
-          </DialogActions>
-        </DialogBody>
-      </DialogSurface>
-    </Dialog>
+              {step === 'type' && (
+                <>
+                  {catalog.kind === 'loading' && (
+                    <div role="status" data-testid="connector-types-loading">
+                      <Spinner size="small" label="Loading connector types…" />
+                    </div>
+                  )}
+
+                  {catalog.kind === 'error' && (
+                    <MessageBar intent="error" role="alert" data-testid="connector-types-error">
+                      <MessageBarBody>{catalog.message}</MessageBarBody>
+                    </MessageBar>
+                  )}
+
+                  {catalog.kind === 'ready' && catalog.types.length === 0 && (
+                    <Text role="status" className={styles.muted} data-testid="connector-types-empty">
+                      No connector types are currently available.
+                    </Text>
+                  )}
+
+                  {catalog.kind === 'ready' && catalog.types.length > 0 && (
+                    <RadioGroup
+                      aria-label="Connector type"
+                      value={selected}
+                      onChange={(_, d) => setSelected(d.value)}
+                      data-testid="connector-type-options"
+                    >
+                      {catalog.types.map(t => (
+                        <Radio
+                          key={t.source_system}
+                          value={t.source_system}
+                          data-testid={`connector-type-option-${t.source_system}`}
+                          label={
+                            <span className={styles.option}>
+                              <span>{t.display_name}</span>
+                              <Badge appearance="ghost" color="brand" style={{ textTransform: 'uppercase' }}>
+                                {t.connector_type.replace(/_/g, ' ')}
+                              </Badge>
+                            </span>
+                          }
+                        />
+                      ))}
+                    </RadioGroup>
+                  )}
+                </>
+              )}
+
+              {step === 'review' && selectedType && plan && (
+                <section aria-labelledby="add-connector-review-heading" data-testid="registration-review"
+                         className={styles.content} style={{ maxHeight: 'none', overflowY: 'visible' }}>
+                  <Text as="h3" id="add-connector-review-heading" className={styles.sectionTitle}>
+                    Registration review
+                  </Text>
+
+                  <dl className={styles.facts} data-testid="registration-facts">
+                    <dt>Connector type</dt>
+                    <dd className={styles.factValue}>
+                      {selectedType.display_name}{' '}
+                      <Badge appearance="ghost" color="brand" style={{ textTransform: 'uppercase' }}>
+                        {selectedType.connector_type.replace(/_/g, ' ')}
+                      </Badge>
+                    </dd>
+                    {selectedType.auth_methods.length === 1 && (
+                      <>
+                        <dt>Authentication</dt>
+                        <dd className={styles.factValue} data-testid="registration-auth-fixed">
+                          {selectedType.auth_methods[0]} (set by the platform)
+                        </dd>
+                      </>
+                    )}
+                    {selectedType.transport_modes.length === 1 && (
+                      <>
+                        <dt>Transport</dt>
+                        <dd className={styles.factValue} data-testid="registration-transport-fixed">
+                          {selectedType.transport_modes[0]} (set by the platform)
+                        </dd>
+                      </>
+                    )}
+                    {transportMode === 'polling' && selectedType.default_polling_interval_sec != null && (
+                      <>
+                        <dt>Polling interval</dt>
+                        <dd className={styles.factValue} data-testid="registration-polling-interval">
+                          {selectedType.default_polling_interval_sec} seconds (platform default)
+                        </dd>
+                      </>
+                    )}
+                    <dt>Version</dt>
+                    <dd className={styles.factValue}>{selectedType.registration_defaults.version}</dd>
+                    <dt>Backfill</dt>
+                    <dd className={styles.factValue}>
+                      {selectedType.registration_defaults.backfill_supported ? 'Supported' : 'Not supported'}
+                    </dd>
+                    <dt>Incremental sync</dt>
+                    <dd className={styles.factValue}>
+                      {selectedType.registration_defaults.incremental_sync_supported ? 'Supported' : 'Not supported'}
+                    </dd>
+                    <dt>Retry and rate limits</dt>
+                    <dd className={styles.factValue}>Platform defaults</dd>
+                  </dl>
+
+                  {selectedType.auth_methods.length > 1 && (
+                    <RadioGroup
+                      aria-label="Authentication method"
+                      value={authMethod}
+                      onChange={(_, d) => setAuthMethod(d.value)}
+                      data-testid="registration-auth-options"
+                    >
+                      {selectedType.auth_methods.map(a => <Radio key={a} value={a} label={a} />)}
+                    </RadioGroup>
+                  )}
+
+                  {selectedType.transport_modes.length > 1 && (
+                    <RadioGroup
+                      aria-label="Transport mode"
+                      value={transportMode}
+                      onChange={(_, d) => setTransportMode(d.value)}
+                      data-testid="registration-transport-options"
+                    >
+                      {selectedType.transport_modes.map(t => <Radio key={t} value={t} label={t} />)}
+                    </RadioGroup>
+                  )}
+
+                  {plan.eventTypes.length > 0 && (
+                    <fieldset className={styles.section} data-testid="registration-event-types">
+                      <legend className={styles.sectionTitle}>Event types</legend>
+                      <Text size={200} className={styles.muted} id="registration-event-types-hint">
+                        Required and default event types are always included. You can add other supported types.
+                      </Text>
+                      {plan.eventTypes.map(o => {
+                        const locked = o.inclusion !== 'optional';
+                        const suffix = o.inclusion === 'required' ? ' (required)'
+                          : o.inclusion === 'initial' ? ' (included by default)' : '';
+                        return (
+                          <Checkbox
+                            key={o.definition.event_type}
+                            data-testid={`registration-event-${o.definition.event_type}`}
+                            label={`${o.definition.event_type}${suffix}`}
+                            checked={locked || optionalEventTypes.has(o.definition.event_type)}
+                            disabled={locked || creating}
+                            aria-describedby="registration-event-types-hint"
+                            onChange={(_, d) => { if (!locked) toggleOptional(o.definition.event_type, d.checked === true); }}
+                          />
+                        );
+                      })}
+                    </fieldset>
+                  )}
+
+                  {draft && !draft.ok && (
+                    <MessageBar intent="warning" role="alert" data-testid="registration-problem">
+                      <MessageBarBody>{draft.problem}</MessageBarBody>
+                    </MessageBar>
+                  )}
+
+                  {createError && (
+                    <MessageBar intent="error" role="alert" data-testid="registration-error">
+                      <MessageBarBody>
+                        {createError.message}
+                        {createError.details.length > 0 && (
+                          <ul className={styles.details}>
+                            {createError.details.map((m, i) => <li key={i}>{m}</li>)}
+                          </ul>
+                        )}
+                      </MessageBarBody>
+                    </MessageBar>
+                  )}
+
+                  {creating && (
+                    <div role="status" data-testid="registration-creating">
+                      <Spinner size="tiny" label="Creating connector…" />
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {step === 'uncertain' && (
+                <MessageBar intent="warning" role="alert" data-testid="registration-uncertain">
+                  <MessageBarBody>{UNCERTAIN_MESSAGE}</MessageBarBody>
+                </MessageBar>
+              )}
+            </DialogContent>
+            <DialogActions>
+              {step === 'type' && catalog.kind === 'error' && catalog.retryable && (
+                <Button appearance="secondary" onClick={() => setAttempt(a => a + 1)} data-testid="connector-types-retry">
+                  Retry
+                </Button>
+              )}
+              {step === 'review' && (
+                <Button appearance="secondary" disabled={creating} onClick={() => setStep('type')}
+                        data-testid="registration-back">
+                  Back
+                </Button>
+              )}
+              <DialogTrigger disableButtonEnhancement>
+                <Button appearance="secondary" disabled={creating} data-testid="add-connector-close">Close</Button>
+              </DialogTrigger>
+              {step === 'type' && (
+                <Button appearance="primary" disabled={!selectedType} onClick={goToReview}
+                        data-testid="add-connector-next">
+                  Next
+                </Button>
+              )}
+              {step === 'review' && (
+                <Button
+                  appearance="primary"
+                  disabled={reviewBlocked && !creating}
+                  disabledFocusable={creating}
+                  onClick={() => { void create(); }}
+                  data-testid="registration-create"
+                >
+                  {creating ? 'Creating…' : 'Create'}
+                </Button>
+              )}
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+
+      {/* AF-2 → existing generic configuration, for the connector this workflow created. A SIBLING dialog, opened after
+          the Add dialog closed — never nested. Keyed by connector_id so a second creation starts a fresh editor. */}
+      {createdId && (
+        <ConnectorConfigurationPanel
+          key={createdId}
+          connectorId={createdId}
+          open={configureOpen}
+          hideTrigger
+          intro="The connector was created. Enter its configuration now, or close and finish later from its connector row."
+          onOpenChange={o => { if (!o) closeConfiguration(); }}
+          onSaved={() => { setConfigurationSaved(true); onConnectorsChanged?.(); }}
+        />
+      )}
+
+      {notice && (
+        <MessageBar intent={notice.intent} className={styles.notice} role="status" data-testid="add-connector-notice">
+          <MessageBarBody>{notice.text}</MessageBarBody>
+        </MessageBar>
+      )}
+    </div>
   );
 }

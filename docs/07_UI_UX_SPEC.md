@@ -206,3 +206,11 @@ Design must precede engineering for every new interface:
 - **AF-1 delivered (2026-10-04):** the Add Connector dialog's first step — the catalog-driven type choice (loading,
   empty, error with Retry, not-permitted states; single-choice radios in server order; Close / Esc with focus return). It has
   no forward action yet: registration and configuration arrive with AF-2.
+
+- **AF-2 delivered (2026-10-04):** the Add Connector dialog continues TYPE → **Next** → a "Registration review" (facts list;
+  radio choices only where the catalog offers several values; an "Event types" fieldset whose required / default types are
+  checked, disabled and labelled in text, not colour) → **Create** (announced pending state, no double submit) → the existing
+  "Connector configuration" dialog for the new connector, opened after the Add dialog has closed (never nested), with an
+  intro explaining it can be finished later from the connector row. Outcome copy never claims a rollback or a verified
+  connection; an uncertain Create result tells the user to check the list before trying again. Real-browser focus and
+  keyboard closeout of the whole workflow remains AF-5.
