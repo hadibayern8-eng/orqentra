@@ -587,6 +587,17 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **Fixture rule.** The fixture is the whole fleet: every connector already in the disposable database (including the V018
   seed connector) is removed strictly before each scenario, only after the run-marker check.
 
+### SI-5A — real-development cutover preflight: what counts as evidence (2026-10-04)
+
+- **Read only, enforced by PostgreSQL:** every live query ran with `default_transaction_read_only=on`; the fleet gate is the
+  committed `fleet-coverage` tool built from the clean HEAD, inside its own `REPEATABLE READ READ ONLY` transaction.
+- **No-mutation proof is a before/after fingerprint** (non-secret connector digest — configuration is hashed, never
+  printed — plus run, snapshot, audit and Flyway counts), identical across the scan and again at the R1 revalidation.
+- **Stopped processes are a state, not a failure:** API / IAM stopped and the durable Vault sealed were accepted as the
+  pre-cutover baseline (SI-5A-R1). A preflight never starts, restores or rebuilds a runtime to make itself green.
+- **SI-5B evidence is defined in docs/06 "SI-5A"** (catalog checks after V043, credential proof, Stage-1 / Stage-2
+  readiness and capability, first-tick leader / enumeration / scheduled-run observation, duplicate detection).
+
 ### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; implemented in SI-3)
 
 Each with Vault, source client, run-row writer, dispatcher and health writer spies asserting ZERO calls on refusal:

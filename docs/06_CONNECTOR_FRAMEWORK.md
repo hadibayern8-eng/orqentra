@@ -11372,3 +11372,92 @@ Vault token / IAM secret / ClickHouse password, fixture source key or connection
 **Live state (unchanged).** Real development is at V042 with V043 NOT APPLIED; `orqentra_scheduler` and its credential are
 NOT PROVISIONED live; `Odoo:PollingEnabled = false` in every checked-in file; no live tick, connector execution or API
 restart. **SI-5 — scheduler real-development cutover — is NEXT and requires separate explicit authorization.**
+
+## SI-5A — SCHEDULER REAL-DEVELOPMENT CUTOVER PREFLIGHT (READ ONLY — PASSED; NO MUTATION)
+
+*Operational, separately authorized, 2026-10-04, at `e9c0f1a` (documentation-only record). **SI-5 is IN PROGRESS, but
+nothing in real development was mutated.** V043 is NOT APPLIED; `orqentra_scheduler` and its credential are NOT LIVE;
+Polling is DISABLED. **SI-5B — the cutover execution — requires separate explicit authorization.***
+
+The first SI-5A pass returned BLOCKED — LIVE STATE DRIFT only because the API and IAM were stopped and the durable Vault
+was sealed (a host / Docker restart at ~02:07 local ended the manually launched processes; every container restarted at
+05:24Z). **SI-5A-R1 (operator decision) accepts API STOPPED, IAM STOPPED and Vault SEALED as the safe pre-cutover state**,
+consistent with E6-P1, which passed with the API intentionally down. The last API was the pre-SI-3 F3 build (its log
+carries the pre-SI-3 "Set to true and restart" wording; its Release DLL dates from the E6 launch); it is NOT to be
+restored — the next API process must be the SI-3-capable build, launched with Polling=false. A minimal read-only
+revalidation after the decision found no material drift.
+
+### Accepted live facts (read only; no secret, credential, configuration, payload or fence value recorded)
+
+- **Repository:** `e9c0f1a` = `origin/main` = remote, 0/0, clean; V042 `5eca2401…5225`, V043 `bbd64487…266d` (frozen
+  bytes), no V044. `2452516..e9c0f1a` changes no executable file (tests / docs only).
+- **Environment identity:** compose project `docker`; `orqentra-postgres` PostgreSQL 16.14, system identifier
+  `7649818963451138082`, database `orqentra` (12 MB, host port 5433); Kafka cluster `0HiIGPWVTGef2LFn6Qw9Gg` — identical
+  to E6.
+- **Database:** Flyway head `042` (checksum `-525464683`, installed by `orqentra_dev`), 0 failed rows, no V043+ row; no
+  `orqentra_scheduler` role, no `orqentra_scheduler_fleet_select` policy, no scheduler grant; `connectors` RLS ENABLED +
+  FORCED with exactly the V016 `tenant_isolation` policy (USING and WITH CHECK both exactly what V043's precondition
+  demands); `orqentra_api` NOSUPERUSER / NOBYPASSRLS, no membership; PUBLIC has no schema CREATE. Migration identity
+  `orqentra_dev` = SUPERUSER + BYPASSRLS, owner of `connectors`, installer of V039–V042 — exactly V043's owner/superuser
+  guard. Zero client sessions; no `orqentra_scheduler` / `orqentra-scheduler` session; no advisory lock in namespace
+  1330795859. `%USERPROFILE%\.orqentra-pg-scheduler.xml` absent.
+- **Fleet:** one connector — Odoo `a1b2c3d4…` in organization `…0001` (display name intentionally operator-changed; not
+  drift; identity is the UUID), enabled, healthy, configuration revision 1 / 1, fence generation present. Enabled Odoo
+  candidates: **1**. `odoo_sync_runs` 64 rows, 0 `scheduled` ever, none `running` (last: the E6 smoke).
+- **Fresh `fleet-coverage`** (committed tool built Release from clean `e9c0f1a`, once, operator identity, the tool's
+  `REPEATABLE READ READ ONLY` transaction plus a read-only session default): **exit 0, rows 1, COVERED 1**, every other
+  status 0 (VALID, 24 declared, 24 producible). Connector fingerprint, run / snapshot / audit / Flyway counts identical
+  before and after.
+- **Services:** F4 ingest `1e4e5751…` and F5 validate `5b15aa14…` (running as `orqentra_validate`,
+  `contract_database_verified` true) — the recorded E6 images; resolve, classify (`947b2aee…`), enrich, store
+  (`ff49e842…`) ready; PostgreSQL / Kafka healthy. **API: stopped (accepted). IAM: stopped (accepted). Durable Vault:
+  initialized + SEALED (accepted).**
+
+### SI-5B tooling (exact; no secret ever on a command line)
+
+| Step | Command / path |
+|---|---|
+| Backup (before V043) | `pg_dump -Fc` of `orqentra` inside `orqentra-postgres` as the owner → `%USERPROFILE%\orqentra-backups\orqentra-pre-v043-<UTC>.dump`, SHA-256 recorded, in-container copy removed; restore into a disposable labelled `postgres:16-alpine` (no published port) with `pg_restore --no-owner --no-privileges --exit-on-error`, proving head 042, no V043 artifact and the data fingerprint identical to live (the E6-P2A convention; 65 GB free, dumps ≈ 0.5 MB) |
+| Scheduler bootstrap | `infra/docker/postgres/operator/orqentra_scheduler_bootstrap.sql` piped to `psql -U orqentra_dev -d orqentra -v ON_ERROR_STOP=1 -f -` in `orqentra-postgres` (no password; exact posture asserted afterwards) |
+| V043 | `docker run --rm -e FLYWAY_PASSWORD --network host -v E:\orqentra\migrations\postgresql:/flyway/sql:ro flyway/flyway:10 -url=jdbc:postgresql://localhost:5433/orqentra -user=orqentra_dev -connectRetries=10` with `validate -ignoreMigrationPatterns=*:pending` (before), `-target=043 migrate` (once), `validate` (after, no ignore flag); `FLYWAY_PASSWORD` from `infra/docker/.env`, in memory, forwarded by name |
+| Scheduler grants | `infra/docker/postgres/operator/orqentra_scheduler_grants.sql`, same invocation as the bootstrap, after V043 (it refuses before) |
+| Credential | `scripts/scheduler-db-credential.ps1 -Action provision-credential` (defaults: `orqentra-postgres`, `orqentra`, `orqentra_dev`; `PGPASSWORD` for that process only; store `%USERPROFILE%\.orqentra-pg-scheduler.xml`), then `-Action verify-role`, `-Action verify-login` (no owner credential), `-Action status -IncludeDatabase` (= consistent) |
+| API (both stages) | `. .\infra\docker\vault\bootstrap-local.ps1 -Action api-token`; `. .\scripts\api-db-credential.ps1 -Action load`; `.\scripts\run-api-local.ps1 -IamBaseUrl http://127.0.0.1:3101` — **never `-SkipBuild`** (the Release DLL on disk is the pre-SI-3 build); Stage 1 adds `-DisableOdooPolling`; Stage 2 exports `Odoo__PollingEnabled=true` in the launcher's shell only (the launcher then runs verify-login and sets `ConnectionStrings__Scheduler` for the child only); checked-in defaults never edited |
+
+### SI-5B order (the invariant: NO Polling=true until V043 + grants + credential + a Polling=false SI-3 API are proven)
+
+1. Verify the stopped pre-cutover state (identity, head 042, no scheduler artifact, API / IAM down, Vault sealed).
+2. Safe pre-V043 fingerprint; backup; restore proof.
+3. Scheduler bootstrap → assert exact role posture → Flyway pre-validate → `-target=043 migrate` → post-validate →
+   scheduler grants → catalog checks (head 043, V043 SHA, no V044, policy exact, RLS enabled + forced, `tenant_isolation`
+   intact, role attributes exact, four-column grants exact, no table-level / write grant, API tenant behavior unchanged,
+   data fingerprint identical).
+4. Credential: provision → verify-role → verify-login → status consistent; wrong password refused; nothing printed.
+5. Operator unseals the durable Vault.
+6. IAM through the normal human-confirmed path (`start-local-dev.ps1 -SkipDockerStack -SkipFrontend`).
+7. API secrets / DB credential loaded; **Stage 1:** build + launch the SI-3 API with `-DisableOdooPolling`; prove
+   readiness 200 without a scheduler check, the SI-3 "scheduler identity is not used" log line, no scheduler session or
+   lock, an authenticated read, Odoo `polling` capability absent.
+8. **Stage 2** (separately controlled): stop; relaunch with `Odoo__PollingEnabled=true`; the launcher reports
+   `ENABLED (environment Odoo__PollingEnabled)` and the verified scheduler identity; `scheduler_database_verified`
+   healthy; Odoo `polling` present.
+
+**Live proof (Stage 2).** The first tick follows the 15 s startup delay, then every `Odoo:PollingIntervalMinutes` (5).
+Evidence: a `pg_stat_activity` session of `orqentra_scheduler` (application `orqentra-scheduler`) and the leader lock
+(namespace 1330795859, key 1) sampled during the first tick; log `ENUMERATED count=1` and `candidate STARTED` for
+`a1b2c3d4…` / org `…0001`; a new `odoo_sync_runs` row with `trigger='scheduled'` (success or partial; zero new events is
+a valid outcome); no `SKIPPED_BY_ADMISSION`, `INFRASTRUCTURE_FAILED` or `OVERLAP`; at most one scheduled row per interval;
+no unexpected health rewrite; no session of another identity under the scheduler's name; no secret in any output. No
+connector is disabled to retest D-SI-1 (SI-4 proved it); no extra replica is created; no additional manual sync is run.
+Business Central has no live connector — its absent Polling is the endpoint contract.
+
+**Rollback / stop boundaries.** Before V043: nothing to undo. After the role, before V043: the role is inert (no
+password). After V043: forward-only, never down-migrated; Polling stays false. Credential failure: Polling stays false,
+scheduler never starts (recover with `rotate-password`). Polling=false API failure: stop it; database changes stay inert.
+Polling=true readiness failure or any scheduler problem: relaunch with `-DisableOdooPolling` — manual traffic continues,
+V043 / role / credential remain provisioned but unused (revoke only if the credential is suspected exposed). Scheduled
+source failure: an ordinary per-candidate SOURCE_FAILED, not a scheduler identity failure; no automatic repair. F3 / F4 /
+F5, V042, the barrier artifact, `orqentra_event_type_fence` and `orqentra_validate` are untouched throughout; no ingest,
+validate or Kafka operation is part of SI-5.
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-5B — SCHEDULER REAL-DEVELOPMENT CUTOVER EXECUTION.**

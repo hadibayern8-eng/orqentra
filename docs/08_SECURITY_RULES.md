@@ -927,6 +927,11 @@ rotate-password | verify-role`):
   fleet statements as `orqentra_scheduler`, and that H1b reads and run rows were `orqentra_api`'s — authority ends at the
   identity pair. Unusable identities never fell back. Every output and the database log were scanned: no password,
   DPAPI payload, connection string or source credential.
+- **SI-5A — live cutover preflight (PASSED 2026-10-04; read only; nothing live changed).** Operational boundary for SI-5B:
+  Polling=true is forbidden until V043, the exact scheduler grants, the SI-2 credential and a Polling=false SI-3 API are
+  all proven; the scheduler credential reaches the API only through the launcher's verify-login path, child-scoped; the
+  obsolete pre-SI-3 API is never restored; emergency stop is a relaunch with `-DisableOdooPolling` (V043 is never
+  down-migrated; revoke the role / credential only on suspected exposure).
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,
