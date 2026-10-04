@@ -554,6 +554,8 @@ public static class OrqentraApiServiceRegistration
         // orchestrators — it reaches nothing itself.
         services.AddScoped<IConnectorAdapter, BusinessCentralConnectorAdapter>();
         services.AddScoped<IConnectorAdapterResolver, ConnectorAdapterResolver>();
+        // AC-0: the registration catalog, derived from the same registry registration validates against.
+        services.AddScoped<ConnectorTypeCatalog>();
 
         // ── Generic connector read providers (Phase C+1) ──
         // SCOPED, like the adapter resolver above and UNLIKE the configuration provider resolver

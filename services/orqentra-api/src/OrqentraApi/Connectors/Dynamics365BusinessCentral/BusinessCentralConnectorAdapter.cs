@@ -57,6 +57,19 @@ public sealed class BusinessCentralConnectorAdapter(
         // families a connector actually emits follows its stream toggles; requiring both covers every
         // combination (a single-stream connector over-declares, safely) — no third identifier is declarable.
         DeclarableEventTypes = BusinessCentralEventTypes.Declarable,
+
+        // AC-0 — catalog metadata only. Offers exactly what the descriptor accepts; the initial declaration is the
+        // required set (which here equals the declarable catalog). The polling TRANSPORT is pull metadata: Business
+        // Central has no Polling capability and no scheduler.
+        RegistrationProfile = new ConnectorRegistrationProfile
+        {
+            DisplayName = "Microsoft Dynamics 365 Business Central",
+            AuthMethods = ["oauth2"],
+            TransportModes = ["polling"],
+            DefaultPollingIntervalSec = 300,
+            Version = "v2.0",
+            InitialEventTypes = BusinessCentralEventTypes.Required,
+        },
     };
 
     /// <summary>

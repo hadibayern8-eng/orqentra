@@ -197,3 +197,8 @@ Design must precede engineering for every new interface:
 - **Identity on screen:** source label + short connector id (there is no connector display name); never the organization
   display name.
 - **Widths:** the desktop and tablet breakpoints above; the dialog body scrolls; no page redesign.
+
+- **Add Connector data source (AC-0, 2026-10-04):** the type list, auth / transport, polling interval, event-type
+  checkboxes (initial selection and locked required types) and every technical default come from `GET /v1/connector-types`.
+  The UI shows a single offered value rather than a choice when the catalog offers one, and never asks for anything the
+  catalog supplies.

@@ -58,7 +58,7 @@ public sealed class ConnectorCapabilitiesResponse
     public static ConnectorCapabilities EffectiveCapabilities(ConnectorCapabilities declared, bool pollingExecutable)
         => pollingExecutable ? declared : declared & ~ConnectorCapabilities.Polling;
 
-    private static IReadOnlyList<string> DescribeCapabilities(ConnectorCapabilities capabilities)
+    internal static IReadOnlyList<string> DescribeCapabilities(ConnectorCapabilities capabilities)
         => Enum.GetValues<ConnectorCapabilities>()
             .Where(c => c != ConnectorCapabilities.None && capabilities.HasFlag(c))
             .Select(c => ToSnakeCase(c.ToString()))

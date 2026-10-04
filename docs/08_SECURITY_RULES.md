@@ -1314,3 +1314,7 @@ trigger is a guard nobody knows still works.
   authenticated context — no organization field or selector. `source_system` is a catalog lookup key, never a module
   path or a component registration from a server string. Permission hiding is UX; the API (`ConnectorManage` /
   `ConnectorOperate`) stays the boundary.
+
+- **AC-0 registration catalog (2026-10-04).** `GET /v1/connector-types` is `ConnectorManage`-only product metadata:
+  no tenant, connector, credential, Vault, configuration, secret, health, fence or scheduler data, and no database, Vault or
+  source access (tripwire-tested). It cannot widen or narrow registration: validation never reads the catalog profile.

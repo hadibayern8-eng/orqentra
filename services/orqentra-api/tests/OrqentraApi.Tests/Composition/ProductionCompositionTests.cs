@@ -441,6 +441,23 @@ public sealed class ProductionCompositionTests
             .Should().Be(Timeout.InfiniteTimeSpan, "the dispatcher owns the only dispatch deadline");
     }
 
+    /// <summary>
+    /// AC-0: the registration catalog, resolved from the REAL production graph (no test host, no adapter replacement),
+    /// contains exactly the two production adapters — never a test double, never a blueprint connector.
+    /// </summary>
+    [Fact]
+    public void TheRegistrationCatalog_IsExactlyTheProductionAdapters()
+    {
+        using var provider = BuildProductionProvider();
+        using var scope = provider.CreateScope();
+
+        var catalog = scope.ServiceProvider.GetRequiredService<OrqentraApi.Connectors.ConnectorTypeCatalog>().List();
+
+        catalog.Select(c => c.SourceSystem).Should().Equal("dynamics365_business_central", "odoo");
+        scope.ServiceProvider.GetRequiredService<OrqentraApi.Connectors.Framework.IConnectorAdapterResolver>()
+            .RegisteredIdentities.Should().Equal(catalog.Select(c => c.SourceSystem), "every registered adapter is offered, nothing else");
+    }
+
     // ── Fixture ───────────────────────────────────────────────────────────────
 
     private static ServiceProvider BuildProductionProvider()

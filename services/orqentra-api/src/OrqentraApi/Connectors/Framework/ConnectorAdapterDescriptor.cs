@@ -153,6 +153,13 @@ public sealed record ConnectorAdapterDescriptor
     private readonly IReadOnlyList<DeclarableEventType>? _declarableEventTypes;
     private readonly FrozenSet<string>? _declarableIdentifiers;
 
+    /// <summary>
+    /// AC-0 — what the registration catalog offers for a NEW connector of this adapter. Catalog metadata only:
+    /// registration and update validation never read it (see <see cref="ConnectorRegistrationProfile"/>). Null means the
+    /// adapter is not offered by the catalog.
+    /// </summary>
+    public ConnectorRegistrationProfile? RegistrationProfile { get; init; }
+
     public bool Supports(ConnectorCapabilities capability) => Capabilities.HasFlag(capability);
 
     /// <summary>

@@ -1356,3 +1356,18 @@ an unregistered adapter offered; `source_system` used as an import path; `source
 a secret written to `localStorage`; a secret put in the URL; a secret logged; BC Backfill shown; BC Polling shown; a
 free-text event type accepted; a server validation error ignored; a double click sending two POSTs; an organization
 field becoming user-controlled; a partial creation shown as rolled back.
+
+### AC-0 — what was proven and how (2026-10-04)
+
+- **Compatibility snapshot first:** `ConnectorRegistrationCompatibilityTests` (16) captured `POST /v1/connectors` outcomes on
+  the unchanged code and passes identically afterwards — the rule for any future catalog / descriptor change: a registration
+  outcome changes only under its own authorization.
+- **Round trip:** every catalog entry, turned into a request from catalog values only, registers through the real POST.
+- **No side effects:** tripwire `ISecretStore`, `IOdooApiClientFactory` and `IHttpClientFactory` plus the repository count
+  prove the GET touches nothing.
+- **Production composition:** the catalog resolved from the real `AddOrqentraApiServices` graph equals the registered identities.
+- **Mutation probes (19, all caught, all restored):** test / unregistered adapter added; credential_ref / configuration /
+  secret / organization field added; order reversed; Odoo auth or transport list widened; BC Backfill or Polling advertised;
+  a required BC type dropped; the Odoo initial declaration trimmed; an event-type literal in the controller; the Odoo
+  descriptor auth set populated (POST tightened — caught by the snapshot); normalization; `Type.GetType` on a source system;
+  GET registering a connector; GET calling Vault.

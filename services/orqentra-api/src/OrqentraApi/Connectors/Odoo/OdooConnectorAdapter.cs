@@ -70,6 +70,32 @@ public sealed class OdooConnectorAdapter(
         // RequiredEventTypes stays deliberately UNSET (null, unchecked): which models emit is decided per
         // connector by discovery, so a registration may declare any subset and no minimum is imposed.
         DeclarableEventTypes = OdooEventTypes.All,
+
+        // AC-0 — catalog metadata only (validation never reads it; see ConnectorRegistrationProfile). The descriptor
+        // above deliberately keeps auth / transport unconstrained so registration and update accept exactly what they
+        // accepted before; the catalog OFFERS the truthful Odoo choices.
+        RegistrationProfile = RegistrationProfileInstance,
+    };
+
+    /// <summary>
+    /// The Odoo registration profile. Its initial declaration is COMPUTED, never listed: a new connector has no discovery
+    /// snapshot, so its first normal sync freezes the no-snapshot fallback plan (<see cref="OdooSyncPlan.FromSnapshot"/>
+    /// with <c>null</c>), and H1 admission requires exactly that plan's producible set
+    /// (<see cref="OdooProducibleEventTypes.ForFrozenPlan(IReadOnlyList{string})"/>) to be declared. Declaring that set is
+    /// the narrowest declaration the first execution cannot find under-declared. Discovery may later widen the plan; its
+    /// next-run coverage report names what to add.
+    /// </summary>
+    private static readonly ConnectorRegistrationProfile RegistrationProfileInstance = new()
+    {
+        DisplayName = "Odoo",
+        AuthMethods = ["api_key"],
+        TransportModes = ["polling"],
+        DefaultPollingIntervalSec = 300,
+        Version = "17.0",
+        InitialEventTypes = OdooProducibleEventTypes.ForFrozenPlan(OdooSyncPlan.FromSnapshot(null).TargetModels).Producible.EventTypes
+            ?? throw new InvalidOperationException(
+                "The producible event types of the Odoo no-snapshot fallback plan are undeterminable; the registration " +
+                "catalog cannot offer a safe initial declaration."),
     };
 
     /// <summary>

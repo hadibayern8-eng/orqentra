@@ -11736,3 +11736,68 @@ backend item, not part of Add Connector.
 | **AF-3** verification + discovery + declaration | Test, Discovery, next-run coverage → guarded declaration update | AF-2 | auto-declaration, sync / backfill from the wizard |
 | **AF-4** capability-driven generic actions | capabilities-endpoint action row (closes the BC gap); Odoo row unchanged | AF-3 | BC Backfill / Polling |
 | **AF-5** accessibility / browser / regression closeout | keyboard, focus, widths, full suite, mutation probes | AF-4 | — |
+
+### AC-0 — connector registration catalog (DONE + PUSHED, 2026-10-04)
+
+*Backend prerequisite of the Add Connector workflow. No frontend, migration, POST / PUT, secret, configuration, scheduler or
+live change. Connector Scheduler Identity stays DONE + VERIFIED; V043 live + frozen; V044 absent; live Odoo Polling
+operational with checked-in defaults false.*
+
+**The compatibility gate.** Odoo's descriptor leaves `SupportedAuthMethods` / `SupportedTransportModes` unset, and an unset set
+ACCEPTS any value (`ConnectorAdapterDescriptor.Accepts`). `ConnectorService.AssertConsistentWithAdapter` reads those sets on BOTH
+`RegisterAsync` and `UpdateAsync`, so populating them to advertise `api_key` / `polling` would have tightened registration and
+update. They were left untouched. Instead each descriptor gained a catalog-only `RegistrationProfile`
+(`Connectors/Framework/ConnectorRegistrationProfile.cs`) that validation never reads (a structure guard pins that
+`ConnectorService.cs` does not reference it). `ConnectorRegistrationProfile.AssertConsistentWith(descriptor)` proves every
+offered value IS accepted (auth / transport accepted by the descriptor, a polling transport carries a positive default
+interval, the initial declaration is declarable and contains every required type) — an inconsistent profile is refused, never
+served. A 16-case `POST /v1/connectors` snapshot (`ConnectorRegistrationCompatibilityTests`, valid and invalid Odoo / BC cases
+including the deliberately permissive Odoo `oauth2` and `webhook` acceptances, unknown / non-canonical sources and same-source
+multiplicity) was captured on the unchanged code and passes identically after AC-0.
+
+**The endpoint.** `GET /v1/connector-types` (`Controllers/ConnectorTypesController.cs`, `ConnectorManage`) →
+`ConnectorTypeCatalog` (scoped) over `IConnectorAdapterResolver.RegisteredIdentities` (ordinal) + `TryResolve`, skipping an
+adapter without a profile. Each `ConnectorTypeResponse`: `source_system`, `display_name` (presentation only), `connector_type`,
+`capabilities` (the TYPE's descriptor capabilities through the existing capability-name mapping — per-connector executability,
+including the runtime-gated `polling`, stays on `GET /v1/connectors/{id}/capabilities`), `auth_methods`, `transport_modes`,
+`default_polling_interval_sec`, `declarable_event_types` / `initial_event_type_definitions` (the registration wire model
+`EventTypeDefinition`, with the server catalog's own defaults), `required_event_types`, and `registration_defaults`
+(`retry_policy`, `rate_limit_policy`, `ues_mapping` = `{}`, `version`, and the fixed `backfill_supported` /
+`incremental_sync_supported` from capabilities). All lists ordinal. No connector / organization id, credential reference,
+Vault path, configuration, secret, health, discovery, sync, fence or scheduler data; no database, Vault, source, Kafka or
+scheduler access; nothing varies by tenant.
+
+**Production entries.**
+
+| | Odoo | Microsoft Dynamics 365 Business Central |
+|---|---|---|
+| `source_system` | `odoo` | `dynamics365_business_central` |
+| `connector_type` | `erp` | `erp` |
+| auth / transport offered | `api_key` / `polling` (catalog only; POST still accepts any allowed value) | `oauth2` / `polling` (pull transport metadata) |
+| capabilities | backfill, discovery, incremental_sync, polling, sync, test_connection | discovery, incremental_sync, sync, test_connection — no backfill, no polling |
+| default polling interval | 300 | 300 |
+| declarable / required / initial | 32 / 0 / 3 | 2 / 2 / 2 |
+| version default | `17.0` | `v2.0` |
+| backfill / incremental flags | true / true | false / true |
+
+**Odoo initial declaration — computed, not listed.** A new connector has no discovery snapshot, so its first normal sync
+freezes `OdooSyncPlan.FromSnapshot(null)` (the `sale.order` fallback) and H1 admission requires that plan's producible set.
+The profile takes exactly `OdooProducibleEventTypes.ForFrozenPlan(that plan).Producible` (startup fails closed if it were
+undeterminable): `sale_order_cancelled`, `sale_order_confirmed`, `sale_order_created` — the narrowest declaration the first
+execution cannot find under-declared. Discovery may widen the plan; its next-run coverage report names what to add (AF-3).
+
+**Registration defaults.** `ConnectorRegistrationDefaults` is the one source: retry 3 / exponential / `orqentra.dlq.pipeline`,
+rate limit 60 per minute / burst 10, empty `ues_mapping`. `retry_policy` and `rate_limit_policy` are stored and echoed but have
+no runtime consumer today, so these are valid, conventional, inert values. Every catalog entry registers through the real POST
+(round-trip test).
+
+**Tests.** `ConnectorTypeCatalogTests` (auth 401 / 403 ×4 / 200; exact entries and order; Odoo and BC metadata; initial
+declaration = first-plan producible set with server defaults; safe shape; round trip; zero repository change and zero Vault /
+Odoo / outbound-HTTP calls through tripwires), `ConnectorTypeCatalogStructureTests` (no adapter or event-type literal, no
+normalization or dynamic loading in the catalog path; validation never reads the profile; Odoo descriptor acceptance unchanged;
+profiles consistent; an inconsistent profile refused), `ProductionCompositionTests.TheRegistrationCatalog_IsExactlyTheProductionAdapters`
+(the real `AddOrqentraApiServices` graph), `ConnectorRegistrationCompatibilityTests` (16). The H1 wiring guard's
+`ForFrozenPlan` allowlist gained the adapter file (a once-per-process static initializer, never per record). 19 / 19 mutation
+probes caught and restored byte-identically. Aggregate 4308 passed / 0 failed / 478 env-gated skips.
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-1 — Add Connector entry + type choice.**

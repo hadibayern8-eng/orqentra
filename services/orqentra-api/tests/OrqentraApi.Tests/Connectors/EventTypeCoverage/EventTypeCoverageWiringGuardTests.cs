@@ -198,6 +198,9 @@ public sealed class EventTypeCoverageWiringGuardTests
             [
                 "Connectors/Odoo/OdooBackfillExecutor.cs", "Connectors/Odoo/OdooCurrentPlanCoverageSource.cs",
                 "Connectors/Odoo/OdooDiscoveryExecutor.cs", "Connectors/Odoo/OdooSyncExecutor.cs",
+                // AC-0: the registration profile's initial declaration = the producible set of the fixed no-snapshot
+                // fallback plan, computed ONCE per process (a static initializer) — never per record, never a coverage decision.
+                "Connectors/Odoo/OdooConnectorAdapter.cs",
             ],
             [@"\bBusinessCentralProducibleEventTypes\.For"] =
             [

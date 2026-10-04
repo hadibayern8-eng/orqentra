@@ -444,3 +444,17 @@ API Gateway (Kong)
   prerequisite is **AC-0 — `GET /v1/connector-types`** (read only; registered adapters only; descriptor-derived
   `connector_type`, capabilities, auth / transport sets, default polling interval, declarable / required / initial event
   types with defaults, server registration defaults). NOT IMPLEMENTED; separately authorized.
+
+### `GET /v1/connector-types` — connector registration catalog (AC-0, implemented 2026-10-04)
+
+- **Authorization:** `ConnectorManage` (admin). Anonymous 401; manager / executive / analyst / employee 403.
+- **Response:** the standard envelope; `data` = a list ordered ordinally by `source_system`, one entry per REGISTERED adapter:
+  `source_system`, `display_name`, `connector_type`, `capabilities` (type capabilities), `auth_methods`, `transport_modes`,
+  `default_polling_interval_sec`, `declarable_event_types[]`, `required_event_types[]`, `initial_event_type_definitions[]`
+  (each event type in the `POST /v1/connectors` `event_type_definitions` shape), `registration_defaults` {`retry_policy`,
+  `rate_limit_policy`, `ues_mapping`, `version`, `backfill_supported`, `incremental_sync_supported`}.
+- **Never contains** connector or organization ids, `credential_ref`, Vault paths, configuration, secrets, health, discovery,
+  sync, fence or scheduler data. Read only; no database, Vault or source access; no caching contract.
+- **Not authoritative:** `POST /v1/connectors` is unchanged and remains the sole judge of a registration (it still accepts,
+  e.g., an Odoo registration with `oauth2`, which the catalog does not offer). Per-connector executable capabilities remain
+  `GET /v1/connectors/{id}/capabilities`.
