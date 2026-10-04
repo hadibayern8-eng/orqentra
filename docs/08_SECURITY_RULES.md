@@ -932,6 +932,13 @@ rotate-password | verify-role`):
   all proven; the scheduler credential reaches the API only through the launcher's verify-login path, child-scoped; the
   obsolete pre-SI-3 API is never restored; emergency stop is a relaunch with `-DisableOdooPolling` (V043 is never
   down-migrated; revoke the role / credential only on suspected exposure).
+- **SI-5B — live cutover (DONE + VERIFIED 2026-10-04).** `orqentra_scheduler` is live with exactly the SI-1 posture and
+  four-column grant, V043 applied, and its DPAPI-stored credential verified (direct SCRAM; 14 denials; wrong password
+  refused). Observed live: the scheduler session ran only as `orqentra_scheduler` / `orqentra-scheduler`, held the leader
+  lock for the tick and sat idle while `orqentra_api` performed H1b and the run write; no fallback identity; the API
+  still has no fleet view. Vault was unsealed and IAM confirmed by the human operator; no unseal material, password,
+  token, connection string, configuration, payload or fence value was exposed. Polling is an operational override;
+  disabling it is a relaunch with `-DisableOdooPolling`.
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,

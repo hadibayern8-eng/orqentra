@@ -598,6 +598,20 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **SI-5B evidence is defined in docs/06 "SI-5A"** (catalog checks after V043, credential proof, Stage-1 / Stage-2
   readiness and capability, first-tick leader / enumeration / scheduled-run observation, duplicate detection).
 
+### SI-5B — live cutover: what was proven and how (2026-10-04)
+
+- **Backup proven before the forward-only step:** custom-format dump restored into a disposable container; head 042 and
+  every data component of the safe fingerprint identical to live.
+- **Every database step checked from the catalog immediately after it ran** (role posture, Flyway history, policy, grants,
+  RLS, tenant policy), and the fingerprint compared after the database cutover (only expected catalog changes).
+- **The first live tick was observed from outside:** a read-only sampler of `pg_stat_activity` / `pg_locks` every ~0.4 s
+  captured the scheduler session holding the leader lock for the whole run; the scheduler log and the run row
+  (`trigger = scheduled`) confirmed enumeration, hand-off and outcome. No manual tick, no debug endpoint, no source edit.
+- **Authenticated checks were operator-run and read only** (hidden password prompt; only status codes, ids and capability
+  names written), before and after Polling: capability `polling` absent → present; foreign 404; anonymous 401.
+- **Negative paths were not replayed live** (no disable, delete, leadership loss or credential corruption): SI-4 proved
+  them deterministically.
+
 ### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; implemented in SI-3)
 
 Each with Vault, source client, run-row writer, dispatcher and health writer spies asserting ZERO calls on refusal:

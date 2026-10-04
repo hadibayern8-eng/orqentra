@@ -303,6 +303,8 @@ when verified; otherwise unhealthy with a closed reason (`pending`, `not_configu
 `unreachable`, `posture_mismatch`) — never a connection string or credential. No route, request field, header or query can
 select the scheduler identity, a tenant for scheduling, or the `scheduled` trigger.
 
+**Live (SI-5B, 2026-10-04):** real development runs the API with Polling enabled operationally, so `GET /v1/connectors/{id}/capabilities` for the live Odoo connector lists `polling` (alongside `sync`, `backfill`, `discovery`, `incremental_sync`, `test_connection`) and `/health/ready` includes `scheduler_database_verified` (healthy). Before Polling was enabled the same endpoint listed no `polling`. Business Central never lists `polling`.
+
 **Declaration replacement guard (Runtime Event-Type H1c — committed source; DEPLOYED to real development by E6, 2026-10-03).** `PUT /v1/connectors/{id}`
 without `event_type_definitions` is unchanged (no coverage check, no fence effect, no declaration audit). With it, in
 order: the existing 422 validation (shape, catalog, required types) — still 422; then coverage against the connector's

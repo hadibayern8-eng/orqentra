@@ -312,7 +312,9 @@ a pooled scheduler connection, or a request-graph path to the scheduler authorit
 exactly this composition end to end** — the registered `OdooSchedulerService`, configured only by the launcher, against a
 disposable V043 database — without any source change; deterministic ticks use the instance's own `StopAsync` +
 `InitializeAsync` / `TickAsync`. Do not add a debug tick endpoint, a timer seam or a scheduler-specific test hook to
-production code: the public instance methods are the seam.
+production code: the public instance methods are the seam. **SI-5B (2026-10-04) put it live** unchanged: Polling is enabled operationally by the launcher's
+`Odoo__PollingEnabled=true` override, never by a checked-in default; the first scheduled run (enumerated by the
+scheduler identity, executed through the ordinary H1b funnel as `orqentra_api`) succeeded.
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —

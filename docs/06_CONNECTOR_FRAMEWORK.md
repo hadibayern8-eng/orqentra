@@ -11461,3 +11461,95 @@ F5, V042, the barrier artifact, `orqentra_event_type_fence` and `orqentra_valida
 validate or Kafka operation is part of SI-5.
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-5B — SCHEDULER REAL-DEVELOPMENT CUTOVER EXECUTION.**
+
+## SI-5B — SCHEDULER REAL-DEVELOPMENT CUTOVER EXECUTION (DONE + VERIFIED) → CONNECTOR SCHEDULER IDENTITY DONE + VERIFIED
+
+*Operational, separately authorized, 2026-10-04, at `29bf31a` (documentation-only record). No executable source changed.*
+
+**Live state now:** V043 APPLIED; `orqentra_scheduler` LIVE with the exact SI-1 posture and grants; its credential LIVE
+and verified (`%USERPROFILE%\.orqentra-pg-scheduler.xml`); the current SI-3 API RUNNING with Polling ENABLED through the
+launcher's operational override (checked-in default `Odoo:PollingEnabled = false` unchanged); `scheduler_database_verified`
+healthy; IAM running; durable Vault unsealed; F3 / F4 / F5, V042, the barrier artifact, `orqentra_event_type_fence` and
+`orqentra_validate` untouched.
+
+**Sequence (each gate verified before the next).**
+
+1. **Baseline + pre-state.** `29bf31a` = `origin/main` = remote, 0/0, clean; V042 / V043 frozen bytes, no V044; the only
+   change since `2452516` is the SI-4 test harness. Live: system id `7649818963451138082`, head 042, 0 failed rows, no
+   scheduler role / policy / grant / credential, 0 sessions / locks, 64 runs (0 scheduled), F4 / F5 / classify / store
+   ready, API / IAM stopped, Vault sealed. A 21-component safe fingerprint (digests and counts only — configuration,
+   `credential_ref`, declarations and fence values are hashed, never printed) and the raw `erp` / DLQ log-end offsets
+   (185 / 632 / 183, lag 0; DLQ 0 / 0 / 226) were recorded.
+2. **Backup:** `pg_dump -Fc` inside `orqentra-postgres` as the owner → `%USERPROFILE%\orqentra-backups\
+   orqentra-pre-v043-20261004-090600.dump`, **575,377 bytes, SHA-256
+   `542b7ddcae8743031c0e379f56d5b2d06cb4a93ba303e5a88b9712ebf731ad38`**, in-container copy removed.
+3. **Restore proof:** a labelled disposable `postgres:16-alpine` with no published port, `pg_restore --no-owner
+   --no-privileges --exit-on-error` exit 0; head 042, no scheduler artifact; every data component of the fingerprint
+   identical to live; container removed.
+4. **Bootstrap:** the committed `orqentra_scheduler_bootstrap.sql` (byte-identical to HEAD) as `orqentra_dev` — exit 0.
+   Posture: LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT, no membership, owns nothing,
+   no password, no grant.
+5. **Flyway** (OSS 10.22.0, `--network host`, `-user=orqentra_dev`, password forwarded by name from memory): `info` →
+   V043 the only pending; `validate -ignoreMigrationPatterns=*:pending` → 44 validated; migrate → **"Successfully applied
+   1 migration … now at version v043"** (09:07:47Z, checksum `-2097496559`, installed by `orqentra_dev`); post-`validate`
+   (no ignore flag) → 44 validated. History 20 → 21 rows, 0 failed, nothing beyond 043, V042 checksum unchanged.
+   *Operator note:* a single-element PowerShell `switch` in the scratch helper split `-target=043 migrate` into a bare
+   `-target=043` (usage text only, no database contact) and a `migrate` without the target. With V043 the only pending
+   migration and no V044 in the tree the effect was identical — exactly one migration, stopping at 043 — and it was
+   verified from the history table. (The E6-P2A note recorded the same PowerShell pitfall.)
+6. **Grants:** the committed `orqentra_scheduler_grants.sql` — exit 0. Exactly SELECT on `connectors(enabled, id,
+   organization_id, source_system)`; no table-level grant, no write, no other relation (history, discovery, runs, audit
+   all denied), no sequence, no schema CREATE; `orqentra_scheduler_fleet_select` = SELECT, permissive, TO
+   `orqentra_scheduler` only, `USING (true)`, no WITH CHECK; `tenant_isolation` exact; RLS enabled + forced;
+   `orqentra_api` not a member. Fingerprint: only the Flyway row and the scheduler catalog objects changed.
+7. **Credential:** `scheduler-db-credential.ps1 -Action provision-credential` — stored DPAPI first, password set, posture
+   re-asserted, direct SCRAM login (session = current = `orqentra_scheduler`, four-column read), 14 denials, wrong password
+   refused; `verify-role`, `verify-login` (no owner credential) and `status -IncludeDatabase` = consistent. No value printed.
+8. **Human gates.** The operator unsealed the durable Vault (no unseal material reached the agent) and started IAM with
+   `start-local-dev.ps1 -SkipDockerStack -SkipFrontend`, typing CONFIRM at the Vault IAM-token prompt. That script also
+   launched an API from HEAD with Polling off by committed default; it was stopped by name / port so Stage 1 could run with
+   the explicit flag.
+9. **Stage 1 (Polling false):** `api-token` + `api-db-credential -Action load` + `run-api-local.ps1 -IamBaseUrl
+   http://127.0.0.1:3101 -DisableOdooPolling`, built Release from HEAD (never `-SkipBuild`). The launcher printed `Odoo
+   polling: disabled (-DisableOdooPolling); the scheduler credential is not used`; the API logged the SI-3 wording `The
+   scheduler identity is not used`. Readiness 200 with postgres / vault / clickhouse only; no scheduler session, lock,
+   enumeration, tick or run; the API identity still sees 0 connectors without tenant context. An operator-run read-only
+   check (password at a hidden prompt, no token printed): org A list → only `a1b2c3d4…`; capabilities `backfill,
+   discovery, incremental_sync, sync, test_connection` (**no polling**); foreign connector 404 (read and capabilities);
+   anonymous 401.
+10. **Stage 2 (Polling true):** the Stage-1 API stopped by name / port (IAM, Vault, pipeline untouched); relaunched with
+    `Odoo__PollingEnabled=true` in the launcher's process environment only. The launcher printed `Odoo polling: ENABLED
+    (environment Odoo__PollingEnabled)` and `Scheduler database identity: orqentra_scheduler (verified; password supplied
+    from its DPAPI store)`; the API logged `Odoo scheduler identity verified (orqentra_scheduler, exact SI-1 posture)` and
+    `interval=00:05:00`. Readiness 200 including `scheduler_database_verified=healthy`; capabilities now include
+    **`polling`** (and still `sync`); foreign 404; anonymous 401.
+11. **First scheduled tick** (observed by a read-only sampler, every ~0.4 s): the startup verification session (pid 11990)
+    then the tick's session (pid 12252, `orqentra_scheduler` / `orqentra-scheduler`) holding advisory lock (1330795859, 1)
+    from 09:29:54.8Z — before the run began — through 09:30:07.0Z, idle on the leadership-check statement while the API
+    identity ran the tenant work; gone at 09:30:07.5Z with the session closed. One lock holder, no session of another
+    identity under the scheduler's name. Log: `ENUMERATED count=1`; `candidate STARTED connector_id=a1b2c3d4… org=…0001
+    reason=success`. Run `e92f4d64-06d7-4fe3-ba3b-85807cd0ab58`: **trigger `scheduled`, status `success`, 52 fetched / 0
+    dispatched / 52 duplicates / 0 failed**, no error — legitimate deduplication (the same 52 records E6 already
+    delivered). Raw `erp` and DLQ offsets unchanged; ingest received no `POST /v1/events` and logged no 409 or error; no
+    SKIPPED_BY_ADMISSION, INFRASTRUCTURE_FAILED, OVERLAP or CONNECTOR_DISABLED; connector health unchanged.
+12. **Post-cutover:** head 043, no V044, V043 SHA exact; role / policy / four-column grants exact; RLS enabled + forced;
+    `tenant_isolation` intact; API no fleet view; credential status consistent; fresh `fleet-coverage` (Release build of the
+    committed tool) **exit 0, rows 1, COVERED 1**. Fingerprint versus pre-cutover: changed only the Flyway row, the
+    scheduler catalog objects, sync timestamps, +1 scheduled run, +14 per-model run rows and normal model sync state (synced
+    records unchanged at 114), +1 login audit row and session. Unchanged: connector identity / configuration / enabled /
+    declaration / fence / history, organizations (the operator-renamed `…0001` display name is accepted), discovery
+    snapshots, runtime mappings, health, other runtime roles and grants. F4 / F5 (`contract_database_verified`) / classify /
+    store ready; IAM 200. Secret scan of the API log and every capture: clean.
+
+**Later tick (not waited for, reported transparently):** the next interval's tick ran naturally at 09:35:07Z (≈ 5 min
+after the first) — `ENUMERATED count=1`, STARTED, a second `scheduled` / `success` run (52 fetched / 0 dispatched); one run
+per interval, no overlap, no session left open.
+
+**Operating the scheduler now.** Polling is an operational setting of the running API, not a checked-in default. Emergency
+disable: stop the API and relaunch with `-DisableOdooPolling` — manual sync stays available, V043 stays applied (never
+down-migrated), the role and credential stay provisioned but unused (revoke only on suspected credential exposure). A
+restart that should keep polling must export `Odoo__PollingEnabled=true` in the launcher's shell again; `start-local-dev`
+alone starts the API with Polling off.
+
+**CONNECTOR SCHEDULER IDENTITY — DONE + VERIFIED.** Next existing roadmap entry: the Add Connector frontend workflow —
+NOT STARTED (not approved).
