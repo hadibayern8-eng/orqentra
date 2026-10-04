@@ -1305,3 +1305,12 @@ That last check is strictly stronger than pinning a version, because it holds at
 guard is also injectable (`-ProofDatabase`) specifically so it can be exercised: passing the
 development database name must abort before any database operation whatsoever. A guard nobody can
 trigger is a guard nobody knows still works.
+
+- **Add Connector (design 2026-10-04; not implemented).** Source secrets enter the browser only in the existing
+  configuration step (password inputs, `autocomplete=new-password`), travel once in the `PUT …/configuration` body and
+  are dropped on success and close — never stored in `localStorage` / `sessionStorage`, never in a URL, log, analytics
+  event or error text, never re-displayed, never sent to `POST /v1/connectors`. `credential_ref` and Vault paths are
+  never user-controlled (the server refuses a supplied `credential_ref`). The organization comes only from the
+  authenticated context — no organization field or selector. `source_system` is a catalog lookup key, never a module
+  path or a component registration from a server string. Permission hiding is UX; the API (`ConnectorManage` /
+  `ConnectorOperate`) stays the boundary.

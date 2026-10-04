@@ -11553,3 +11553,186 @@ alone starts the API with Polling off.
 
 **CONNECTOR SCHEDULER IDENTITY — DONE + VERIFIED.** Next existing roadmap entry: the Add Connector frontend workflow —
 NOT STARTED (not approved).
+
+## Add Connector frontend workflow — CURRENT-STATE AUDIT + UX / SECURITY DESIGN (DESIGN COMPLETE; IMPLEMENTATION NOT STARTED)
+
+*Audit / design / documentation only, 2026-10-04, at `e234d7e`. No frontend, backend, contract, migration or live change.
+Connector Scheduler Identity stays DONE + VERIFIED; V043 is live and frozen; V044 is absent; live Odoo Polling stays
+enabled operationally with checked-in defaults false. None of that is part of this frontier.*
+
+### 1. Why Add Connector is disabled (from current source — the historical "reason UNKNOWN" is closed)
+
+`apps/web-dashboard/src/pages/ConnectorsPage.tsx`, toolbar of `ConnectorsPage`:
+
+```tsx
+{canManage && (
+  <Tooltip content="Connector setup coming soon" relationship="description">
+    <Button appearance="primary" icon={<AddRegular />} disabled>Add Connector</Button>
+  </Tooltip>
+)}
+```
+
+- **Disabled expression:** the literal `disabled` attribute — unconditional. **Handler:** none (no `onClick`). **Dialog /
+  routing state:** none. **Feature flag:** none.
+- **Permission gate:** rendered only when `useConnectorPermissions().canManage` (role `admin`;
+  `auth/connectorPermissions.ts`, UX only — the API is the boundary).
+- **Cause:** a **deliberately hard-disabled placeholder** (its own comment: "the feature is still unbuilt"), behind a
+  permission gate. The empty state says the same ("Connector setup is coming soon"). The user-observed disabled state is
+  reproduced from source; nothing is stale or broken.
+
+### 2. Current frontend inventory (what can be reused)
+
+| Piece | Source | Reuse |
+|---|---|---|
+| Connector page / rows | `pages/ConnectorsPage.tsx` (Fluent v9 `Table`, rows keyed by `connector_id`, name shown as `formatSourceSystem(source_system)` + `v{version}`, short id cell) | entry point; unchanged layout |
+| Adapter-component registry (D6) | `connectors/adapterRegistry.ts` (`resolveAdapterComponents(registry, sourceSystem)`, own-property lookup, frozen empty fallback) + `connectors/connectorAdapters.ts` (`{ odoo: { actionRow: OdooActionRow } }`) | same lookup discipline; NOT for registration forms (see §8) |
+| Generic configuration | `components/ConnectorConfigurationPanel.tsx` (Fluent `Dialog`; schema-driven from `GET …/configuration/schema`; values + write-only secrets in ONE `PUT …/configuration` with `If-Match`; `type=password`, `autocomplete=new-password`; plaintext dropped on save and on close; never in storage / URL / log / toast) | **the configuration + secret step, unchanged** |
+| Execution API | `services/connectorExecutionApi.ts` (connector-id addressed `test-connection`, `discovery`, `sync`, `backfill`) | verification + discovery steps |
+| Odoo actions | `components/OdooActionRow.tsx` (Test / Discovery / Sync gated by `canOperate`; Rebuild drawer by `canManage`) | unchanged |
+| Data / state | `hooks/useConnectors.ts` (plain `useState` / `useEffect`, `reload`); no query library | add a sibling hook; no new framework |
+| Tests | Vitest + Testing Library under `src/__tests__/` | same |
+
+**Two audit findings that shape the design.** (a) The frontend never calls `GET /v1/connectors/{id}/capabilities`;
+action availability is decided by which adapter row is registered. (b) **Business Central has no action row**: it gets
+only the generic configuration dialog, so a BC connector has no Test Connection / Discovery / Sync control in the UI even
+though the connector-id execution routes support it.
+
+### 3. Backend contract (current source)
+
+- **`POST /v1/connectors`** — `ConnectorManage` (admin). Request `RegisterConnectorRequest`: `connector_type`
+  (allowed `erp|collaboration|it_infrastructure|industrial`), `source_system` (≥1 char), `auth_method`
+  (`oauth2|api_key|basic|mtls|saml`), `credential_ref` (**must be absent** — server-derived), `transport_mode`
+  (`polling|webhook|grpc_stream`), `polling_interval_sec` (required for polling), `event_type_definitions` (required),
+  `ues_mapping`, `retry_policy`, `rate_limit_policy`, `version` (all required), optional `backfill_supported`,
+  `incremental_sync_supported`, `data_retention_policy`, `sync_log_retention_days`. Response 201 `ConnectorResponse`
+  (`connector_id`, `organization_id`, the stored fields, `enabled`, timestamps, `health`).
+- **Server-owned:** `connector_id` (new GUID), `organization_id` (from the validated token — never the body),
+  `credential_ref` (`CredentialReference.Create(environment, org, connector)`), `enabled = true`, timestamps.
+- **Server validation (`ConnectorService.RegisterAsync`):** exact, case-sensitive `source_system` with a registered
+  adapter; `connector_type` equals the adapter's; `auth_method` / `transport_mode` within the adapter's sets when the
+  descriptor declares them; `backfill_supported` / `incremental_sync_supported` may be true only with the capability; no
+  reserved (server-owned) `ues_mapping` keys; polling interval present for polling; declarations non-empty, each a
+  declarable type of the adapter, and every required type present.
+- **No idempotency key** (each POST mints a new GUID); **no `DELETE /v1/connectors/{id}`**.
+- **Multiple instances:** allowed — V038 forbids a unique `(organization_id, source_system)` key.
+- **Configuration + secrets:** `GET …/configuration/schema` (Read), `GET …/configuration` (Manage, ETag),
+  `PUT …/configuration` (Manage, `If-Match` required; 412 / 428 stale, 422 field errors; secrets `retain|set|clear`,
+  write-only). The schema exists only for an existing connector.
+- **Verification:** `POST …/test-connection` (Operate) certifies the CURRENT configuration revision on success; a failure
+  certifies and erases nothing. Discovery / Sync (Operate), Backfill (Manage) are refused until verified.
+- **Declarations after creation:** `PUT /v1/connectors/{id}` (Manage; a full rewrite of 14 fields, all returned by
+  `GET /v1/connectors/{id}`) replaces the declaration under the H1c guard (409 when it under-covers the current plan, 409
+  on a lost-update race). Discovery returns the server-computed next-run coverage with `missing_event_types`.
+- **Capabilities:** `GET …/capabilities` — Odoo `test_connection, discovery, sync, incremental_sync, backfill` (+
+  `polling` only while the scheduler is verified); Business Central `test_connection, discovery, sync,
+  incremental_sync`, never `backfill` or `polling` (its `polling` TRANSPORT is pull metadata, not executable Polling).
+
+### 4. Catalog truth and the backend gap
+
+Implemented adapters are exactly `odoo` and `dynamics365_business_central`. Their descriptors carry everything a
+registration needs — `connector_type` (`erp` for both), capabilities, BC `SupportedAuthMethods = {oauth2}` and
+`SupportedTransportModes = {polling}`, BC required = declarable = its two families, Odoo's 32-type declarable catalog
+with no required minimum — **but no endpoint exposes any of it before a connector exists.** Odoo's descriptor also leaves
+auth / transport unconstrained (the server accepts any DTO-allowed value), and the technical fields `retry_policy`,
+`rate_limit_policy`, `ues_mapping` and `version` have no server default. A frontend would have to hard-code all of that —
+a second, drifting truth engine, and for Odoo it could not even present truthful choices.
+
+**Decision: ADD CONNECTOR FRONTEND REQUIRES A NAMED BACKEND PREREQUISITE — AC-0, the connector registration catalog.**
+Smallest contract (read only, no migration, no secret, no tenant data):
+
+`GET /v1/connector-types` (Read or Manage) → for each REGISTERED adapter only:
+`source_system`, `display_name`, `connector_type`, `capabilities` (descriptor), `auth_methods` and `transport_modes`
+(the exact values a new registration may use — Odoo's descriptor gains its truthful `{api_key}` / `{polling}` sets,
+which the one live connector already satisfies), `default_polling_interval_sec`, `declarable_event_types` (identifier,
+default category / subcategory / severity), `required_event_types`, `initial_event_type_definitions` (server-derived: BC
+= its required set; Odoo = the producible set of the no-snapshot fallback plan, i.e. what the first sync can emit), and a
+server-built `registration_defaults` for `retry_policy`, `rate_limit_policy`, `ues_mapping` (empty) and `version`.
+`POST /v1/connectors` stays unchanged and authoritative; the catalog only stops the UI offering impossible input. A
+separately authorized AC-0 slice designs and tests it (descriptor-driven, contract tests that every catalog entry
+registers successfully and that no unregistered adapter ever appears).
+
+### 5. Workflow (the order the backend actually supports)
+
+1. **Entry** — admin (`canManage`) clicks Add Connector → a Fluent `Dialog` (same pattern as configuration).
+2. **Choose type** — options come ONLY from `GET /v1/connector-types` (AC-0); unknown or empty → no option, explained.
+3. **Review registration** — no free-form technical fields: auth and transport shown from the catalog (a single value is
+   shown, not chosen); polling interval defaulted; the event-type declaration pre-selected from
+   `initial_event_type_definitions`, adjustable only within `declarable_event_types` (checkboxes, never free text; BC's
+   required set locked). **Create** → `POST /v1/connectors` with `organization_id` and `credential_ref` absent.
+   *First persistent mutation.* The connector exists, `enabled = true`, unconfigured.
+4. **Configure** — the existing `ConnectorConfigurationPanel` content for the new `connector_id` (schema-driven fields
+   and write-only secrets in one `PUT …/configuration`). *Second persistent mutation* (values + Vault secrets together).
+5. **Verify** — `POST …/test-connection` (Operate). Success → verified; failure → the server-safe message; edit and retry.
+6. **Discover (optional, recommended for Odoo)** — `POST …/discovery`. If the next-run coverage reports
+   `missing_event_types`, offer "Declare these event types" (catalog members only) through the guarded
+   `PUT /v1/connectors/{id}`; never auto-declare silently.
+7. **Done** — the connector row (keyed by `connector_id`) with capability-driven actions.
+
+Enablement is automatic at creation and nothing runs before verification: H1b refuses an unconfigured / unverified
+connector. With live Polling an enabled, unverified Odoo connector is enumerated and logged `SKIPPED_BY_ADMISSION` until
+verified — safe and expected; the wizard says so in one line and does not disable it.
+
+### 6. Partial creation and cancel (no fake rollback — there is no delete contract)
+
+| Situation | Semantics |
+|---|---|
+| Cancel before Create | close; nothing persisted; nothing to clean |
+| Create fails | stay on step 3; server validation messages inline; nothing persisted |
+| Create OK, configuration PUT fails | the connector EXISTS (unconfigured): the wizard says so, keeps its `connector_id`, offers Retry; closing leaves a listed connector whose configuration dialog finishes the job |
+| Configuration OK, Test fails | configuration and secrets are saved but unverified; retry Test or edit; closing leaves it "needs verification" |
+| Browser closes midway | the row is persisted and recoverable from the list (configuration dialog + Test); the UI never claims a rollback |
+| Secret write fails inside the PUT | the server applies values + secrets as one guarded operation (pending-mutation fence / recovery for an uncertain Vault write); the UI shows the server state (`secrets_status`, `recovery_required`) and never re-sends the plaintext automatically |
+
+A connector-level "Remove" needs a backend delete contract that does not exist; it is a later, separately designed
+backend item, not part of Add Connector.
+
+### 7. Secrets, identity, tenancy, permissions
+
+- **Secrets:** entered only in the configuration step (password inputs, `autocomplete=new-password`), sent once in the
+  `PUT` body, dropped from memory on success and on close; never in `localStorage` / `sessionStorage` / URL / query
+  string / log / analytics / error text; never re-shown (status only: configured / not configured). Never sent to
+  `POST /v1/connectors`. **`credential_ref` is never user-controlled** (the server refuses it); there is no Vault-path
+  field. Odoo (`api_key`) and BC (`client_secret`) use this same generic path — BC needs no new secret workflow.
+- **Identity:** `connector_id` is the identity, the React key and any cache key; `source_system` is a catalog lookup only
+  (never a module path, never `eval`, never a component registration from a server string); the organization comes only
+  from the authenticated context — no organization field or selector. There is no connector display-name field today, so
+  same-source instances are told apart by the short id (an optional future backend label, not required here).
+- **Permissions:** Add Connector, Create, Configure / secrets → `canManage` (admin) and API `ConnectorManage`; Test /
+  Discovery → `canOperate` and `ConnectorOperate`; Backfill → `canManage`. Hiding is UX; a 403 is still handled.
+
+### 8. Components and capabilities
+
+- Registration-form needs are uniform across both adapters (catalog-driven), so the wizard is ONE generic component; no
+  per-adapter registration component and no D6 registry entry is needed. If one is ever needed it goes in a SEPARATE,
+  typed, statically-imported registry with the same own-property lookup and empty fallback — never a dynamic path.
+- **Capability-driven actions:** the post-creation surface reads `GET …/capabilities`. A small generic action row
+  (Test Connection, Discovery, Sync — shown only when the capability is present and the role allows) closes the BC gap;
+  the Odoo row stays as is. Backfill is shown only with `backfill`; Polling is informational and only with `polling`.
+  `transport_mode` is never read as a capability.
+
+### 9. Errors, retry, accessibility
+
+- **Errors:** 400 / 422 validation → stay on the step, field and summary messages from the server; 401 → the existing
+  session flow; 403 → "not permitted", close; 404 → the connector vanished, close and reload; 409 (configuration
+  conflict, declaration coverage / lost-update, `CONNECTOR_DISABLED`) → stay, explain, reload state; 412 / 428 → reload
+  configuration (existing panel behaviour); 422 `CONNECTOR_OPERATION_NOT_SUPPORTED` → hide that action; 503
+  `SECRET_STORE_UNAVAILABLE` → stay, retry later, plaintext already dropped; network failure → stay; after a failed
+  Create of unknown outcome, reload the list before allowing another Create (§ double submit).
+- **Double submit:** every mutating button is disabled while its request is in flight; Create is single-flight per
+  dialog and is not auto-retried. POST has no idempotency key, so an ambiguous failure (timeout / network) shows "it may
+  have been created — check the list" and reloads; a backend idempotency key is a recorded optional dependency, not a
+  blocker.
+- **Accessibility / responsive:** Fluent v9 `Dialog` (focus trap, Esc, focus returns to Add Connector), a visible step
+  title and progress text, labelled inputs with `aria-describedby` errors, `role="alert"` summaries, `Spinner` with text
+  while busy, keyboard-only completion; desktop and tablet widths per docs/07, no page redesign.
+
+### 10. Implementation slices (each separately authorized)
+
+| Slice | Scope | Prerequisites | Forbidden |
+|---|---|---|---|
+| **AC-0** registration catalog (backend) | read-only `GET /v1/connector-types` from descriptors; Odoo truthful auth / transport sets; server registration defaults and initial declaration; contract tests | — | migration, POST change, new adapter, secrets |
+| **AF-1** entry + type choice | enable the button for `canManage`; dialog shell; catalog-driven type list; tests + probes | AC-0 | registration, secrets |
+| **AF-2** registration + configuration | review step, exact POST, configuration step reusing the panel content, partial-state handling | AF-1 | client rollback, credential_ref, free-text event types |
+| **AF-3** verification + discovery + declaration | Test, Discovery, next-run coverage → guarded declaration update | AF-2 | auto-declaration, sync / backfill from the wizard |
+| **AF-4** capability-driven generic actions | capabilities-endpoint action row (closes the BC gap); Odoo row unchanged | AF-3 | BC Backfill / Polling |
+| **AF-5** accessibility / browser / regression closeout | keyboard, focus, widths, full suite, mutation probes | AF-4 | — |

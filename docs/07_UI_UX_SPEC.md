@@ -179,3 +179,21 @@ Design must precede engineering for every new interface:
 - [ ] Dark mode and light mode variants
 - [ ] Accessibility guidelines (WCAG AA)
 - [ ] Empty / loading / error states for all components
+
+## Add Connector workflow (design 2026-10-04; implementation NOT STARTED)
+
+- **Surface:** a Fluent v9 `Dialog` opened from the Connectors page toolbar (admin only), matching the existing
+  configuration dialog; focus trapped, `Esc` cancels, focus returns to Add Connector; a visible step title and progress
+  text ("Step 2 of 5"); keyboard-only completion; `Spinner` with text while a request is in flight; every mutating
+  button disabled while busy.
+- **Steps:** choose type (only adapters returned by the backend catalog) → review registration (no free-form technical
+  fields; event types as catalog checkboxes, required ones locked) → configure (the existing schema-driven configuration
+  form, secrets write-only) → test connection → optional discovery (with an explicit "declare the missing event types"
+  action) → done.
+- **After the first save the connector exists:** the dialog never claims a rollback; closing explains that the connector
+  stays in the list "needs configuration" / "needs verification" and is finished from its row.
+- **Errors:** server-safe messages only, inline on the field or as a `role="alert"` summary; the dialog stays open on
+  validation / conflict / secret-store / network errors and closes on 403 / 404.
+- **Identity on screen:** source label + short connector id (there is no connector display name); never the organization
+  display name.
+- **Widths:** the desktop and tablet breakpoints above; the dialog body scrolls; no page redesign.

@@ -1325,3 +1325,34 @@ query them, so renaming one silently re-identifies data already written under th
   declaration compare-and-set predicate from the repair's UPDATE survives every test, because the row is
   read `FOR UPDATE`; the operator-facing fence (the expected declaration hash) is the tested control, and
   the predicate stays as defense in depth, as in `LegacySnapshotCleaner`.
+
+### Add Connector workflow — permanent test matrix + non-vacuity plan (design 2026-10-04; to be implemented with AC-0 / AF-1 … AF-5)
+
+**AC-0 (backend):** the catalog lists exactly the registered adapters; every entry's `registration_defaults` +
+`initial_event_type_definitions` registers successfully through the real `POST /v1/connectors`; no secret, tenant data or
+configuration appears; unregistered adapters never appear; Odoo's truthful auth / transport sets reject other values.
+
+**Frontend (Vitest + Testing Library, mocked API):**
+- *Control:* admin sees an enabled Add Connector; manager / executive / analyst / employee see none; only catalog adapters
+  are offered; an empty catalog offers nothing.
+- *Registration:* the exact Odoo and BC POST bodies (no `credential_ref`, no `organization_id`, catalog values only);
+  server 400 / 422 rendered inline; Create disabled in flight (one request on double click); an ambiguous failure reloads
+  the list before another Create.
+- *Secrets:* a typed secret is absent from `localStorage`, `sessionStorage`, `location`, console output and error text;
+  sent only in the configuration PUT; dropped on close; a 503 does not echo it.
+- *Lifecycle:* register → configure → test success; test failure keeps the connector and offers retry; cancel before
+  Create persists nothing; cancel after Create shows the persisted connector (no rollback claim); a configuration failure
+  after Create keeps the connector id for retry.
+- *Discovery / declarations:* `missing_event_types` offers only those catalog types; nothing is declared without an
+  explicit action; a 409 coverage / conflict is rendered and reloads.
+- *Multi-instance:* two Odoo (and two BC) connectors keep distinct ids, keys, dialogs and in-flight state.
+- *Capabilities:* actions follow `GET …/capabilities`; BC shows no Backfill and no Polling; Odoo Polling only with the
+  `polling` capability; transport is never read as a capability.
+- *Tenancy / permissions:* no organization input exists; 403 handled; Test / Discovery require `canOperate`.
+- *Accessibility:* focus trapped and returned, labels and `aria-describedby` errors, Esc cancels, keyboard-only flow.
+
+**Mutation probes (each must fail a named test):** Add Connector left permanently disabled; `canManage` check removed;
+an unregistered adapter offered; `source_system` used as an import path; `source_system` used as the React / state key;
+a secret written to `localStorage`; a secret put in the URL; a secret logged; BC Backfill shown; BC Polling shown; a
+free-text event type accepted; a server validation error ignored; a double click sending two POSTs; an organization
+field becoming user-controlled; a partial creation shown as rolled back.

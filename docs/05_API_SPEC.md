@@ -430,3 +430,17 @@ API Gateway (Kong)
 ```
 
 `/v1/auth/*` routes to `orqentra-iam`. Non-auth requests route through Kong to their documented resource owner, currently primarily `orqentra-api`; future dedicated resource services may own their own routes. Kong + OPA are the primary edge control, but each backend service re-validates the JWT and enforces tenant + resource authorization independently as defense in depth.
+
+### Add Connector design — contract clarifications (2026-10-04; no contract change)
+
+- `POST /v1/connectors` (`ConnectorManage`): `credential_ref` MUST be absent (server-derived from environment,
+  organization and the new connector id); `organization_id` comes from the token, never the body; the connector is
+  created `enabled = true`; there is no idempotency key and no `DELETE /v1/connectors/{id}`; multiple connectors of one
+  source system per organization are allowed.
+- Configuration and secrets are written together by `PUT /v1/connectors/{id}/configuration` (`If-Match` required;
+  secrets write-only `retain | set | clear`); `GET …/configuration/schema` exists only for an existing connector.
+- `POST /v1/connectors/{id}/test-connection` is the verification step (certifies the current configuration revision).
+- **Gap (design decision):** no endpoint exposes adapter registration metadata before a connector exists. The approved
+  prerequisite is **AC-0 — `GET /v1/connector-types`** (read only; registered adapters only; descriptor-derived
+  `connector_type`, capabilities, auth / transport sets, default polling interval, declarable / required / initial event
+  types with defaults, server registration defaults). NOT IMPLEMENTED; separately authorized.
