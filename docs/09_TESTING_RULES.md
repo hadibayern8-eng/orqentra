@@ -563,6 +563,30 @@ no V042), paired with the static `EventTypeFenceRoleBootstrapGuardTests`:
 - **D-SI-1 behaviour runs over the real chain** (eligibility service, orchestrator, executors) with counting doubles;
   structural guards pin the single `enabled` read and its position inside the emitting branch.
 
+### SI-4 — scheduler disposable end-to-end: what was proven and how (2026-10-04)
+
+- **One harness, the real configuration path.** `scripts/test-scheduler-e2e-harness.ps1` builds a disposable cluster in the
+  approved order (F2a → V042 → SI-1 bootstrap → V043 once → committed API and scheduler grants → SI-2 provision / verify-role
+  / verify-login / status into a temporary store), then runs the UNMODIFIED launcher `scripts/run-api-local.ps1` with
+  synthetic fixtures; the launcher's `-DotnetCommand` child is the gated suite `Tenancy/SchedulerEndToEndRehearsalTests`
+  (`SchedulerEndToEndPollingOffTests` 1, `SchedulerEndToEndPollingOnTests` 12). The suite skips unless it is that child
+  (run marker, loopback non-5432/5433 target, the polling mode the launcher exported); in the ordinary aggregate it is an
+  environment-gated skip. The harness requires `Skipped: 0` in both phases.
+- **Production composition, external seams only.** `WebApplicationFactory<Program>` over the launcher's environment, the
+  registered `OdooSchedulerService` kept; only `ISecretStore`, `IOdooApiClientFactory`, `IIngestServiceTokenProvider`,
+  `IHttpClientFactory` (ingest + readiness probes) and the event store are replaced, and the Kafka warm-up hosted service is
+  removed. The H1b ownership read is wrapped by a pass-through recorder (delegates every call), which also hosts the race
+  hooks (disable / delete immediately before A1's admission).
+- **Deterministic ticks.** The registered instance's own `StopAsync` ends its timer loop before its first tick; its public
+  `InitializeAsync` / `TickAsync` then drive it. Leadership races use a gate inside the leader's first source fetch, never a
+  sleep.
+- **Observation from outside.** The owner connection snapshots `pg_stat_activity` / `pg_locks` at every Vault, source and
+  dispatch contact (one idle scheduler session holding the lock, last statement = the leadership check). The harness turns
+  on `log_statement = all` after provisioning and attributes every statement to its identity.
+- **Non-vacuity.** `-MutationProbes`: nine production mutations, each caught and restored byte-identically (SHA-256).
+- **Fixture rule.** The fixture is the whole fleet: every connector already in the disposable database (including the V018
+  seed connector) is removed strictly before each scenario, only after the run-marker check.
+
 ### D-SI-1 — disabled connector admission: required proofs (decision 2026-10-03; implemented in SI-3)
 
 Each with Vault, source client, run-row writer, dispatcher and health writer spies asserting ZERO calls on refusal:

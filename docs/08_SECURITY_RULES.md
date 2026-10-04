@@ -918,6 +918,15 @@ rotate-password | verify-role`):
   session-level advisory lock on one connection for the whole tick (released in `finally`; a lost connection stops the
   tick). Logs carry only ids, closed outcomes and closed reasons — never configuration, `credential_ref`, connection
   strings, declarations, fence generations or exception text. `orqentra_api` gained nothing (no context → 0 fleet rows).
+- **SI-4 — disposable end-to-end (DONE 2026-10-04; tests / harness / docs only; nothing live).** The whole chain was
+  rehearsed from a clean disposable cluster with no real system participating (own container and label, loopback-only
+  ephemeral port, 5432 / 5433 refused, a per-run database marker checked before any fixture write, no Kafka / Vault /
+  IAM / Odoo / ingest; the operator's profile scheduler credential hashed before and after and untouched). The scheduler
+  credential reached the API only through SI-2 provisioning and the unmodified launcher; polling off left a corrupt
+  scheduler store unread. The database's own statement log proved the scheduler pool ran only identity / posture / lock /
+  fleet statements as `orqentra_scheduler`, and that H1b reads and run rows were `orqentra_api`'s — authority ends at the
+  identity pair. Unusable identities never fell back. Every output and the database log were scanned: no password,
+  DPAPI payload, connection string or source credential.
 - **Connector Scheduler Identity — DESIGN COMPLETE (2026-10-03), NOT IMPLEMENTED.** Cross-tenant connector
   enumeration stays FENCED (`ListAllEnabledBySourceSystemAsync` throws unconditionally) and `Odoo:PollingEnabled` stays
   `false` until SI-1 … SI-3 are verified. Approved authority: a dedicated `orqentra_scheduler` LOGIN role — NOSUPERUSER,

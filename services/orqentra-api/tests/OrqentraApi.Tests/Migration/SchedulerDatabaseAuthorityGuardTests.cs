@@ -204,12 +204,12 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
         var launcher = File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "run-api-local.ps1"));
         launcher.Should().Contain("$env:Odoo__PollingEnabled    = 'false'");
 
-        // SI-2: the scheduler scripts are exactly the credential tool and the two disposable harnesses.
+        // SI-2: the scheduler scripts are exactly the credential tool and the disposable harnesses (SI-1, SI-2, SI-3, SI-4).
         Directory.EnumerateFiles(Path.Combine(RepoRoot(), "scripts"), "*.ps1").Select(Path.GetFileName)
             .Where(n => n!.Contains("scheduler", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal)
             .Should().Equal(["scheduler-db-credential.ps1", "test-scheduler-authority-harness.ps1", "test-scheduler-credential-harness.ps1",
-                    "test-scheduler-runtime-harness.ps1"],
-                "SI-2 added the credential tool and its harness; SI-3 adds only its disposable runtime harness");
+                    "test-scheduler-e2e-harness.ps1", "test-scheduler-runtime-harness.ps1"],
+                "SI-2 added the credential tool and its harness; SI-3 its disposable runtime harness; SI-4 only its disposable end-to-end harness");
 
         foreach (var compose in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "infra", "docker"), "docker-compose*.yml"))
             File.ReadAllText(compose).Should().NotContain("orqentra_scheduler", "{0} gains no scheduler identity", Path.GetFileName(compose));

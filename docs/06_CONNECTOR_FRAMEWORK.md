@@ -11276,3 +11276,99 @@ Tenancy sweep (406 passed / 0 failed / 11 env-gated skips) and the SI-1 / SI-2 h
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: SI-4 — scheduler disposable end-to-end.** SI-5 (real-development
 cutover) remains BLOCKED. Polling stays disabled by default.
+
+### SI-4 — scheduler disposable end-to-end (DONE + PUSHED, 2026-10-04; tests / harness / docs only)
+
+**Scope.** A verification slice. It changed NO production source, SQL, grant script, launcher, credential tool,
+appsettings or compose file; it adds `scripts/test-scheduler-e2e-harness.ps1`, the gated suite
+`services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/SchedulerEndToEndRehearsalTests.cs` and documentation. No source
+remediation was required.
+
+**The disposable environment.** A labelled `postgres:16-alpine` container on its own network, published only on
+`127.0.0.1` at an ephemeral port (5432 / 5433 refused by the harness and again by the suite), per-run owner / API secrets
+that are never printed, a local stub Vault (seal-status only), no Kafka (the chosen seam — the authenticated ingest
+dispatch boundary — needs none), no IAM, no Odoo, no ingest. The database is named `orqentra` deliberately: the committed
+launcher verifies the scheduler login with `scheduler-db-credential.ps1 -Action verify-login` and does not forward
+`-AllowNonDevDatabase` to it, so its polling path accepts exactly that name. Disposability is carried by the cluster
+instead: the harness container and label, the ephemeral port, and a per-run marker (`COMMENT ON DATABASE`) that the suite
+checks before it writes any fixture. The fixture owns the whole fleet: the V018 local-development seed connector the
+repository baseline creates is removed with every other connector before each scenario.
+
+**The approved order, unshortened.** F2a → Flyway V001..V042 → `orqentra_scheduler_bootstrap.sql` (posture LOGIN
+NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing, no password) →
+Flyway V043 (recorded exactly once; nothing beyond it) → `orqentra_api` + `orqentra_api_grants.sql` →
+`orqentra_scheduler_grants.sql` (exactly SELECT on `connectors(enabled, id, organization_id, source_system)`; no
+table-level privilege, no write, no other relation; policies exactly `orqentra_scheduler_fleet_select` + `tenant_isolation`)
+→ SI-2 `provision-credential` into a temporary store (SCRAM verifier on the role), `verify-role`, `verify-login` with no
+owner credential, `status -IncludeDatabase` = consistent. The operator's `%USERPROFILE%\.orqentra-pg-scheduler.xml` is
+hashed before and after and never touched.
+
+**The launcher is the configuration path.** `scripts/run-api-local.ps1` runs unmodified, twice, with synthetic fixtures
+(env file, stub Vault, placeholder public key, synthetic service principal) so it never consults the operator's key,
+principal or credential stores. Polling OFF: committed default, `-SchedulerCredentialStoreDir` pointing at a CORRUPT store
+— the launcher never reads it and the child receives no scheduler connection. Polling ON: only the established
+`Odoo__PollingEnabled=true` override; the launcher runs verify-login, loads the credential and sets
+`ConnectionStrings__Scheduler` child-scoped. The "API child" (its `-DotnetCommand` seam) is the rehearsal suite, which
+hosts the PRODUCTION composition in-process (`WebApplicationFactory<Program>`, the registered `OdooSchedulerService`
+included) configured only from that environment. Faked: Vault (`ISecretStore`), the Odoo source (one deterministic
+HTTP-shaped source per tenant, selected by the connector's own configured URL; distinct databases, keys and records), the
+IAM token edge (`IIngestServiceTokenProvider`) and the ingest transport (records organization, connector, record, bearer
+and fence header). Not faked: scheduler authority, leader election, enumeration, tenant hand-off, H1b, D-SI-1, run
+provenance, PostgreSQL. The H1b ownership read is observed through a pass-through recorder over the production
+repository, which is also the deterministic race hook.
+
+**Deterministic ticks without a seam change.** The registered instance verifies its identity at startup and waits out its
+15-second startup delay; the suite ends that loop with the instance's own `StopAsync` and drives the SAME instance with its
+public `InitializeAsync` / `TickAsync`. No timer is waited on, no sleep decides an outcome, no debug endpoint exists.
+
+**What the rehearsal proved** (polling-off 1 / 1, polling-on 12 / 12, no skips):
+- Polling off: status Disabled, ready without a scheduler check, no `orqentra_scheduler` session, no leader lock, an explicit
+  tick of the registered instance is `NotRunning` with no enumeration, no scheduled run, no Polling capability; manual sync
+  runs end to end (`manual` run row, events dispatched).
+- Polling on: Verified; `scheduler_database_verified` and every other readiness check healthy (200); Odoo `polling` for A1
+  and B1, never for Business Central A3; the injected login is `scram-sha-256:orqentra_scheduler`; the API identity is
+  unchanged and still sees no fleet.
+- Request graph: no scope resolves any scheduler authority type; the only scheduler-namespace registration is
+  `SchedulerRuntimeStatus`; no route names a scheduler or fleet; `IConnectorRepository` has no fleet method; a tenant list
+  shows only that tenant.
+- Two replicas, one cycle: exactly one leader; the non-leader enumerates nothing and reaches no H1b, Vault, source or
+  dispatch; the leader's candidates are exactly `(A, A1)`, `(B, B1)` in order, both STARTED; ownership read → Vault →
+  source → dispatch per candidate, sequentially, each under its own organization (no crossover); three authenticated,
+  fenced events with distinct tenant data; run rows `A1|scheduled|success`, `B1|scheduled|success` (one per candidate
+  across both replicas). At every Vault / source / dispatch contact one scheduler session existed, idle, holding the lock,
+  its last statement the leadership check — the same session from A1 through B1; afterwards no lock and no session. A
+  later cycle on the other replica leads, re-runs both as `scheduled` and dispatches nothing twice.
+- D-SI-1 race: A1 enumerated enabled, disabled through `POST /v1/connectors/{id}/disable` before its ownership read →
+  `SKIPPED_BY_ADMISSION` / `connector_disabled`; 0 Vault / source / dispatch / run rows; health unchanged after the
+  operator's disable; B1 unaffected; re-enable through the same API → the next tick admits A1.
+- A not-verified candidate is refused at the ordinary gate (`not_verified`) with nothing after the ownership read; a
+  malicious `ForOrganization(A, B1)` / `(B, A1)` hand-off throws the ordinary not-found with no side effects (manual: 404).
+- Delete-after-enumeration → DISAPPEARED, tick continues; source authentication failure → SOURCE_FAILED for that candidate
+  only (`failed` scheduled run row), tick Completed; a corrupt identity row → INFRASTRUCTURE_FAILED / enumeration and a
+  refused scheduler connection → INFRASTRUCTURE_FAILED / leader_lock, both with zero candidates and zero health change
+  (readiness unhealthy:unreachable and no Polling until a later tick re-verifies); terminating the leader's backend
+  mid-tick → INFRASTRUCTURE_FAILED / leadership, no further candidate (not even its H1b read), no lock, no session;
+  cancellation → Cancelled, no new candidate, the in-flight run terminal, lock released, connection closed, a later tick
+  leads, host shutdown leaves nothing behind.
+- Unusable identity (wrong identity, wrong password, unreachable, missing V043 policy, wrong grants, wrong policy): Refused
+  with the exact closed reason, readiness 503 with only the scheduler check unhealthy, no Polling for Odoo or Business
+  Central, manual traffic served, no tick, no lock, no session of any other identity under the scheduler's name.
+
+**Attribution from the database itself.** After the credential was provisioned the harness turns on statement logging in
+the disposable cluster (`log_statement = all`, prefix with user and application). Every statement of the scheduler pool
+(`application_name = orqentra-scheduler`) ran as `orqentra_scheduler` and was identity, posture, the four-column probe,
+the leader lock / check / unlock or the fleet read (or a driver catalog query); none touched run history, configuration,
+credentials or declarations. The H1b ownership read and the `odoo_sync_runs` inserts ran as `orqentra_api`.
+
+**Non-vacuity.** `-MutationProbes` applies nine production mutations one at a time, rebuilds, reruns the relevant phase
+and restores the bytes (SHA-256 verified): leader lock bypassed; scheduler identity replaced by the API identity; candidate
+carries configuration; tenant hand-off removed; Scheduled → Manual; H1b state eligibility bypassed; D-SI-1 removed;
+Polling=false still builds the identity; Polling advertised without a verified scheduler. All nine caught; 102 / 102
+checks. Secret scan of every output and the database log: no owner / API / scheduler password, DPAPI payload, synthetic
+Vault token / IAM secret / ClickHouse password, fixture source key or connection string.
+
+**Regression.** SI-1 authority harness 200 / 200; SI-2 credential harness 98 / 98; launcher suite 121 / 0 (PASS); SI-3 runtime harness 30 / 30 with `-FullTenancy` (SchedulerRuntimeRlsTests 14 / 14; every real-PostgreSQL Tenancy suite — H1b, D-SI-1, Odoo sync / backfill, Business Central, RLS — 406 passed / 0 failed / 24 env-gated skips on a V043 database); full API aggregate 4272 passed / 0 failed / 478 env-gated skips (465 before + the 13 SI-4 rehearsal tests, which run only as the launcher child). The two static inventories (scheduler scripts; connector-seeding fixtures) now list the SI-4 files.
+
+**Live state (unchanged).** Real development is at V042 with V043 NOT APPLIED; `orqentra_scheduler` and its credential are
+NOT PROVISIONED live; `Odoo:PollingEnabled = false` in every checked-in file; no live tick, connector execution or API
+restart. **SI-5 — scheduler real-development cutover — is NEXT and requires separate explicit authorization.**

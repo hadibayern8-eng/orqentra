@@ -308,7 +308,11 @@ runtime: the fleet is read ONLY through `Connectors/Scheduling` (`PostgresSchedu
 store, eligibility service, executor, dispatcher or resolver and reaches execution only through
 `IOdooConnectorService.SyncNowAsync` with `ConnectorSyncTrigger.Scheduled`; candidates run sequentially under one
 session-level leader lock held for the whole tick. Never add a second `enabled` read, a scheduler-side eligibility check,
-a pooled scheduler connection, or a request-graph path to the scheduler authority.
+a pooled scheduler connection, or a request-graph path to the scheduler authority. **SI-4 (DONE 2026-10-04) rehearsed
+exactly this composition end to end** — the registered `OdooSchedulerService`, configured only by the launcher, against a
+disposable V043 database — without any source change; deterministic ticks use the instance's own `StopAsync` +
+`InitializeAsync` / `TickAsync`. Do not add a debug tick endpoint, a timer seam or a scheduler-specific test hook to
+production code: the public instance methods are the seam.
 
 **`orqentra-api`.** `ConnectorDispatchRegistration.AddIngestServiceTokenAcquisition` binds
 `IamServiceToken` (`IamServiceToken__BaseUrl`, `__ClientId`, `__ClientSecret`) with `ValidateOnStart` —
