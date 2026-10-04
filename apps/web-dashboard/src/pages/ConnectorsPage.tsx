@@ -2,14 +2,15 @@ import { useState } from 'react';
 import {
   tokens,
   Table, TableHeader, TableHeaderCell, TableBody, TableRow, TableCell, TableCellLayout,
-  Text, Badge, Button, Spinner, Tooltip,
+  Text, Badge, Button, Spinner,
 } from '@fluentui/react-components';
 import {
-  AddRegular, ArrowClockwiseRegular,
+  ArrowClockwiseRegular,
   PlugConnectedRegular, SettingsRegular,
 } from '@fluentui/react-icons';
 import { PageHeader } from '@/components/PageHeader';
 import { EmptyState } from '@/components/EmptyState';
+import { AddConnectorDialog } from '@/components/AddConnectorDialog';
 import { ConnectorConfigurationPanel } from '@/components/ConnectorConfigurationPanel';
 import { useConnectorStyles } from '@/components/connectorStyles';
 import { useConnectors } from '@/hooks/useConnectors';
@@ -173,16 +174,10 @@ export function ConnectorsPage() {
 
       <div className={styles.toolbar}>
         <Text className={styles.sectionTitle}>Installed Connectors</Text>
-        {/* Registration is a ConnectorManage route, so it is not part of a non-admin's interface.
-            For an admin the EXISTING disabled state is preserved unchanged: the feature is still
-            unbuilt, and being an admin is not a reason to offer something that does not work. */}
-        {canManage && (
-          <Tooltip content="Connector setup coming soon" relationship="description">
-            <Button appearance="primary" icon={<AddRegular />} disabled>
-              Add Connector
-            </Button>
-          </Tooltip>
-        )}
+        {/* Registration is a ConnectorManage route, so it is not part of a non-admin's interface: the
+            entry point is ABSENT for every other role, not disabled. AF-1: it opens the server-catalog
+            type choice; nothing is created yet. The API remains the authorization boundary. */}
+        {canManage && <AddConnectorDialog />}
       </div>
 
       {loading && (
@@ -198,7 +193,9 @@ export function ConnectorsPage() {
         <EmptyState
           icon={<PlugConnectedRegular style={{ fontSize: 40 }} />}
           heading="No connectors configured yet"
-          body="Connector setup is coming soon. Once available, you'll connect source systems here to start ingesting events into Orqentra."
+          body={canManage
+            ? 'Use Add Connector to connect a source system and start ingesting events into Orqentra.'
+            : 'Connected source systems will appear here once an administrator adds them.'}
         />
       )}
 

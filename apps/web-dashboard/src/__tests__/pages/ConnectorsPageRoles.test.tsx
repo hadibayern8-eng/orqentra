@@ -277,14 +277,14 @@ describe('admin (read + operate + manage)', () => {
   });
 
   /**
-   * Add Connector is an unbuilt feature and ships disabled. Being an admin is a reason to SEE it,
-   * never a reason to enable something that does not work — D3D-C changes authorization visibility
-   * and nothing about feature state.
+   * AF-1: Add Connector is built far enough to be honest — it opens the server-catalog type choice — so for the one
+   * role the backend authorizes (ConnectorManage) it is enabled. Every other role still gets NO control at all.
    */
-  it('sees Add Connector still disabled, because the feature is unbuilt', () => {
+  it('sees Add Connector enabled, with no coming-soon placeholder', () => {
     renderAs('admin');
-    const button = screen.getAllByText('Add Connector')[0].closest('button');
-    expect(button).toBeDisabled();
+    const button = screen.getByRole('button', { name: 'Add Connector' });
+    expect(button).toBeEnabled();
+    expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument();
   });
 });
 

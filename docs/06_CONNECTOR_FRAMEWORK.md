@@ -11801,3 +11801,37 @@ profiles consistent; an inconsistent profile refused), `ProductionCompositionTes
 probes caught and restored byte-identically. Aggregate 4308 passed / 0 failed / 478 env-gated skips.
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-1 — Add Connector entry + type choice.**
+
+### AF-1 — Add Connector entry + type choice (DONE + PUSHED, 2026-10-04; frontend only)
+
+*No backend production, contract, migration, scheduler or live change. Connector Scheduler Identity stays DONE + VERIFIED;
+V043 live + frozen; V044 absent; live Odoo Polling operational with checked-in defaults false.*
+
+- **Entry:** `ConnectorsPage.tsx` renders `<AddConnectorDialog />` only for `canManage` (admin); the hard-disabled
+  placeholder, its "Connector setup coming soon" tooltip and the empty state's "coming soon" text are gone (the empty state
+  now points an admin at Add Connector and tells other roles connectors appear once an administrator adds them).
+  manager / executive / analyst / employee still get NO control.
+- **Catalog client:** `services/connectorTypesApi.ts` → `fetchConnectorTypes()` = the shared `apiGet` of
+  `/v1/connector-types` (bearer token, single-flight refresh, envelope unwrap, `ApiError(status)`); `types/connectorType.ts`
+  mirrors the AC-0 DTOs exactly — pinned by the backend test `ConnectorTypeFrontendContractTests`, which compares the TS
+  interface fields with the DTOs' JSON names.
+- **Dialog:** `components/AddConnectorDialog.tsx` — Fluent v9 `Dialog` with `DialogTrigger` on the entry button and on
+  Close (Fluent's focus trap, Esc, focus return). Title "Add Connector", description "Choose the system you want to
+  connect." The catalog is requested when the dialog opens (one request per open; a stale response after close or a newer
+  attempt is ignored), then: `Spinner` in a `role="status"` region; an empty catalog → "No connector types are currently
+  available."; 403 → the shared not-permitted message, no retry; any other failure → a generic `role="alert"` message with
+  Retry (one click = one GET). A `RadioGroup` offers every returned entry in response order, labelled by `display_name`
+  with a `connector_type` badge; `source_system` is the option value and list key (a TYPE identity only). The selection
+  lives in component state and is cleared on close. There is no create / continue / save action, no input other than the
+  radios, and no event-type, capability or configuration control.
+- **Unchanged:** the connector table (rows keyed by `connector_id`), configuration dialog, Odoo action row, Business
+  Central's generic experience, and every execution action.
+- **Tests:** `AddConnectorDialog.test.tsx` (opening, keyboard, no duplicate dialog / request, exact entries and order,
+  unknown type, single selection, keyboard selection, close clears, loading / empty / error / retry / 403 / 401, Esc and
+  keyboard Close with focus return, late response after close, no text / password / checkbox / combobox / organization
+  control, no storage writes, source guard against registration / configuration / dynamic import / storage / adapter
+  literals); `connectorTypesApi.test.ts`; page tests (entry enabled for admin, empty-state copy, page-level open, two
+  same-source connectors as two rows keyed by `connector_id`); roles tests (admin enabled, four roles absent). 16 / 16
+  mutation probes caught. Fluent dialog focus ENTRY is asserted structurally in jsdom (focus trap engaged) and is part of the AF-5 real-browser closeout; focus RETURN is asserted directly. `GlobalSearch.test.tsx` hangs at clean HEAD too (pre-existing, unrelated to AF-1).
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-2 — Add Connector registration + configuration.**

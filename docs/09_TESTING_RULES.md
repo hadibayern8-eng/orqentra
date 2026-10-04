@@ -1371,3 +1371,24 @@ field becoming user-controlled; a partial creation shown as rolled back.
   a required BC type dropped; the Odoo initial declaration trimmed; an event-type literal in the controller; the Odoo
   descriptor auth set populated (POST tightened — caught by the snapshot); normalization; `Type.GetType` on a source system;
   GET registering a connector; GET calling Vault.
+
+### AF-1 — what was proven and how (2026-10-04)
+
+- The dialog is tested against a deliberately non-production catalog (other names, other order) so a hard-coded adapter list
+  or a re-sort fails; an unknown type must render; the AC-0 wire shape is pinned from the backend side by
+  `ConnectorTypeFrontendContractTests`.
+- Scope is guarded both behaviorally (no textbox / password / checkbox / combobox, no storage writes, no forward action) and
+  structurally (the AF-1 source contains no registration, configuration, dynamic import, storage or adapter literal).
+- Mutation probes (16, all caught, all restored): button left disabled; `canManage` gate removed; manage roles widened to
+  manager; hard-coded catalog; client skipping the GET; an entry dropped; unknown type throwing; dynamic import of
+  `source_system`; two dialogs; failure showing fake choices; a POST; a configuration PUT; a password input; localStorage;
+  an organization-style selector; the table row key switched to `source_system`.
+- **Fluent dialogs in jsdom (finding, 2026-10-04):** Fluent's focus manager (Tabster) moves focus into a modal
+  asynchronously and keeps the surface `aria-hidden` until it does; under a loaded full-suite run that can take seconds or
+  not happen at all in jsdom. AF-1's dialog tests therefore locate the dialog by DOM role (`{ hidden: true }`), assert its
+  accessible structure directly (`aria-modal`, title via `aria-labelledby`, description via `aria-describedby`, the Tabster
+  modalizer `isTrapped`), make every "dialog is gone" check DOM-level, assert focus RETURN (reliable), and use
+  condition-based waits only (`asyncUtilTimeout` 5 s, test timeout 20 s for that file; no fixed delays). Real-browser focus
+  ENTRY is part of the AF-5 browser / accessibility closeout. Verified stable: 8 consecutive full frontend runs, 635 / 635.
+- **Known pre-existing issue:** `src/__tests__/components/GlobalSearch.test.tsx` never completes (reproduced at clean HEAD
+  with AF-1 stashed); the full web-dashboard run is therefore reported per file until it is fixed separately.

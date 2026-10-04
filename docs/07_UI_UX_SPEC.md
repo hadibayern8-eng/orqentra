@@ -202,3 +202,7 @@ Design must precede engineering for every new interface:
   checkboxes (initial selection and locked required types) and every technical default come from `GET /v1/connector-types`.
   The UI shows a single offered value rather than a choice when the catalog offers one, and never asks for anything the
   catalog supplies.
+
+- **AF-1 delivered (2026-10-04):** the Add Connector dialog's first step — the catalog-driven type choice (loading,
+  empty, error with Retry, not-permitted states; single-choice radios in server order; Close / Esc with focus return). It has
+  no forward action yet: registration and configuration arrive with AF-2.

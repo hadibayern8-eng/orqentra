@@ -20,6 +20,18 @@ const historyPage = (runs: ConnectorSyncRun[], hasMore = false) => ({
   runs, hasMore, cursor: hasMore ? 'next-cursor' : null,
 });
 
+// AF-1: the Add Connector type choice reads the server catalog; mocked so no request leaves the test.
+vi.mock('@/services/connectorTypesApi', () => ({
+  fetchConnectorTypes: vi.fn().mockResolvedValue([
+    { source_system: 'catalog_type_one', display_name: 'Catalog Type One', connector_type: 'erp', capabilities: [],
+      auth_methods: [], transport_modes: [], default_polling_interval_sec: null, declarable_event_types: [],
+      required_event_types: [], initial_event_type_definitions: [],
+      registration_defaults: { retry_policy: { max_retries: 0, backoff_strategy: 'linear', dlq_topic: '' },
+        rate_limit_policy: { max_requests_per_minute: 1, burst_ceiling: 1 }, ues_mapping: {}, version: '1',
+        backfill_supported: false, incremental_sync_supported: false } },
+  ]),
+}));
+
 vi.mock('@/hooks/useConnectors', () => ({
   useConnectors: vi.fn(),
 }));
@@ -1179,15 +1191,17 @@ describe('Unconfigured Odoo connector safety', () => {
 // ── Empty-state CTA cleanup ───────────────────────────────────────────────────
 
 describe('Empty-state CTA', () => {
-  it('is not a dead click — Add Connector is disabled with coming-soon messaging', () => {
+  it('points an admin at the now-working Add Connector, with no stale coming-soon text', () => {
     vi.mocked(useConnectors).mockReturnValue({
       connectors: [], loading: false, error: null, reload: mockReload,
     });
     renderPage();
 
-    expect(screen.getByText(/Connector setup is coming soon/i)).toBeInTheDocument();
-    // The only Add Connector affordance is the disabled toolbar button — no enabled dead click.
-    expect(screen.getByRole('button', { name: /add connector/i })).toBeDisabled();
+    expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Use Add Connector to connect a source system/i)).toBeInTheDocument();
+    // The single Add Connector affordance is the toolbar entry point, and it is enabled (AF-1).
+    expect(screen.getAllByRole('button', { name: /add connector/i })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /add connector/i })).toBeEnabled();
   });
 });
 
@@ -1454,5 +1468,38 @@ describe('C+1-D history truncation is honest', () => {
     // The entity breakdown arrived; only the Odoo metadata is missing.
     await waitFor(() => expect(screen.getAllByText('sale.order').length).toBeGreaterThan(0));
     expect(screen.getByTestId('discovery-meta').textContent).toContain('—');
+  });
+});
+
+// ── AF-1: Add Connector entry + type choice ──────────────────────────────────
+
+describe('Add Connector entry (AF-1)', () => {
+  it('opens the catalog-driven type choice from the page, and the connector table stays keyed by connector_id', async () => {
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector], loading: false, error: null, reload: mockReload,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole('button', { name: 'Add Connector' }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(await screen.findByLabelText(/Catalog Type One/)).toBeInTheDocument();
+    expect(screen.getByTestId(`connector-row-${mockConnector.connector_id}`)).toBeInTheDocument();
+  });
+});
+
+describe('connector instance identity', () => {
+  it('two connectors of the same source system render as two rows keyed by connector_id', () => {
+    const second = { ...mockConnector, connector_id: '22222222-0000-0000-0000-000000000002' };
+    vi.mocked(useConnectors).mockReturnValue({
+      connectors: [mockConnector, second], loading: false, error: null, reload: mockReload,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    renderPage();
+
+    expect(screen.getByTestId(`connector-row-${mockConnector.connector_id}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`connector-row-${second.connector_id}`)).toBeInTheDocument();
+    expect(errors.mock.calls.some(c => String(c[0]).includes('same key'))).toBe(false);
+    errors.mockRestore();
   });
 });
