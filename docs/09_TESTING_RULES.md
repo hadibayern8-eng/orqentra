@@ -1416,3 +1416,19 @@ field becoming user-controlled; a partial creation shown as rolled back.
   sessionStorage; editor opened while the Add dialog is still open.
 - **Still pre-existing:** `GlobalSearch.test.tsx` hangs (re-confirmed with a 150 s timeout); the full web-dashboard run is
   reported excluding it — 44 files / 695 tests, 3 consecutive green runs.
+
+### AF-3 — what was proven and how (2026-10-04)
+
+- The server's `configuration_verified` is the only verification authority: a `succeeded` test whose re-read state is not
+  verified must not unlock Discovery; a configuration edit after verification must bring back an unverified VERIFY.
+- Additivity is asserted with object identity (`toBe`): every current declaration object is sent back first, in order, and the
+  added ones are the catalog's own objects; unknown identifiers (including case / whitespace variants) fail closed.
+- One-request rules are asserted with double click / Enter while pending, and unknown outcomes with a settle wait and a
+  request count of one; every test file asserts in `afterEach` that Sync and Backfill were never called.
+- Mutation probes (24 / 24, all restored): auto Test after configuration (dialog and save handler); double Test; Test with a
+  configuration body; failed Test treated as verified; Discovery before verification; Discovery auto-run; double Discovery;
+  auto-declare; dropped declaration; all declarable types added; fabricated unknown type; unknown type silently ignored;
+  re-built definition object; stale wizard declaration instead of a server read; source_system as target; wrong same-source
+  target; declaration PUT retry; Discovery re-run after repair; Sync / Backfill calls; scheduled-polling control; fence field in
+  the PUT; stale verified state kept across a configuration edit.
+- **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the aggregate (reported unexecuted).

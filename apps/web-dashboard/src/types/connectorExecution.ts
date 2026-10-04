@@ -47,11 +47,25 @@ export interface ConnectorDiscoveredEntity {
   field_count: number;
 }
 
+/**
+ * RUNTIME EVENT-TYPE H1c — Discovery's OBSERVATIONAL coverage report (backend ConnectorEventTypeCoverageResponse).
+ *
+ * `status`: covered | incomplete (some producible type is not declared; the next sync is refused until the declaration
+ * is widened) | declaration_unusable | undeterminable. `missing_event_types` is the ordinal-sorted list for `incomplete`
+ * and empty otherwise. Discovery never widens the declaration itself.
+ */
+export interface ConnectorEventTypeCoverage {
+  status: 'covered' | 'incomplete' | 'declaration_unusable' | 'undeterminable' | string;
+  missing_event_types: string[];
+}
+
 export interface ConnectorDiscoveryResult extends ConnectorOperationResponse {
   entities: ConnectorDiscoveredEntity[];
   entities_discovered: number;
   entities_recommended_for_sync: number;
   source_version: string | null;
+  /** Null when no report applies (a failed discovery). */
+  event_type_coverage?: ConnectorEventTypeCoverage | null;
 }
 
 export interface ConnectorSyncExecutionResult extends ConnectorOperationResponse {

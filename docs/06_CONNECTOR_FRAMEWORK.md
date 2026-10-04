@@ -11892,3 +11892,47 @@ defaults false.*
   `ConnectorRegistrationFrontendContractTests`. 31 / 31 mutation probes caught.
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-3 — Add Connector verification + discovery + declaration.**
+
+### AF-3 — Add Connector verification + discovery + declaration (DONE + PUSHED, 2026-10-04; frontend only)
+
+*No backend production, contract, migration, scheduler or live change: Test Connection, Discovery, the connector update,
+declaration / fence semantics, H1 / H1b / H1c, AC-0, registration, configuration and permissions are untouched. Connector
+Scheduler Identity stays DONE + VERIFIED; V043 live + frozen; V044 absent; live Odoo Polling operational with checked-in
+defaults false.*
+
+- **Contracts used (pinned by `ConnectorVerificationFrontendContractTests`):** `POST /v1/connectors/{id}/test-connection`
+  and `POST /v1/connectors/{id}/discovery` (ConnectorOperate; no body; generic `status` succeeded / partially_succeeded /
+  failed / skipped); Discovery's H1c `event_type_coverage { status: covered | incomplete | declaration_unusable |
+  undeterminable, missing_event_types }` (now typed in `types/connectorExecution.ts`); `GET /v1/connectors/{id}/configuration`
+  `configuration_verified` (verified revision == current, nothing pending) as the verification authority; `GET
+  /v1/connectors/{id}` `event_type_definitions` as the current declaration; `PUT /v1/connectors/{id}` (ConnectorManage) as a
+  PARTIAL update — a supplied `event_type_definitions` replaces the set on the server's guarded path (catalog + required
+  validation → 422, current-plan coverage → 409, lost-update guard → 409, audit, fence maintained server-side). No
+  concurrency token exists on the route and none was invented.
+- **Flow:** CONFIGURE save → the editor closes → `components/ConnectorVerificationDialog.tsx` opens (a sibling dialog, after
+  the editor's surface unmounts, one task later; each opening is a fresh instance keyed by an opening counter, so no verified
+  flag survives a configuration edit). Edit configuration reopens the existing editor; saving or closing it returns to a
+  fresh VERIFY. Finish / Esc ends the flow with a truthful notice ("not verified yet" / "Connection verified." + "Discovery
+  completed." / "Discovery was not run." / undeclared-types warning / "Declarations updated."). Never "synced", "polling" or
+  "fully operational".
+- **VERIFY:** reads the configuration on open; Test Connection (only if the catalog entry lists `test_connection`; disabled
+  while the server state is not testable, e.g. recovery) → one request by `connector_id`, no body → list refresh → configuration
+  re-read. Verified only when `configuration_verified` is true; `failed` → "Connection test failed." + the server's message;
+  succeeded-but-not-verified → a "test again" warning; 403 → not-permitted; 401 → session copy; 409 → state copy; 404 → the flow
+  ends ("no longer available", list refreshed); network / 5xx → "result is unknown", state re-read, no retry.
+- **DISCOVERY (optional):** shown only when verified and the entry lists `discovery`; one request by `connector_id`; never
+  auto-run, never re-run automatically. Result summary + coverage: covered → no change; `declaration_unusable` /
+  `undeterminable` → reported, no repair; `incomplete` → the missing list.
+- **DECLARATION REPAIR (explicit):** `connectors/connectorDeclarationRepair.ts` resolves each missing identifier by exact identity
+  to the entry's `declarable_event_types` object — any unknown identifier fails closed (alert, no Declare, nothing read or
+  written). "Declare missing event types" → `services/connectorDeclarationApi.ts`: read the current declaration from the
+  server, merge current (every entry preserved, in order) + missing-not-yet-declared, PUT `{ event_type_definitions }` once.
+  422 → server messages; 409 → "changed at the same time, run Discovery again"; unknown outcome → no re-send, Declare withdrawn
+  until Discovery runs again. Success lists what was added and offers "Run Discovery again" (explicit).
+- **Not in AF-3:** Sync, Backfill, Polling, generic / Business Central row actions (AF-4). **Known limitation until AF-4:**
+  after leaving the Add flow, Test Connection and Discovery stay reachable only through the existing Odoo row actions.
+- **Tests:** `ConnectorVerificationDialog.test.tsx`, `AddConnectorVerificationFlow.test.tsx`,
+  `connectorDeclarationRepair.test.ts`, `connectorDeclarationApi.test.ts`, backend `ConnectorVerificationFrontendContractTests`;
+  AF-2 workflow tests updated (save → VERIFY). 24 / 24 mutation probes caught.
+
+**NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-4 — Capability-driven generic connector actions.**

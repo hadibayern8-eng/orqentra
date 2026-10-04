@@ -214,3 +214,11 @@ Design must precede engineering for every new interface:
   intro explaining it can be finished later from the connector row. Outcome copy never claims a rollback or a verified
   connection; an uncertain Create result tells the user to check the list before trying again. Real-browser focus and
   keyboard closeout of the whole workflow remains AF-5.
+
+- **AF-3 delivered (2026-10-04):** after a successful configuration save the Add flow opens "Verify connector" (a separate
+  dialog): a "Connection" section with a text status ("Configured, not yet tested." / "Connection verified." / "Connection
+  not verified."), an explicit Test Connection button with a `role="status"` pending spinner and `role="alert"` failures,
+  Retry Test Connection and Edit configuration; then an optional "Discovery (optional)" section, a "Event types not yet
+  declared" list (labelled by its heading) and an explicitly named "Declare missing event types" button. Every action is
+  disabled while one is pending; nothing runs on its own. Finish / Esc closes with a truthful notice. Real-browser focus
+  closeout remains AF-5.

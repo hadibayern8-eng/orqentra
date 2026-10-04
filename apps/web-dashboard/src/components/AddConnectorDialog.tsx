@@ -11,6 +11,7 @@ import {
 } from '@/services/connectorRegistrationApi';
 import { buildRegistrationRequest, planRegistration } from '@/connectors/connectorRegistration';
 import { ConnectorConfigurationPanel } from '@/components/ConnectorConfigurationPanel';
+import { ConnectorVerificationDialog, type VerificationSummary } from '@/components/ConnectorVerificationDialog';
 import type { ConnectorType } from '@/types/connectorType';
 
 const useStyles = makeStyles({
@@ -88,20 +89,29 @@ export function AddConnectorDialog({ onConnectorsChanged }: Props) {
 
   // After a 201: the connector this workflow created, by the id the SERVER returned.
   const [createdId, setCreatedId] = useState<string | null>(null);
+  // The catalog ENTRY the connector was registered from: AF-3's only source of capabilities and event definitions.
+  const [createdType, setCreatedType] = useState<ConnectorType | null>(null);
   const [configureOpen, setConfigureOpen] = useState(false);
-  const [configurationSaved, setConfigurationSaved] = useState(false);
+  // Where the editor was opened from: right after Create (closing unsaved ends the flow) or from VERIFY (it returns).
+  const configureOrigin = useRef<'create' | 'verify'>('create');
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  // Each opening of VERIFY is a fresh instance: no verified flag survives a configuration edit.
+  const [verifyKey, setVerifyKey] = useState(0);
   const [notice, setNotice] = useState<{ intent: 'info' | 'warning' | 'success'; text: string } | null>(null);
-  // The configuration editor opens only once the Add dialog's surface has UNMOUNTED — never two modals at once — and
-  // one task later, so the focus manager (Tabster, which tracks modal surfaces through DOM mutations) has processed the
-  // removal of the Add modal before the editor takes focus; otherwise it can treat focus in the editor as focus outside
-  // the active modal and pull it back to the page. A navigation deferral, not a retry: it can never re-send anything.
-  const configureWhenClosed = useRef(false);
+  // The next dialog opens only once the current one's surface has UNMOUNTED — never two modals at once — and one task
+  // later, so the focus manager (Tabster, which tracks modal surfaces through DOM mutations) has processed the removed
+  // modal before the next one takes focus; otherwise it can treat focus in the new dialog as focus outside the active
+  // modal and pull it back to the page. A navigation deferral, not a retry: it can never re-send anything.
+  const nextDialog = useRef<'configure' | 'verify' | null>(null);
   const openTimer = useRef<number | undefined>(undefined);
-  const addSurfaceRef = useCallback((surface: HTMLDivElement | null) => {
-    if (surface === null && configureWhenClosed.current) {
-      configureWhenClosed.current = false;
-      openTimer.current = window.setTimeout(() => setConfigureOpen(true), 0);
-    }
+  const openNextWhenUnmounted = useCallback((surface: HTMLDivElement | null) => {
+    if (surface !== null || nextDialog.current === null) return;
+    const next = nextDialog.current;
+    nextDialog.current = null;
+    openTimer.current = window.setTimeout(() => {
+      if (next === 'configure') setConfigureOpen(true);
+      else { setVerifyKey(k => k + 1); setVerifyOpen(true); }
+    }, 0);
   }, []);
   useEffect(() => () => window.clearTimeout(openTimer.current), []);
 
@@ -174,9 +184,10 @@ export function AddConnectorDialog({ onConnectorsChanged }: Props) {
       // The connector now EXISTS. Everything below is navigation; nothing here can undo the POST.
       onConnectorsChanged?.();
       setCreatedId(created.connector_id);
-      setConfigurationSaved(false);
+      setCreatedType(selectedType);
       setNotice(null);
-      configureWhenClosed.current = true;
+      configureOrigin.current = 'create';
+      nextDialog.current = 'configure';
       closeAddDialog();
     } catch (err) {
       if (err instanceof ConnectorRegistrationRejectedError) {
@@ -212,15 +223,52 @@ export function AddConnectorDialog({ onConnectorsChanged }: Props) {
     }
   }
 
+  /** The editor was closed WITHOUT a save in this opening. */
   function closeConfiguration() {
+    if (configureOrigin.current === 'verify') {
+      // Back to VERIFY, which re-reads the server's state.
+      nextDialog.current = 'verify';
+      setConfigureOpen(false);
+      return;
+    }
     setConfigureOpen(false);
-    setNotice(configurationSaved
-      ? {
-        intent: 'success',
-        text: 'The connector was created and its configuration saved. It has not been tested; ' +
-          'you can manage it from its connector row.',
-      }
-      : { intent: 'info', text: 'The connector was created. You can finish configuration from its connector row.' });
+    setNotice({ intent: 'info', text: 'The connector was created. You can finish configuration from its connector row.' });
+  }
+
+  /** A configuration save succeeded: the editor closes and VERIFY opens — never a test on the user's behalf. */
+  function configurationSaved() {
+    onConnectorsChanged?.();
+    nextDialog.current = 'verify';
+    setConfigureOpen(false);
+  }
+
+  function editConfigurationFromVerify() {
+    configureOrigin.current = 'verify';
+    nextDialog.current = 'configure';
+    setVerifyOpen(false);
+  }
+
+  function finishVerification(summary: VerificationSummary) {
+    setVerifyOpen(false);
+    if (!summary.verified) {
+      setNotice({ intent: 'info', text: 'The connector was created and configured. Its connection is not verified yet.' });
+      return;
+    }
+    const parts = ['Connection verified.'];
+    if (!summary.discoveryCompleted) parts.push('Discovery was not run.');
+    else if (summary.undeclaredMissing) {
+      parts.push('Discovery reported event types that are not declared yet; syncs are refused until they are declared.');
+    } else parts.push('Discovery completed.');
+    if (summary.declarationsAdded.length > 0) parts.push('Declarations updated.');
+    setNotice({ intent: summary.undeclaredMissing ? 'warning' : 'success', text: parts.join(' ') });
+  }
+
+  function connectorGone() {
+    nextDialog.current = null;
+    setVerifyOpen(false);
+    setConfigureOpen(false);
+    onConnectorsChanged?.();
+    setNotice({ intent: 'warning', text: 'This connector is no longer available.' });
   }
 
   const reviewBlocked = !draft || !draft.ok || createRefused;
@@ -253,7 +301,7 @@ export function AddConnectorDialog({ onConnectorsChanged }: Props) {
             Add Connector
           </Button>
         </DialogTrigger>
-        <DialogSurface ref={addSurfaceRef} className={styles.surface} aria-describedby="add-connector-description">
+        <DialogSurface ref={openNextWhenUnmounted} className={styles.surface} aria-describedby="add-connector-description">
           <DialogBody>
             <DialogTitle>Add Connector</DialogTitle>
             <DialogContent className={styles.content}>
@@ -485,8 +533,24 @@ export function AddConnectorDialog({ onConnectorsChanged }: Props) {
           open={configureOpen}
           hideTrigger
           intro="The connector was created. Enter its configuration now, or close and finish later from its connector row."
+          surfaceRef={openNextWhenUnmounted}
           onOpenChange={o => { if (!o) closeConfiguration(); }}
-          onSaved={() => { setConfigurationSaved(true); onConnectorsChanged?.(); }}
+          onSaved={configurationSaved}
+        />
+      )}
+
+      {/* AF-3 → VERIFY → optional DISCOVERY → explicit DECLARATION REPAIR, for the same returned connector_id. */}
+      {createdId && createdType && (
+        <ConnectorVerificationDialog
+          key={`${createdId}:${verifyKey}`}
+          connectorId={createdId}
+          connectorType={createdType}
+          open={verifyOpen}
+          surfaceRef={openNextWhenUnmounted}
+          onFinish={finishVerification}
+          onEditConfiguration={editConfigurationFromVerify}
+          onGone={connectorGone}
+          onConnectorsChanged={onConnectorsChanged}
         />
       )}
 

@@ -50,7 +50,7 @@ export function businessCentralLikeType(): ConnectorType {
     source_system: 'dynamics365_business_central',
     display_name: 'Microsoft Dynamics 365 Business Central',
     connector_type: 'erp',
-    capabilities: ['test_connection', 'sync', 'incremental_sync'],
+    capabilities: ['discovery', 'incremental_sync', 'sync', 'test_connection'],
     auth_methods: ['oauth2'],
     transport_modes: ['polling'],
     default_polling_interval_sec: 300,

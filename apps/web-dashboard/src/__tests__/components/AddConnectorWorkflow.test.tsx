@@ -407,7 +407,7 @@ describe('AF-2 — create success → existing configuration editor', () => {
     expect(screen.queryByText(/Verified|Connected|Ready to sync/)).not.toBeInTheDocument();
   });
 
-  it('save → one coordinated PUT for that id with If-Match and the secret action; secret dropped; list refreshed again', async () => {
+  it('save → one coordinated PUT for that id with If-Match and the secret action; secret dropped; list refreshed; VERIFY opens', async () => {
     registerConnector.mockResolvedValue(createdConnector(ID_A, 'odoo'));
     const user = userEvent.setup();
     renderWorkflow();
@@ -418,7 +418,8 @@ describe('AF-2 — create success → existing configuration editor', () => {
     await typeInto(user, screen.getByTestId('secret-input-api_key'), SECRET);
     await user.click(screen.getByTestId('config-save'));
 
-    await screen.findByTestId('config-save-success');
+    // AF-3: a successful save closes the editor and opens VERIFY (a separate dialog) — no test is run for the user.
+    await screen.findByTestId('verify-section');
     expect(configApi.saveConfiguration).toHaveBeenCalledTimes(1);
     expect(configApi.saveConfiguration).toHaveBeenCalledWith(ID_A, `"cfg-1:0:${ID_A}"`, {
       schema_version: 1,
@@ -429,11 +430,12 @@ describe('AF-2 — create success → existing configuration editor', () => {
     expect(screen.queryByTestId('secret-input-api_key')).not.toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain(SECRET);
 
-    await user.click(within(dialogs()[0]).getByRole('button', { name: 'Close', hidden: true }));
+    await waitFor(() => expect(dialogs()).toHaveLength(1));
+    await user.click(screen.getByTestId('verify-finish'));
     await waitFor(() => expect(dialogs()).toHaveLength(0));
     const notice = screen.getByTestId('add-connector-notice');
-    expect(notice).toHaveTextContent('The connector was created and its configuration saved. It has not been tested');
-    expect(notice).not.toHaveTextContent(/verified|connected|ready/i);
+    expect(notice).toHaveTextContent('The connector was created and configured. Its connection is not verified yet.');
+    expect(notice).not.toHaveTextContent(/connection verified|connected|ready/i);
     expect(registerConnector).toHaveBeenCalledTimes(1);
   });
 
@@ -493,7 +495,7 @@ describe('AF-2 — create success → existing configuration editor', () => {
     await user.click(await screen.findByTestId('secret-set-api_key'));
     await typeInto(user, screen.getByTestId('secret-input-api_key'), SECRET);
     await user.click(screen.getByTestId('config-save'));
-    await screen.findByTestId('config-save-success');
+    await screen.findByTestId('verify-section');
 
     expect(setItem).not.toHaveBeenCalled();
     expect(pushState).not.toHaveBeenCalled();
@@ -527,7 +529,7 @@ describe('AF-2 — create success → existing configuration editor', () => {
 
     await typeInto(user, await screen.findByTestId('config-input-url'), 'https://second.example.test');
     await user.click(screen.getByTestId('config-save'));
-    await screen.findByTestId('config-save-success');
+    await screen.findByTestId('verify-section');
     expect(vi.mocked(configApi.saveConfiguration).mock.calls.map(c => c[0])).toEqual([ID_B]);
     expect(registerConnector).toHaveBeenCalledTimes(2);
   });
@@ -576,7 +578,7 @@ describe('AF-2 — source guards', () => {
     for (const file of FILES) {
       const text = code(file);
       expect(text, file).not.toMatch(/DELETE|deleteConnector|rollback|rolled back|undo/i);
-      expect(text, file).not.toMatch(/test-connection|testConnector|discovery|syncConnector|\/sync\b|backfillConnector|\/backfill|\/capabilities|executionApi/i);
+      expect(text, file).not.toMatch(/test-connection|testConnector|runConnectorDiscovery|syncConnector|\/sync\b|backfillConnector|\/backfill|\/capabilities|executionApi/i);
     }
   });
 
@@ -588,8 +590,9 @@ describe('AF-2 — source guards', () => {
     expect(dialog.match(/registerConnector\(/g)).toHaveLength(1);
     expect(dialog).not.toMatch(/setInterval/);
     // The one timer opens the configuration editor (a navigation deferral); it can never re-send a registration.
+    // The one timer opens the NEXT dialog (configure / verify) after the previous surface unmounts — navigation only.
     expect(dialog.match(/setTimeout\(/g)).toHaveLength(1);
-    expect(dialog).toMatch(/window\.setTimeout\(\(\) => setConfigureOpen\(true\), 0\)/);
+    expect(dialog).toMatch(/openTimer\.current = window\.setTimeout\(\(\) => \{\n\s+if \(next === 'configure'\) setConfigureOpen\(true\);\n\s+else \{ setVerifyKey\(k => k \+ 1\); setVerifyOpen\(true\); \}\n\s+\}, 0\);/);
   });
 
   it('never identifies a created connector by source_system — only the returned connector_id', () => {

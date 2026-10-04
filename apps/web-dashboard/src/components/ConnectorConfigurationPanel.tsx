@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type Ref } from 'react';
 import {
   makeStyles, tokens,
   Dialog, DialogTrigger, DialogSurface, DialogTitle, DialogBody,
@@ -67,6 +67,8 @@ interface Props {
   hideTrigger?: boolean;
   /** A caller-supplied, non-sensitive note shown at the top of the editor. */
   intro?: string;
+  /** AF-3 — lets a controlling caller observe when the editor's surface unmounts (to sequence the next dialog). */
+  surfaceRef?: Ref<HTMLDivElement>;
 }
 
 /** A secret field's pending intent plus, for `set` only, the value the user just typed. */
@@ -76,7 +78,7 @@ interface SecretDraft {
 }
 
 export function ConnectorConfigurationPanel({
-  connectorId, onSaved, open: controlledOpen, onOpenChange, hideTrigger = false, intro,
+  connectorId, onSaved, open: controlledOpen, onOpenChange, hideTrigger = false, intro, surfaceRef,
 }: Props) {
   const styles = useStyles();
 
@@ -388,7 +390,7 @@ export function ConnectorConfigurationPanel({
   }
 
   const surface = (
-    <DialogSurface>
+    <DialogSurface ref={surfaceRef}>
       <DialogBody>
         <DialogTitle>Connector configuration</DialogTitle>
         <DialogContent>

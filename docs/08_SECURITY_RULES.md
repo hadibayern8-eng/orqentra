@@ -1326,3 +1326,10 @@ trigger is a guard nobody knows still works.
   the URL, history or logs — tested). Registration is never auto-retried (no idempotency key exists); an uncertain result is
   shown as uncertain. No client-side delete or rollback exists. `ConnectorManage` remains the boundary; the flow renders only
   for `canManage`.
+
+- **AF-3 Add Connector verification (2026-10-04).** Test Connection and Discovery send no body — they use the
+  configuration and secrets the server already holds; nothing from browser state is re-sent. The declaration repair sends only
+  `event_type_definitions` built from the server's current declaration plus the catalog's own definitions; it never sends a
+  fence generation, an organization or `credential_ref`, and an unknown event type fails closed. No mutation is retried
+  automatically; ambiguous outcomes re-read server state. Authorization stays server-side (ConnectorOperate for Test /
+  Discovery, ConnectorManage for the update).
