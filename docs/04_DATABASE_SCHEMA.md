@@ -643,12 +643,13 @@ is no `orqentra_resolve` role. **No extension beyond `pgcrypto`** (V001); pg_trg
 | Exact source identity lookup | NO: the key lacks `connector_id` (multi-instance invariant) and the source model (per-model Odoo ids) | **yes** |
 | Many aliases / many source systems per canonical | yes (FK many-to-one) | — |
 | Fuzzy candidate search | NO: no normalized key, no trigram index, no extension | **yes** |
-| Proposal deduplication (unordered pair) | NO | **yes** (partial unique index) |
+| Proposal deduplication (unordered pair + evidence) and evidence-versioned rejection suppression | NO | **yes** (`evidence_fingerprint` + two UNIQUE indexes) |
 | Approval / rejection | partial: no `superseded`, no consistency CHECK | **yes** |
 | Canonical retirement on merge / historical resolution | NO: no status / `merged_into_id` | **yes** |
 | Concurrent / redelivered creation | the unique key exists but is the wrong key | **yes** (new unique key) |
 | Tenant isolation | RLS + FORCE: yes. Cross-tenant references are possible at the FK level (single-column FKs) | **yes** (composite FKs) |
-| ERP entity types | NO: the CHECK vocabulary has no customer / vendor / product class | **yes** (after D-S13-2) |
+| ERP entity types | NO: the CHECK vocabulary has no customer / vendor / product class | **yes**: D-S13-2 APPROVED adds `party`, `product` |
+| Evidence-change detection per alias | NO | **yes** (`subject_evidence_digest`) |
 
 ### Decision: **FUTURE V044 REQUIRED**
 
@@ -661,22 +662,38 @@ Intended responsibilities only. No SQL is written here, and V044 must not be cre
    'active' CHECK IN ('active','merged')`, `merged_into_id TEXT NULL`, `merged_at TIMESTAMPTZ NULL`. A consistency CHECK
    (`merged` ⇔ both merge columns set) and `merged_into_id <> id`. An id format CHECK `^ent_` + lowercase UUID, so
    `ent_proposed_*` can never enter. A unique `(organization_id, id)` as the composite FK target, and a composite FK
-   `(organization_id, merged_into_id)` → it. The `type` CHECK is replaced by the vocabulary approved under D-S13-2
-   (recommended: existing five + `party`, `product`).
+   `(organization_id, merged_into_id)` → it. The `type` CHECK is replaced by the **approved D-S13-2 vocabulary**:
+   `equipment`, `team`, `location`, `system`, `person`, `party`, `product`.
 3. `entity_aliases`: add `connector_id UUID NOT NULL` with composite FK `(organization_id, connector_id)` →
    `connectors(organization_id, id)` (the V038 unique index already exists). Add `source_model TEXT NOT NULL`,
    `founding_canonical_id TEXT NOT NULL` (immutable history) and `link_method TEXT NOT NULL CHECK IN
    ('created','auto_linked')`, with non-empty / length CHECKs on `source_model` and `source_id`. Replace the `canonical_id` FK
    with composite `(organization_id, canonical_id)` → `entity_canonical(organization_id, id)`, and add the same for
    `founding_canonical_id`. Drop `uq_entity_alias_source` and the redundant `idx_entity_aliases_source`. Add **UNIQUE
-   `(organization_id, connector_id, source_model, source_id)`**.
+   `(organization_id, connector_id, source_model, source_id)`**. Add `subject_evidence_digest TEXT NOT NULL` with CHECK
+   `^v[1-9][0-9]*:[0-9a-f]{64}$`: the per-alias last-evaluated evidence marker (`docs/03` D-S13-16.4). It is never
+   identity and never suppression authority.
 4. `entity_merge_proposals`: composite FKs for both entity columns. Status CHECK adds `superseded`. Add `evidence_type TEXT
    NOT NULL DEFAULT 'name_similarity' CHECK IN ('name_similarity')`. Consistency CHECKs: `pending` ⇔ `reviewed_at IS NULL`;
-   `approved`/`rejected` ⇒ `reviewed_by IS NOT NULL`. A partial **UNIQUE** index on `(organization_id,
-   LEAST(source_entity_id, target_entity_id), GREATEST(…)) WHERE status = 'pending'`, plus a non-unique index on the same
-   pair expression (the rejected-pair check).
-5. `CREATE EXTENSION pg_trgm` (D-S13-12, operator approval). GIN `(name_key gin_trgm_ops)` and btree
-   `(organization_id, type, status)` on `entity_canonical`.
+   `approved`/`rejected` ⇒ `reviewed_by IS NOT NULL`. **Evidence (frozen by the 2026-10-05 closeout, D-S13-16):**
+   - `evidence_fingerprint TEXT NOT NULL` with CHECK `^v[1-9][0-9]*:[0-9a-f]{64}$`. This is the single chosen
+     representation: the policy version as a readable prefix, plus the SHA-256 of the versioned, tenant- and pair-bound
+     tuple. There is no separate policy-version column and no stored pair columns; the pair is an index expression.
+   - `origin TEXT NOT NULL CHECK IN ('canonical_birth','evidence_change')`, for explainability.
+   - **U1** UNIQUE `(organization_id, LEAST(source_entity_id COLLATE "C", target_entity_id COLLATE "C"),
+     GREATEST(… COLLATE "C"), evidence_fingerprint)` over **all statuses**: deduplication plus same-evidence suppression.
+     It also serves the suppression lookup, so no separate non-unique pair index is needed.
+   - **U2** partial UNIQUE `(organization_id, LEAST(…), GREATEST(…)) WHERE status = 'pending'`: at most one open
+     recommendation per pair.
+   - A `BEFORE UPDATE` guard trigger (plain, not SECURITY DEFINER, owned by the migration identity; the V042 immutability-
+     guard precedent) refuses any update to a row whose current status is terminal, and any change to the pair, evidence,
+     score, origin or `proposed_by` columns. Terminal operator decisions are immutable in the database, not only by
+     convention.
+   - The earlier "pending-only partial unique + non-unique rejected-pair index" design is superseded by U1 + U2.
+5. **pg_trgm (D-S13-12 APPROVED, 2026-10-05; not installed anywhere):** `CREATE EXTENSION IF NOT EXISTS pg_trgm` (the V001
+   extension precedent), then a fail-closed assertion that it is installed. GIN `(name_key gin_trgm_ops)` and btree
+   `(organization_id, type, status)` on `entity_canonical`. The extension serves **candidate retrieval / bounding only**
+   (`LIMIT 50`). The final score is Jaro-Winkler, computed in resolve.
 6. **No GRANT, no role, no policy change.** `tenant_isolation` (FOR ALL, PUBLIC) already covers any runtime role, and
    ENABLE / FORCE stay. Roles and grants live in operator scripts, as every runtime identity does.
 
@@ -684,7 +701,7 @@ Intended responsibilities only. No SQL is written here, and V044 must not be cre
 
 | Service | Role | Posture | Approved privileges |
 |---|---|---|---|
-| `orqentra-resolve` | **`orqentra_resolve` (NEW, S13-2)** | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing; created by an operator bootstrap that refuses any other posture | `CONNECT`, `USAGE` on `public`; column-scoped `SELECT` + `INSERT` on `entity_canonical`, `entity_aliases`, `entity_merge_proposals` (only the columns the resolver reads or writes). **No UPDATE, DELETE, TRUNCATE, REFERENCES; no other table** (FK checks run as the owner, so `connectors` is not granted) |
+| `orqentra-resolve` | **`orqentra_resolve` (NEW, S13-2)** | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing; created by an operator bootstrap that refuses any other posture | `CONNECT`, `USAGE` on `public`; column-scoped `SELECT` + `INSERT` on `entity_canonical`, `entity_aliases`, `entity_merge_proposals` (only the columns the resolver reads or writes), plus **exactly one UPDATE: `UPDATE (subject_evidence_digest)` on `entity_aliases`** (the conditional marker update of D-S13-16.7). **No UPDATE on proposals or canonicals, no other UPDATE, no DELETE, TRUNCATE or REFERENCES; no other table** (FK checks run as the owner, so `connectors` is not granted). Its proposal inserts use `ON CONFLICT DO NOTHING`, which needs no SELECT on the conflict target |
 | `orqentra-api` | `orqentra_api` (existing) | unchanged | adds `SELECT` on all three entity tables; `UPDATE (status, reviewed_by, reviewed_at)` on `entity_merge_proposals`; `UPDATE (canonical_id)` on `entity_aliases`; `UPDATE (status, merged_into_id, merged_at)` on `entity_canonical`. **No INSERT / DELETE** on entity tables (the API never creates or deletes entities in v1). `audit_log` INSERT already granted |
 
 Every resolver and API transaction sets `set_config('app.current_organization_id', <verified org>, true)` first. No
@@ -694,7 +711,7 @@ SECURITY DEFINER, no BYPASSRLS, no new policy.
 
 ```
 orqentra:entity:src:{org_id}:{connector_id}:{sha256hex(source_model + U+0000 + source_id)}
-    → {"v":1,"canonical_id","type","name"}   TTL 300 s (ENTITY_CACHE_TTL_SEC), positive entries only
+    → {"v":1,"canonical_id","type","name","subject_evidence_digest"}   TTL 300 s (ENTITY_CACHE_TTL_SEC), positive entries only
 ```
 
 This replaces today's `entity:{org}:{source_system}:{source_raw}`, which puts raw display text in a key. Redis is never the

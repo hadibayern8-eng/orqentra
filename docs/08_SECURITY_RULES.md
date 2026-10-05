@@ -1348,8 +1348,10 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   organization is the **verified envelope organization** (header == body). The API's is the **validated JWT**. Neither ever
   comes from a body field.
 - **Resolver identity `orqentra_resolve`** (new, S13-2): LOGIN NOSUPERUSER **NOBYPASSRLS** NOCREATEDB NOCREATEROLE
-  NOREPLICATION NOINHERIT, no membership, owns nothing. Column-scoped SELECT + INSERT on the three entity tables only. No
-  UPDATE (it cannot approve, reject, retire or re-point anything), no DELETE / TRUNCATE, no schema CREATE, no other table.
+  NOREPLICATION NOINHERIT, no membership, owns nothing. Column-scoped SELECT + INSERT on the three entity tables only,
+  plus exactly one column-scoped `UPDATE (subject_evidence_digest)` on `entity_aliases` (the evidence marker; corrected by
+  the 2026-10-05 closeout). It has no other UPDATE, so it cannot approve, reject, supersede, retire or re-point anything,
+  and it cannot touch a proposal after inserting it. No DELETE / TRUNCATE, no schema CREATE, no other table.
   It is created by an operator bootstrap that refuses any other posture, and granted by a declarative, idempotent operator
   script that refuses a SUPERUSER / BYPASSRLS target (the `orqentra_validate` / `orqentra_scheduler` precedent). No
   SECURITY DEFINER function and no role-scoped policy are needed.
@@ -1370,4 +1372,22 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   store identifiers, not names. GDPR deletion of the registry is part of the existing tenant-offboarding deletion and is
   not redesigned here.
 - **Secrets / connectors:** unaffected. The registry never reads Vault or connector credentials. The connector model
-  changes only through slice S13-1 (two catalog-owned payload carriers), which is separately authorized.
+  changes only through slice S13-1 (two catalog-owned payload carriers, approved mapping `res.partner` → `party`,
+  `product.template` → `product`), which is separately authorized.
+- **Evidence fingerprints (D-S13-16; closeout 2026-10-05).**
+  - `entity_merge_proposals.evidence_fingerprint` and `entity_aliases.subject_evidence_digest` store only
+    `v<policy>:<SHA-256 hex>`. The hashed material is a versioned, length-prefixed tuple that always contains the tenant
+    UUID and non-public random identifiers. It never contains raw payload, `source_raw`, connector configuration,
+    secrets or vendor responses.
+  - No raw or normalized name is persisted as fingerprint material outside the existing canonical `name` / `name_key`
+    columns.
+  - Unkeyed SHA-256 is a deliberate, recorded choice. The threat analysis is in `docs/03` D-S13-16.5: dictionary attacks
+    are infeasible without those identifiers, and the only residual is same-database confirmation of a renamed name. HMAC
+    was rejected because it would add a new runtime secret.
+  - Fingerprints, digests and their inputs never appear in logs (any level), API responses, Kafka, the DLQ or
+    `audit_log`.
+- **Operator decisions are immutable.** Approved, rejected and superseded proposals are never edited back to pending and
+  never deleted. The reviewer and review time are never overwritten, and a future V044 guard trigger enforces this in the
+  database. Rejection suppression is evidence-versioned: it is neither permanent nor reopened by mere redelivery.
+- **RLS unchanged:** `tenant_isolation` with ENABLE + FORCE on all entity tables, no new policy, no BYPASSRLS, no SECURITY
+  DEFINER. pg_trgm (D-S13-12, approved for the future V044) adds an extension and indexes, not an authority path.

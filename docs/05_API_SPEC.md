@@ -481,7 +481,7 @@ canonical type is immutable in v1). No other route is added; aliases are embedde
 |---|---|---|---|---|---|
 | `GET /v1/entities` | EntityRead | query `type?` (vocabulary), `status?` (`active` default \| `merged`), `q?` (1–100 chars, normalized by the existing parity-pinned `Organizations/CompanyName.cs` normalizer and matched as a substring of `name_key` through the trigram index; never compared to raw names), `limit?` 1–100 (default 50), `cursor?` (opaque) | `items[]: {id, name, type, status, alias_count, source_systems[], created_at}`, `next_cursor` | none | — |
 | `GET /v1/entities/{entity_id}` | EntityRead | path id (pattern) | `{id, name, type, status, merged_into_id?, merged_at?, created_at, aliases[] (≤200, of the entity and everything merged into it): {connector_id, source_system, source_model, source_id, link_method, confidence_score, created_at}, alias_count, aliases_truncated, pending_proposal_count}` | none | — |
-| `GET /v1/entities/proposals` | EntityRead | `status?` (`pending` default \| `approved` \| `rejected` \| `superseded`), `limit?`, `cursor?` | `items[]: {id, status, confidence_score, evidence_type, created_at, reviewed_at?, reviewed_by?, stale, source: EntitySummary, target: EntitySummary}`. `EntitySummary = {id, name, type, status, alias_count, source_systems[]}` | none | — |
+| `GET /v1/entities/proposals` | EntityRead | `status?` (`pending` default \| `approved` \| `rejected` \| `superseded`), `limit?`, `cursor?` | `items[]: {id, status, origin (`canonical_birth` \| `evidence_change`), confidence_score, evidence_type, created_at, reviewed_at?, reviewed_by?, stale, source: EntitySummary, target: EntitySummary}`. `EntitySummary = {id, name, type, status, alias_count, source_systems[]}` | none | — |
 | `POST /v1/entities/proposals/{proposal_id}/approve` | EntityManage | no body (a body is 400) | `{proposal_id, status:'approved', survivor_entity_id, retired_entity_id}` | the merge transaction (`docs/03` D-S13-8) + audit, in one PostgreSQL transaction | `FOR UPDATE` on the proposal; non-pending or retired / type-mismatched entity → **409 `ENTITY_MERGE_CONFLICT`** |
 | `POST /v1/entities/proposals/{proposal_id}/reject` | EntityManage | no body | `{proposal_id, status:'rejected'}` | status + audit, one transaction | non-pending → **409 `ENTITY_MERGE_CONFLICT`** |
 
@@ -503,6 +503,14 @@ Rules:
 - **Safe errors:** no SQL text, no entity name or source id in any error message.
 - **Side effects:** only approve / reject mutate; GETs never touch Redis or Kafka. No route creates an entity: creation is
   the resolver's alone.
+
+**Proposal semantics visible through the API (closeout 2026-10-05, `docs/03` D-S13-16).**
+
+- A pair can have several historical rows, at most one `pending` and at most one per effective evidence version.
+- A rejected pair can reappear as a new pending row (`origin = 'evidence_change'`) only after its matching evidence
+  materially changes and the new match is again in the proposal band. Redelivery and message identity never reopen it.
+- `superseded` means another approved merge retired one of the entities. Newer evidence never supersedes.
+- Terminal rows are immutable. `evidence_fingerprint` and the alias evidence digest are **not** exposed by any route.
 
 **Policies (RBAC).** These are two new surface policy NAMES over the unchanged V028 role vocabulary, following the
 `ConnectorAuthorization` pattern (an explicit role set, no rank arithmetic, `platform_role` never a tenant bypass):

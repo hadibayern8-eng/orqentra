@@ -572,7 +572,8 @@ counter reset. Both directions are enforced structurally.
 
 **Status: DESIGN ONLY.** Build Order Step 13 (`docs/02_BUILD_ORDER.md`, unchanged) is the current named frontier
 (operator selection "Option A", 2026-10-05). This section is the authoritative design for its registry / alias / proposal
-part. Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
+part. **Operator decisions D-S13-2 (vocabulary) and D-S13-12 (pg_trgm) were APPROVED on 2026-10-05**, and the
+evidence-versioned proposal design (D-S13-16) is frozen. Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder, and **V044 does not exist**. **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
@@ -630,10 +631,12 @@ enough for entity typing, entity eligibility or name-based fuzzy matching.
 1. **Catalog-owned entity subject.** Each adapter declares, per source model, an entity class from the approved
    vocabulary (D-S13-2) or *none*. The declaration is keyed by source model, NOT by event type: `res.partner` emits
    customer / vendor / partner snapshot types for the same record, and the entity class must not flip with the event type.
-   Recommended initial map (approved with S13-1): Odoo `res.partner` → `party`; Odoo `product.template` → `product`;
-   every other Odoo model → *none*. **Odoo `product.product` → *none* in v1.** Variants share their template's name and
-   would otherwise produce one proposal per variant; variant-level identity is deferred. Business Central `salesOrders` and
-   `itemLedgerEntries` → *none* (unchanged adapter).
+   **Approved map (D-S13-2, 2026-10-05):** Odoo `res.partner` → `party`; Odoo `product.template` → `product`. Every other
+   Odoo model gets *none*, meaning no entity-subject carriers, unless a separate approval says otherwise. **Odoo
+   `product.product` → *none*.** Variants share their template's name and would otherwise produce one proposal per variant;
+   variant-level identity is deferred. Business Central `salesOrders` and `itemLedgerEntries` → *none*: there is no
+   Business Central mapping under S13-1 and the adapter is unchanged. This mapping must not be widened without a new
+   decision.
 2. **Two new adapter-stamped carriers, only on entity-eligible events:** `payload._source_entity_type` (the catalog class)
    and `payload._source_entity_name` (the record's plain display name, without the `source_raw` prefix). These sit next to
    the existing `_source_record_model` / `_source_record_id`. They follow the `_category` / `_source_event_type` precedent:
@@ -651,16 +654,19 @@ tenant's. Adding carriers changes the payload bytes that ingest hashes into `sou
 that one-time key change for re-emitted unchanged records (validate dedup TTL 3600 s; ClickHouse converges on `event_id`
 only).
 
-### D-S13-2 — Entity type vocabulary (OPERATOR DECISION REQUIRED before S13-1 / S13-2)
+### D-S13-2 — Entity type vocabulary — **APPROVED (operator, 2026-10-05)**
 
 The V008 CHECK allows `equipment, team, location, system, person`. That is the only persisted vocabulary, and the UES
 `entities[].type` is a free string whose examples repeat it. **None of these fits an ERP customer / vendor company or a
 product.** Mapping partners to `person` would be wrong for companies, and it would let fuzzy matching compare customer
 companies against employee people.
 
-Recommendation, pending approval: extend the CHECK with exactly **`party`** (an external business party — customer, vendor
-or contact, company or individual; Odoo exposes no reliable company/individual split in the fetched fields) and
-**`product`**. `unknown` is **NOT** a persisted type. Rules: the type is **catalog-owned** (never resolver-derived and never
+**Approved vocabulary:** `equipment`, `team`, `location`, `system`, `person` (retained) plus **`party`** (an external
+business party — customer, vendor or contact, company or individual; Odoo exposes no reliable company/individual split in
+the fetched fields) and **`product`**. There is **no** customer/vendor split, **no** `company` type and no free-form adapter
+string. Ownership: the vocabulary is platform-owned, and the future V044 CHECK enforces it. Each adapter's catalog maps
+source models onto it. A future adapter must map to this vocabulary or obtain a separate vocabulary decision.
+`unknown` is **NOT** a persisted type. Rules: the type is **catalog-owned** (never resolver-derived and never
 guessed from names); a canonical entity's type is **immutable** in v1; **fuzzy matching never crosses types**; a merge
 requires equal types. If an exact hit's registry type differs from the event's carrier type (catalog drift), the registry
 type wins and the mismatch is logged with the closed code `entity_type_drift`.
@@ -692,13 +698,17 @@ For each structurally verified validated event:
    `entity_resolution_status` **omitted**, no Redis or PostgreSQL entity call, closed log code `no_entity_subject` or
    `entity_subject_invalid`.
 2. **Cache.** `GET orqentra:entity:src:{org}:{connector_id}:{sha256hex(source_model + U+0000 + source_id)}`. A
-   well-formed hit becomes **exact** (status `resolved`). A malformed or corrupt value counts as a miss and is overwritten
-   later; this closes the carried JSON-parse livelock. A Redis error also counts as a miss (logged `entity_cache_unavailable`)
+   well-formed hit becomes **exact** (status `resolved`). The cached value also carries the alias's
+   `subject_evidence_digest` (D-S13-16). If the digest computed from this event differs, the event takes step 3 in order to
+   run the evidence-change re-evaluation. A malformed or corrupt value counts as a miss and is overwritten later; this
+   closes the carried JSON-parse livelock. A Redis error also counts as a miss (logged `entity_cache_unavailable`)
    and falls through to PostgreSQL. **Negative caching is forbidden.**
 3. **PostgreSQL exact lookup**, in one transaction as `orqentra_resolve` with
    `set_config('app.current_organization_id', org, true)`. The alias is looked up by the unique key and joined to its
    canonical. If the canonical is `merged`, the result is its `merged_into_id` target, which is always active and exactly
-   one hop away (D-S13-8). A hit → **exact**, status `resolved`. Then populate the cache after commit.
+   one hop away (D-S13-8). A hit → **exact**, status `resolved`. If the stored `subject_evidence_digest` differs from the
+   one computed from this event, run the **evidence-change re-evaluation** (D-S13-16) in the same transaction. Then
+   populate the cache after commit.
 4. **Exact miss → bounded fuzzy candidates** in the same transaction. The query is
    `organization_id = org AND type = carrier type AND status = 'active' AND name_key % key`, ordered by
    `similarity(name_key, key) DESC, id ASC`, `LIMIT 50`, with `SET LOCAL pg_trgm.similarity_threshold = 0.3` (pg_trgm, see
@@ -712,8 +722,10 @@ For each structurally verified validated event:
    - **otherwise, if the best candidate scores `>= 0.75`** (a 0.75–0.92 score, a tie above 0.92, or a same-connector
      candidate above 0.92): **create** a new canonical + alias (`link_method = 'created'`, `confidence_score` 1.0) **and**
      a pending merge proposal: source = the new canonical, target = the top-ranked candidate, score = that candidate's
-     score. Status `unresolved`, method `proposed`.
+     score, `origin = 'canonical_birth'`, `evidence_fingerprint` per D-S13-16, inserted with `ON CONFLICT DO NOTHING`.
+     Status `unresolved`, method `proposed`.
    - **otherwise** (`< 0.75`, or no candidate): **create** a new canonical + alias. Status `new`, method `proposed`.
+   Every created alias stores its initial `subject_evidence_digest`.
 7. **Commit**, then write the cache (best effort), then publish the resolved event, then return. Returning is what lets
    the offset commit.
 
@@ -729,8 +741,10 @@ canonical. `unresolved` means this event created the canonical AND opened a merg
 event's resolution decision; a later exact hit on the same identity is `resolved`. `resolution_method` keeps its closed
 vocabulary (`exact | fuzzy | proposed`). `proposed` now means "a NEW persisted canonical was created". The event's entity is
 `{canonical_id, type, name: <canonical name>, role: 'affected', resolution_method[, similarity]}`. `similarity` is carried
-only for fuzzy auto-links. Canonical names are taken from the founding source name and are not updated from later source
-renames in v1; the resolver holds no UPDATE right.
+only for fuzzy auto-links. Canonical names (and `name_key`) are taken from the founding source name and are **not**
+updated from later source renames in v1. The resolver's only UPDATE right is the column-scoped
+`entity_aliases.subject_evidence_digest` marker (D-S13-16). An evidence-change re-evaluation never changes the event's
+status: it stays `resolved`.
 
 ### D-S13-5 — Normalization and similarity
 
@@ -784,19 +798,28 @@ connection releases it). **A duplicate canonical for one exact source identity i
 Redelivery after a committed transaction but an ambiguous publish: the replay takes the exact path and gets the **same**
 canonical id. The replayed event is resolved again with the same `event_id` and the same entity; this closes the carried
 `ent_proposed` replay-divergence debt for entity-eligible events. Status may legitimately read `resolved` on the replay
-where the original read `new` or `unresolved`. Resolve stays **at-least-once; exactly-once is NOT claimed.**
+where the original read `new` or `unresolved`. Resolve stays **at-least-once; exactly-once is NOT claimed.** The
+evidence-change re-evaluation follows the same pattern. It commits its proposal insert and its alias-marker update
+atomically, so a replay finds the marker already current and does nothing (D-S13-16).
 
 ### D-S13-8 — Merge proposals, approval and rejection
 
-- **Creation:** only the resolver, only at canonical birth, at most one per birth, inside the creation transaction.
-  `proposed_by = 'system'`, `evidence_type = 'name_similarity'`. Because a proposal is born only with a new canonical, and a
-  redelivery takes the exact path, redelivery cannot create a second proposal.
-- **Idempotency key:** the **unordered pair** within the organization. A partial UNIQUE index on
-  `(organization_id, LEAST(source_entity_id, target_entity_id), GREATEST(…)) WHERE status = 'pending'` plus
-  `INSERT … ON CONFLICT DO NOTHING` makes A↔B and B↔A one pending decision. In addition, the resolver never proposes a pair
-  that already has a `rejected` row.
-- **Status machine:** `pending` → `approved` | `rejected` | `superseded` (all three terminal). `superseded` is new (V044):
-  a pending proposal touching an entity that another approval just retired.
+- **Creation** *(corrected by the 2026-10-05 closeout; the earlier "only at canonical birth" rule is superseded)*: only the
+  resolver creates proposals, at exactly two evaluation points (D-S13-16): (a) **canonical birth** (`origin =
+  'canonical_birth'`), and (b) the **evidence-change re-evaluation** of an existing alias whose subject evidence digest
+  changed (`origin = 'evidence_change'`). Each point creates at most one proposal, against the top-ranked candidate, inside
+  the same transaction as the decision. `proposed_by = 'system'`, `evidence_type = 'name_similarity'`. Each proposal
+  carries an `evidence_fingerprint`.
+- **Identity:** the **unordered pair** within the organization (`LEAST` / `GREATEST` of the two canonical ids under
+  `COLLATE "C"`), plus the evidence fingerprint. Two future V044 UNIQUE indexes are the authority, and the resolver inserts
+  with `ON CONFLICT DO NOTHING`. **U1** `(organization_id, pair_low, pair_high, evidence_fingerprint)` covers all statuses:
+  one row per pair per effective evidence, ever. This is both the deduplication and the same-evidence suppression. **U2**
+  `(organization_id, pair_low, pair_high) WHERE status = 'pending'`: at most one open recommendation per pair. A↔B and B↔A
+  under the same evidence are the same row.
+- **Status machine:** `pending` → `approved` | `rejected` | `superseded` (all three terminal and immutable; a terminal row
+  is never edited back). `superseded` is new (V044). A pending proposal becomes `superseded` **only** inside the API approval
+  transaction of a different proposal that retired one of its entities. Newer evidence never supersedes a pending row
+  (U2 simply suppresses the newer insert), and no proposal history is ever deleted.
 - **Approve** (admin, API): **the target survives** (V010 semantics: source = alias candidate, target = canonical target).
   The operator does not pick the survivor in v1. To reverse the direction, reject. In ONE transaction as `orqentra_api`:
   lock the proposal row (`FOR UPDATE`; missing → 404, not pending → 409 `ENTITY_MERGE_CONFLICT`); lock both canonicals in
@@ -811,9 +834,14 @@ where the original read `new` or `unresolved`. Resolve stays **at-least-once; ex
   correctly. Every reader follows `merged_into_id`, and entity detail lists aliases of the entity and of everything merged
   into it.
 - **Reject** (admin): lock, require pending, set `rejected, reviewed_by, reviewed_at`, insert audit, all in one transaction.
-  **Suppression:** a rejected unordered pair is never re-proposed automatically. This is not permanent blindness: the
-  resolver proposes only at canonical birth, so the only way to reopen a pair is a future manual or evidence-versioned
-  proposal path (LATER, not in v1). That rule has to be designed explicitly then.
+  **Suppression is evidence-versioned** *(corrects the earlier "never re-proposed" wording, which was too strong)*. The
+  same unordered pair with the same effective evidence fingerprint after a rejection is **suppressed** (U1). If the
+  evidence materially changes and the current match falls in the proposal band, **exactly one** new pending proposal may
+  be created. The rejected row stays immutable and auditable, with its reviewer and review time untouched. Neither
+  permanent suppression nor reopen-on-every-event is possible (D-S13-16).
+- **Approved pairs are never reopened.** After approval the two ids are one active entity (the loser is `merged`, and
+  readers follow `merged_into_id`). The resolver only evaluates distinct **active** canonicals, never a canonical against
+  itself or its merged ancestors, so no evidence change can produce a proposal between them.
 - Proposals that reference an entity retired after the proposal was created (a late proposal) are shown flagged. Approving
   one returns 409; rejecting one is always allowed.
 
@@ -852,11 +880,18 @@ Unchanged fields: the five-header envelope, key, topic and `ResolvedEvent` shape
 
 `event_type`, the declaration, H1/H1b, the fence, F3/F4/F5 and the raw barrier are untouched.
 
-### D-S13-12 — Candidate bounding (OPERATOR DECISION: pg_trgm)
+### D-S13-12 — Candidate bounding with pg_trgm — **APPROVED (operator, 2026-10-05)**
 
 An org-wide Jaro-Winkler scan per event is **forbidden**. The bound is a pg_trgm GIN index on `name_key` plus the
-`(organization_id, type, status)` predicate, with `LIMIT 50`. **pg_trgm is an extension that V044 must create** (a trusted
-extension on PostgreSQL 16, created by the migration identity); none exists today. **This needs operator approval.**
+`(organization_id, type, status = 'active')` predicate, ordered `similarity DESC, id ASC`, with **`LIMIT 50`** (the approved
+upper bound). **pg_trgm is approved for the future V044 only.** V044 creates it (`CREATE EXTENSION IF NOT EXISTS pg_trgm`, the
+V001 extension precedent, followed by a fail-closed assertion that the extension is present). It is installed nowhere
+today, and the approval does not authorize creating V044 or installing it anywhere.
+
+**pg_trgm is CANDIDATE RETRIEVAL / BOUNDING ONLY.** The flow is: bounded pg_trgm candidate retrieval → deterministic
+Jaro-Winkler scoring (D-S13-5) → the approved thresholds (D-S13-6). The trigram `similarity()` value only orders and
+limits candidates. It is never the match score, never stored as `confidence_score`, never compared to 0.75 / 0.92, and never
+part of an evidence fingerprint.
 Recall is best effort by design: trigram similarity is not Jaro-Winkler, so a pair that would have scored ≥ 0.75 can be
 missed. The miss is safe, because the consequence is a new canonical (reviewable and mergeable later), never a wrong link.
 A cross-tenant GIN index is filtered by organization after the trigram probe; whether a `btree_gin` composite index is
@@ -866,8 +901,9 @@ needed is a load-testing question (Step 27), not a v1 requirement.
 
 Resolver logs carry ids, counts and closed codes only: `event_id`, `organization_id`, `connector_id`, `canonical_id`,
 `proposal_id`, the decision code (`exact_cache | exact_db | auto_linked | created | created_with_proposal |
-no_entity_subject | entity_subject_invalid | entity_type_drift`), and the score at debug level. **Never** an entity name, a
-normalized key, `source_id`, `source_raw` or a payload. The existing `source_raw` cache-hit log line is removed with S13-4.
+no_entity_subject | entity_subject_invalid | entity_type_drift | reevaluated_proposal | reevaluated_proposal_not_inserted |
+reevaluated_autolink_band | reevaluated_new_band`), and the score at debug level. **Never** an entity name, a normalized
+key, `source_id`, `source_raw`, a payload, an evidence fingerprint or a subject evidence digest. The existing `source_raw` cache-hit log line is removed with S13-4.
 The Redis key hashes `source_model + source_id`, so no identifier or name appears in a key.
 
 ### D-S13-14 — Historical `ent_proposed_*` events: FORWARD ONLY
@@ -887,6 +923,147 @@ stable canonical ids, the entity type, the alias set (connector + model + source
 (`merged_into_id`, `merged_at`, approved proposals) and the audit trail. Relationship evidence (for example a sale order's
 partner reference) is **not** extracted in Step 13 v1. It would need further catalog-owned relationship carriers and belongs
 to the graph slice. No `orqentra-graph`, AGE, Neo4j or edge work is authorized.
+
+### D-S13-16 — Evidence-versioned merge proposals (design closeout 2026-10-05; frozen)
+
+This section supersedes every earlier statement that proposals are created "only at canonical birth" or that a rejected
+pair is "never re-proposed".
+
+**16.1 What actually drives a recommendation (audit).** The decision (D-S13-4 … D-S13-6) depends on exactly five things:
+
+- the organization (the scope);
+- the entity type (the candidate filter);
+- the **subject's normalized name**: the observed `_source_entity_name` after D-S13-5 normalization. At birth this is
+  also the new canonical's `name_key`;
+- the **candidate's `name_key`**;
+- the **matching policy**: normalizer, Jaro-Winkler parameters, thresholds, eligibility rules, candidate bound.
+
+The Jaro-Winkler score is a pure function of the two names and the policy. The source identity picks the subject canonical
+and triggers evaluation, but it does not affect similarity. `event_id`, Kafka offset / partition, `request_id`,
+`event_time` / `processing_time`, `source_raw`, `source_idempotency_key` and every payload field other than the carriers
+are **not** inputs. The pg_trgm `similarity()` value only orders candidates, so it is not an input either.
+
+**16.2 Matching policy version.** A single resolver constant `MATCHING_POLICY_VERSION`, starting at **`1`**, names the whole
+policy: the company-name normalization rules and vectors, Jaro-Winkler over code points (p = 0.1, maximum prefix 4),
+thresholds `> 0.92` / `0.75–0.92` / `< 0.75`, same-type, same-organization, active-only, the same-connector and tie rules,
+the carrier bounds, and the `LIMIT 50` candidate bound. **Any change to any of these increments the version.** The version
+participates in every digest, so a new policy can never collide with an old fingerprint.
+
+**16.3 Pair evidence fingerprint** (`entity_merge_proposals.evidence_fingerprint`, future V044).
+
+- **Stored value:** `v<policy>:` + 64 lowercase hex characters, e.g. `v1:3f…`. V044 CHECKs it against
+  `^v[1-9][0-9]*:[0-9a-f]{64}$`.
+- **Algorithm:** SHA-256, unkeyed.
+- **Serialization:** each field is UTF-8 encoded and length-prefixed as `<decimal byte length>:<bytes>;`, and the fields
+  are concatenated in this fixed order. The length prefix leaves no escaping or delimiter ambiguity, and no runtime JSON
+  serializer is involved.
+  1. domain tag `orqentra.entity-merge-evidence`
+  2. policy version (decimal, e.g. `1`)
+  3. `organization_id` (canonical lowercase UUID): **tenant binding**
+  4. entity type (approved vocabulary literal)
+  5. `pair_low`, the ordinally smaller canonical id (`LEAST` under `COLLATE "C"`; ids are ASCII `ent_<uuid>`)
+  6. `pair_high`, the larger canonical id
+  7. normalized name evidence of the `pair_low` side
+  8. normalized name evidence of the `pair_high` side
+- **Name evidence per side:** the subject side uses the normalized current subject name from this event's carrier; the
+  candidate side uses its stored `name_key`. The names are bound to the pair *positions* (low / high), never to the
+  direction of the proposal, so A→B and B→A under the same evidence produce the same fingerprint.
+- **Included:** tenant, pair, entity type, normalized names and policy version.
+- **Excluded:** source identity (otherwise a second alias with an identical name would reopen a rejected pair on
+  identical evidence), the score (derived and float-fragile), all message identity, all timestamps and all payload.
+
+**16.4 Subject evidence digest** (`entity_aliases.subject_evidence_digest`, future V044). This is a per-alias "last
+evaluated evidence" marker with the same construction and stored form, using the domain tag
+`orqentra.entity-subject-evidence`. Its fields, in order: policy version, `organization_id`, `connector_id`, `source_model`,
+`source_id`, the alias's **registry** entity type (the registry type wins on drift, so drift alone never changes it), and the
+normalized subject name. It is an evaluation trigger only. It is never identity and never suppression authority (U1 / U2 are).
+It is written at alias creation and then only by the conditional re-evaluation update (16.7). It lives in PostgreSQL, the
+existing authority, and is copied into the Redis cache value only as an optimization. **No new store is introduced.**
+
+**16.5 Privacy threat check.** SHA-256 of a name alone would be dictionary-guessable. Here the hashed material always
+includes the tenant UUID and either two random 122-bit canonical UUIDs (fingerprint) or the connector UUID plus source
+identity (digest). An outsider cannot even form a guess without those identifiers. Anyone who does hold them already holds,
+in the same database, the plaintext canonical `name` / `name_key` the fingerprint is built from. The only value the
+digests cover that is not stored elsewhere is a later-renamed subject name. Confirming a guess about it requires
+same-database access to that tenant's own master data, which is a marginal and accepted residual.
+
+An HMAC would require a new runtime secret for resolve (Vault or env material, rotation, and fingerprint instability on
+rotation) for no meaningful gain over that residual, so **HMAC is rejected**. Storing normalized names on aliases or
+proposals is rejected (data minimization). **Frozen:** unkeyed SHA-256 over the versioned, tenant- and identifier-bound
+length-prefixed tuple.
+
+Neither digest, and none of its inputs, is ever logged, returned by the API, placed in Kafka headers or bodies, written
+to the DLQ or written to `audit_log`.
+
+**16.6 Material change.** Evidence is materially changed exactly when its digest changes:
+
+- the subject's normalized name changes (a source rename that survives normalization; a change in case or whitespace alone
+  does not);
+- the candidate's `name_key` changes (impossible in v1, since canonical names are immutable, but covered for future
+  slices);
+- the effective entity type changes (impossible in v1, since types are immutable; covered);
+- the pair itself changes (a different top candidate gives a different pair);
+- `MATCHING_POLICY_VERSION` changes.
+
+Evidence does **not** change on: a new `event_id`, Kafka offset, timestamp, redelivery of the same record, `source_raw`
+wording, or changes to any payload field other than the entity carriers.
+
+**16.7 Evaluation timing (hard gate resolved).** The resolver evaluates proposal eligibility at exactly two points.
+
+- **(a) Canonical birth:** an exact miss (D-S13-4 step 6), unchanged except that it stamps the fingerprint and
+  `origin = 'canonical_birth'`.
+- **(b) Evidence-change re-evaluation:** an exact hit (cache or database) whose computed subject digest differs from the
+  alias's stored digest. In ONE transaction as `orqentra_resolve`, under organization context:
+  1. Re-read the alias and follow `merged_into_id`. The subject is the active canonical.
+  2. If the normalized subject name is empty, only update the marker.
+  3. Otherwise run the same bounded candidate retrieval (same type, active, excluding the subject canonical, `LIMIT 50`),
+     the same Jaro-Winkler scoring and ranking, and the **same classifier** as birth.
+  4. Classifier **PROPOSAL** band (best ≥ 0.75 and not an eligible auto-link, which covers 0.75–0.92, a tie above 0.92, or
+     a same-connector candidate above 0.92): `INSERT` one proposal (source = subject, target = top candidate,
+     `origin = 'evidence_change'`, fingerprint) `ON CONFLICT DO NOTHING`.
+  5. Classifier **AUTO-LINK** band: **no action**. A re-evaluation never re-points an existing alias or makes any other
+     automatic identity change; it is logged `reevaluated_autolink_band`.
+  6. Classifier **NEW** band (< 0.75): no action.
+  7. `UPDATE entity_aliases SET subject_evidence_digest = <new> WHERE id = <alias> AND subject_evidence_digest = <old>`.
+     Zero rows means another worker already did it, which is harmless.
+  8. Commit, then refresh the cache.
+
+  The event itself still publishes as `resolved` with its existing canonical; re-evaluation never changes the event's
+  entity. A changed fingerprint therefore creates a proposal **only if** the current match is in the proposal band. There
+  is no second "changed enough" threshold.
+
+**16.8 Suppression / reopen truth table** (P = the unordered pair, F = the current fingerprint):
+
+| State of P | New evaluation result | Outcome |
+|---|---|---|
+| no row | proposal band | one pending row (P, F) |
+| pending row (any F′) | proposal band | nothing (U2); the open recommendation stands, and the reviewer sees live entity data |
+| rejected (P, F) | proposal band, same F | **suppressed** (U1) |
+| rejected (P, F) only | proposal band, changed F′ | **exactly one** new pending (P, F′); the rejected row stays immutable |
+| rejected (P, F′), evidence later reverts to F with a rejected (P, F) row | proposal band | suppressed (U1: F was already rejected) |
+| any | auto-link band or < 0.75 | no proposal |
+| approved (merged) | — | never evaluated: not two active entities |
+
+The resolver never UPDATEs or DELETEs a proposal. The resolver holds no proposal UPDATE right at all.
+
+**16.9 Concurrency and redelivery.** Two workers that observe the same changed evidence both evaluate. Both inserts hit
+U1/U2 and exactly one row lands; both conditional marker updates converge. **The database UNIQUE indexes are the final
+authority**, and there is no advisory lock. Redelivery with unchanged evidence matches the digest, so no evaluation runs.
+Redelivery after a committed re-evaluation finds the marker current, so nothing happens. An ambiguous publish replays the
+same decision idempotently. **Exactly-once is NOT claimed.**
+
+**16.10 Score.** `confidence_score` stores the unrounded Jaro-Winkler double for display and audit only. It never takes
+part in uniqueness or suppression, so a floating-point difference cannot cause a proposal storm, and no quantization is
+needed.
+
+**16.11 Known, accepted limits.**
+
+- An auto-link-band result on re-evaluation is recorded only as a log code. It is a safe miss: no wrong link is made. A
+  later decision may turn it into a proposal.
+- Canonical names do not follow source renames in v1.
+- An increment of `MATCHING_POLICY_VERSION` causes one bounded re-evaluation per alias, on that alias's next observation.
+- The reviewer sees current canonical names. A proposal with `origin = 'evidence_change'` is labelled as triggered by a
+  source-name change, and the triggering observed name is deliberately not stored.
 
 ### Implementation slices (all under Build Order Step 13; none started)
 

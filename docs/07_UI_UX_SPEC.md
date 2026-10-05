@@ -280,12 +280,17 @@ confirmation dialog, MessageBar):
   placeholder for them.
 - **Evidence (explainability):** each proposal states *why* it exists: "Name similarity 0.87, review band 0.75–0.92
   (auto-link requires > 0.92 from a different source)". It shows the two canonical names side by side, both types (always
-  equal), the source systems and alias counts, and the proposal age. **No raw payload, no "AI says merge" language**, and
+  equal), the source systems and alias counts, and the proposal age. A proposal with `origin = 'evidence_change'` adds
+  "Re-proposed after a source-name change". If the pair has earlier rejected or superseded rows, a "Previously reviewed"
+  note links to that history, so a reopened pair is never presented as new. The observed renamed name is not stored, so
+  the current canonical names are shown. **No raw payload, no "AI says merge" language**, and
   no score without its band.
 - **Approve:** a confirmation dialog states the effect plainly: "**{B}** will be merged into **{A}**. {A}'s ID is kept;
   {B}'s N aliases move to {A}; {B}'s ID stays resolvable as merged. Stored events are not rewritten. This cannot be undone
-  from this screen." The primary button reads "Merge into {A}". **Reject:** a lighter confirmation ("This pair will not be
-  proposed again automatically").
+  from this screen." The primary button reads "Merge into {A}". **Reject:** a lighter confirmation ("This pair won't be
+  proposed again for the same evidence. It can come back only if a source renames one of them."). This wording replaces
+  the earlier "will not be proposed again automatically", which was too strong (evidence-versioned suppression, `docs/03`
+  D-S13-16).
 - **Double submit / races:** the button turns `disabledFocusable` while in flight (the AF-5 rule). Success shows a
   MessageBar and re-fetches. A 409 shows "This proposal was already decided or one entity has changed — refreshed", then a
   re-fetch. A 404 is treated as gone. There is no automatic retry of a mutation.
