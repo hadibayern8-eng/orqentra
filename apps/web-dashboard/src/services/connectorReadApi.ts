@@ -2,6 +2,7 @@ import type {
   ConnectorSyncRun,
   ConnectorHistoryPageResult,
   ConnectorDiscoverySnapshot,
+  ConnectorCapabilitiesResult,
 } from '@/types/connectorRead';
 import { apiFetch, ApiError, messageForStatus } from '@/auth/apiClient';
 
@@ -16,6 +17,7 @@ import { apiFetch, ApiError, messageForStatus } from '@/auth/apiClient';
  * The route names are the backend's, verbatim — see ConnectorReadController:
  *   GET /v1/connectors/{connectorId}/sync-history
  *   GET /v1/connectors/{connectorId}/discovery
+ *   GET /v1/connectors/{connectorId}/capabilities   (ConnectorsController, ConnectorRead)
  *
  * THIS MODULE IS SOURCE-AGNOSTIC AND STAYS THAT WAY. Odoo's discovery-detail route lives in
  * services/connectorsApi.ts with the rest of the Odoo-specific client, because putting an
@@ -89,4 +91,25 @@ export async function getConnectorDiscovery(
 
   const json = (await res.json()) as { data: ConnectorDiscoverySnapshot };
   return json.data;
+}
+
+/**
+ * What exactly this connector instance may currently be asked to do (AF-4).
+ *
+ * The backend is authoritative and this is a plain read: no fallback set is ever synthesised here. Any failure —
+ * 403, 404, 409 UNSUPPORTED_CONNECTOR_SOURCE, a network error, or a payload whose `capabilities` is not a list of
+ * strings — throws, so a caller cannot mistake "unknown" for "supports nothing" or for "supports everything".
+ */
+export async function getConnectorCapabilities(
+  connectorId: string,
+): Promise<ConnectorCapabilitiesResult> {
+  const res = await apiFetch(`/v1/connectors/${connectorId}/capabilities`);
+  if (!res.ok) throw new ApiError(messageForStatus(res.status), res.status);
+
+  const json = (await res.json()) as { data?: ConnectorCapabilitiesResult | null };
+  const data = json.data;
+  if (!data || !Array.isArray(data.capabilities) || !data.capabilities.every(c => typeof c === 'string')) {
+    throw new ApiError('The connector capabilities response was not usable.', res.status);
+  }
+  return data;
 }

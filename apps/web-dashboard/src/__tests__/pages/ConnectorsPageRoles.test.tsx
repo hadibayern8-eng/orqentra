@@ -6,6 +6,7 @@ import { FluentProvider, createLightTheme } from '@fluentui/react-components';
 import { ConnectorsPage } from '@/pages/ConnectorsPage';
 import { useConnectors } from '@/hooks/useConnectors';
 import * as executionApi from '@/services/connectorExecutionApi';
+import * as readApi from '@/services/connectorReadApi';
 import * as AuthModule from '@/context/AuthContext';
 
 /**
@@ -55,6 +56,8 @@ vi.mock('@/services/connectorsApi', () => ({
 vi.mock('@/services/connectorReadApi', () => ({
   getConnectorSyncHistory: vi.fn().mockResolvedValue({ runs: [], hasMore: false, cursor: null }),
   getConnectorDiscovery:   vi.fn().mockResolvedValue(null),
+  // AF-4: the generic row's per-connector capability read.
+  getConnectorCapabilities: vi.fn(),
 }));
 
 vi.mock('@/context/AuthContext', async (importOriginal) => ({
@@ -366,4 +369,53 @@ describe('unusable identity', () => {
       expectAbsent([...OPERATE_CONTROLS, ...MANAGE_CONTROLS]);
     },
   );
+});
+
+// ── AF-4: generic capability-driven row, per role ─────────────────────────────
+//
+// A Business Central connector has no adapter-specific row, so it gets the generic one. What each role sees is the
+// existing permission model (Operate = admin/executive/manager, Manage = admin) INTERSECTED with the connector's own
+// capability response. Capability alone grants nothing.
+
+describe('AF-4 generic row role matrix (Business Central, capabilities test_connection/discovery/sync/incremental_sync)', () => {
+  const BC = { connector_id: 'bcbcbcbc-0000-4000-8000-00000000000a', source_system: 'dynamics365_business_central' };
+  const GENERIC_OPERATE = ['generic-test-btn', 'generic-discovery-btn', 'generic-sync-btn'];
+
+  beforeEach(() => {
+    vi.mocked(readApi.getConnectorCapabilities).mockReset();
+    vi.mocked(readApi.getConnectorCapabilities).mockResolvedValue({
+      connector_id: BC.connector_id, source_system: BC.source_system, connector_type: 'erp',
+      capabilities: ['discovery', 'incremental_sync', 'sync', 'test_connection'],
+    });
+  });
+
+  it('admin: Configure + Test + Discovery + Sync; no Backfill', async () => {
+    renderAs('admin', { connectorOverrides: BC });
+    await waitFor(() => expectPresent(GENERIC_OPERATE));
+    expectPresent(['configure-connector']);
+    expectAbsent(['odoo-backfill-btn', ...OPERATE_CONTROLS]);
+    expect(screen.queryByText(/rebuild events|backfill/i)).not.toBeInTheDocument();
+  });
+
+  it.each(['manager', 'executive'])('%s: Test + Discovery + Sync; no Configure, no Backfill', async role => {
+    renderAs(role, { connectorOverrides: BC });
+    await waitFor(() => expectPresent(GENERIC_OPERATE));
+    expectAbsent(['configure-connector', 'odoo-backfill-btn']);
+  });
+
+  it.each(['analyst', 'employee'])('%s: capability present but no operation and no capability request', async role => {
+    renderAs(role, { connectorOverrides: BC });
+    expectReadSurfaceIntact();
+    await new Promise(r => setTimeout(r, 20));
+    expectAbsent([...GENERIC_OPERATE, 'configure-connector']);
+    expect(readApi.getConnectorCapabilities).not.toHaveBeenCalled();
+  });
+
+  it('capability failure leaves Configure available to admin', async () => {
+    vi.mocked(readApi.getConnectorCapabilities).mockRejectedValue(new Error('down'));
+    renderAs('admin', { connectorOverrides: BC });
+    expect(await screen.findByTestId('generic-capabilities-error')).toBeInTheDocument();
+    expectPresent(['configure-connector']);
+    expectAbsent(GENERIC_OPERATE);
+  });
 });

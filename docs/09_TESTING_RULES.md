@@ -1432,3 +1432,31 @@ field becoming user-controlled; a partial creation shown as rolled back.
   target; declaration PUT retry; Discovery re-run after repair; Sync / Backfill calls; scheduled-polling control; fence field in
   the PUT; stale verified state kept across a configuration edit.
 - **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the aggregate (reported unexecuted).
+
+### AF-4 — what was proven and how (2026-10-05)
+
+- Every generic-row expectation is derived from a MOCKED per-connector capabilities response keyed by connector_id; the
+  Business Central cases use the real `source_system` and registration flags that would suggest backfill / polling, to
+  prove that nothing but the capability answer decides. Matrix: each single capability, combinations, empty, unknown
+  future identifier, backfill / polling / webhook / grpc_streaming with `transport_mode: polling` (no control, no text).
+- Fail-closed: loading, 500 (explicit Retry, no automatic retry), network, 403, 404 (list reload), 409, malformed payload
+  (client test) and an answer carrying another connector's id all render no operation; Configure stays for admin.
+- Roles: admin / executive / manager get the capability-backed controls; analyst / employee / null / case or unknown
+  variants render nothing and make NO capabilities request. Page-level BC role matrix pins Configure as admin-only.
+- Operations: exact call arguments `[[connector_id]]` (no body), double click / Enter while pending = one request,
+  failures (HTTP 400/401/403/409/500, network, `failed` status) are shown once and never retried, Discovery never calls
+  the declaration client, Sync never calls Backfill, focus stays on the activated button.
+- Multi-instance: two same-source BC rows — independent capability answers, busy state, results and targets, on the
+  component and on the page; Odoo beside BC keeps its row and never calls the capabilities route.
+- Permanent source guards: no source-system names / `source_system` / `transport_mode` / registration flags / `switch` in
+  the generic row; no Backfill / Polling / scheduler; no dynamic import / eval / lazy on the action path; no declaration,
+  configuration, credential, fence or organization access; one call site per operation; rows keyed by connector_id; AF-3
+  dialogs do not use the generic row, capabilities or Sync. Backend `ConnectorCapabilitiesFrontendContractTests` pins the
+  TS type to `ConnectorCapabilitiesResponse`, the identifiers to the enum vocabulary, the route, and BC's effective set
+  (no Backfill / Polling for either polling verdict).
+- Mutation probes (17 / 17, restored byte-identically): generic fallback removed; BC hard-coded branch; capability fetch
+  replaced by source_system inference; failure shows all actions; transport polling creates a Polling control; BC
+  Backfill rendered; BC Polling rendered; Odoo routed to the generic row; connector_id replaced by source_system; shared
+  busy state across rows; fence removed (double Test / Discovery / Sync); Test with configuration body; Discovery with
+  secret body; Sync auto-retry; Discovery auto-declares; Backfill invoked from Sync; AF-3 dialog gains Sync.
+- **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the aggregate (reported unexecuted).

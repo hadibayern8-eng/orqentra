@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  getConnectorSyncHistory, getConnectorDiscovery,
+  getConnectorSyncHistory, getConnectorDiscovery, getConnectorCapabilities,
 } from '@/services/connectorReadApi';
 
 /**
@@ -232,5 +232,46 @@ describe('the generic read module stays source-agnostic', () => {
       .join(' ');
     expect(source).not.toContain('odoo');
     expect(source).not.toContain('organization_id');
+  });
+});
+
+// ── AF-4: per-connector capabilities ─────────────────────────────────────────
+
+describe('getConnectorCapabilities', () => {
+  const body = (data: unknown) => ({ json: () => Promise.resolve({ data }) });
+
+  it('GETs /v1/connectors/{connectorId}/capabilities with no body and no organization', async () => {
+    const spy = stubFetch(body({ connector_id: CONNECTOR_A, source_system: 'x', connector_type: 'erp', capabilities: ['sync'] }));
+    const result = await getConnectorCapabilities(CONNECTOR_A);
+    expect(urlOf(spy)).toMatch(new RegExp(`/v1/connectors/${CONNECTOR_A}/capabilities$`));
+    const init = (spy.mock.calls[0][1] ?? {}) as RequestInit;
+    expect(init.method ?? 'GET').toBe('GET');
+    expect(init.body).toBeUndefined();
+    expect(urlOf(spy)).not.toMatch(/organization|org_id/i);
+    expect(result.capabilities).toEqual(['sync']);
+  });
+
+  it('two connectors never borrow each other’s id', async () => {
+    const spy = stubFetch(body({ connector_id: CONNECTOR_A, source_system: 'x', connector_type: 'erp', capabilities: [] }));
+    await getConnectorCapabilities(CONNECTOR_A);
+    await getConnectorCapabilities(CONNECTOR_B);
+    expect(urlOf(spy, 0)).toContain(CONNECTOR_A);
+    expect(urlOf(spy, 1)).toContain(CONNECTOR_B);
+    expect(urlOf(spy, 1)).not.toContain(CONNECTOR_A);
+  });
+
+  it.each([403, 404, 409, 500])('HTTP %i throws ApiError carrying the status — never an empty or default set', async status => {
+    stubFetch({ ok: false, status });
+    await expect(getConnectorCapabilities(CONNECTOR_A)).rejects.toMatchObject({ status });
+  });
+
+  it.each([
+    ['null data', null],
+    ['missing list', { connector_id: CONNECTOR_A }],
+    ['non-array', { connector_id: CONNECTOR_A, capabilities: 'sync' }],
+    ['non-string entry', { connector_id: CONNECTOR_A, capabilities: ['sync', 7] }],
+  ])('an unusable payload (%s) throws rather than guessing', async (_label, data) => {
+    stubFetch(body(data));
+    await expect(getConnectorCapabilities(CONNECTOR_A)).rejects.toThrow();
   });
 });

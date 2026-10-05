@@ -12,10 +12,11 @@ import { PageHeader } from '@/components/PageHeader';
 import { EmptyState } from '@/components/EmptyState';
 import { AddConnectorDialog } from '@/components/AddConnectorDialog';
 import { ConnectorConfigurationPanel } from '@/components/ConnectorConfigurationPanel';
+import { GenericConnectorActionRow } from '@/components/GenericConnectorActionRow';
 import { useConnectorStyles } from '@/components/connectorStyles';
 import { useConnectors } from '@/hooks/useConnectors';
 import { useConnectorPermissions } from '@/hooks/useConnectorPermissions';
-import { resolveAdapterComponents } from '@/connectors/adapterRegistry';
+import { resolveActionRow } from '@/connectors/adapterRegistry';
 import { CONNECTOR_ADAPTERS } from '@/connectors/connectorAdapters';
 import type { Connector } from '@/types/connector';
 
@@ -85,12 +86,11 @@ function ConnectorRow({
   const { canManage } = useConnectorPermissions();
   const [latestSyncAt, setLatestSyncAt] = useState<string | null>(null);
 
-  // WHICH adapter UI, if any. The page does not know Odoo exists: it asks the registry what this
-  // connector's source system registered, and an unregistered adapter simply answers nothing.
-  // `source_system` is a lookup key here and never a module path - see adapterRegistry.
-  const { actionRow: AdapterActionRow } = resolveAdapterComponents(
-    CONNECTOR_ADAPTERS, c.source_system,
-  );
+  // WHICH action row. The page does not know Odoo exists: it asks the registry what this
+  // connector's source system registered, and an unregistered adapter gets the GENERIC row, whose
+  // operations come from this connector's own capabilities response (AF-4). `source_system` is a
+  // lookup key here and never a module path - see adapterRegistry.
+  const ActionRow = resolveActionRow(CONNECTOR_ADAPTERS, c.source_system, GenericConnectorActionRow);
 
   const effectiveLastSync = latestSyncAt ?? c.health.last_successful_sync_at;
 
@@ -114,10 +114,8 @@ function ConnectorRow({
             </div>
           )}
 
-          {/* ADAPTER-SPECIFIC, only when registered. */}
-          {AdapterActionRow && (
-            <AdapterActionRow c={c} onRefresh={onRefresh} onLatestSync={setLatestSyncAt} />
-          )}
+          {/* ADAPTER-SPECIFIC when registered, otherwise the capability-driven generic row. */}
+          <ActionRow c={c} onRefresh={onRefresh} onLatestSync={setLatestSyncAt} />
         </TableCellLayout>
       </TableCell>
       <TableCell>{toTypeBadge(c.connector_type)}</TableCell>

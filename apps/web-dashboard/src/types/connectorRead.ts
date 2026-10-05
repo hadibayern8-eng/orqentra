@@ -122,3 +122,22 @@ export interface OdooDiscoveryDetail {
   timezone: string | null;
   date_format: string | null;
 }
+
+/**
+ * WHAT THIS CONNECTOR INSTANCE MAY CURRENTLY BE ASKED TO DO (AF-4).
+ *
+ * Mirrors the backend ConnectorCapabilitiesResponse from GET /v1/connectors/{connectorId}/capabilities.
+ * `capabilities` is the snake_case, ordinal-sorted list of the adapter's declared flags — test_connection,
+ * discovery, sync, incremental_sync, backfill, polling, webhook, grpc_streaming — with one runtime rule applied
+ * server-side: `polling` appears only when this deployment can actually execute scheduled runs for the source.
+ *
+ * This is PER-CONNECTOR truth, deliberately distinct from the AC-0 connector-TYPE capabilities in the catalog
+ * (what a type can support). Row actions read this one. The UI never infers an operation from source_system,
+ * connector_type, transport_mode or registration flags, and an identifier it does not recognise is ignored.
+ */
+export interface ConnectorCapabilitiesResult {
+  connector_id: string;
+  source_system: string;
+  connector_type: string;
+  capabilities: string[];
+}

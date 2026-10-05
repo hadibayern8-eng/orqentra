@@ -95,6 +95,9 @@ vi.mock('@/services/connectorsApi', () => ({
 vi.mock('@/services/connectorReadApi', () => ({
   getConnectorSyncHistory: vi.fn(),
   getConnectorDiscovery:   vi.fn().mockResolvedValue(null),
+  // AF-4: the generic row's per-connector capability read. Unset by default, so a non-Odoo row in an older test
+  // simply fails closed; the AF-4 cases below give it explicit answers.
+  getConnectorCapabilities: vi.fn(),
 }));
 
 const minimalTheme = createLightTheme({
@@ -1501,5 +1504,69 @@ describe('connector instance identity', () => {
     expect(screen.getByTestId(`connector-row-${second.connector_id}`)).toBeInTheDocument();
     expect(errors.mock.calls.some(c => String(c[0]).includes('same key'))).toBe(false);
     errors.mockRestore();
+  });
+});
+
+// ── AF-4: generic capability-driven actions on the page ──────────────────────
+
+describe('AF-4 generic connector actions on the page', () => {
+  const BC_A = 'bcbcbcbc-0000-4000-8000-00000000000a';
+  const BC_B = 'bcbcbcbc-0000-4000-8000-00000000000b';
+  const bc = (id: string) => ({ ...mockConnector, connector_id: id, source_system: 'dynamics365_business_central' });
+
+  beforeEach(() => {
+    vi.mocked(readApi.getConnectorCapabilities).mockReset();
+    vi.mocked(readApi.getConnectorCapabilities).mockImplementation(async (id: string) => ({
+      connector_id: id, source_system: 'dynamics365_business_central', connector_type: 'erp',
+      capabilities: ['discovery', 'incremental_sync', 'sync', 'test_connection'],
+    }));
+  });
+
+  it('Odoo keeps its specialised row and never asks the generic capability route', async () => {
+    vi.mocked(useConnectors).mockReturnValue({ connectors: [mockConnector], loading: false, error: null, reload: mockReload });
+    renderPage();
+    expect(await screen.findByTestId('odoo-actions')).toBeInTheDocument();
+    expect(screen.getByTestId('odoo-backfill-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId(`generic-actions-${mockConnector.connector_id}`)).not.toBeInTheDocument();
+    expect(readApi.getConnectorCapabilities).not.toHaveBeenCalled();
+  });
+
+  it('Business Central gets Test / Discovery / Sync from its capabilities, with no Backfill or Polling', async () => {
+    vi.mocked(useConnectors).mockReturnValue({ connectors: [bc(BC_A)], loading: false, error: null, reload: mockReload });
+    const { container } = renderPage();
+    expect(await screen.findByTestId('generic-test-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('generic-discovery-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('generic-sync-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('configure-connector')).toBeInTheDocument();
+    expect(container.querySelectorAll('[data-testid^="odoo-"]')).toHaveLength(0);
+    expect(screen.queryByText(/rebuild events|backfill|polling/i)).not.toBeInTheDocument();
+  });
+
+  it('Odoo and Business Central side by side: each row gets its own kind of actions', async () => {
+    vi.mocked(useConnectors).mockReturnValue({ connectors: [mockConnector, bc(BC_A)], loading: false, error: null, reload: mockReload });
+    renderPage();
+    expect(await screen.findByTestId(`generic-actions-${BC_A}`)).toBeInTheDocument();
+    expect(screen.getByTestId('odoo-actions')).toBeInTheDocument();
+    expect(vi.mocked(readApi.getConnectorCapabilities).mock.calls).toEqual([[BC_A]]);
+  });
+
+  it('two Business Central connectors render two independent rows, each targeting its own connector_id', async () => {
+    vi.mocked(useConnectors).mockReturnValue({ connectors: [bc(BC_A), bc(BC_B)], loading: false, error: null, reload: mockReload });
+    vi.mocked(executionApi.syncConnectorNow).mockImplementation(async (id: string) => ({
+      connector_id: id, source_system: 'dynamics365_business_central', operation: 'sync', status: 'succeeded',
+      started_at: '2026-10-05T10:00:00Z', completed_at: '2026-10-05T10:00:05Z', message: null, warnings: [],
+      run_id: 'r', records_fetched: 1, events_published: 1, duplicates_skipped: 0, failed_records: 0,
+    }));
+    renderPage();
+    await waitFor(() => expect(screen.getAllByTestId('generic-sync-btn')).toHaveLength(2));
+    expect(screen.getByTestId(`connector-row-${BC_A}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`connector-row-${BC_B}`)).toBeInTheDocument();
+
+    const rowB = screen.getByTestId(`generic-actions-${BC_B}`);
+    await userEvent.click(rowB.querySelector('[data-testid="generic-sync-btn"]') as HTMLElement);
+    await waitFor(() => expect(rowB.querySelector('[data-testid="generic-feedback"]')).not.toBeNull());
+    expect(vi.mocked(executionApi.syncConnectorNow).mock.calls).toEqual([[BC_B]]);
+    expect(screen.getByTestId(`generic-actions-${BC_A}`).querySelector('[data-testid="generic-feedback"]')).toBeNull();
+    expect(vi.mocked(readApi.getConnectorCapabilities).mock.calls.map(c => c[0]).sort()).toEqual([BC_A, BC_B]);
   });
 });

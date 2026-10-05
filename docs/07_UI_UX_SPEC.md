@@ -222,3 +222,13 @@ Design must precede engineering for every new interface:
   declared" list (labelled by its heading) and an explicitly named "Declare missing event types" button. Every action is
   disabled while one is pending; nothing runs on its own. Finish / Esc closes with a truthful notice. Real-browser focus
   closeout remains AF-5.
+
+- **AF-4 delivered (2026-10-05):** a connector row without an adapter-specific action component shows the generic row:
+  outline small buttons in the existing wrapping `actions` strip — Test Connection, Run Discovery, Sync Now — each only when
+  the connector's own capabilities response lists it AND the role may operate. No button for `incremental_sync` (it changes
+  the hint to "Sync Now fetches recent changes."), Backfill, Polling, webhook or streaming. While capabilities load the row
+  shows a `role="status"` "Loading available actions…"; a failed load is a `role="alert"` warning with Retry only when
+  retrying can help. A pending operation keeps its button focusable (`disabledFocusable`, `aria-busy`), fences the row's
+  other operations, and is announced in a per-row polite live region; results are a MessageBar (`role="alert"` for errors)
+  with backend warnings as a list; Discovery's coverage is stated in text and missing types are listed, never declared.
+  Configure stays on the row behind admin, independent of capabilities. Odoo's row is unchanged. No table redesign.

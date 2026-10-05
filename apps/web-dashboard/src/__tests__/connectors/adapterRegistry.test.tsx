@@ -5,11 +5,13 @@ import { FluentProvider, createLightTheme } from '@fluentui/react-components';
 
 import {
   resolveAdapterComponents,
+  resolveActionRow,
   type AdapterActionRowProps,
   type ConnectorAdapterRegistry,
 } from '@/connectors/adapterRegistry';
 import { CONNECTOR_ADAPTERS } from '@/connectors/connectorAdapters';
 import { OdooActionRow } from '@/components/OdooActionRow';
+import { GenericConnectorActionRow } from '@/components/GenericConnectorActionRow';
 import type { Connector } from '@/types/connector';
 
 /**
@@ -167,5 +169,36 @@ describe('adapter slots receive the exact connector instance', () => {
     expect(seen).toEqual([]);
     // No crash, no blank-page throw, and above all no Odoo markup.
     expect(container.innerHTML).not.toMatch(/odoo/i);
+  });
+});
+
+// ── AF-4: the generic capability-driven fallback ──────────────────────────────
+
+describe('resolveActionRow (AF-4)', () => {
+  const Fake = (_: AdapterActionRowProps) => <div data-testid="fake-adapter" />;
+  const Fallback = (_: AdapterActionRowProps) => <div data-testid="fallback" />;
+  const registry: ConnectorAdapterRegistry = Object.freeze({ odoo: Object.freeze({ actionRow: Fake }) });
+
+  it('a registered adapter keeps its own row', () => {
+    expect(resolveActionRow(registry, 'odoo', Fallback)).toBe(Fake);
+  });
+
+  it('anything unregistered gets the supplied fallback — including prototype keys and junk', () => {
+    for (const s of ['dynamics365_business_central', 'sap', 'ODOO', '', 'constructor', 'toString', '__proto__', '../../evil', null, undefined]) {
+      expect(resolveActionRow(registry, s, Fallback), String(s)).toBe(Fallback);
+    }
+  });
+
+  it('the real registry keeps Odoo on OdooActionRow and sends Business Central to the generic row', () => {
+    expect(resolveActionRow(CONNECTOR_ADAPTERS, 'odoo', GenericConnectorActionRow)).toBe(OdooActionRow);
+    expect(resolveActionRow(CONNECTOR_ADAPTERS, 'dynamics365_business_central', GenericConnectorActionRow))
+      .toBe(GenericConnectorActionRow);
+  });
+
+  it('the generic row is never itself registered under a source system', () => {
+    for (const entry of Object.values(CONNECTOR_ADAPTERS)) {
+      expect(entry.actionRow).not.toBe(GenericConnectorActionRow);
+    }
+    expect(Object.keys(CONNECTOR_ADAPTERS)).toEqual(['odoo']);
   });
 });

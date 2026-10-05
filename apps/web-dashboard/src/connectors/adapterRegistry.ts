@@ -97,4 +97,23 @@ export function resolveAdapterComponents(
   return registry[sourceSystem] ?? EMPTY;
 }
 
+/**
+ * The action row for a connector (AF-4): the adapter's own registered row when one exists, otherwise
+ * the supplied GENERIC capability-driven row.
+ *
+ * The fallback is passed in by the caller rather than registered under some key, so it can never be
+ * selected FOR a source system — it is only ever what an unregistered adapter gets. The generic row
+ * decides what it offers from the connector's own capabilities response, never from `source_system`.
+ *
+ * resolveAdapterComponents above is unchanged: it still answers "nothing registered" with EMPTY and
+ * never substitutes another adapter's UI.
+ */
+export function resolveActionRow(
+  registry: ConnectorAdapterRegistry,
+  sourceSystem: string | null | undefined,
+  fallback: ComponentType<AdapterActionRowProps>,
+): ComponentType<AdapterActionRowProps> {
+  return resolveAdapterComponents(registry, sourceSystem).actionRow ?? fallback;
+}
+
 const EMPTY: ConnectorAdapterComponents = Object.freeze({});
