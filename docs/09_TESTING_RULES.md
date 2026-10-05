@@ -1460,3 +1460,28 @@ field becoming user-controlled; a partial creation shown as rolled back.
   busy state across rows; fence removed (double Test / Discovery / Sync); Test with configuration body; Discovery with
   secret body; Sync auto-retry; Discovery auto-declares; Backfill invoked from Sync; AF-3 dialog gains Sync.
 - **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the aggregate (reported unexecuted).
+
+### AF-5-H1 — real-browser harness (2026-10-05)
+
+- **Runner:** Playwright `@playwright/test` 1.63.0 (web-dashboard devDependency only), Chromium build 1243 provisioned
+  machine-locally (`npx playwright install chromium`), never committed. Run with `pnpm --filter @orqentra/web-dashboard
+  test:browser`. Vitest remains the unit / component runner; Playwright files use `*.pw.ts` under `browser/` so Vitest never
+  collects them (aggregate still 49 files).
+- **Isolation rules (permanent):** own Vite server on `127.0.0.1:5199` (never 5174); API / IAM base URLs set to the
+  unresolvable `api.orqentra.test` / `iam.orqentra.test`; every request routed by `browser/harness.ts` — frontend origin
+  continued, mock origins fulfilled only by registered mocks, everything else aborted, recorded, and failed in fixture
+  teardown (WebSockets other than Vite HMR on the frontend host also fail). A browser test may never be pointed at real
+  development, Vault, a source system or Kafka.
+- **Session:** `api.signInAs(role)` answers IAM `POST /v1/auth/refresh` with an unsigned synthetic JWT (`sub` / `org` /
+  `role`) and mocks `GET /v1/organizations/me`. No password, token or production test-mode switch exists or may be added.
+- **Secret hygiene:** traces OFF (they record request bodies); screenshots only on failure into git-ignored
+  `browser/.artifacts/`; recorded calls (method, path, query, body text, headers) live in memory only. Secrets in browser
+  tests must be synthetic sentinels.
+- **Smoke (not AF-5):** 5 tests x desktop 1440x900 / tablet 1024x768 = 10 / 10 — Add Connector opens exactly one dialog
+  in Chromium with the mocked catalog (one GET), focus enters the modal and returns to Add Connector on Close and Esc,
+  Tab / Enter / Space select a type and enable Next, request bodies / storage / console are inspectable, an external
+  request is blocked and recorded, observed origins are only the frontend and the two mock origins.
+- **Harness mutation probes (6 / 6 caught, restored byte-identically):** catalog route not mocked; mocked catalog option
+  absent; unexpected request continued instead of aborted; Add Connector trigger not opening the dialog; focus kept out of
+  the modal; focus not returned to Add Connector.
+- **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the Vitest aggregate (reported unexecuted).

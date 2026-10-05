@@ -232,3 +232,9 @@ Design must precede engineering for every new interface:
   other operations, and is announced in a per-row polite live region; results are a MessageBar (`role="alert"` for errors)
   with backend warnings as a list; Discovery's coverage is stated in text and missing types are listed, never declared.
   Configure stays on the row behind admin, independent of capabilities. Odoo's row is unchanged. No table redesign.
+
+- **AF-5-H1 (2026-10-05), tooling only:** UX accessibility claims that depend on real focus behaviour (Fluent / Tabster
+  focus entry, modal trapping, focus return, keyboard paths, viewport fit) are now provable in real Chromium at the
+  1440x900 and 1024x768 viewports through `apps/web-dashboard/browser/`. The harness smoke showed focus entering the Add
+  Connector dialog and returning to its trigger, but no AF-1 ... AF-4 obligation is closed by it; AF-5 must re-run the full
+  proof. No UI changed.

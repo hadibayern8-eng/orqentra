@@ -53,3 +53,9 @@ temp/
 # would have no effect. Kept as narrow as possible: this one path, nothing else.
 !apps/web-dashboard/src/data/
 !apps/web-dashboard/src/data/**
+
+# Playwright real-browser harness (apps/web-dashboard): run artifacts only — never the tests or config.
+# Failure screenshots land here; traces are disabled because they would record request bodies.
+apps/web-dashboard/browser/.artifacts/
+apps/web-dashboard/playwright-report/
+apps/web-dashboard/test-results/
