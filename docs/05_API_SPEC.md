@@ -132,7 +132,7 @@ No response echoes a token, claim, organization, connector id, source system or 
 | Connectors & Agents | 15 | `POST /v1/connectors`, `GET /v1/connectors`, `GET /v1/connectors/{id}/capabilities`, `POST /v1/connectors/{id}/test-connection`, `POST /v1/connectors/{id}/discovery` (execute), `GET /v1/connectors/{id}/discovery` (read latest persisted snapshot), `GET /v1/connectors/{id}/odoo/discovery-detail`, `POST /v1/connectors/{id}/sync`, `POST /v1/connectors/{id}/backfill`, `GET /v1/connectors/{id}/logs`, `GET /v1/connectors/{id}/sync-history`, `POST /v1/agents` |
 | Organizations & Users | 18 | `POST /v1/users/invite`, `PATCH /v1/users/{id}/role`, `GET /v1/organizations/me`, `PATCH /v1/organizations/me/settings`, `POST /v1/organizations/me/plan/upgrade` |
 | Alerts & Notifications | 18 | `POST /v1/alert-rules`, `GET /v1/alert-rules`, `POST /v1/alert-rules/{id}/test`, escalation chain management, delivery log |
-| Entities | 8 | `GET /v1/entities`, `GET /v1/entities/{id}`, `GET /v1/entities/proposals`, `POST /v1/entities/proposals/{id}/approve`, `POST /v1/entities/proposals/{id}/reject` |
+| Entities | 8 | `GET /v1/entities`, `GET /v1/entities/{id}`, `GET /v1/entities/proposals`, `POST /v1/entities/proposals/{id}/approve`, `POST /v1/entities/proposals/{id}/reject` — **all five currently return 501**; Step 13 contract (EntityRead / EntityManage, `ent_<uuid>` ids) in "Step 13 — Entity registry API contract" below |
 | **Total REST** | **112** | + 2 super-admin = 114 total |
 
 **Routing & ownership.** The **Auth** group is served by `orqentra-iam`. Non-auth groups are served by their documented resource owner, currently primarily `orqentra-api`. Identity-affecting writes — invitation acceptance, account lifecycle (activation/deactivation), and role/membership changes — are **owned by `orqentra-iam`**, and direct API mutation of IAM-owned tables (`users`, `organization_memberships`, session tables) is prohibited. The resource API may expose **read-only** identity views (e.g., list users/memberships). The eventual public route arrangement for user-management mutations — a direct IAM route versus an API façade — remains an explicit design decision to be finalized before those endpoints are implemented; neither design is selected yet.
@@ -386,6 +386,8 @@ The four source-wide execution routes — `POST /v1/connectors/odoo/test-connect
 | POST /v1/connectors | ✓ | ✗ | ✗ | ✗ | ✗ |
 | POST /v1/alert-rules | ✓ | ✗ | ✓ | ✗ | ✗ |
 | GET /v1/audit-log | ✓ | ✓ | ✗ | ✗ | ✗ |
+| GET /v1/entities, /v1/entities/{id}, /v1/entities/proposals *(Step 13 design; not implemented)* | ✓ | ✗ | ✗ | ✓ | ✗ |
+| POST /v1/entities/proposals/{id}/approve \| reject *(Step 13 design; not implemented)* | ✓ | ✗ | ✗ | ✗ | ✗ |
 
 ---
 
@@ -458,3 +460,62 @@ API Gateway (Kong)
 - **Not authoritative:** `POST /v1/connectors` is unchanged and remains the sole judge of a registration (it still accepts,
   e.g., an Odoo registration with `oauth2`, which the catalog does not offer). Per-connector executable capabilities remain
   `GET /v1/connectors/{id}/capabilities`.
+
+---
+
+## Step 13 — Entity registry API contract (design 2026-10-05; NOT IMPLEMENTED)
+
+**Current reality:** `Controllers/EntitiesController.cs` (`[Route("v1/entities")]`, bare `[Authorize]`) exposes
+`GET /v1/entities`, `GET /v1/entities/{id:guid}`, `GET /v1/entities/proposals`,
+`POST /v1/entities/proposals/{id:guid}/approve` and `POST /v1/entities/proposals/{id:guid}/reject`. Every route returns 501
+`NOT_IMPLEMENTED`. There are no DTOs, service or repository. The master's `PATCH /v1/entities/{id}` has no route.
+**Contract defect:** `{id:guid}` on the entity route cannot match the real `TEXT` id (`ent_<uuid>`). The design replaces it
+with a pattern constraint `^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. A non-matching id
+(including any historical `ent_proposed_*`) gets a 404, identical to an unknown id. Literal `proposals` cannot collide
+with that pattern. Proposal ids stay UUIDs.
+
+Retained route names: all five. **`PATCH /v1/entities/{id}` is LATER** (not needed for registry / proposal management;
+canonical type is immutable in v1). No other route is added; aliases are embedded in entity detail.
+
+| Route | Policy | Request | Response `data` | Mutation | Concurrency |
+|---|---|---|---|---|---|
+| `GET /v1/entities` | EntityRead | query `type?` (vocabulary), `status?` (`active` default \| `merged`), `q?` (1–100 chars, normalized by the existing parity-pinned `Organizations/CompanyName.cs` normalizer and matched as a substring of `name_key` through the trigram index; never compared to raw names), `limit?` 1–100 (default 50), `cursor?` (opaque) | `items[]: {id, name, type, status, alias_count, source_systems[], created_at}`, `next_cursor` | none | — |
+| `GET /v1/entities/{entity_id}` | EntityRead | path id (pattern) | `{id, name, type, status, merged_into_id?, merged_at?, created_at, aliases[] (≤200, of the entity and everything merged into it): {connector_id, source_system, source_model, source_id, link_method, confidence_score, created_at}, alias_count, aliases_truncated, pending_proposal_count}` | none | — |
+| `GET /v1/entities/proposals` | EntityRead | `status?` (`pending` default \| `approved` \| `rejected` \| `superseded`), `limit?`, `cursor?` | `items[]: {id, status, confidence_score, evidence_type, created_at, reviewed_at?, reviewed_by?, stale, source: EntitySummary, target: EntitySummary}`. `EntitySummary = {id, name, type, status, alias_count, source_systems[]}` | none | — |
+| `POST /v1/entities/proposals/{proposal_id}/approve` | EntityManage | no body (a body is 400) | `{proposal_id, status:'approved', survivor_entity_id, retired_entity_id}` | the merge transaction (`docs/03` D-S13-8) + audit, in one PostgreSQL transaction | `FOR UPDATE` on the proposal; non-pending or retired / type-mismatched entity → **409 `ENTITY_MERGE_CONFLICT`** |
+| `POST /v1/entities/proposals/{proposal_id}/reject` | EntityManage | no body | `{proposal_id, status:'rejected'}` | status + audit, one transaction | non-pending → **409 `ENTITY_MERGE_CONFLICT`** |
+
+Rules:
+
+- **Tenant identity comes only from the validated JWT** (`TenantOrganizationResolver`). Every query runs as `orqentra_api`
+  under `set_config('app.current_organization_id', …, true)`, and RLS is the boundary: there is no organization parameter
+  anywhere.
+- **Authorization runs before lookup** (the connector-policy precedent). A caller without the role gets 403 for every id; a
+  caller with it gets **404 for a cross-tenant id, byte-identical to an unknown id** (`ENTITY_NOT_FOUND` /
+  `ENTITY_PROPOSAL_NOT_FOUND`). Existing error codes only (`contracts/error-codes.md`): `ENTITY_NOT_FOUND`,
+  `ENTITY_PROPOSAL_NOT_FOUND`, `ENTITY_MERGE_CONFLICT`, `VALIDATION_INVALID_FORMAT` / `VALIDATION_INVALID_ENUM` /
+  `VALIDATION_OUT_OF_RANGE`, and the existing invalid-cursor `VALIDATION_ERROR`. No new error vocabulary.
+- **Pagination** is cursor-based, ordered by `(created_at DESC, id DESC)`; the cursor is opaque and validated (the
+  `ConnectorHistoryCursorCodec` precedent).
+- **Concurrency:** a proposal decision is a single compare-and-set on `status = 'pending'` under a row lock. The second of
+  two concurrent admins, or a double-submit, gets 409; there is no 412 / If-Match, because a proposal has no editable
+  revision. The `Idempotency-Key` header is not required in v1. The 409 is the honest answer, and the client re-reads.
+- **Safe errors:** no SQL text, no entity name or source id in any error message.
+- **Side effects:** only approve / reject mutate; GETs never touch Redis or Kafka. No route creates an entity: creation is
+  the resolver's alone.
+
+**Policies (RBAC).** These are two new surface policy NAMES over the unchanged V028 role vocabulary, following the
+`ConnectorAuthorization` pattern (an explicit role set, no rank arithmetic, `platform_role` never a tenant bypass):
+
+| Policy | Roles | Source |
+|---|---|---|
+| `EntityRead` | `admin`, `analyst` | `docs/07_UI_UX_SPEC.md` navigation: Entities → "Analyst, Admin". Widening it to executive / manager is a product decision, not assumed |
+| `EntityManage` | `admin` | the merge decision is an organization-admin act. `OrganizationAdmin` is not reused, because its own documentation scopes it to exactly two surfaces |
+
+An analyst can read everything, including proposals, but can mutate nothing.
+
+**Audit (same transaction as the mutation, so it fails closed by construction):** `audit_log` rows with `resource_type =
+'entity_merge_proposal'`, `resource_id = <proposal id>`, `actor_user_id` from the JWT, and `action` either
+`entity.merge_proposal.approved` (with `changes = {survivor_entity_id, retired_entity_id, aliases_moved, superseded_count,
+confidence_score}`) or `entity.merge_proposal.rejected` (with `changes = {source_entity_id, target_entity_id,
+confidence_score}`). Ids and counts only: **no names, no source ids, no payload.**

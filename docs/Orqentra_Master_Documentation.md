@@ -925,7 +925,7 @@ The knowledge base compounds in value over time. After 2 years, Orqentra knows t
 
 Its read identity is the column-scoped `orqentra_validate` role (E1: grant script delivered; E5: provisioning and runtime tooling delivered; NOT provisioned in real development). The lookup and the pure decision core (E2: `services/orqentra-validate/src/contract/`) are MOUNTED in validate's committed source (E3): startup requires the `orqentra_validate` database configuration and a verified posture, and every non-duplicate event is checked. **CURRENT:** E3 is NOT DEPLOYED — the validate running in real development is the pre-E3 build with the permissive placeholder, so this rejection is NOT live there; what IS live is structural/envelope verification (five headers, header/body `organization_id` authority, schema) with terminal refusals written to the canonical pipeline DLQ `orqentra.dlq.pipeline`. Scales on `raw.events` consumer lag.
 
-**orqentra-resolve** — Second normalization stage. Entity resolution using exact match on `(org_id, source_system, source_id)` against the canonical entity registry (Redis-cached, PostgreSQL fallback). On cache miss, runs Jaro-Winkler fuzzy matching against existing aliases — auto-links at similarity >0.92, creates merge proposals at 0.75–0.92, creates new canonical entities below 0.75. Also resolves org routing config (graph engine, Kafka topic mode). Scales on `validated.events` lag.
+**orqentra-resolve** — Second normalization stage. Entity resolution using exact match on `(org_id, source_system, source_id)` against the canonical entity registry (Redis-cached, PostgreSQL fallback). On cache miss, runs Jaro-Winkler fuzzy matching against existing aliases — auto-links at similarity >0.92, creates merge proposals at 0.75–0.92, creates new canonical entities below 0.75. Also resolves org routing config (graph engine, Kafka topic mode). Scales on `validated.events` lag. **CURRENT implementation (target above):** the PostgreSQL exact lookup and the fuzzy match are placeholders that always miss, so every event gets a non-persisted `ent_proposed_<uuid>` (type `unknown`). Resolve has no PostgreSQL access or role. **Build Order Step 13 design (2026-10-05, approved design, NOT implemented; `docs/03_BACKEND_RULES.md` → "Build Order Step 13") corrects the exact identity to `(organization_id, connector_id, source_model, source_id)`:** `source_system` is not instance-unique (several connectors per source system per organization), and Odoo record ids are per model. Resolution uses catalog-owned entity-subject carriers (the Step 13 prerequisite slice S13-1). The thresholds are frozen as **auto-link `> 0.92`** (exactly 0.92 is a proposal), **proposal `0.75 <= s <= 0.92`**, **new `< 0.75`**. Auto-link happens only across sources: never between two records of the same connector, never across entity types, never on a tie. Infrastructure failure is never "no match". Historical `ent_proposed_*` events are FORWARD ONLY.
 
 **orqentra-classify** — Third normalization stage. **TARGET (approved D1):** classify is **not** a declaration authority.
 - It keeps structural / envelope verification and rule execution.
@@ -940,7 +940,7 @@ Its read identity is the column-scoped `orqentra_validate` role (E1: grant scrip
 
 **orqentra-store** — Consumes both `normalized.events` and `ai.anomalies`, joining on `event_id` within a 60-second Redis window before writing to ClickHouse. Batch-writes 500 events or every 100ms, whichever comes first. Commits Kafka offsets only as a per-partition CONTIGUOUS watermark of records whose rows are durably in ClickHouse (or deliberately skipped), fenced by consumer-group epoch, so a record that finishes first never commits past an earlier one still pending, failed or waiting in the join window; a failed write is retained and retried, never dropped. Delivery is at-least-once, not exactly-once: a replay can write the same `event_id` again, and `orqentra.events` (`ReplacingMergeTree(processing_time) ORDER BY (organization_id, category, event_time, event_id)`) converges such copies by `event_id` on merge and under `FINAL` — it does not deduplicate on `source_idempotency_key`. An anomaly whose event never arrives within 60 s of the anomaly's own arrival is skipped. Also writes RCA results and forecast evaluations from their respective AI topics.
 
-**orqentra-graph** — Builds and maintains the entity dependency graph (Neo4j for Enterprise, PostgreSQL+AGE for Starter/Growth). Three-phase bootstrapping: (1) declarative dependencies seeded at connector registration, (2) co-occurrence inference run every 6 hours from available ClickHouse data, (3) retroactive backfill when new edges are discovered. All inferred edges carry `confidence_score` and `evidence_count`. The org-level `graph_maturity_score` (0.0–1.0) reflects overall graph reliability and is read by `orqentra-correlate` to weight graph context in RCA prompts.
+**orqentra-graph** — Builds and maintains the entity dependency graph (Neo4j for Enterprise, PostgreSQL+AGE for Starter/Growth). Three-phase bootstrapping: (1) declarative dependencies seeded at connector registration, (2) co-occurrence inference run every 6 hours from available ClickHouse data, (3) retroactive backfill when new edges are discovered. All inferred edges carry `confidence_score` and `evidence_count`. The org-level `graph_maturity_score` (0.0–1.0) reflects overall graph reliability and is read by `orqentra-correlate` to weight graph context in RCA prompts. **CURRENT:** not implemented (`services/orqentra-graph` holds a README only), and no graph engine (AGE / Neo4j) is provisioned. Step 13's dependency-graph bootstrapping is **DEFERRED until the Step 12 graph engine exists**. The Step 13 registry supplies the stable inputs it will need: canonical ids, types, aliases and merge outcomes.
 
 **orqentra-vector** — Makes the final embedding decision after consuming both `normalized.events` and `ai.anomalies`, joining on `event_id` within a 60-second Redis window. Embedding policy applied with the final anomaly score — not the preliminary score. Listens to `ai.anomaly_score_updates` to retroactively embed events whose scores later cross the threshold. Writes embeddings to Pinecone. The selective policy (critical/high always; warning only if `anomaly_score > 0.5`; all events for Enterprise) reduces embedding costs by 85%.
 
@@ -1731,6 +1731,12 @@ The following sequence ensures every build dependency is resolved before work be
 | 26 | Build usage metering and billing — event volume counters, plan limit enforcement, billing integration, upgrade/downgrade flows | Steps 3, 12 |
 | 27 | Production hardening — load testing (k6/Gatling), chaos engineering, disaster recovery drills, penetration test, compliance evidence collection | All prior steps |
 
+> **Execution note (2026-10-05):** this table is the target sequence; live status lives in
+> `docs/ORQENTRA_MASTER_CLAUDE_CODE_ROADMAP.md`. **Step 13 is the current named frontier (IN PROGRESS at its design
+> checkpoint).** Its registry / alias / merge-proposal part is designed. Its dependency-graph bootstrapping stays blocked
+> on Step 12's graph engine, which is not yet provisioned, so registry work proceeds ahead of Step 12's graph portion
+> by explicit operator selection.
+
 ---
 
 ### 19.4 ERP Connector Suite — First Integration Priority
@@ -2327,6 +2333,12 @@ The canonical entity registry view. Critical for data quality confidence.
 - **Merge proposals** — highlighted section at top if pending proposals exist. Each proposal shows the two entities, similarity score, evidence type (name similarity or co-occurrence), Approve/Reject buttons.
 - **Entity detail** — click entity → side panel showing all aliases, source system IDs, linked events, dependency graph neighbors, risk history
 - **Dependency graph viewer** — interactive graph showing `DEPENDS_ON` relationships for selected entity, with confidence weights on edges
+
+> **Step 13 v1 scope (design 2026-10-05; `docs/07_UI_UX_SPEC.md` → "Entities page and merge review"):** entity list
+> (name, type, alias count, source systems, status, created), the pending-proposal queue with name-similarity evidence and
+> its band, and admin-only Approve / Reject with plain-language confirmation. The detail drawer shows aliases. The risk
+> score, last event, linked events, risk history and the dependency graph viewer are deferred until a source exists for
+> each (graph: the Step 12 graph engine). The evidence type is `name_similarity` only until co-occurrence evidence exists.
 
 #### Reports Page
 Centralized report library and generation.

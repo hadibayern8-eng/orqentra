@@ -565,3 +565,354 @@ counter reset. Both directions are enforced structurally.
 - **Once a fail-closed requested audit has succeeded and side effects may have occurred, the best-effort completion attempt must NOT be suppressed because the originating HTTP request token was cancelled.** A client that disconnects mid-operation is precisely the case where the trail must not be empty. Use a token independent of the request and rely on the driver's bounded connection/command timeouts; do not start background work.
 
 **Existing debt:** the connector-configuration, secret-recovery and backfill audit writers predate this cancellation rule and pass the request token to their completion writes. They are not yet compliant, and that is recorded rather than hidden.
+
+---
+
+## Build Order Step 13 — Entity registry, alias matching and merge proposals (design 2026-10-05; implementation NOT STARTED)
+
+**Status: DESIGN ONLY.** Build Order Step 13 (`docs/02_BUILD_ORDER.md`, unchanged) is the current named frontier
+(operator selection "Option A", 2026-10-05). This section is the authoritative design for its registry / alias / proposal
+part. Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
+still returns 501, `EntitiesPage` is still a placeholder, and **V044 does not exist**. **Dependency-graph bootstrapping is
+DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
+`services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
+`docs/05_API_SPEC.md`, UX in `docs/07_UI_UX_SPEC.md`, authority / privacy in `docs/08_SECURITY_RULES.md`, and tests in
+`docs/09_TESTING_RULES.md`, each under a "Step 13" heading.
+
+### Audited reality (pinned at `1c6abb7`)
+
+| Area | Current truth |
+|---|---|
+| Resolver input | Kafka `orqentra.pipeline.validated` (`KAFKA_VALIDATED_TOPIC`), consumer group `orqentra-resolve`, `fromBeginning: false`, KafkaJS `eachMessage` with auto-commit: the offset commits only after `handleRecord` returns, and any throw means redelivery |
+| Resolver output | `orqentra.pipeline.resolved` (key `${organization_id}:${connector_id}`, five-header envelope plus `event_id` and `entity_resolution_status` headers); terminal refusals go to `orqentra.dlq.pipeline` as the canonical record, and the DLQ publish is awaited before return |
+| Registry | `src/entity/entity-registry.service.ts` `EntityRegistryService.lookup(org, source_system, source_raw)`: Redis `GET entity:{org}:{source_system}:{source_raw}`, then `queryPostgres()`, a **placeholder that always returns null**, then `fuzzyMatch()`, a **placeholder that always returns null**. The merge-proposal write is a TODO. Thresholds come from env with `>=` comparisons (`FUZZY_AUTO_LINK_THRESHOLD` 0.92, `FUZZY_MERGE_PROPOSAL_THRESHOLD` 0.75); cache TTL `ENTITY_CACHE_TTL_SEC` defaults to 300 |
+| Entity result | `ResolutionService.buildEntities()`: on null it mints `ent_proposed_${uuidv4()}`, type `unknown`, name = `source_raw`, role `affected`, method `proposed`, status `new`. **Nothing is persisted, and a redelivered record gets a different id** (README carried debt) |
+| PostgreSQL | **None.** No `pg` dependency, no pool, no `POSTGRES_*` configuration in compose, no database role. `orqentra_api` holds **no** grant on any entity table (`orqentra_api_grants.sql`, "Deliberately NOT granted") |
+| Redis | `RedisService.get/set`; a failure throws, so it counts as transient and the record is redelivered. The routing config (`routing:{org}`, TTL 60) is also Redis-backed with a placeholder PostgreSQL fallback |
+| Logging | The cache-hit log line includes `source_raw` (carried debt) |
+| Graph | `RoutingConfig.graph_engine` defaults to `age`; there is no AGE/Neo4j anywhere; `orqentra-graph` is README-only; enrich's graph step returns `downstream_entities: []` |
+
+**The audit finding still holds:** database exact lookup and fuzzy lookup are both placeholders, so every event receives
+a non-persisted `ent_proposed_*` id.
+
+### D-S13-1 — Entity input contract: GAP (design blocker resolved by a prerequisite slice)
+
+`source_raw` **is not an identifier.** The Odoo adapters build it as a display label (`"Customer: {name}"`,
+`"Sale Order: {name}"`, …) and Business Central uses `SourceRawFor(row)`. A rename changes it, two different records can
+share it, and it carries customer-facing text. It must never be an identity key or a cache key. Today it is both.
+
+What the CURRENT validated event offers:
+
+| Input | Present? | Trust |
+|---|---|---|
+| `organization_id` | yes | **server-trusted**: ingest binding, verified again by resolve (header == body) |
+| `connector_id` | yes | **server-trusted**: ingest binding |
+| `source_system` | yes | **server-trusted** (binding), but NOT instance-unique: the V038 multi-instance invariant allows several connectors with the same `source_system` in one organization |
+| source record id | `payload._source_record_id` (Odoo `BuildBaseEvent`, Business Central `ToRawEvent`) | connector-asserted carrier; not part of the validated contract; read by nobody |
+| source model | `payload._source_record_model` (Odoo model name; Business Central stream key) | connector-asserted carrier; same status |
+| entity type | **absent**: no adapter, catalog (`DeclarableEventType`) or contract carries it | — |
+| entity display name | **absent** as a dedicated field: `source_raw` / `_display_title` are prefixed labels, and `_payload.name` is vendor payload | — |
+
+Two further facts block a naive design:
+
+- **Odoo record ids are per-model integers**: `res.partner` 7 and `sale.order` 7 are different records. The source model
+  must therefore be part of the identity.
+- **Most emitted events have no master-data subject.** Sale orders, invoices, payments, stock moves and Business Central's
+  `salesOrders` / `itemLedgerEntries` are transactions. Registering each transaction as a canonical entity would flood the
+  registry and fuzzy-match document numbers ("S00012" ~ "S00021").
+
+**Verdict: STEP 13 DESIGN BLOCKER — ENTITY INPUT CONTRACT GAP.** The current contract is enough for safe exact
+identity once the source model and record id carriers are read (both production adapters already stamp them). It is NOT
+enough for entity typing, entity eligibility or name-based fuzzy matching.
+
+**Smallest prerequisite (slice S13-1, separately authorized connector change):**
+
+1. **Catalog-owned entity subject.** Each adapter declares, per source model, an entity class from the approved
+   vocabulary (D-S13-2) or *none*. The declaration is keyed by source model, NOT by event type: `res.partner` emits
+   customer / vendor / partner snapshot types for the same record, and the entity class must not flip with the event type.
+   Recommended initial map (approved with S13-1): Odoo `res.partner` → `party`; Odoo `product.template` → `product`;
+   every other Odoo model → *none*. **Odoo `product.product` → *none* in v1.** Variants share their template's name and
+   would otherwise produce one proposal per variant; variant-level identity is deferred. Business Central `salesOrders` and
+   `itemLedgerEntries` → *none* (unchanged adapter).
+2. **Two new adapter-stamped carriers, only on entity-eligible events:** `payload._source_entity_type` (the catalog class)
+   and `payload._source_entity_name` (the record's plain display name, without the `source_raw` prefix). These sit next to
+   the existing `_source_record_model` / `_source_record_id`. They follow the `_category` / `_source_event_type` precedent:
+   adapter-owned metadata stamped from the catalog the real mapper reads, with a guard test proving catalog ↔ mapper
+   agreement.
+3. Resolve reads all four through **one carrier reader** (same rules as validate's `source-event-type-carrier.ts`: own
+   property, string, non-empty, verbatim, no fallback). Bounds: `_source_record_id` 1–256 chars, `_source_record_model`
+   1–128, `_source_entity_name` 1–256 code points, `_source_entity_type` ∈ the approved vocabulary. If the type carrier is
+   missing, or any carrier is invalid, the event takes the **no-entity path** (below). It is **not** a DLQ refusal: resolve
+   has no domain refusal, and pre-S13-1 events legitimately lack the carriers.
+
+Trust: the carriers are connector-asserted, but they only take effect inside `(organization_id, connector_id)`, which the
+server binds. A connector can therefore only affect its own aliases, never another connector's and never another
+tenant's. Adding carriers changes the payload bytes that ingest hashes into `source_idempotency_key`. S13-1 must record
+that one-time key change for re-emitted unchanged records (validate dedup TTL 3600 s; ClickHouse converges on `event_id`
+only).
+
+### D-S13-2 — Entity type vocabulary (OPERATOR DECISION REQUIRED before S13-1 / S13-2)
+
+The V008 CHECK allows `equipment, team, location, system, person`. That is the only persisted vocabulary, and the UES
+`entities[].type` is a free string whose examples repeat it. **None of these fits an ERP customer / vendor company or a
+product.** Mapping partners to `person` would be wrong for companies, and it would let fuzzy matching compare customer
+companies against employee people.
+
+Recommendation, pending approval: extend the CHECK with exactly **`party`** (an external business party — customer, vendor
+or contact, company or individual; Odoo exposes no reliable company/individual split in the fetched fields) and
+**`product`**. `unknown` is **NOT** a persisted type. Rules: the type is **catalog-owned** (never resolver-derived and never
+guessed from names); a canonical entity's type is **immutable** in v1; **fuzzy matching never crosses types**; a merge
+requires equal types. If an exact hit's registry type differs from the event's carrier type (catalog drift), the registry
+type wins and the mismatch is logged with the closed code `entity_type_drift`.
+
+### D-S13-3 — Canonical identity (documented correction of the master key)
+
+| Term | Frozen meaning |
+|---|---|
+| `organization_id` | the verified tenant (header == body); the outermost key of every identity, cache key and query |
+| `connector_id` | the source **instance**: the server-bound connector that observed the record |
+| `source_system` | the adapter identity (`odoo`, …); stored for display and filtering only, **NOT part of the identity** (it is not instance-unique, and it is never normalized or aliased) |
+| `source_model` | `_source_record_model`, verbatim |
+| `source_id` | `_source_record_id`, verbatim (no trim, case fold or numeric parse) |
+| canonical id | `ent_` + lowercase UUIDv4, generated by the resolver, never derived from a name, never reused; retired ids stay resolvable forever |
+| alias identity | `(organization_id, connector_id, source_model, source_id)`: **the exact source identity, UNIQUE** |
+
+The master's `(org_id, source_system, source_id)` is corrected because of two pieces of source truth: the binding V038
+multi-instance invariant (two Odoo connectors in one organization would collide), and per-model Odoo ids. The display name
+is **never** identity. A source name is never a canonical id. The same `source_id` in another organization or another
+connector is a different identity by construction. One canonical entity may hold many aliases across many connectors and
+source systems. A re-registered connector for the same external instance produces new aliases; fuzzy matching and merge
+review converge them. Connectors are never hard-deleted, so an alias's connector reference never dangles.
+
+### D-S13-4 — Resolution algorithm
+
+For each structurally verified validated event:
+
+1. **Read the carriers.** If they are absent or invalid, take the no-entity path: `entities: []`,
+   `entity_resolution_status` **omitted**, no Redis or PostgreSQL entity call, closed log code `no_entity_subject` or
+   `entity_subject_invalid`.
+2. **Cache.** `GET orqentra:entity:src:{org}:{connector_id}:{sha256hex(source_model + U+0000 + source_id)}`. A
+   well-formed hit becomes **exact** (status `resolved`). A malformed or corrupt value counts as a miss and is overwritten
+   later; this closes the carried JSON-parse livelock. A Redis error also counts as a miss (logged `entity_cache_unavailable`)
+   and falls through to PostgreSQL. **Negative caching is forbidden.**
+3. **PostgreSQL exact lookup**, in one transaction as `orqentra_resolve` with
+   `set_config('app.current_organization_id', org, true)`. The alias is looked up by the unique key and joined to its
+   canonical. If the canonical is `merged`, the result is its `merged_into_id` target, which is always active and exactly
+   one hop away (D-S13-8). A hit → **exact**, status `resolved`. Then populate the cache after commit.
+4. **Exact miss → bounded fuzzy candidates** in the same transaction. The query is
+   `organization_id = org AND type = carrier type AND status = 'active' AND name_key % key`, ordered by
+   `similarity(name_key, key) DESC, id ASC`, `LIMIT 50`, with `SET LOCAL pg_trgm.similarity_threshold = 0.3` (pg_trgm, see
+   D-S13-12). This **pre-filters**; it never decides. Skip fuzzy matching entirely when the normalized key is empty.
+5. **Score** every candidate in TypeScript with Jaro-Winkler on normalized keys (D-S13-5). Rank by `score DESC`, then
+   `canonical id ASC`. SQL row order is never relied on.
+6. **Decide** (thresholds frozen in D-S13-6):
+   - **auto-link** only when **exactly one** candidate scores `> 0.92` **and** that candidate has no alias from the same
+     `connector_id`. Insert the alias → candidate (`link_method = 'auto_linked'`, `confidence_score` = score). Status
+     `resolved`, method `fuzzy`.
+   - **otherwise, if the best candidate scores `>= 0.75`** (a 0.75–0.92 score, a tie above 0.92, or a same-connector
+     candidate above 0.92): **create** a new canonical + alias (`link_method = 'created'`, `confidence_score` 1.0) **and**
+     a pending merge proposal: source = the new canonical, target = the top-ranked candidate, score = that candidate's
+     score. Status `unresolved`, method `proposed`.
+   - **otherwise** (`< 0.75`, or no candidate): **create** a new canonical + alias. Status `new`, method `proposed`.
+7. **Commit**, then write the cache (best effort), then publish the resolved event, then return. Returning is what lets
+   the offset commit.
+
+**Same-source distinctness (auto-link safety).** Two different records from the SAME connector are, by that source's own
+authority, distinct. They are never auto-linked, however similar their names. Such a pair can at most become a proposal,
+which a human then reviews; real ERP duplicates do exist. **Auto-link exists only to converge identities ACROSS sources.**
+Every auto-link additionally requires the same organization (RLS + an explicit predicate), the same type, an active
+target, a score strictly above 0.92 and a unique top candidate.
+
+**`entity_resolution_status` semantics (UES-consistent):** `resolved` means the source identity is mapped to a persisted
+canonical, either through an existing alias or an auto-link made by this event. `new` means this event created the
+canonical. `unresolved` means this event created the canonical AND opened a merge proposal. The status describes this
+event's resolution decision; a later exact hit on the same identity is `resolved`. `resolution_method` keeps its closed
+vocabulary (`exact | fuzzy | proposed`). `proposed` now means "a NEW persisted canonical was created". The event's entity is
+`{canonical_id, type, name: <canonical name>, role: 'affected', resolution_method[, similarity]}`. `similarity` is carried
+only for fuzzy auto-links. Canonical names are taken from the founding source name and are not updated from later source
+renames in v1; the resolver holds no UPDATE right.
+
+### D-S13-5 — Normalization and similarity
+
+The name key is the **existing company-name normalizer, reused unchanged**: NFKC → `İ`→`i` → collapse the explicit
+whitespace set → trim → locale-invariant `toLowerCase()` → `ς`→`σ` (`services/orqentra-iam/src/common/company-name.ts`).
+Resolve keeps a service-local copy pinned by the SAME `contracts/company-name-normalization.vectors.json`; no new contract
+file is needed. It does **not** strip punctuation, legal suffixes, diacritics or digits. Stripping them would collapse
+distinct entities ("Acme Ltd" / "Acme", "Müller" / "Muller", "Pump 1" / "Pump 7"), and digits are often the meaningful part.
+The key is computed **in TypeScript** and stored as `entity_canonical.name_key`. It is never recomputed in SQL, because
+SQL `lower()` follows the database collation.
+
+Jaro-Winkler: the standard definition over **Unicode code points** (not UTF-16 units), prefix scale 0.1, maximum prefix 4,
+no boost threshold. The result is a double in [0, 1], compared unrounded. It is pinned by classic vectors (MARTHA/MARHTA
+0.9611…, DWAYNE/DUANE 0.84, DIXON/DICKSONX 0.8133…) and by the boundary tests below. Fuzzy matching compares against
+**canonical names only** (aliases carry no name column). This is a documented narrowing of the master's "against existing
+aliases".
+
+**Trust limit:** names are connector-asserted display text, good enough for proposing and for cross-source auto-links under
+the safety rules. They are never good enough for identity, never used across entity types, and never auto-linked within
+one source.
+
+### D-S13-6 — Thresholds and boundaries (frozen)
+
+The master text is authoritative: auto-link at similarity **> 0.92**, proposal for **0.75–0.92**, new entity **< 0.75**.
+**The current code contradicts it at 0.92** (`sim >= this.autoLinkThreshold`); the implementation corrects the code.
+
+| Score `s` | Outcome |
+|---|---|
+| `s > 0.92` (unique, eligible) | auto-link |
+| `s == 0.92` exactly | **proposal** (strict `>`) |
+| `0.75 <= s <= 0.92` | proposal |
+| `s == 0.75` exactly | **proposal** (inclusive) |
+| `s < 0.75` | new canonical, no proposal |
+
+The thresholds become **constants**. The `FUZZY_*` environment overrides are removed, because an identity rule must not be
+widened by configuration. The duplicated threshold logic in `ResolutionService` is removed too: status derives from the
+registry decision, not a second comparison.
+
+### D-S13-7 — Creation, concurrency and redelivery
+
+One PostgreSQL transaction per miss: candidate read, canonical INSERT, alias INSERT and optional proposal INSERT all
+**commit atomically**. An alias can therefore never point to an uncommitted canonical; both the composite FK and the
+transaction guarantee this. Redis is written only **after** commit.
+
+The **unique alias key is the authority.** Two workers that miss on the same identity both try to commit. The loser's
+alias INSERT fails with `23505`, its whole transaction rolls back (its canonical and proposal included), and it retries
+**once** from the exact lookup, which now finds the winner's alias. A second `23505` throws, and the record is redelivered.
+There is no advisory lock: a lock would only save work, and the roadmap already rejected lock-based authority (a dropped
+connection releases it). **A duplicate canonical for one exact source identity is impossible by construction.**
+
+Redelivery after a committed transaction but an ambiguous publish: the replay takes the exact path and gets the **same**
+canonical id. The replayed event is resolved again with the same `event_id` and the same entity; this closes the carried
+`ent_proposed` replay-divergence debt for entity-eligible events. Status may legitimately read `resolved` on the replay
+where the original read `new` or `unresolved`. Resolve stays **at-least-once; exactly-once is NOT claimed.**
+
+### D-S13-8 — Merge proposals, approval and rejection
+
+- **Creation:** only the resolver, only at canonical birth, at most one per birth, inside the creation transaction.
+  `proposed_by = 'system'`, `evidence_type = 'name_similarity'`. Because a proposal is born only with a new canonical, and a
+  redelivery takes the exact path, redelivery cannot create a second proposal.
+- **Idempotency key:** the **unordered pair** within the organization. A partial UNIQUE index on
+  `(organization_id, LEAST(source_entity_id, target_entity_id), GREATEST(…)) WHERE status = 'pending'` plus
+  `INSERT … ON CONFLICT DO NOTHING` makes A↔B and B↔A one pending decision. In addition, the resolver never proposes a pair
+  that already has a `rejected` row.
+- **Status machine:** `pending` → `approved` | `rejected` | `superseded` (all three terminal). `superseded` is new (V044):
+  a pending proposal touching an entity that another approval just retired.
+- **Approve** (admin, API): **the target survives** (V010 semantics: source = alias candidate, target = canonical target).
+  The operator does not pick the survivor in v1. To reverse the direction, reject. In ONE transaction as `orqentra_api`:
+  lock the proposal row (`FOR UPDATE`; missing → 404, not pending → 409 `ENTITY_MERGE_CONFLICT`); lock both canonicals in
+  id order and require both active and of equal type (else 409); insert the audit row; move the loser's aliases to the
+  survivor (`canonical_id` only; `founding_canonical_id` is immutable); repoint any entity already `merged_into` the loser
+  to the survivor, which keeps every retired id exactly one hop from an active one; mark the loser
+  `status = 'merged', merged_into_id, merged_at`; mark the proposal `approved, reviewed_by, reviewed_at`; mark every other
+  pending proposal touching the loser `superseded`. The loser's UUID is **never reused or deleted** and remains resolvable
+  as merged. **Stored events are NOT rewritten.** Graph edges will need rewiring once a graph exists (recorded for the
+  graph slice, not designed now).
+- **Late alias tolerance:** a resolver transaction that commits an alias → X after an approval retired X still resolves
+  correctly. Every reader follows `merged_into_id`, and entity detail lists aliases of the entity and of everything merged
+  into it.
+- **Reject** (admin): lock, require pending, set `rejected, reviewed_by, reviewed_at`, insert audit, all in one transaction.
+  **Suppression:** a rejected unordered pair is never re-proposed automatically. This is not permanent blindness: the
+  resolver proposes only at canonical birth, so the only way to reopen a pair is a future manual or evidence-versioned
+  proposal path (LATER, not in v1). That rule has to be designed explicitly then.
+- Proposals that reference an entity retired after the proposal was created (a late proposal) are shown flagged. Approving
+  one returns 409; rejecting one is always allowed.
+
+### D-S13-9 — Failure semantics (infrastructure failure is NEVER "no match")
+
+| Failure | Behaviour |
+|---|---|
+| Redis read error / timeout | treated as a cache miss; PostgreSQL decides (correct, slower); logged `entity_cache_unavailable` |
+| Redis write error after commit | logged, ignored; the record continues (the database already holds the truth) |
+| PostgreSQL unavailable, connection error, `set_config` / RLS-context failure, exact-lookup error, candidate-query error, transaction or proposal-insert error | **throw** → offset uncommitted → redelivery. **Never** treated as a miss, **never** creates a canonical, **never** DLQ'd |
+| `23505` on the alias key | rollback, one retry from exact lookup; a second `23505` throws |
+| resolved-topic publish failure | throws → redelivery → exact path → same canonical (idempotent) |
+| invalid / absent carriers | no-entity path (a success, not a refusal) |
+
+The resolver is bounded by explicit Redis command and PostgreSQL statement timeouts, so an outage surfaces as an error
+rather than a hang. The routing-config lookup keeps its current Redis-dependent behaviour; changing it is not in scope.
+
+### D-S13-10 — At-least-once and offset ordering (pinned)
+
+The order is: PostgreSQL commit → Redis write (best effort) → `await` the resolved publish → return → the KafkaJS
+auto-commit may commit the offset. **This reverses the current "Kafka before any DB write" comment, deliberately:** the
+event must carry the committed canonical id. An ambiguous publish is replayed, and every registry operation above is
+idempotent under replay. Nothing commits the offset early, and no new Kafka barrier is needed.
+
+### D-S13-11 — Output wire contract (implementation prerequisite)
+
+Unchanged fields: the five-header envelope, key, topic and `ResolvedEvent` shape. The changes:
+
+1. **`entities` may be an empty array** (no-entity path; the UES requires the array, not a member).
+2. **`entity_resolution_status` may be ABSENT**, never `null`: the UES makes it optional with a string enum. The
+   `entity_resolution_status` Kafka header is likewise omitted. Classify's and enrich's TypeScript interfaces must make the
+   field optional. Their required-field lists already omit it, and enrich's UES validation accepts its absence.
+   Tolerance tests in both stages are part of S13-4.
+3. `canonical_id` values are `ent_<uuid>`, never `ent_proposed_*`. The type comes from the approved vocabulary, never
+   `unknown`.
+
+`event_type`, the declaration, H1/H1b, the fence, F3/F4/F5 and the raw barrier are untouched.
+
+### D-S13-12 — Candidate bounding (OPERATOR DECISION: pg_trgm)
+
+An org-wide Jaro-Winkler scan per event is **forbidden**. The bound is a pg_trgm GIN index on `name_key` plus the
+`(organization_id, type, status)` predicate, with `LIMIT 50`. **pg_trgm is an extension that V044 must create** (a trusted
+extension on PostgreSQL 16, created by the migration identity); none exists today. **This needs operator approval.**
+Recall is best effort by design: trigram similarity is not Jaro-Winkler, so a pair that would have scored ≥ 0.75 can be
+missed. The miss is safe, because the consequence is a new canonical (reviewable and mergeable later), never a wrong link.
+A cross-tenant GIN index is filtered by organization after the trigram probe; whether a `btree_gin` composite index is
+needed is a load-testing question (Step 27), not a v1 requirement.
+
+### D-S13-13 — Logging and PII
+
+Resolver logs carry ids, counts and closed codes only: `event_id`, `organization_id`, `connector_id`, `canonical_id`,
+`proposal_id`, the decision code (`exact_cache | exact_db | auto_linked | created | created_with_proposal |
+no_entity_subject | entity_subject_invalid | entity_type_drift`), and the score at debug level. **Never** an entity name, a
+normalized key, `source_id`, `source_raw` or a payload. The existing `source_raw` cache-hit log line is removed with S13-4.
+The Redis key hashes `source_model + source_id`, so no identifier or name appears in a key.
+
+### D-S13-14 — Historical `ent_proposed_*` events: FORWARD ONLY
+
+ClickHouse `orqentra.events` is a `ReplacingMergeTree(processing_time)` keyed by `event_id`; `entities` is a JSON string. A
+backfill would re-emit or rewrite stored events with new entity identity, re-trigger every downstream consumer and rewrite
+history. No current consumer joins on entity id: anomaly, graph, correlate and forecast are not implemented. The proposed
+ids were also random per delivery, so they cannot be mapped reliably anyway. **Decision: FORWARD ONLY.** Remaining
+limitation: events stored before the S13 runtime cutover keep `ent_proposed_*` / `unknown` entities that never resolve to
+the registry. Entity APIs never return them (the id pattern rejects them), and event detail shows them as stored. Any future
+remediation is an explicit, separately designed Step 13 or Step 18 backfill, made only when a consumer needs it.
+
+### D-S13-15 — Dependency graph boundary: DEFER GRAPH BOOTSTRAPPING UNTIL STEP 12 GRAPH ENGINE
+
+There is no source-proven graph engine; an in-memory substitute is forbidden. The registry hands a later graph slice:
+stable canonical ids, the entity type, the alias set (connector + model + source id), merge outcomes
+(`merged_into_id`, `merged_at`, approved proposals) and the audit trail. Relationship evidence (for example a sale order's
+partner reference) is **not** extracted in Step 13 v1. It would need further catalog-owned relationship carriers and belongs
+to the graph slice. No `orqentra-graph`, AGE, Neo4j or edge work is authorized.
+
+### Implementation slices (all under Build Order Step 13; none started)
+
+| Slice | Purpose | Prerequisites | Production scope | Success gate |
+|---|---|---|---|---|
+| **S13-1** entity subject contract | catalog entity class per source model + `_source_entity_type` / `_source_entity_name` carriers on eligible Odoo events | D-S13-2 approved; separate connector authorization | `orqentra-api` Odoo adapter catalog / mappers only (Business Central unchanged) | catalog ↔ mapper guard, adapter mock-source tests, payload/idempotency impact recorded |
+| **S13-2** database authority | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
+| **S13-3** resolver registry core (NOT MOUNTED) | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
+| **S13-4** resolver mount (source) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
+| **S13-5** resolver credential + runtime tooling | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
+| **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
+| **S13-7** admin merge-review UI | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
+| **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
+| **S13-9** real-development cutover | preflight (read only), then execution | S13-8; separate authorization | operational | gates in "Live cutover" below |
+| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
+
+### Live cutover (S13-9, later, separately authorized)
+
+Gates, in order: a read-only preflight (head V043, entity tables empty, no `orqentra_resolve` artifact, pipeline health
+baseline, consumer lag); a restore-proven backup; the `orqentra_resolve` bootstrap → V044 → the grant scripts (API +
+resolve) → the credential; deploy the API (entity routes over an empty registry); deploy the S13-1 adapter build if it was
+not already live; deploy resolve last. Then verify: the resolved topic flows, entity-eligible events carry `ent_<uuid>`,
+redelivery reuses ids, Polling and the connectors are unaffected, and the DLQ shows no new refusal class.
+
+**Rollback:** redeploy the previous resolve image through the runtime tooling (S13-5). It returns to placeholder
+behaviour; registry rows remain, harmlessly (V044 is forward-only). The API routes keep serving the registry. **No rollback
+touches F3/F4/F5, V042, V043, Scheduler Identity, Add Connector or the event-type barrier**, and no Kafka barrier is reused:
+the validated-topic contract is unchanged, and pre-S13-1 records simply take the no-entity path. There is no runtime
+feature flag; the image is the switch.

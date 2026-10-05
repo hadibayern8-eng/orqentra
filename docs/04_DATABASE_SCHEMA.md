@@ -92,6 +92,7 @@ Neither application service connects as the schema owner.
 | `orqentra-validate` (E1 grants → F5 posture; E3/F5 source; E5 tooling) | `orqentra_validate` | false | false | Connector-**contract** read only, generation-bound since H1c-F5: `SELECT (id, organization_id, source_system)` on `connectors` + `SELECT (organization_id, connector_id, fence_generation, event_type_definitions)` on `connector_event_type_declaration_generations` (V042 required; the E1 `connectors.event_type_definitions` grant is REVOKED; never `event_type_fence_generation`, the hash or the timestamps). Grants in `infra/docker/postgres/operator/orqentra_validate_grants.sql` — the only grant authority. Created only by `scripts/validate-db-credential.ps1 -Action provision-role` (E5: `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`, then that committed script byte-for-byte; an existing role is refused, never altered). **NOT PROVISIONED in real development**: no role, grant or credential there, and no real-development service connects as it (E3 not deployed); the tooling has been exercised only in disposable infrastructure. No migration owns the role |
 | (function owner) | `orqentra_bootstrap_resolver` | false | false | NOLOGIN. Owns the two routing functions only |
 | (function owner, H1c-F2a bootstrap + H1c-F2 V042; NOT created in real development) | `orqentra_event_type_fence` | false | false | NOLOGIN NOINHERIT, no password, no membership. Created by `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql` before V042. V042 (FROZEN, not applied to real development) embeds its posture contract, refuses on absence / drift, transfers the five `public.event_type_fence_*` functions to it, and grants it exactly `USAGE` on `public` + `SELECT, INSERT, UPDATE` on `connector_event_type_declaration_generations` (no connectors privilege, no DELETE, no CREATE). V042 adds `connectors.event_type_fence_generation BIGINT NOT NULL DEFAULT 1` and the RLS-forced, trigger-maintained `connector_event_type_declaration_generations` (per-generation declaration history), written only by SECURITY DEFINER triggers. since H1c-F5 (committed source; NOT applied to real development) `orqentra_validate` holds exactly a 4-column SELECT on it; `orqentra_ingest` needs no change (its table-level `connectors` SELECT already covers the new column). Since H1c-F3 `orqentra-api` reads `connectors.event_type_fence_generation` in its H1b ownership statement only, under its existing table-level `connectors` SELECT — no grant change; the API never reads the history table. See docs/06 → "Runtime Event-Type H1c-F2" |
+| `orqentra-resolve` (Step 13 design only; NOT CREATED anywhere) | `orqentra_resolve` | false | false | **Future** (slice S13-2): column-scoped SELECT + INSERT on the three entity tables, nothing else. Today resolve has no PostgreSQL access at all. See "Step 13 — Entity registry schema audit" below |
 | Flyway / operator | `orqentra_dev` | true | true | Schema owner and migration identity **only** — never an application runtime identity |
 
 **Runtime Event-Type H1 is DONE + VERIFIED (2026-10-03) in source and disposable infrastructure only:** V042 exists in the repository (SHA-256 `5eca2401…5225`) but is NOT APPLIED to real development (head V041), and the `orqentra_event_type_fence` owner and the F5 validate grants are NOT provisioned there; applying them is E6.
@@ -405,6 +406,10 @@ Not implemented: stale `running` run cleanup after a hard crash.
 
 ### entity_canonical
 
+> **Step 13 (2026-10-05):** the two summary tables below are the original V008 / V009 intent. The exact current
+> columns, the identity correction and the future V044 responsibilities are in **"Step 13 — Entity registry schema
+> audit and V044 decision"** at the end of this file, which is authoritative where the two differ.
+
 | Column | Type | Notes |
 |--------|------|-------|
 | `id` | TEXT PK | `ent_xxx` format |
@@ -529,6 +534,7 @@ orqentra:session:{session_id}                → User session hash (TTL 900s sli
 orqentra:ws:clients:{org_id}                 → Active WebSocket connection IDs
 orqentra:ratelimit:{org_id}:{ep}:{win}       → API rate limit counter
 orqentra:entity:{org_id}:{entity_id}         → Cached entity metadata (TTL 600s)
+orqentra:entity:src:{org_id}:{connector_id}:{sha256(model,id)} → Step 13 (future) exact source identity → canonical (TTL 300s, positive only)
 orqentra:graph:impact:{org_id}:{entity_id}   → Downstream impact result (TTL 300s)
 orqentra:baseline:{org_id}:{entity}:{metric} → Anomaly baseline model (TTL 86400s)
 orqentra:throttle:{org_id}                   → Ingestion throttle flag (TTL to midnight UTC)
@@ -559,3 +565,139 @@ orqentra:rca:lock:{correlation_id}           → RCA deduplication lock
 | Hot retention | 30 days | 90 days | 365 days |
 | Max concurrent CH queries | 2 | 10 | Unlimited |
 | SLA uptime | 99.5% | 99.9% | 99.95% |
+
+---
+
+## Step 13 — Entity registry schema audit and V044 decision (design 2026-10-05; NOT IMPLEMENTED)
+
+Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". **V044 does NOT exist and is not created by the design.**
+The tables below were read from the migrations themselves, not from prose. The `entity_canonical` / `entity_aliases`
+summary tables earlier in this file are the original V008/V009 intent; where they differ, this audit is authoritative.
+
+### Current schema (V008, V009, V010, V016; no later migration touches these tables)
+
+**`entity_canonical` (V008)**
+
+| Column | Type | Constraint |
+|---|---|---|
+| `id` | TEXT | PRIMARY KEY (application `ent_xxx`; no format CHECK) |
+| `organization_id` | UUID | NOT NULL, FK → `organizations(id)` |
+| `name` | TEXT | NOT NULL |
+| `type` | TEXT | NOT NULL, CHECK IN (`equipment`, `team`, `location`, `system`, `person`) |
+| `department` | TEXT | NULL |
+| `criticality` | TEXT | NOT NULL DEFAULT `medium`, CHECK IN (`critical`, `high`, `medium`, `low`) |
+| `created_at` / `updated_at` | TIMESTAMPTZ | NOT NULL DEFAULT NOW(); `set_updated_at` trigger |
+
+Indexes: `idx_entity_canonical_organization_id (organization_id)`, `idx_entity_canonical_type (organization_id, type)`,
+`idx_entity_canonical_criticality (organization_id, criticality)`. There is no status / merge column, no normalized name,
+and no `(organization_id, id)` unique key.
+
+**`entity_aliases` (V009)**
+
+| Column | Type | Constraint |
+|---|---|---|
+| `id` | UUID | PRIMARY KEY DEFAULT `gen_random_uuid()` |
+| `canonical_id` | TEXT | NOT NULL, FK → `entity_canonical(id)` (single-column; not organization-bound) |
+| `organization_id` | UUID | NOT NULL, FK → `organizations(id)` |
+| `source_system` | TEXT | NOT NULL |
+| `source_id` | TEXT | NOT NULL |
+| `confidence_score` | FLOAT | NOT NULL, CHECK 0.0–1.0 |
+| `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT NOW() |
+
+Unique: `uq_entity_alias_source (organization_id, source_system, source_id)`. Indexes: `idx_entity_aliases_organization_id`,
+`idx_entity_aliases_canonical_id`, `idx_entity_aliases_source (organization_id, source_system, source_id)` (redundant with the
+unique constraint). There is no connector, source-model, link-method or history column, and no `updated_at`.
+
+**`entity_merge_proposals` (V010)**
+
+| Column | Type | Constraint |
+|---|---|---|
+| `id` | UUID | PRIMARY KEY DEFAULT `gen_random_uuid()` |
+| `organization_id` | UUID | NOT NULL, FK → `organizations(id)` |
+| `source_entity_id` | TEXT | NOT NULL, FK → `entity_canonical(id)` ("alias candidate") |
+| `target_entity_id` | TEXT | NOT NULL, FK → `entity_canonical(id)` ("canonical target") |
+| `confidence_score` | FLOAT | NOT NULL, CHECK 0.0–1.0 |
+| `status` | TEXT | NOT NULL DEFAULT `pending`, CHECK IN (`pending`, `approved`, `rejected`) |
+| `proposed_by` | TEXT | NOT NULL (`system` or a user UUID string) |
+| `reviewed_by` | UUID | NULL, FK → `users(id)` |
+| `reviewed_at` | TIMESTAMPTZ | NULL |
+| `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT NOW() |
+
+CHECK `chk_different_entities (source_entity_id <> target_entity_id)`. Indexes: `(organization_id)`,
+`(organization_id, status)`, `(source_entity_id)`, `(target_entity_id)`. There is **no pair uniqueness** (duplicates and
+A↔B / B↔A both allowed), no evidence column, no status ↔ review-field consistency CHECK, and the FKs are not
+organization-bound.
+
+**RLS (V016), all three tables:** `ENABLE` + **`FORCE ROW LEVEL SECURITY`**, policy `tenant_isolation AS PERMISSIVE FOR ALL`
+(to PUBLIC) `USING` and `WITH CHECK` `organization_id = NULLIF(current_setting('app.current_organization_id', TRUE), '')::UUID`,
+which fails closed when the setting is unset. No role-scoped policy exists on these tables.
+
+**Ownership / grants:** owned by the migration identity (`orqentra_dev`). **No runtime role holds any privilege on them**:
+`orqentra_api_grants.sql` lists all three under "Deliberately NOT granted", no other operator script mentions them, and there
+is no `orqentra_resolve` role. **No extension beyond `pgcrypto`** (V001); pg_trgm / fuzzystrmatch are absent.
+
+### Fitness
+
+| Need | Current support | Future migration? |
+|---|---|---|
+| Exact source identity lookup | NO: the key lacks `connector_id` (multi-instance invariant) and the source model (per-model Odoo ids) | **yes** |
+| Many aliases / many source systems per canonical | yes (FK many-to-one) | — |
+| Fuzzy candidate search | NO: no normalized key, no trigram index, no extension | **yes** |
+| Proposal deduplication (unordered pair) | NO | **yes** (partial unique index) |
+| Approval / rejection | partial: no `superseded`, no consistency CHECK | **yes** |
+| Canonical retirement on merge / historical resolution | NO: no status / `merged_into_id` | **yes** |
+| Concurrent / redelivered creation | the unique key exists but is the wrong key | **yes** (new unique key) |
+| Tenant isolation | RLS + FORCE: yes. Cross-tenant references are possible at the FK level (single-column FKs) | **yes** (composite FKs) |
+| ERP entity types | NO: the CHECK vocabulary has no customer / vendor / product class | **yes** (after D-S13-2) |
+
+### Decision: **FUTURE V044 REQUIRED**
+
+Intended responsibilities only. No SQL is written here, and V044 must not be created before slice S13-2 is authorized:
+
+1. **Fail closed unless all three entity tables are empty.** No writer has ever existed, but V044 asserts it (the V031
+   "refuses a non-empty table" precedent) rather than migrating rows it does not understand. Versioned and fail-loudly:
+   no `IF NOT EXISTS` for objects it owns, `SET LOCAL lock_timeout`.
+2. `entity_canonical`: add `name_key TEXT NOT NULL` (normalized in TypeScript, never in SQL), `status TEXT NOT NULL DEFAULT
+   'active' CHECK IN ('active','merged')`, `merged_into_id TEXT NULL`, `merged_at TIMESTAMPTZ NULL`. A consistency CHECK
+   (`merged` ⇔ both merge columns set) and `merged_into_id <> id`. An id format CHECK `^ent_` + lowercase UUID, so
+   `ent_proposed_*` can never enter. A unique `(organization_id, id)` as the composite FK target, and a composite FK
+   `(organization_id, merged_into_id)` → it. The `type` CHECK is replaced by the vocabulary approved under D-S13-2
+   (recommended: existing five + `party`, `product`).
+3. `entity_aliases`: add `connector_id UUID NOT NULL` with composite FK `(organization_id, connector_id)` →
+   `connectors(organization_id, id)` (the V038 unique index already exists). Add `source_model TEXT NOT NULL`,
+   `founding_canonical_id TEXT NOT NULL` (immutable history) and `link_method TEXT NOT NULL CHECK IN
+   ('created','auto_linked')`, with non-empty / length CHECKs on `source_model` and `source_id`. Replace the `canonical_id` FK
+   with composite `(organization_id, canonical_id)` → `entity_canonical(organization_id, id)`, and add the same for
+   `founding_canonical_id`. Drop `uq_entity_alias_source` and the redundant `idx_entity_aliases_source`. Add **UNIQUE
+   `(organization_id, connector_id, source_model, source_id)`**.
+4. `entity_merge_proposals`: composite FKs for both entity columns. Status CHECK adds `superseded`. Add `evidence_type TEXT
+   NOT NULL DEFAULT 'name_similarity' CHECK IN ('name_similarity')`. Consistency CHECKs: `pending` ⇔ `reviewed_at IS NULL`;
+   `approved`/`rejected` ⇒ `reviewed_by IS NOT NULL`. A partial **UNIQUE** index on `(organization_id,
+   LEAST(source_entity_id, target_entity_id), GREATEST(…)) WHERE status = 'pending'`, plus a non-unique index on the same
+   pair expression (the rejected-pair check).
+5. `CREATE EXTENSION pg_trgm` (D-S13-12, operator approval). GIN `(name_key gin_trgm_ops)` and btree
+   `(organization_id, type, status)` on `entity_canonical`.
+6. **No GRANT, no role, no policy change.** `tenant_isolation` (FOR ALL, PUBLIC) already covers any runtime role, and
+   ENABLE / FORCE stay. Roles and grants live in operator scripts, as every runtime identity does.
+
+### Future runtime identities (operator scripts, not migrations)
+
+| Service | Role | Posture | Approved privileges |
+|---|---|---|---|
+| `orqentra-resolve` | **`orqentra_resolve` (NEW, S13-2)** | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing; created by an operator bootstrap that refuses any other posture | `CONNECT`, `USAGE` on `public`; column-scoped `SELECT` + `INSERT` on `entity_canonical`, `entity_aliases`, `entity_merge_proposals` (only the columns the resolver reads or writes). **No UPDATE, DELETE, TRUNCATE, REFERENCES; no other table** (FK checks run as the owner, so `connectors` is not granted) |
+| `orqentra-api` | `orqentra_api` (existing) | unchanged | adds `SELECT` on all three entity tables; `UPDATE (status, reviewed_by, reviewed_at)` on `entity_merge_proposals`; `UPDATE (canonical_id)` on `entity_aliases`; `UPDATE (status, merged_into_id, merged_at)` on `entity_canonical`. **No INSERT / DELETE** on entity tables (the API never creates or deletes entities in v1). `audit_log` INSERT already granted |
+
+Every resolver and API transaction sets `set_config('app.current_organization_id', <verified org>, true)` first. No
+SECURITY DEFINER, no BYPASSRLS, no new policy.
+
+### Redis key (future, S13-4)
+
+```
+orqentra:entity:src:{org_id}:{connector_id}:{sha256hex(source_model + U+0000 + source_id)}
+    → {"v":1,"canonical_id","type","name"}   TTL 300 s (ENTITY_CACHE_TTL_SEC), positive entries only
+```
+
+This replaces today's `entity:{org}:{source_system}:{source_raw}`, which puts raw display text in a key. Redis is never the
+identity authority: entries are written only from committed PostgreSQL state. A merge is not actively invalidated (no
+cross-service cache coupling): staleness is bounded by the TTL, and a stale value names a retired id that stays resolvable
+through `merged_into_id`.

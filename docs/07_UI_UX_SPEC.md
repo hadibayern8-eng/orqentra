@@ -97,7 +97,7 @@ Status badges use colored background at 12% opacity with colored text.
 | 7 | Executive Console | Executive, Admin |
 | 8 | Reports | Manager, Admin, Executive |
 | 9 | Knowledge Base | Analyst, Manager, Admin |
-| 10 | Entities | Analyst, Admin |
+| 10 | Entities | Analyst, Admin (Step 13: analysts read, only admins approve / reject merges; see "Entities page and merge review") |
 | 11 | Connectors | Admin |
 | 12 | Alerts | Manager, Admin |
 | 13 | Users & Roles | Admin |
@@ -251,3 +251,52 @@ Design must precede engineering for every new interface:
   `disabled`, so it keeps focus inside the dialog; (2) a control that disappears hands focus to the next logical action;
   (3) the connector table keeps a 1000 px minimum and scrolls inside its own region below that, so row controls are
   never covered; (4) MessageBars inside table cells use `layout="multiline"`.
+
+---
+
+## Entities page and merge review (Step 13 design 2026-10-05; implementation NOT STARTED)
+
+**Current reality:** `apps/web-dashboard/src/pages/EntitiesPage.tsx` is a `PlaceholderPage` (static columns Name / Type /
+Aliases / Source Systems / Risk Score / Last Event / Status, no data), routed at `ROUTES.ENTITIES`. There is no entity API
+client, no proposal UI and no graph view. Backend contract: `docs/05_API_SPEC.md` → "Step 13". Navigation visibility stays
+as specified above: **Analyst, Admin**. The backend `EntityRead` / `EntityManage` policies are the boundary; the UI only
+hides controls.
+
+Smallest v1 page, in the existing Fluent admin-console idiom (the Connectors page patterns: table, side drawer,
+confirmation dialog, MessageBar):
+
+- **Pending proposals section first**, rendered only when `GET /v1/entities/proposals` returns pending items. It is a
+  compact table: Entity A (name, type, sources, alias count) ↔ Entity B, a **similarity** column, evidence type, and
+  created. Approve / Reject appear only for `EntityManage` (admin); analysts see the queue read-only. A `stale` proposal
+  (an entity retired since) shows a "Merged since proposed" badge and offers Reject only.
+- **Entity list:** Name, Type, Aliases (count), Source systems, Status (Active / Merged), Created. There are filters for
+  type and status and a name search box (server-side `q`), with cursor "Load more". The master's *risk score* and *last
+  event* columns are **omitted until a source exists**: there is no risk model, and per-entity last event needs a
+  ClickHouse entity query that is out of scope. No placeholder columns.
+- **Entity detail drawer:** id (copyable, monospace), type, status, and for a merged entity a "Merged into →" link to the
+  survivor. Below that, an alias table: source label + short connector id (the Add Connector identity rule: never the
+  organization), source model, source record id, link method (Created / Auto-linked), confidence, linked at. A capped list
+  shows "N more" when truncated. **No dependency graph, linked-events or risk-history sections**, and no "coming soon"
+  placeholder for them.
+- **Evidence (explainability):** each proposal states *why* it exists: "Name similarity 0.87, review band 0.75–0.92
+  (auto-link requires > 0.92 from a different source)". It shows the two canonical names side by side, both types (always
+  equal), the source systems and alias counts, and the proposal age. **No raw payload, no "AI says merge" language**, and
+  no score without its band.
+- **Approve:** a confirmation dialog states the effect plainly: "**{B}** will be merged into **{A}**. {A}'s ID is kept;
+  {B}'s N aliases move to {A}; {B}'s ID stays resolvable as merged. Stored events are not rewritten. This cannot be undone
+  from this screen." The primary button reads "Merge into {A}". **Reject:** a lighter confirmation ("This pair will not be
+  proposed again automatically").
+- **Double submit / races:** the button turns `disabledFocusable` while in flight (the AF-5 rule). Success shows a
+  MessageBar and re-fetches. A 409 shows "This proposal was already decided or one entity has changed — refreshed", then a
+  re-fetch. A 404 is treated as gone. There is no automatic retry of a mutation.
+- **States:** loading skeletons; empty registry ("Entities appear when a connected source sends master-data records —
+  customers, vendors, products"); empty queue (section hidden); a safe error MessageBar that shows the error code only.
+- **Accessibility:** keyboard-openable rows (Enter opens the drawer); focus moves into the drawer / dialog and returns to
+  the invoking row; never two modals; accessible names on the Approve / Reject buttons include both entity names;
+  similarity is announced as a number, not conveyed by colour alone.
+- **Responsive:** 1440 / 1024 as two-pane (table + drawer). Below the tablet breakpoint the proposal rows stack Entity A over
+  Entity B, and the table keeps a minimum width and scrolls inside its own region, so action buttons are never covered
+  (AF-5 rule 3).
+- **Cross-tenant:** the UI never shows or sends an organization id. Everything comes from tenant-scoped endpoints.
+
+**Graph visualization: NOT in Step 13 v1.** It waits for the Step 12 graph engine and the deferred graph slice.

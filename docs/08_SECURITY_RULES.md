@@ -1333,3 +1333,41 @@ trigger is a guard nobody knows still works.
   fence generation, an organization or `credential_ref`, and an unknown event type fails closed. No mutation is retried
   automatically; ambiguous outcomes re-read server state. Authorization stays server-side (ConnectorOperate for Test /
   Discovery, ConnectorManage for the update).
+
+---
+
+## Entity registry authority, tenancy and privacy (Step 13 design 2026-10-05; NOT IMPLEMENTED)
+
+Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and grants: `docs/04_DATABASE_SCHEMA.md` → "Step
+13". Nothing here is provisioned.
+
+- **Tenant isolation is layered.** (1) RLS: `tenant_isolation` FOR ALL with FORCE on `entity_canonical`,
+  `entity_aliases` and `entity_merge_proposals` (V016, unchanged). (2) An explicit `organization_id` predicate in every
+  query. (3) V044 composite FKs: an alias, a proposal or a merge pointer cannot reference another organization's entity,
+  even for a privileged writer. (4) The cache key's first component is the verified organization. The resolver's
+  organization is the **verified envelope organization** (header == body). The API's is the **validated JWT**. Neither ever
+  comes from a body field.
+- **Resolver identity `orqentra_resolve`** (new, S13-2): LOGIN NOSUPERUSER **NOBYPASSRLS** NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOINHERIT, no membership, owns nothing. Column-scoped SELECT + INSERT on the three entity tables only. No
+  UPDATE (it cannot approve, reject, retire or re-point anything), no DELETE / TRUNCATE, no schema CREATE, no other table.
+  It is created by an operator bootstrap that refuses any other posture, and granted by a declarative, idempotent operator
+  script that refuses a SUPERUSER / BYPASSRLS target (the `orqentra_validate` / `orqentra_scheduler` precedent). No
+  SECURITY DEFINER function and no role-scoped policy are needed.
+- **Merge-review authority stays in `orqentra-api`** under `orqentra_api`, with narrowly column-scoped UPDATE (proposal
+  review fields, alias `canonical_id`, canonical status / merge pointer). It is gated by `EntityManage` (admin). Analysts
+  (`EntityRead`) cannot mutate. `platform_role` is never a tenant bypass.
+- **Foreign entity existence never leaks:** authorization runs before lookup, a cross-tenant id gets a 404 byte-identical
+  to an unknown id, and a malformed id (including `ent_proposed_*`) is also a 404.
+- **PII.** Entity names and source record ids are customer / vendor / product data:
+  - The resolver never logs a name, normalized key, `source_id`, `source_raw` or payload. It logs ids, counts and closed
+    decision codes only, and the existing `source_raw` log line is removed with S13-4.
+  - Redis keys hash the source model and id.
+  - DLQ records are unchanged (still no payload).
+  - API errors carry codes only.
+  - Audit rows carry entity / proposal ids and counts, never names or source ids.
+  - Search runs server-side within the tenant, and pagination is bounded (≤ 100).
+- **Data minimization:** the registry stores one canonical name (the founding source name) and its normalized key. Aliases
+  store identifiers, not names. GDPR deletion of the registry is part of the existing tenant-offboarding deletion and is
+  not redesigned here.
+- **Secrets / connectors:** unaffected. The registry never reads Vault or connector credentials. The connector model
+  changes only through slice S13-1 (two catalog-owned payload carriers), which is separately authorized.

@@ -1513,3 +1513,50 @@ field becoming user-controlled; a partial creation shown as rolled back.
   multiline reverted.
 - **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the Vitest aggregate (reported unexecuted);
   the app typecheck keeps its 9 pre-existing errors (none in AF-5 files).
+
+---
+
+### Step 13 entity registry — permanent test matrix + non-vacuity plan (design 2026-10-05; to be implemented with S13-1 … S13-8)
+
+Design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Nothing below exists yet. Every PostgreSQL authority, RLS or
+concurrency proof runs on a **disposable** cluster (its own labelled container, loopback-only ephemeral port, 5432 / 5433
+refused). The disposable harnesses still pin their Flyway target below V043 or bootstrap the scheduler first, as today.
+
+| Area | Required future tests |
+|---|---|
+| Database / RLS (S13-2) | the V044 empty-table guard refuses a non-empty table; as `orqentra_resolve` and as `orqentra_api`: own-org rows visible, foreign-org rows invisible on all three tables, unset context returns zero rows; a cross-org alias / proposal / merge pointer is refused by the composite FKs even as the owner; the alias UNIQUE key refuses a duplicate; the same `source_id` under another connector or another organization is accepted; the pending-pair partial unique refuses A↔B after B↔A; terminal pairs do not block; status ↔ review-field CHECKs; the id-format CHECK refuses `ent_proposed_*`; the `orqentra_resolve` posture is exact (no BYPASSRLS / SUPERUSER / CREATE / UPDATE / DELETE / TRUNCATE / other table); the grant script is idempotent and refuses an unsafe role |
+| Resolver exact (S13-3/4) | well-formed Redis hit returns exact with no PostgreSQL call; corrupt cache value → miss → PostgreSQL → overwrite; miss → PostgreSQL exact → cache written only after commit; merged canonical → follows `merged_into_id` |
+| Resolver fuzzy | exact miss → bounded candidate query (same org, same type, active, `LIMIT 50`, explicit similarity threshold); Jaro-Winkler vectors (MARTHA/MARHTA, DWAYNE/DUANE, DIXON/DICKSONX); the shared company-name normalization vectors pass in resolve |
+| Threshold edges | injected scorer at exactly **0.92 → proposal**, 0.9200001 → auto-link, exactly **0.75 → proposal**, 0.7499999 → new; constants not configurable |
+| Auto-link safety | two candidates > 0.92 → proposal against the deterministic top; a same-connector candidate > 0.92 → proposal, never a link; a cross-type candidate never considered; ranking is `score DESC, id ASC` regardless of SQL row order (shuffled fixtures) |
+| Concurrency | two workers, same identity, simultaneous miss → exactly one canonical, one alias, ≤ one proposal; the loser retries once; a second `23505` throws |
+| Redelivery | committed transaction + failed publish → replay → same `canonical_id`, no second canonical or proposal; an ambiguous publish is replayed idempotently |
+| Failure | PostgreSQL down / `set_config` failure / query error / transaction error → throw, offset uncommitted, **no canonical created, no DLQ**; Redis read error → PostgreSQL path; Redis write error after commit → event still published |
+| Cache | key has no raw identifier or name; positive entries only; TTL applied; never written before commit |
+| Proposal | created only at birth, inside the creation transaction; `ON CONFLICT DO NOTHING` on the pair; never re-proposes a rejected pair |
+| Output contract | no-entity path: `entities: []`, status and header absent; classify and enrich accept an absent status and an empty array (tolerance tests in both); `canonical_id` matches `^ent_<uuid>$`; no `unknown` type |
+| API (S13-6) | 401 unauthenticated; 403 for employee / manager / executive on reads and for analyst on approve / reject (for every id, real or invented); 404 cross-tenant byte-identical to unknown; malformed / `ent_proposed_*` id → 404; query validation (type / status enums, limit range, invalid cursor); pagination stable; approve moves aliases, retires the loser, re-points prior merges, supersedes sibling proposals; reject persists; two concurrent approvals → one 200 + one 409; approve of a stale / type-mismatched pair → 409; audit row in the same transaction (audit insert failure rolls the merge back); no name / source id in errors or audit |
+| UI (S13-7) | list / detail / proposal queue render from fixtures; evidence shows score + band; Approve / Reject only for admin; double-submit sends one request; 409 → refresh message; keyboard open / close / focus return; responsive stacking; no organization id rendered or sent |
+| Browser | the existing Playwright / Chromium harness (AF-5-H1) with a synthetic entity world and the fail-closed network guard |
+| Multi-tenant | two organizations with identical source ids and names: no cross-org link, proposal, cache hit or API visibility |
+
+**Non-vacuity plan.** Each future test must fail under its mutation. The mutations are not run now.
+
+| Mutation | Catching test |
+|---|---|
+| RLS bypass (role given BYPASSRLS / policy dropped) | foreign-org invisibility as `orqentra_resolve` and `orqentra_api`; grant-script posture refusal |
+| foreign-org alias match (organization predicate removed from exact lookup) | the two-organization identical-source-id resolver test |
+| DB error treated as miss | PostgreSQL-down test asserts throw + zero new canonicals |
+| fuzzy threshold widened (`>` → `>=`, or 0.92 → 0.90) | the exact-0.92 boundary test |
+| candidate type check removed | the cross-type candidate test |
+| nondeterministic ordering (`id ASC` tie-break removed) | the shuffled-fixture ranking test |
+| duplicate canonical creation (unique key dropped / retry removed) | the concurrent-workers test |
+| duplicate proposal creation | the redelivery + pair-uniqueness tests |
+| A/B pair normalization removed | the B↔A-after-A↔B refusal test |
+| offset committed before durable handoff (return before await) | the publish-failure redelivery test |
+| Redis treated as authority (cache written before commit, or negative caching) | the cache-after-commit test and the rollback-leaves-no-cache test |
+| approval double-submit | the concurrent-approve 200 + 409 test and the UI single-request test |
+| rejection not persisted | the reject-then-re-read test and the never-re-propose test |
+| merge removes / loses aliases | the approve test counts aliases before and after, and checks `founding_canonical_id` unchanged |
+| raw PII logged | the log-capture test asserts no name / source id / `source_raw` across the resolver paths |
+| API approval loses the tenant check | the cross-tenant proposal-id approve test → 404 and no mutation |

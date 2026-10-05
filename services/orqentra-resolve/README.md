@@ -67,3 +67,10 @@ records before deploying this enforcement; it is NOT backward-compatible with re
 ## Status
 
 Structure placeholder. Implementation begins at Build Step 11 per `/docs/02_BUILD_ORDER.md`.
+
+**Build Order Step 13 (design 2026-10-05; NOT implemented).** The approved registry design, in the
+`docs/03_BACKEND_RULES.md` section "Build Order Step 13", supersedes the identity row of the table above. Exact identity is
+`(organization_id, connector_id, source_model, source_id)`, read from catalog-owned payload carriers, never from
+`source_raw`. Auto-link applies only at `> 0.92` (so exactly 0.92 is a proposal), and only for a unique, cross-source,
+same-type candidate. The thresholds become constants, not the env overrides above. Today this service still mints
+non-persisted `ent_proposed_*` ids and has no PostgreSQL access.
