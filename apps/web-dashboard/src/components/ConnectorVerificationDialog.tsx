@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Ref } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import {
   Button, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
   MessageBar, MessageBarBody, Spinner, Text, makeStyles, tokens,
@@ -85,6 +85,12 @@ export function ConnectorVerificationDialog({
   const [declarationFeedback, setDeclarationFeedback] = useState<Feedback>(null);
   const [declarationLocked, setDeclarationLocked] = useState(false);
   const [declarationsAdded, setDeclarationsAdded] = useState<string[]>([]);
+  // Declare is removed once the declaration is settled (locked). If it held focus, focus would fall out of the dialog;
+  // Finish, the next action, receives it instead.
+  const finishButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (declarationLocked && !document.activeElement?.closest('[role="dialog"]')) finishButton.current?.focus();
+  }, [declarationLocked]);
 
   const supportsTest = connectorType.capabilities.includes('test_connection');
   const supportsDiscovery = connectorType.capabilities.includes('discovery');
@@ -300,6 +306,9 @@ export function ConnectorVerificationDialog({
   }
 
   const isBusy = pending !== null;
+  // PENDING KEEPS FOCUS. Busy actions are `disabledFocusable`, not `disabled`: a natively disabled button drops the
+  // keyboard focus it was activated with, and the modal's focus restorer then moved it OUT of this dialog (real-browser
+  // finding, AF-5). Activation is still refused while busy, by Fluent and by the `busy` guard in every handler.
   const statusText = !configuration
     ? null
     : verified ? 'Connection verified.'
@@ -386,27 +395,28 @@ export function ConnectorVerificationDialog({
             )}
           </DialogContent>
           <DialogActions className={styles.row}>
-            <Button appearance="secondary" disabled={isBusy} onClick={() => { if (!busy.current) onEditConfiguration(); }}
+            <Button appearance="secondary" disabledFocusable={isBusy} onClick={() => { if (!busy.current) onEditConfiguration(); }}
                     data-testid="verify-edit-configuration">
               Edit configuration
             </Button>
             {supportsTest && (
-              <Button appearance={verified ? 'secondary' : 'primary'} disabled={isBusy || (uiState ? !uiState.testable : true)}
+              <Button appearance={verified ? 'secondary' : 'primary'} disabled={uiState ? !uiState.testable : true} disabledFocusable={isBusy}
                       onClick={() => { void testConnection(); }} data-testid="verify-test-connection">
                 {testRan && !verified ? 'Retry Test Connection' : 'Test Connection'}
               </Button>
             )}
             {verified && supportsDiscovery && (
-              <Button appearance="secondary" disabled={isBusy} onClick={() => { void runDiscovery(); }} data-testid="discovery-run">
+              <Button appearance="secondary" disabledFocusable={isBusy} onClick={() => { void runDiscovery(); }} data-testid="discovery-run">
                 {discoveryRan ? 'Run Discovery again' : 'Run Discovery'}
               </Button>
             )}
             {verified && coverage.kind === 'missing' && coverage.resolution.ok && !declarationLocked && (
-              <Button appearance="primary" disabled={isBusy} onClick={() => { void declareMissing(); }} data-testid="declare-missing">
+              <Button appearance="primary" disabledFocusable={isBusy} onClick={() => { void declareMissing(); }} data-testid="declare-missing">
                 Declare missing event types
               </Button>
             )}
-            <Button appearance={verified ? 'primary' : 'secondary'} disabled={isBusy} onClick={finish} data-testid="verify-finish">
+            <Button ref={finishButton} appearance={verified ? 'primary' : 'secondary'} disabledFocusable={isBusy} onClick={finish}
+                    data-testid="verify-finish">
               Finish
             </Button>
           </DialogActions>

@@ -137,9 +137,13 @@ describe('AF-3 VERIFY — Test Connection is explicit and server-verified', () =
     expect(test).toHaveBeenCalledTimes(1);
     expect(test.mock.calls[0]).toEqual([ID]);
     expect(screen.getByTestId('verify-testing')).toHaveAttribute('role', 'status');
-    expect(screen.getByTestId('verify-test-connection')).toBeDisabled();
-    expect(screen.getByTestId('verify-finish')).toBeDisabled();
-    expect(screen.getByTestId('verify-edit-configuration')).toBeDisabled();
+    // Pending actions are refused but stay FOCUSABLE (aria-disabled), so the activating control keeps keyboard focus
+    // inside the dialog (AF-5 real-browser finding: a natively disabled button dropped focus out of the modal). The focus
+    // itself is proven in Chromium (browser/add-connector-workflow.pw.ts); jsdom focus is not reliable under load.
+    for (const id of ['verify-test-connection', 'verify-finish', 'verify-edit-configuration']) {
+      expect(screen.getByTestId(id)).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.getByTestId(id)).not.toHaveAttribute('disabled');
+    }
   });
 
   it('success that the SERVER confirms → "Connection verified." and Discovery offered, not run', async () => {

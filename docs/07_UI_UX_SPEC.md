@@ -238,3 +238,16 @@ Design must precede engineering for every new interface:
   1440x900 and 1024x768 viewports through `apps/web-dashboard/browser/`. The harness smoke showed focus entering the Add
   Connector dialog and returning to its trigger, but no AF-1 ... AF-4 obligation is closed by it; AF-5 must re-run the full
   proof. No UI changed.
+
+- **AF-5 delivered (2026-10-05) — ADD CONNECTOR FRONTEND WORKFLOW DONE + VERIFIED:** catalog-driven type choice →
+  registration review → Create → generic configuration with write-only secrets → explicit Test Connection → optional
+  Discovery → explicit additive declaration repair → connector management (Odoo's specialised row; every other adapter the
+  capability-driven generic row — Business Central: Test / Run Discovery / Sync Now, no Backfill, no scheduled Polling).
+  Real-browser focus truth (Chromium): the Add dialog takes focus on its Close button and keeps it through type → review;
+  configuration opens on its Close button; Verify on Edit configuration; a pending action keeps focus on the activated
+  button; after Declare, focus moves to Finish; closing returns focus to Add Connector (Esc / Close and after Finish); a
+  row operation keeps focus on its button. Never two modals, never focus behind the active modal or on BODY.
+  UX rules made explicit by the browser proof: (1) a control that becomes busy uses `disabledFocusable`, never
+  `disabled`, so it keeps focus inside the dialog; (2) a control that disappears hands focus to the next logical action;
+  (3) the connector table keeps a 1000 px minimum and scrolls inside its own region below that, so row controls are
+  never covered; (4) MessageBars inside table cells use `layout="multiline"`.

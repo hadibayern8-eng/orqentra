@@ -1485,3 +1485,31 @@ field becoming user-controlled; a partial creation shown as rolled back.
   absent; unexpected request continued instead of aborted; Add Connector trigger not opening the dialog; focus kept out of
   the modal; focus not returned to Add Connector.
 - **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the Vitest aggregate (reported unexecuted).
+
+### AF-5 — real-browser closeout (2026-10-05)
+
+- **Suites:** `browser/add-connector-workflow.pw.ts` (AF-1 entry, keyboard-only representative flow, failed Test, partial
+  recovery, catalog failure) and `browser/connector-rows.pw.ts` (Business Central generic row + operations, 403, Odoo row,
+  same-source isolation, capability failure), plus the H1 smoke — 16 tests x 2 viewports = 32 / 32, three consecutive green
+  runs. Backend: `browser/connectorWorld.ts`, a stateful synthetic emulation of the pinned contracts only.
+- **Continuous modal evidence:** `browser/modalProbe.ts` injects (test-side) a requestAnimationFrame sampler: max dialogs
+  ever present (must be <= 1, closing ones included) and any focus outside the non-exiting modal or on BODY for > 250 ms
+  (must be none), asserted after every test. A dialog playing Fluent's exit motion (own animation fading opacity to 0) is
+  not the active modal. Focus targets are asserted SETTLED (held for 600 ms), which defeats delayed-drift defects.
+- **Dev-server note:** Vite dev runs React StrictMode, which mounts effects twice; browser assertions on capability reads
+  therefore accept 1–2 reads per load, all for the same id and stable afterwards. Exact one-read behaviour is pinned in
+  Vitest.
+- **Privacy:** a per-test `af5-synthetic-sentinel-<uuid>` secret is asserted to appear only in the one configuration PUT;
+  every other recorded request (body, query, headers), the URL, localStorage / sessionStorage, console, page errors and
+  the serialized DOM plus live input values after save are scanned. Traces stay off.
+- **Findings fixed (frontend only):** Verify pending `disabled` → `disabledFocusable` + Finish focus handoff; connector
+  table minimum width + scroll region; generic-row MessageBars multiline. The Vitest pending assertion now checks
+  `aria-disabled` (focus itself is proven in Chromium; a jsdom `toHaveFocus` there was load-flaky and was not kept).
+- **Browser mutation probes (20 / 20 caught, restored byte-identically and SHA-verified):** focus not entering the Add
+  dialog; focus drifting 300 ms after Close; Add / configuration overlap; configuration / Verify overlap; Verify auto-Test;
+  Discovery auto-run; auto-declare; secret in localStorage; secret in the Test request; BC Backfill; BC Polling; Odoo
+  routed to the generic row; capability failure guessing actions; same-source wrong target; keyboard Next broken;
+  keyboard Create broken; tablet table fix reverted; Verify focus fix reverted; Declare→Finish handoff reverted; generic
+  multiline reverted.
+- **Still pre-existing:** `GlobalSearch.test.tsx` hangs and is excluded from the Vitest aggregate (reported unexecuted);
+  the app typecheck keeps its 9 pre-existing errors (none in AF-5 files).

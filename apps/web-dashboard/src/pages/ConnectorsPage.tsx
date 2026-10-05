@@ -200,7 +200,12 @@ export function ConnectorsPage() {
       )}
 
       {!loading && connectors.length > 0 && (
-        <Table aria-label="Installed connectors" data-testid="connectors-table">
+        // The six fixed-width columns total 740px; below that plus room for the Connector column (its name, Configure
+        // and the row actions) the fixed table layout collapsed that column to zero and its controls slid underneath
+        // the neighbouring cells, unclickable (AF-5, 1024px). A minimum width keeps the column usable and the table
+        // scrolls sideways inside its own region instead; at desktop widths the table is wider and nothing changes.
+        <div style={{ overflowX: 'auto' }} data-testid="connectors-table-region">
+        <Table aria-label="Installed connectors" data-testid="connectors-table" style={{ minWidth: '1000px' }}>
           <TableHeader>
             <TableRow>
               <TableHeaderCell>Connector</TableHeaderCell>
@@ -218,6 +223,7 @@ export function ConnectorsPage() {
             ))}
           </TableBody>
         </Table>
+        </div>
       )}
 
       {!loading && (

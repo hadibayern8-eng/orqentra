@@ -46,6 +46,9 @@ import type { ConnectorEventTypeCoverage } from '@/types/connectorExecution';
  * instance. Discovery's event-type coverage is reported, never repaired — declaring event types belongs to the
  * Add Connector verification step, not to a row button. No mutation is ever retried automatically.
  *
+ * MESSAGES WRAP. The row lives in one table cell; every MessageBar here is `layout="multiline"` so its text, and the
+ * Retry inside the capability alert, stay within the cell instead of running under the neighbouring columns (AF-5).
+ *
  * NO AUTOMATIC LIST RELOAD AFTER AN OPERATION. The page's reload unmounts every row while it refetches, which
  * would erase the result the operator just asked for. A successful sync reports its completion through
  * onLatestSync instead, and the page's Reload refreshes health and counts on request. A 404 is the exception:
@@ -249,7 +252,7 @@ export function GenericConnectorActionRow({ c, onRefresh, onLatestSync }: Adapte
       )}
 
       {caps.kind === 'failed' && (
-        <MessageBar intent="warning" className={styles.actionFeedback} role="alert" data-testid="generic-capabilities-error">
+        <MessageBar intent="warning" layout="multiline" className={styles.actionFeedback} role="alert" data-testid="generic-capabilities-error">
           <MessageBarBody style={{ fontSize: '12px' }}>
             {caps.text}
             {caps.retryable && (
@@ -335,6 +338,7 @@ export function GenericConnectorActionRow({ c, onRefresh, onLatestSync }: Adapte
       {feedback && (
         <MessageBar
           intent={feedback.intent}
+          layout="multiline"
           className={styles.actionFeedback}
           role={feedback.intent === 'error' ? 'alert' : 'status'}
           data-testid="generic-feedback"
@@ -357,7 +361,7 @@ export function GenericConnectorActionRow({ c, onRefresh, onLatestSync }: Adapte
         </Text>
       )}
       {coverage && coverage.status === 'incomplete' && coverage.missing_event_types.length > 0 && (
-        <MessageBar intent="warning" className={styles.actionFeedback} role="alert" data-testid="generic-coverage-missing">
+        <MessageBar intent="warning" layout="multiline" className={styles.actionFeedback} role="alert" data-testid="generic-coverage-missing">
           <MessageBarBody style={{ fontSize: '12px' }}>
             Discovery found event types this connector has not declared. The next sync is refused until they are declared:
             <ul style={{ margin: '4px 0 0', paddingLeft: '16px' }}>
