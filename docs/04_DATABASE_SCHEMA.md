@@ -570,7 +570,7 @@ orqentra:rca:lock:{correlation_id}           → RCA deduplication lock
 
 ## Step 13 — Entity registry schema audit and V044 decision (design 2026-10-05; NOT IMPLEMENTED)
 
-Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". **V044 does NOT exist and is not created by the design.**
+Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". **V044 does NOT exist and is not created by the design.** *(Status 2026-10-06: S13-1 — the Odoo entity subject carriers — is DONE + PUSHED. It made no database change, and the V044 design below is unchanged. S13-2 is NEXT.)*
 The tables below were read from the migrations themselves, not from prose. The `entity_canonical` / `entity_aliases`
 summary tables earlier in this file are the original V008/V009 intent; where they differ, this audit is authoritative.
 

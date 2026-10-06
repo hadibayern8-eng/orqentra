@@ -1372,6 +1372,13 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
 - **Data minimization:** the registry stores one canonical name (the founding source name) and its normalized key. Aliases
   store identifiers, not names. GDPR deletion of the registry is part of the existing tenant-offboarding deletion and is
   not redesigned here.
+- **S13-1 carriers (implemented 2026-10-06).** `_source_entity_type` is an adapter assertion taken only from the closed
+  `EntitySubjectTypes` vocabulary through the model's catalog descriptor. `_source_entity_name` is the catalog-named Odoo
+  field, verbatim, and only when it is a non-blank string, with no fallback. A mapper's leaked reserved keys are removed
+  before stamping, and vendor record keys never reach the envelope (tested fleet-wide). The carriers contain no
+  organization, connector or credential identity. S13-1 added no logging, metric label, Kafka header, configuration or
+  Vault use; `_source_entity_name` (business naming data) travels only inside the event payload, under the existing
+  payload privacy rules.
 - **Secrets / connectors:** unaffected. The registry never reads Vault or connector credentials. The connector model
   changes only through slice S13-1 (two catalog-owned payload carriers, approved mapping `res.partner` → `party`,
   `product.template` → `product`), which is separately authorized.

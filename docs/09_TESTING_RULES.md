@@ -1586,3 +1586,67 @@ refused). The disposable harnesses still pin their Flyway target below V043 or b
 | merge removes / loses aliases | the approve test counts aliases before and after, and checks `founding_canonical_id` unchanged |
 | raw PII logged | the log-capture test asserts no name / source id / `source_raw` across the resolver paths |
 | API approval loses the tenant check | the cross-tenant proposal-id approve test → 404 and no mutation |
+
+### S13-1 — what was proven and how (2026-10-06)
+
+`tests/OrqentraApi.Tests/Connectors/OdooEntitySubjectContractTests.cs` has 38 cases, all on mocked Odoo data (no real
+source, ingest, database or broker):
+
+- **Catalog:** the registry's subjects are exactly `{res.partner: (party, name), product.template: (product, name)}`
+  across all 19 models. `product.product` has none. Odoo emits only `party` / `product`. Each eligible name field is
+  already a mapper `RequiredFields` entry. The vocabulary is exactly the seven D-S13-2 literals, and the descriptor refuses
+  `customer`, `vendor`, `company`, `contact`, `inventory_item`, `sku`, `unknown`, `Party`, ` party`, empty, and a blank
+  name field.
+- **`res.partner`:** carries `party` + the exact name for all three event types (customer / vendor / partner snapshot),
+  with event type, `_source_record_id`, `source_system` and the envelope identity unchanged. There is no organization or
+  connector id inside the payload. Every pre-existing envelope and payload property is byte-identical and in order, with
+  exactly the two carriers appended (the baseline is the model's own `MapRecordCore`).
+- **`product.template`:** carries `product`, with the same preservation proofs.
+- **Negatives:** `product.product` and **every** ineligible model from the shared mapping case table are byte-identical
+  to their mapper output and carry no subject.
+- **Spoofing:**
+  - vendor record keys `_source_entity_type` / `_source_entity_name` cannot change an eligible model's carriers, and
+    cannot create a subject on any ineligible model (fleet-wide);
+  - a probe mapper that leaks reserved keys is overwritten by the catalog;
+  - a leaked key with an unusable name yields neither carrier.
+- **Missing name:** missing, null, Odoo `False`, empty, whitespace or numeric → no carriers, and the event keeps its prior
+  bytes. A usable name is transported verbatim (not trimmed or normalized, never `source_raw`).
+- **Catalog-driven:** a probe model with an arbitrary descriptor (`location`, `label`) is stamped from the descriptor, and
+  without a descriptor it is not stamped. A source guard checks that the adapter file has no carrier-key or vocabulary
+  literal, exactly two subject declarations, 19 `MapRecordCore` overrides and no `MapRecord` override.
+- **Business Central:** no `_source_entity` / `EntitySubject` anywhere in its source.
+- **Real execution paths:** the real `OdooModelSyncOrchestrator` (incremental sync) and the real `OdooBackfillExecutor`
+  (ForceRepublish), each over the real `ConnectorRawEventDispatcher`, deliver the carriers to the ingest body for
+  `res.partner` / `product.template` only, and none for `product.product` / `sale.order`.
+
+**Pipeline tolerance:** the production ingest `ValidationPipe` (`configureIngestApp`) preserved nested carriers byte for
+byte, proved by a temporary probe spec that was run and deleted, not committed. The existing ingest / validate / resolve
+/ classify / enrich jest suites pass unchanged.
+
+**Aggregates:** API 4843 total / 4365 passed / **0 failed** / 478 infrastructure-gated skips. Odoo filter 1114 / 1062 / 0
+/ 52. Business Central filter 770 / 744 / 0 / 26. Event-type / connector-type / capabilities filter 519 / 498 / 0 / 21.
+
+**Mutation probes (19 / 19 CAUGHT).** Each mutated one production file, rebuilt, and ran the S13-1, connector-type,
+adapter-display and Business Central suites; each file was restored byte-identically (SHA-256 verified):
+
+| mutation | catching test(s) | result |
+|---|---|---|
+| res.partner mapping removed | Catalog_DeclaresExactlyTheApprovedSubjects, Partner_* (10 failures) | CAUGHT |
+| product.template mapping removed | Catalog_*, ProductTemplate_*, AdapterSource_* (6) | CAUGHT |
+| res.partner → person | Partner_*, VendorRecordKeys_CannotSpoof* (8) | CAUGHT |
+| product.template → equipment | Catalog_*, ProductTemplate_* (5) | CAUGHT |
+| product.product mapped to product | Catalog_*, ProductVariant_*, AdapterSource_* (6) | CAUGHT |
+| every model with a `name` field becomes a subject | Catalog_*, ProductVariant_IsNotAnEntitySubject (5) | CAUGHT |
+| stamping hard-codes the entity type | Stamping_FollowsTheDescriptor_ForAnyModel, AMapperThatLeaks…Overwritten (5) | CAUGHT |
+| vendor `_source_entity_type` overrides the catalog | VendorRecordKeys_CannotSpoofAnEligibleModelsCarriers (1) | CAUGHT |
+| vendor `_source_entity_name` bypasses the name source | VendorRecordKeys_CannotSpoofAnEligibleModelsCarriers (1) | CAUGHT |
+| ineligible vendor record injects carriers | VendorRecordKeys_CannotCreateASubjectOnAnyIneligibleModel (1) | CAUGHT |
+| half-carrier allowed (type without name) | EligibleRecordWithoutAUsableName_*, AMapperThatLeaks…WithoutAUsableName (7) | CAUGHT |
+| subject name falls back to `source_raw` | EligibleRecordWithoutAUsableName_*, AMapperThatLeaks…WithoutAUsableName (7) | CAUGHT |
+| `_source_record_id` semantics changed | Partner_*, ProductTemplate_*, real sync / backfill path tests (6) | CAUGHT |
+| event type encodes the entity type | Partner_CarriesParty_ForEveryEventTypeItEmits (4) | CAUGHT |
+| Business Central gains entity carriers | BusinessCentral_HasNoEntitySubjectMapping + an existing BC raw-event shape test (2) | CAUGHT |
+| AC-0 connector-type contract widened | existing ConnectorType_MatchesConnectorTypeResponse (1) | CAUGHT |
+| subject name normalized (Trim) | UsableName_IsTransportedVerbatim_NotNormalizedAndNotSourceRaw (1) | CAUGHT |
+| Odoo `False` read as a name through `GetStr` | EligibleRecordWithoutAUsableName_* (odoo False), AMapperThatLeaks… (4) | CAUGHT |
+| stamping step bypassed in `MapRecord` | Partner_*, ProductTemplate_*, probe, path tests (11) | CAUGHT |

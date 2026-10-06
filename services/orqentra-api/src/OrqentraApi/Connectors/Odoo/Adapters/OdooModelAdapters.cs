@@ -51,7 +51,28 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
     public IReadOnlyList<string> BuildFieldList(IReadOnlySet<string> availableFields)
         => IntersectFields(RequiredFields, OptionalFields, availableFields);
 
-    public abstract AdapterEvent? MapRecord(
+    /// <summary>
+    /// BUILD ORDER STEP 13, S13-1 — this model's entity subject (catalog metadata). Null for every model except
+    /// the approved ones (D-S13-2): <c>res.partner</c> → <c>party</c> and <c>product.template</c> → <c>product</c>.
+    /// </summary>
+    public virtual OdooEntitySubject? EntitySubject => null;
+
+    /// <summary>
+    /// THE MAPPING ENTRY POINT, for every Odoo execution path (incremental sync and backfill alike): the model's own
+    /// <see cref="MapRecordCore"/>, then ONE catalog-driven entity-subject stamping step. No model can skip or
+    /// re-implement the stamping, and none ever chooses an entity type itself.
+    /// </summary>
+    public AdapterEvent? MapRecord(
+        IReadOnlyDictionary<string, object?> record,
+        string connectorId, string organizationId,
+        string? connectorTimezone, string? dateFormat)
+    {
+        var mapped = MapRecordCore(record, connectorId, organizationId, connectorTimezone, dateFormat);
+        return mapped is null ? null : OdooEntitySubject.Stamp(mapped, EntitySubject, record);
+    }
+
+    /// <summary>The model's own record → envelope mapping. Never stamps entity-subject carriers.</summary>
+    protected abstract AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> record,
         string connectorId, string organizationId,
         string? connectorTimezone, string? dateFormat);
@@ -140,6 +161,7 @@ public abstract class OdooAdapterBase : IOdooModelSyncAdapter
 public sealed class OdooPartnerAdapter : OdooAdapterBase
 {
     public override string ModelName  => "res.partner";
+    public override OdooEntitySubject? EntitySubject { get; } = new(EntitySubjectTypes.Party, "name");
     public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.CustomerSnapshot, OdooEventTypes.VendorSnapshot, OdooEventTypes.PartnerSnapshot];
     public override string DomainName => ModelDomain.CompanyContext;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
@@ -148,7 +170,7 @@ public sealed class OdooPartnerAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["phone", "mobile", "customer_rank", "supplier_rank"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -194,6 +216,7 @@ public sealed class OdooPartnerAdapter : OdooAdapterBase
 public sealed class OdooProductTemplateAdapter : OdooAdapterBase
 {
     public override string ModelName  => "product.template";
+    public override OdooEntitySubject? EntitySubject { get; } = new(EntitySubjectTypes.Product, "name");
     public override IReadOnlyList<DeclarableEventType> EmittableEventTypes { get; } = [OdooEventTypes.ProductSnapshot];
     public override string DomainName => ModelDomain.Products;
     public override string SyncKind   => Adapters.SyncKind.Snapshot;
@@ -202,7 +225,7 @@ public sealed class OdooProductTemplateAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["default_code", "barcode", "standard_price", "categ_id"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -251,7 +274,7 @@ public sealed class OdooProductVariantAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["default_code", "barcode", "product_tmpl_id"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -297,7 +320,7 @@ public sealed class OdooPricelistAdapter : OdooAdapterBase
 
     public override IReadOnlyList<object[]>? BuildSearchDomain(DateTimeOffset? since) => null;
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -343,7 +366,7 @@ public sealed class OdooPricelistItemAdapter : OdooAdapterBase
 
     public override IReadOnlyList<object[]>? BuildSearchDomain(DateTimeOffset? since) => null;
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -393,7 +416,7 @@ public sealed class OdooSaleOrderAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["user_id", "date_order", "amount_untaxed", "currency_id", "invoice_status"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -456,7 +479,7 @@ public sealed class OdooSaleOrderLineAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["name", "price_subtotal", "discount"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -512,7 +535,7 @@ public sealed class OdooCrmLeadAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["expected_revenue", "user_id", "probability", "active"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -565,7 +588,7 @@ public sealed class OdooInvoiceAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["invoice_date", "invoice_date_due", "payment_state", "amount_residual", "currency_id"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -634,7 +657,7 @@ public sealed class OdooPaymentAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["currency_id", "date"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -685,7 +708,7 @@ public sealed class OdooMoveLineAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["partner_id", "balance", "date"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -738,7 +761,7 @@ public sealed class OdooMailActivityAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["activity_type_id", "summary", "note", "state"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -803,7 +826,7 @@ public sealed class OdooStockPickingAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["partner_id", "scheduled_date", "date_done"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -853,7 +876,7 @@ public sealed class OdooStockMoveAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["qty_done", "picking_type_id"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -903,7 +926,7 @@ public sealed class OdooPurchaseOrderAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["currency_id", "date_approve", "date_planned"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -957,7 +980,7 @@ public sealed class OdooPosOrderAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["date_order", "session_id", "currency_id"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -1011,7 +1034,7 @@ public sealed class OdooManufacturingOrderAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["date_planned_start", "date_finished"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -1062,7 +1085,7 @@ public sealed class OdooProjectTaskAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["user_ids", "date_deadline", "priority"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)
@@ -1110,7 +1133,7 @@ public sealed class OdooHelpdeskTicketAdapter : OdooAdapterBase
     public override IReadOnlyList<string> OptionalFields =>
         ["user_id", "priority", "sla_deadline"];
 
-    public override AdapterEvent? MapRecord(
+    protected override AdapterEvent? MapRecordCore(
         IReadOnlyDictionary<string, object?> r,
         string connectorId, string organizationId,
         string? tz, string? dtFmt)

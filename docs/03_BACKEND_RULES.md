@@ -574,7 +574,10 @@ counter reset. Both directions are enforced structurally.
 (operator selection "Option A", 2026-10-05). This section is the authoritative design for its registry / alias / proposal
 part. **Operator decisions D-S13-2 (vocabulary) and D-S13-12 (pg_trgm) were APPROVED on 2026-10-05**, and the
 evidence-versioned proposal design (D-S13-16) is frozen, as corrected on 2026-10-06 by the pending-proposal staleness,
-attribution and authority-separation design (D-S13-17). Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
+attribution and authority-separation design (D-S13-17). **S13-1 (entity subject contract) is DONE + PUSHED
+(2026-10-06)**: Odoo stamps adapter-owned, catalog-driven `_source_entity_type` / `_source_entity_name` for
+`res.partner` → `party` and `product.template` → `product` only (record: `docs/06_CONNECTOR_FRAMEWORK.md` → "S13-1").
+Everything else here is still unimplemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder, and **V044 does not exist**. **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
@@ -627,7 +630,7 @@ Two further facts block a naive design:
 identity once the source model and record id carriers are read (both production adapters already stamp them). It is NOT
 enough for entity typing, entity eligibility or name-based fuzzy matching.
 
-**Smallest prerequisite (slice S13-1, separately authorized connector change):**
+**Smallest prerequisite (slice S13-1, separately authorized connector change — IMPLEMENTED 2026-10-06; see `docs/06_CONNECTOR_FRAMEWORK.md` → "S13-1"):**
 
 1. **Catalog-owned entity subject.** Each adapter declares, per source model, an entity class from the approved
    vocabulary (D-S13-2) or *none*. The declaration is keyed by source model, NOT by event type: `res.partner` emits
@@ -1235,7 +1238,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 
 | Slice | Purpose | Prerequisites | Production scope | Success gate |
 |---|---|---|---|---|
-| **S13-1** entity subject contract | catalog entity class per source model + `_source_entity_type` / `_source_entity_name` carriers on eligible Odoo events | D-S13-2 approved; separate connector authorization | `orqentra-api` Odoo adapter catalog / mappers only (Business Central unchanged) | catalog ↔ mapper guard, adapter mock-source tests, payload/idempotency impact recorded |
+| **S13-1** entity subject contract — **DONE + PUSHED 2026-10-06** | catalog entity class per source model + `_source_entity_type` / `_source_entity_name` carriers on eligible Odoo events | D-S13-2 approved; separate connector authorization | `orqentra-api` Odoo adapter catalog / mappers only (Business Central unchanged) | catalog ↔ mapper guard, adapter mock-source tests, payload/idempotency impact recorded |
 | **S13-2** database authority | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
 | **S13-3** resolver registry core (NOT MOUNTED) | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
 | **S13-4** resolver mount (source) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |

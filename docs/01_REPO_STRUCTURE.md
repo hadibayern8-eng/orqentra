@@ -95,13 +95,13 @@ orqentra/
 └── README.md               Project overview
 ```
 
-**Build Order Step 13 — future files (design 2026-10-05; NONE exist yet, and none may be created before its slice is
-authorized).** All of them extend existing services and directories. **No new service** is introduced. `orqentra-graph`
+**Build Order Step 13 — future files (design 2026-10-05; only S13-1's exist (2026-10-06), and no other file may be created
+before its slice is authorized).** All of them extend existing services and directories. **No new service** is introduced. `orqentra-graph`
 stays README-only until the Step 12 graph engine exists.
 
 | Slice | Future location |
 |---|---|
-| S13-1 | entity-subject catalog metadata beside the Odoo adapter catalog in `services/orqentra-api/src/OrqentraApi/Connectors/Odoo/` (Business Central unchanged) |
+| S13-1 *(DONE 2026-10-06)* | `services/orqentra-api/src/OrqentraApi/Connectors/Framework/EntitySubjectTypes.cs` (approved vocabulary) and `.../Connectors/Odoo/Adapters/OdooEntitySubject.cs` (descriptor + the one stamping step), plus `EntitySubject` on `IOdooModelSyncAdapter` / `OdooAdapterBase`; tests in `tests/OrqentraApi.Tests/Connectors/OdooEntitySubjectContractTests.cs` (Business Central unchanged) |
 | S13-2 | `migrations/postgresql/V044__…sql`; `infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql`; amended `orqentra_api_grants.sql` |
 | S13-3 / S13-4 | registry modules under `services/orqentra-resolve/src/entity/` (carrier reader, name normalizer, Jaro-Winkler, decision core, PostgreSQL registry) |
 | S13-5 | `scripts/resolve-db-credential.ps1`, `infra/docker/docker-compose.resolve-db.yml` (never auto-merged), `scripts/resolve-runtime.ps1` — the E5 validate pattern |

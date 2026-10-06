@@ -52,6 +52,14 @@ public interface IOdooModelSyncAdapter
     IReadOnlyList<OrqentraApi.Connectors.Framework.DeclarableEventType> EmittableEventTypes { get; }
 
     /// <summary>
+    /// BUILD ORDER STEP 13, S13-1 — the model's entity subject: catalog metadata, like
+    /// <see cref="EmittableEventTypes"/>. Null means the model has none, so its events never carry the
+    /// <c>_source_entity_type</c> / <c>_source_entity_name</c> carriers. The default is null, so an implementation
+    /// that says nothing is never eligible.
+    /// </summary>
+    OdooEntitySubject? EntitySubject => null;
+
+    /// <summary>
     /// Map one raw Odoo record to an Orqentra event payload.
     /// Returns null if the record cannot be mapped (counted as failed, not thrown).
     /// </summary>

@@ -11936,3 +11936,76 @@ defaults false.*
   AF-2 workflow tests updated (save → VERIFY). 24 / 24 mutation probes caught.
 
 **NEXT — REQUIRES SEPARATE EXPLICIT AUTHORIZATION: AF-4 — Capability-driven generic connector actions.**
+
+---
+
+## Build Order Step 13 — S13-1 ENTITY SUBJECT CONTRACT (DONE + PUSHED, 2026-10-06)
+
+**Scope:** Odoo connector code inside `orqentra-api` only, plus tests and documentation. Nothing else changed: the
+resolver, the API outside the Odoo adapter, the frontend, Business Central, migrations, SQL, operator scripts,
+configuration and the runtime. Design authority: `docs/03_BACKEND_RULES.md` → "Build Order Step 13", D-S13-1 / D-S13-2.
+
+**Audited architecture (pinned before editing):**
+
+- **Catalog:** each `OdooAdapterBase` subclass in `Connectors/Odoo/Adapters/OdooModelAdapters.cs` is one source model's
+  catalog entry: `ModelName`, `DomainName`, `RequiredFields`, `EmittableEventTypes`. `OdooAdapterRegistry` holds all 19.
+- **Envelope:** the static `OdooAdapterBase.BuildBaseEvent` builds the whole ingest envelope as an anonymous object. Its
+  `payload` holds adapter-stamped keys (`_source_event_type`, `_source_record_id`, `_source_record_model`, `_category`,
+  …) plus `_payload`. `_payload` is a curated object of **named** fields, so a vendor record's keys are never copied into
+  the envelope. `_source_record_id` is adapter-owned (the mapper's `id`) and is unchanged by S13-1.
+- **Execution paths:** incremental sync (`OdooModelSyncOrchestrator`) and backfill (`OdooBackfillExecutor`) both call
+  `adapter.MapRecord(...)` and serialize the result with `JsonSerializerDefaults.Web`. Those options write nulls, so a
+  nullable field added to `BuildBaseEvent` would have changed every Odoo event's bytes and idempotency preimage. That is
+  why S13-1 adds no field there.
+- **Name source:** both eligible mappers already read the Odoo `name` field (`RequiredFields`) for `source_raw` and
+  `_payload.name`. `OdooRecordReader.GetStr` maps Odoo's `False` (an empty char field) to the text `"false"`, so it is
+  **not** used for the subject name.
+
+**Implemented:**
+
+- `Connectors/Framework/EntitySubjectTypes.cs`: the closed approved vocabulary (D-S13-2): `equipment`, `team`,
+  `location`, `system`, `person`, `party`, `product`. Ordinal.
+- `Connectors/Odoo/Adapters/OdooEntitySubject.cs`: the per-model descriptor `(EntityType, NameField)`. The constructor
+  refuses any type outside the vocabulary. The file also holds the carrier constants `_source_entity_type` /
+  `_source_entity_name`, the strict name reader, and **the one stamping step**.
+- `IOdooModelSyncAdapter.EntitySubject`: catalog metadata. It defaults to null on the interface and on `OdooAdapterBase`.
+  Only `OdooPartnerAdapter` (`res.partner` → `party`, `name`) and `OdooProductTemplateAdapter` (`product.template` →
+  `product`, `name`) declare one. `product.product`, the other 16 models and Business Central have none.
+- `OdooAdapterBase.MapRecord` is now a template method: the model's own `MapRecordCore` (the 19 former `MapRecord` bodies,
+  renamed and otherwise unchanged), then `OdooEntitySubject.Stamp`. No model can bypass or re-implement the stamping, and
+  no mapper names an entity type.
+
+**Stamping semantics (frozen by tests):**
+
+| Case | Result |
+|---|---|
+| Model without a subject | the mapped event is returned **as the same object**, never re-serialized, so it is byte-identical |
+| Subject, usable name (a JSON string with a non-whitespace character) | the envelope's `payload` gains `_source_entity_type` (descriptor type) then `_source_entity_name` (the name, **verbatim**, untrimmed and unnormalized), appended after the existing properties. Every existing envelope and payload property keeps its exact bytes and order |
+| Subject, name missing / null / Odoo `False` / empty / whitespace / non-string | **neither carrier**; the ordinary event is unchanged byte for byte. There is no fallback to `source_raw`, the record id, the model name or "unknown" |
+| A mapper that leaks either reserved key | removed first; then the rule above applies (overwritten, or both absent) |
+
+**Trust:** the type comes only from the descriptor; vendor data, configuration, the event type, `source_system` and
+labels cannot set it. The name comes only from the catalog-named record field. The carriers contain no organization,
+connector or credential identity; those stay server binding metadata. Event types, declarations, H1 / fence,
+`source_system`, capabilities, the AC-0 `GET /v1/connector-types` contract, the sync plans and Polling are all unchanged.
+
+**Pipeline tolerance (no pipeline edit):**
+
+- Ingest's production `ValidationPipe` (`configureIngestApp`: `whitelist: true`) strips only unknown top-level DTO
+  properties. `payload` is an `@IsObject()` plain record, so nested keys survive. This was proved against the exact
+  production pipe by a temporary probe spec that was run and then deleted (not committed).
+- Validate reads only `payload._source_event_type`. Resolve and classify spread the event. Enrich keeps the payload, and
+  store serializes it as JSON. Validate and resolve log no payload.
+- The existing jest suites pass unchanged: ingest 455/516, validate 693/848, resolve 215/223, classify 333/343,
+  enrich 439/449 (passed/total). The rest are infrastructure-gated skips.
+
+**Idempotency impact (recorded):** ingest hashes the serialized payload into `source_idempotency_key`. Eligible
+`res.partner` / `product.template` events therefore get a new key **once** after this build is deployed. Re-emitted
+unchanged records are then not deduplicated against their pre-S13-1 copies (validate's dedup TTL is 3600 s; ClickHouse
+converges on `event_id` only). Ineligible models are byte-identical and unaffected.
+
+**Resolver:** unchanged. It does not read the carriers yet (S13-3 / S13-4). **Not deployed:** S13-1 is committed source
+only, and real development is untouched.
+
+**Tests:** `OdooEntitySubjectContractTests` (38 cases; see `docs/09_TESTING_RULES.md` → "S13-1"). API aggregate 4843
+total / 4365 passed / 0 failed / 478 infrastructure-gated skips. Mutation probes: **19 / 19 caught**, all restored byte-identically (docs/09).
