@@ -269,6 +269,11 @@ confirmation dialog, MessageBar):
   compact table: Entity A (name, type, sources, alias count) ↔ Entity B, a **similarity** column, evidence type, and
   created. Approve / Reject appear only for `EntityManage` (admin); analysts see the queue read-only. A `stale` proposal
   (an entity retired since) shows a "Merged since proposed" badge and offers Reject only.
+- **Superseded proposals are read-only history** (correction 2026-10-06). They are never shown with Approve / Reject
+  controls, and only a pending row is actionable, so a replacement pending proposal is the single current recommendation.
+  History rows carry safe reason copy: "Replaced — source details changed" (`evidence_changed`) or "Closed — one entity was
+  merged elsewhere" (`entity_merged`). There is no raw evidence and no fingerprint. If an admin acts on a proposal that was
+  superseded meanwhile, the 409 refresh shows the replacement, if one exists.
 - **Entity list:** Name, Type, Aliases (count), Source systems, Status (Active / Merged), Created. There are filters for
   type and status and a name search box (server-side `q`), with cursor "Load more". The master's *risk score* and *last
   event* columns are **omitted until a source exists**: there is no risk model, and per-entity last event needs a

@@ -573,7 +573,8 @@ counter reset. Both directions are enforced structurally.
 **Status: DESIGN ONLY.** Build Order Step 13 (`docs/02_BUILD_ORDER.md`, unchanged) is the current named frontier
 (operator selection "Option A", 2026-10-05). This section is the authoritative design for its registry / alias / proposal
 part. **Operator decisions D-S13-2 (vocabulary) and D-S13-12 (pg_trgm) were APPROVED on 2026-10-05**, and the
-evidence-versioned proposal design (D-S13-16) is frozen. Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
+evidence-versioned proposal design (D-S13-16) is frozen, as corrected on 2026-10-06 by the pending-proposal staleness,
+attribution and authority-separation design (D-S13-17). Nothing here is implemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder, and **V044 does not exist**. **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
@@ -742,8 +743,9 @@ event's resolution decision; a later exact hit on the same identity is `resolved
 vocabulary (`exact | fuzzy | proposed`). `proposed` now means "a NEW persisted canonical was created". The event's entity is
 `{canonical_id, type, name: <canonical name>, role: 'affected', resolution_method[, similarity]}`. `similarity` is carried
 only for fuzzy auto-links. Canonical names (and `name_key`) are taken from the founding source name and are **not**
-updated from later source renames in v1. The resolver's only UPDATE right is the column-scoped
-`entity_aliases.subject_evidence_digest` marker (D-S13-16). An evidence-change re-evaluation never changes the event's
+updated from later source renames in v1. The resolver's UPDATE rights are exactly the column-scoped
+`entity_aliases.subject_evidence_digest` marker (D-S13-16) and the guarded `pending → superseded (evidence_changed)`
+transition on its own attributed proposals (D-S13-17). An evidence-change re-evaluation never changes the event's
 status: it stays `resolved`.
 
 ### D-S13-5 — Normalization and similarity
@@ -809,25 +811,29 @@ atomically, so a replay finds the marker already current and does nothing (D-S13
   'canonical_birth'`), and (b) the **evidence-change re-evaluation** of an existing alias whose subject evidence digest
   changed (`origin = 'evidence_change'`). Each point creates at most one proposal, against the top-ranked candidate, inside
   the same transaction as the decision. `proposed_by = 'system'`, `evidence_type = 'name_similarity'`. Each proposal
-  carries an `evidence_fingerprint`.
+  carries an `evidence_fingerprint` and the `subject_alias_id` of the alias whose evidence produced it (D-S13-17).
 - **Identity:** the **unordered pair** within the organization (`LEAST` / `GREATEST` of the two canonical ids under
   `COLLATE "C"`), plus the evidence fingerprint. Two future V044 UNIQUE indexes are the authority, and the resolver inserts
   with `ON CONFLICT DO NOTHING`. **U1** `(organization_id, pair_low, pair_high, evidence_fingerprint)` covers all statuses:
   one row per pair per effective evidence, ever. This is both the deduplication and the same-evidence suppression. **U2**
   `(organization_id, pair_low, pair_high) WHERE status = 'pending'`: at most one open recommendation per pair. A↔B and B↔A
-  under the same evidence are the same row.
+  under the same evidence are the same row. **U3** `(organization_id, subject_alias_id) WHERE status = 'pending'`
+  allows one current recommendation per triggering alias (D-S13-17).
 - **Status machine:** `pending` → `approved` | `rejected` | `superseded` (all three terminal and immutable; a terminal row
-  is never edited back). `superseded` is new (V044). A pending proposal becomes `superseded` **only** inside the API approval
-  transaction of a different proposal that retired one of its entities. Newer evidence never supersedes a pending row
-  (U2 simply suppresses the newer insert), and no proposal history is ever deleted.
+  is never edited back). `superseded` is new (V044) and has exactly two reasons. `evidence_changed`: the resolver, when the
+  attributed alias's material evidence changes, so a stale recommendation is never left approvable. `entity_merged`: the
+  API approval transaction of a different proposal that retired one of its entities. *(Corrected 2026-10-06: the earlier
+  "newer evidence never supersedes a pending row" rule is REJECTED; see D-S13-17.)* No proposal history is ever deleted.
 - **Approve** (admin, API): **the target survives** (V010 semantics: source = alias candidate, target = canonical target).
   The operator does not pick the survivor in v1. To reverse the direction, reject. In ONE transaction as `orqentra_api`:
-  lock the proposal row (`FOR UPDATE`; missing → 404, not pending → 409 `ENTITY_MERGE_CONFLICT`); lock both canonicals in
+  read the proposal (missing → 404), lock its `subject_alias_id` alias `FOR UPDATE`, then lock the proposal row
+  (`FOR UPDATE`; not pending → 409 `ENTITY_MERGE_CONFLICT`), which is the D-S13-17 lock order; lock both canonicals in
   id order and require both active and of equal type (else 409); insert the audit row; move the loser's aliases to the
   survivor (`canonical_id` only; `founding_canonical_id` is immutable); repoint any entity already `merged_into` the loser
   to the survivor, which keeps every retired id exactly one hop from an active one; mark the loser
   `status = 'merged', merged_into_id, merged_at`; mark the proposal `approved, reviewed_by, reviewed_at`; mark every other
-  pending proposal touching the loser `superseded`. The loser's UUID is **never reused or deleted** and remains resolvable
+  pending proposal touching the loser `superseded`, with `superseded_at = now()` and `superseded_reason =
+  'entity_merged'` (never `reviewed_by` / `reviewed_at`). The loser's UUID is **never reused or deleted** and remains resolvable
   as merged. **Stored events are NOT rewritten.** Graph edges will need rewiring once a graph exists (recorded for the
   graph slice, not designed now).
 - **Late alias tolerance:** a resolver transaction that commits an alias → X after an approval retired X still resolves
@@ -902,7 +908,7 @@ needed is a load-testing question (Step 27), not a v1 requirement.
 Resolver logs carry ids, counts and closed codes only: `event_id`, `organization_id`, `connector_id`, `canonical_id`,
 `proposal_id`, the decision code (`exact_cache | exact_db | auto_linked | created | created_with_proposal |
 no_entity_subject | entity_subject_invalid | entity_type_drift | reevaluated_proposal | reevaluated_proposal_not_inserted |
-reevaluated_autolink_band | reevaluated_new_band`), and the score at debug level. **Never** an entity name, a normalized
+reevaluated_autolink_band | reevaluated_new_band | reevaluated_superseded`), and the score at debug level. **Never** an entity name, a normalized
 key, `source_id`, `source_raw`, a payload, an evidence fingerprint or a subject evidence digest. The existing `source_raw` cache-hit log line is removed with S13-4.
 The Redis key hashes `source_model + source_id`, so no identifier or name appears in a key.
 
@@ -1013,7 +1019,9 @@ wording, or changes to any payload field other than the entity carriers.
 - **(a) Canonical birth:** an exact miss (D-S13-4 step 6), unchanged except that it stamps the fingerprint and
   `origin = 'canonical_birth'`.
 - **(b) Evidence-change re-evaluation:** an exact hit (cache or database) whose computed subject digest differs from the
-  alias's stored digest. In ONE transaction as `orqentra_resolve`, under organization context:
+  alias's stored digest. *(Steps 1–8 below are superseded by the exact D-S13-17.7 transaction, which adds the alias lock,
+  the attributed stale-pending supersede and the final digest update.)* In ONE transaction as `orqentra_resolve`, under
+  organization context:
   1. Re-read the alias and follow `merged_into_id`. The subject is the active canonical.
   2. If the normalized subject name is empty, only update the marker.
   3. Otherwise run the same bounded candidate retrieval (same type, active, excluding the subject canonical, `LIMIT 50`),
@@ -1037,17 +1045,21 @@ wording, or changes to any payload field other than the entity carriers.
 | State of P | New evaluation result | Outcome |
 |---|---|---|
 | no row | proposal band | one pending row (P, F) |
-| pending row (any F′) | proposal band | nothing (U2); the open recommendation stands, and the reviewer sees live entity data |
+| pending row attributed to the **same** alias, older evidence | any | *(corrected 2026-10-06)* the old row → `superseded (evidence_changed)`; a replacement only for a proposal-band result (D-S13-17.10) |
+| pending row attributed to **another** alias | proposal band | no insert (U2); the other alias's current recommendation stands |
 | rejected (P, F) | proposal band, same F | **suppressed** (U1) |
 | rejected (P, F) only | proposal band, changed F′ | **exactly one** new pending (P, F′); the rejected row stays immutable |
 | rejected (P, F′), evidence later reverts to F with a rejected (P, F) row | proposal band | suppressed (U1: F was already rejected) |
 | any | auto-link band or < 0.75 | no proposal |
 | approved (merged) | — | never evaluated: not two active entities |
 
-The resolver never UPDATEs or DELETEs a proposal. The resolver holds no proposal UPDATE right at all.
+*(Corrected 2026-10-06.)* The resolver never DELETEs a proposal and never sets approval or rejection. Its only proposal UPDATE
+is the guarded `pending → superseded (evidence_changed)` of the proposal attributed to the alias being re-evaluated
+(D-S13-17.6).
 
-**16.9 Concurrency and redelivery.** Two workers that observe the same changed evidence both evaluate. Both inserts hit
-U1/U2 and exactly one row lands; both conditional marker updates converge. **The database UNIQUE indexes are the final
+**16.9 Concurrency and redelivery.** *(Refined by D-S13-17.9: the alias row lock serializes workers.)* Two workers that
+observe the same changed evidence are serialized by the alias `FOR UPDATE`. The second finds the digest current and does
+nothing, and U1–U3 remain the backstop. **The database UNIQUE indexes are the final
 authority**, and there is no advisory lock. Redelivery with unchanged evidence matches the digest, so no evaluation runs.
 Redelivery after a committed re-evaluation finds the marker current, so nothing happens. An ambiguous publish replays the
 same decision idempotently. **Exactly-once is NOT claimed.**
@@ -1064,6 +1076,160 @@ needed.
 - An increment of `MATCHING_POLICY_VERSION` causes one bounded re-evaluation per alias, on that alias's next observation.
 - The reviewer sees current canonical names. A proposal with `origin = 'evidence_change'` is labelled as triggered by a
   source-name change, and the triggering observed name is deliberately not stored.
+
+### D-S13-17 — Pending-proposal staleness, attribution and authority separation (design correction 2026-10-06; frozen)
+
+This section corrects D-S13-8 and D-S13-16. It supersedes the earlier statements that a pending proposal is never replaced
+by newer evidence, that `superseded` is set only by an API approval, and that the resolver holds no proposal UPDATE right.
+**Still approved and unchanged:** the alias digest UPDATE, terminal-row immutability, no silent re-link on re-evaluation,
+the D-S13-16 fingerprint construction, D-S13-2 and D-S13-12.
+
+**17.1 Why attribution is needed.** Re-evaluation runs per `entity_aliases` row, but a proposal was identified only by
+(canonical pair, fingerprint). Take alias X with an old pending P1 (subject ↔ A). If X's evidence changes and its top
+candidate becomes B, nothing on P1 says that X produced it. A pair-based lookup cannot find P1 safely. It would also wrongly
+match a proposal another alias Y produced for the same pair. **No existing relation identifies the alias:**
+`source_entity_id` is a canonical id, a canonical can hold many aliases, and aliases move on merge.
+
+**17.2 Attribution relation (future V044).** `entity_merge_proposals.subject_alias_id UUID NOT NULL`, the alias whose
+evidence produced the proposal:
+
+- **Tenant-safe FK:** composite `(organization_id, subject_alias_id)` → `entity_aliases(organization_id, id)`, which needs a
+  new `UNIQUE (organization_id, id)` on `entity_aliases`. This follows the V038 composite-FK-target precedent: it adds no
+  business uniqueness, because `id` is already the primary key.
+- **NOT NULL** (V044 runs only on empty tables, so there is no nullable transition). It is set for **canonical-birth**
+  proposals (the alias created in the same transaction) and for **evidence-change** proposals (the re-evaluated alias).
+- **Immutable** under the guard trigger. A merge moves an alias's `canonical_id` but never its row id, so attribution
+  survives merges historically.
+- It holds an identifier only: no payload, secret, configuration or name. It is **not exposed by the API** in v1.
+
+**17.3 Status machine (exact).** `pending → approved`, `pending → rejected`, `pending → superseded`. There is no transition
+out of `approved`, `rejected` or `superseded`. A terminal row is immutable and never deleted; `superseded` is history.
+
+**17.4 Supersede metadata (future V044).**
+
+- `superseded_at TIMESTAMPTZ NULL`.
+- `superseded_reason TEXT NULL CHECK IN ('evidence_changed','entity_merged')`:
+  - `evidence_changed`: the attributed alias's material evidence changed. The resolver sets it.
+  - `entity_merged`: another approved merge retired one of the pair's entities. The API approval transaction sets it.
+- `reviewed_by` / `reviewed_at` remain **operator-review metadata only** and are never set on a superseded row.
+
+Consistency CHECKs:
+
+| Status | `reviewed_by` | `reviewed_at` | `superseded_at` | `superseded_reason` |
+|---|---|---|---|---|
+| `pending` | NULL | NULL | NULL | NULL |
+| `approved` / `rejected` | NOT NULL | NOT NULL | NULL | NULL |
+| `superseded` | NULL | NULL | NOT NULL | NOT NULL |
+
+These replace the earlier "`pending` ⇔ `reviewed_at IS NULL`" CHECK.
+
+**17.5 Uniqueness (exact future set).** Pair expressions use `LEAST` / `GREATEST` of the two entity ids under
+`COLLATE "C"`.
+
+| | Index | Statuses | Purpose |
+|---|---|---|---|
+| **U1** | UNIQUE `(organization_id, pair_low, pair_high, evidence_fingerprint)` | all | evidence history: deduplication and same-evidence suppression |
+| **U2** | UNIQUE `(organization_id, pair_low, pair_high) WHERE status = 'pending'` | pending | one current recommendation per pair, so two aliases cannot both hold one for the same pair |
+| **U3** | UNIQUE `(organization_id, subject_alias_id) WHERE status = 'pending'` | pending | one current recommendation per triggering alias, so one alias cannot hold simultaneous recommendations against different candidates |
+
+U3 also serves as the "current pending of this alias" lookup.
+
+**17.6 Database-enforced transition guard (future V044).** One `BEFORE UPDATE` trigger on `entity_merge_proposals`, following
+the V042 `event_type_fence_guard_history_write` pattern: plain plpgsql, **SECURITY INVOKER** (no SECURITY DEFINER), `SET
+search_path = pg_catalog`, `REVOKE ALL … FROM PUBLIC`, refusals raised as `check_violation`. Because it runs with invoker
+rights, `current_user` is the calling runtime role. Runtime roles are NOINHERIT with no memberships, so they cannot
+`SET ROLE`, and the trigger can bind each transition to an identity:
+
+| Caller (`current_user`) | Only permitted UPDATE |
+|---|---|
+| `orqentra_resolve` | `pending → superseded` with `superseded_reason = 'evidence_changed'`, setting only `status`, `superseded_at`, `superseded_reason` |
+| `orqentra_api` | `pending → approved` or `pending → rejected`, setting only `status`, `reviewed_by`, `reviewed_at`; and `pending → superseded` with `superseded_reason = 'entity_merged'` (inside the merge transaction only) |
+| any other role | refused |
+
+For every caller, the trigger also refuses:
+
+- an update of a row whose `OLD.status` is terminal;
+- any change to `organization_id`, `source_entity_id`, `target_entity_id`, `subject_alias_id`, `evidence_fingerprint`,
+  `confidence_score`, `origin`, `evidence_type`, `proposed_by` or `created_at`.
+
+There is no DELETE grant for anyone. Column-scoped grants provide a second, independent layer:
+
+- **Resolver:** `UPDATE (status, superseded_at, superseded_reason)`.
+- **API:** `UPDATE (status, reviewed_by, reviewed_at, superseded_at, superseded_reason)`.
+
+The resolver therefore cannot approve or reject, and the API cannot impersonate an evidence-change supersede. RLS stays the
+tenant boundary. There is no BYPASSRLS and no SUPERUSER.
+
+**17.7 Evidence-change transaction (exact order).** An exact hit (cache or database) whose computed `subject_evidence_digest`
+differs from the stored one runs:
+
+1. `BEGIN`; `set_config('app.current_organization_id', org, true)`.
+2. `SELECT … FROM entity_aliases WHERE organization_id = $org AND id = $alias FOR UPDATE`. This alias row lock serializes
+   every worker for this alias.
+3. **Re-check the digest.** If it already equals the computed digest, `COMMIT` (no-op) and refresh the cache.
+4. Follow the alias's canonical through `merged_into_id` to the **active subject**.
+5. If the normalized subject name is non-empty: bounded pg_trgm retrieval (same type, active, excluding the subject and its
+   merged ancestors, `LIMIT 50`) → deterministic Jaro-Winkler → the same classifier as birth → a decision (PROPOSAL with
+   the top candidate and the new fingerprint, or AUTO-LINK band, or NEW band). An empty name gives the NEW band.
+6. `SELECT … FROM entity_merge_proposals WHERE organization_id = $org AND subject_alias_id = $alias AND status = 'pending'
+   FOR UPDATE` (at most one row, by U3).
+7. If such a row exists and is **not** identical to the new decision (a different pair, a different fingerprint, or the
+   decision is no longer PROPOSAL): `UPDATE … SET status = 'superseded', superseded_at = now(), superseded_reason =
+   'evidence_changed' WHERE id = $p AND status = 'pending'`. Zero rows under the lock is impossible, so it throws. An
+   identical row stays as it is, and the insert in step 8 is skipped.
+8. If the decision is PROPOSAL (and no identical pending row was kept): `INSERT` one row (source = subject, target = top
+   candidate, `subject_alias_id = $alias`, `origin = 'evidence_change'`, `evidence_fingerprint`, `confidence_score`) `ON
+   CONFLICT DO NOTHING`. The possible conflicts are both correct outcomes: U1 means this evidence was already decided for
+   the pair (suppressed), and U2 means another alias holds the current recommendation for the pair. U3 cannot conflict,
+   because step 7 already terminated this alias's pending row.
+   **AUTO-LINK band:** nothing is inserted and the alias is not re-pointed (logged `reevaluated_autolink_band`).
+   **NEW band:** nothing is inserted.
+9. **Last:** `UPDATE entity_aliases SET subject_evidence_digest = $new WHERE organization_id = $org AND id = $alias AND
+   subject_evidence_digest = $old`. Exactly one row is expected under the lock; anything else throws.
+10. `COMMIT`. Only then is Redis refreshed (best effort). Then publish the event (still `resolved`, existing canonical), and
+    only then may the offset commit.
+
+The stale pending row is always terminal **before** a replacement is inserted. The digest is written only after every
+proposal decision in the transaction has been made, and in the same transaction. Any failure rolls back everything,
+leaving the digest unchanged so that redelivery retries.
+
+**17.8 Canonical-birth transaction.** It stays one transaction: canonical + alias + optional proposal. The proposal's
+`subject_alias_id` is the alias inserted in that same transaction. The new canonical has no pending pairs, so only U1 (a
+replay) can conflict, and a replay takes the exact path anyway. The alias UNIQUE key plus U1–U3 keep replay and concurrency
+idempotent.
+
+**17.9 Concurrency.**
+
+- **Two resolver workers, same alias change.** The alias `FOR UPDATE` serializes them. The first supersedes once, inserts at
+  most one replacement, writes the digest and commits. The second re-reads the digest (step 3), finds it current and does
+  nothing.
+- **Same pair, different aliases.** U2 keeps a single pending row. The second alias's insert is a no-op, and its own stale
+  pending row (if any) is still superseded.
+- **Approve versus supersede.** The API approval locks in a fixed order: read the proposal (no lock) to learn
+  `subject_alias_id` → lock that alias `FOR UPDATE` → lock the proposal `FOR UPDATE` and re-check `pending` → lock both
+  canonicals in id order. This matches the resolver's alias → proposal order, so exactly one terminal transition wins.
+  - If the supersede wins, the API re-check sees `superseded` and returns 409 `ENTITY_MERGE_CONFLICT`.
+  - If the approval wins, the merge commits. The resolver then re-reads the alias (now under the survivor), finds no
+    pending row attributed to it, and evaluates against active candidates only, excluding the subject's merged ancestors.
+    The merged pair is never reopened.
+  - Reject locks the proposal row only, so the same exactly-one outcome holds.
+  - A residual deadlock (`40P01`) or serialization failure is handled as follows: the resolver throws (Kafka redelivers);
+    the API rolls back and returns 409 `ENTITY_MERGE_CONFLICT` (re-read, no automatic retry).
+- **Redelivery.** The digest is current, so nothing happens. **Exactly-once is NOT claimed.**
+
+**17.10 Truth table** (alias X with current pending P1):
+
+| New evidence decision | P1 | New row |
+|---|---|---|
+| PROPOSAL, same pair, new fingerprint | `superseded (evidence_changed)` | exactly one P2 (`subject_alias_id = X`) |
+| PROPOSAL, different candidate B | `superseded (evidence_changed)` | exactly one P2 for (subject, B), unless U2 (Y already holds the pair's pending) or U1 (evidence already decided) suppresses it |
+| AUTO-LINK band | `superseded (evidence_changed)` | none; no alias re-point |
+| NEW band | `superseded (evidence_changed)` | none |
+| rejected P1 (not pending), PROPOSAL, same pair, new fingerprint | stays rejected and immutable | exactly one P2 (D-S13-16 reopen) |
+| any | a proposal produced by another alias Y | **untouched** |
+
+**17.11 Known, accepted limit.** If U2 suppresses X's replacement because Y holds the pair's pending row, and Y's row is later
+superseded, X's recommendation reappears only when X's evidence next changes. This is a safe miss, never a wrong link.
 
 ### Implementation slices (all under Build Order Step 13; none started)
 

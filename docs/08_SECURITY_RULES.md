@@ -1349,9 +1349,10 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   comes from a body field.
 - **Resolver identity `orqentra_resolve`** (new, S13-2): LOGIN NOSUPERUSER **NOBYPASSRLS** NOCREATEDB NOCREATEROLE
   NOREPLICATION NOINHERIT, no membership, owns nothing. Column-scoped SELECT + INSERT on the three entity tables only,
-  plus exactly one column-scoped `UPDATE (subject_evidence_digest)` on `entity_aliases` (the evidence marker; corrected by
-  the 2026-10-05 closeout). It has no other UPDATE, so it cannot approve, reject, supersede, retire or re-point anything,
-  and it cannot touch a proposal after inserting it. No DELETE / TRUNCATE, no schema CREATE, no other table.
+  plus column-scoped `UPDATE (subject_evidence_digest)` on `entity_aliases` (the evidence marker; 2026-10-05) and
+  `UPDATE (status, superseded_at, superseded_reason)` on `entity_merge_proposals`. The V044 transition guard limits that
+  second right to `pending → superseded (evidence_changed)` (2026-10-06). It cannot approve, reject, set review columns,
+  retire canonicals, re-point aliases or delete anything. No DELETE / TRUNCATE, no schema CREATE, no other table.
   It is created by an operator bootstrap that refuses any other posture, and granted by a declarative, idempotent operator
   script that refuses a SUPERUSER / BYPASSRLS target (the `orqentra_validate` / `orqentra_scheduler` precedent). No
   SECURITY DEFINER function and no role-scoped policy are needed.
@@ -1388,6 +1389,16 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
     `audit_log`.
 - **Operator decisions are immutable.** Approved, rejected and superseded proposals are never edited back to pending and
   never deleted. The reviewer and review time are never overwritten, and a future V044 guard trigger enforces this in the
-  database. Rejection suppression is evidence-versioned: it is neither permanent nor reopened by mere redelivery.
+  database. **Authority separation (correction 2026-10-06, `docs/03` D-S13-17).** The V044 transition guard is SECURITY
+  INVOKER and binds each transition to `current_user`:
+  - `orqentra_resolve` may perform only `pending → superseded (evidence_changed)`, on columns `status`, `superseded_at`,
+    `superseded_reason`.
+  - `orqentra_api` may perform `pending → approved | rejected` (review columns) and `pending → superseded
+    (entity_merged)`.
+  - Any other role is refused.
+  So the resolver cannot impersonate a human decision, and the API cannot impersonate automatic evidence supersession.
+  Automatic supersession never writes `reviewed_by` / `reviewed_at`. Column-scoped grants are the second layer, and there
+  is no DELETE for anyone. `subject_alias_id` (a tenant-safe composite FK) holds only an identifier and is not
+  API-exposed. Rejection suppression is evidence-versioned: it is neither permanent nor reopened by mere redelivery.
 - **RLS unchanged:** `tenant_isolation` with ENABLE + FORCE on all entity tables, no new policy, no BYPASSRLS, no SECURITY
   DEFINER. pg_trgm (D-S13-12, approved for the future V044) adds an extension and indexes, not an authority path.

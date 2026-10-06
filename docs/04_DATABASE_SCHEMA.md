@@ -672,10 +672,20 @@ Intended responsibilities only. No SQL is written here, and V044 must not be cre
    `founding_canonical_id`. Drop `uq_entity_alias_source` and the redundant `idx_entity_aliases_source`. Add **UNIQUE
    `(organization_id, connector_id, source_model, source_id)`**. Add `subject_evidence_digest TEXT NOT NULL` with CHECK
    `^v[1-9][0-9]*:[0-9a-f]{64}$`: the per-alias last-evaluated evidence marker (`docs/03` D-S13-16.4). It is never
-   identity and never suppression authority.
+   identity and never suppression authority. Add `UNIQUE (organization_id, id)` as the composite FK target for proposal
+   attribution. Like the V038 connectors index, it adds no business uniqueness.
 4. `entity_merge_proposals`: composite FKs for both entity columns. Status CHECK adds `superseded`. Add `evidence_type TEXT
-   NOT NULL DEFAULT 'name_similarity' CHECK IN ('name_similarity')`. Consistency CHECKs: `pending` ⇔ `reviewed_at IS NULL`;
-   `approved`/`rejected` ⇒ `reviewed_by IS NOT NULL`. **Evidence (frozen by the 2026-10-05 closeout, D-S13-16):**
+   NOT NULL DEFAULT 'name_similarity' CHECK IN ('name_similarity')`. **Attribution and supersede metadata (correction
+   2026-10-06, `docs/03` D-S13-17):**
+   - `subject_alias_id UUID NOT NULL` with composite FK `(organization_id, subject_alias_id)` →
+     `entity_aliases(organization_id, id)`. It names the alias whose evidence produced the proposal and is immutable.
+   - `superseded_at TIMESTAMPTZ NULL`.
+   - `superseded_reason TEXT NULL CHECK IN ('evidence_changed','entity_merged')`.
+   - Consistency CHECKs (these replace the earlier "`pending` ⇔ `reviewed_at IS NULL`"):
+     - `pending` ⇒ `reviewed_by`, `reviewed_at`, `superseded_at` and `superseded_reason` are all NULL;
+     - `approved` / `rejected` ⇒ `reviewed_by` and `reviewed_at` are NOT NULL, and both superseded columns are NULL;
+     - `superseded` ⇒ `superseded_at` and `superseded_reason` are NOT NULL, and both review columns are NULL.
+   **Evidence (frozen by the 2026-10-05 closeout, D-S13-16):**
    - `evidence_fingerprint TEXT NOT NULL` with CHECK `^v[1-9][0-9]*:[0-9a-f]{64}$`. This is the single chosen
      representation: the policy version as a readable prefix, plus the SHA-256 of the versioned, tenant- and pair-bound
      tuple. There is no separate policy-version column and no stored pair columns; the pair is an index expression.
@@ -685,10 +695,19 @@ Intended responsibilities only. No SQL is written here, and V044 must not be cre
      It also serves the suppression lookup, so no separate non-unique pair index is needed.
    - **U2** partial UNIQUE `(organization_id, LEAST(…), GREATEST(…)) WHERE status = 'pending'`: at most one open
      recommendation per pair.
-   - A `BEFORE UPDATE` guard trigger (plain, not SECURITY DEFINER, owned by the migration identity; the V042 immutability-
-     guard precedent) refuses any update to a row whose current status is terminal, and any change to the pair, evidence,
-     score, origin or `proposed_by` columns. Terminal operator decisions are immutable in the database, not only by
-     convention.
+   - **U3** partial UNIQUE `(organization_id, subject_alias_id) WHERE status = 'pending'`: one current recommendation per
+     triggering alias (2026-10-06).
+   - A `BEFORE UPDATE` **transition guard** trigger, following the V042 `event_type_fence_guard_history_write` pattern:
+     plpgsql, SECURITY INVOKER (never SECURITY DEFINER), `SET search_path = pg_catalog`, `REVOKE ALL … FROM PUBLIC`,
+     `check_violation`. Because it runs with invoker rights, `current_user` is the calling runtime role, which lets the
+     trigger bind transitions to roles:
+     - `orqentra_resolve` may only perform `pending → superseded` with reason `evidence_changed`;
+     - `orqentra_api` may perform `pending → approved` or `pending → rejected` (review columns), and `pending →
+       superseded` with reason `entity_merged`;
+     - every other role is refused.
+     It also refuses any update of a terminal row, and any change to the organization, pair, `subject_alias_id`,
+     fingerprint, score, origin, `evidence_type`, `proposed_by` or `created_at`. This replaces the earlier plain
+     terminal-row guard: terminal decisions are immutable in the database, not only by convention.
    - The earlier "pending-only partial unique + non-unique rejected-pair index" design is superseded by U1 + U2.
 5. **pg_trgm (D-S13-12 APPROVED, 2026-10-05; not installed anywhere):** `CREATE EXTENSION IF NOT EXISTS pg_trgm` (the V001
    extension precedent), then a fail-closed assertion that it is installed. GIN `(name_key gin_trgm_ops)` and btree
@@ -701,8 +720,8 @@ Intended responsibilities only. No SQL is written here, and V044 must not be cre
 
 | Service | Role | Posture | Approved privileges |
 |---|---|---|---|
-| `orqentra-resolve` | **`orqentra_resolve` (NEW, S13-2)** | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing; created by an operator bootstrap that refuses any other posture | `CONNECT`, `USAGE` on `public`; column-scoped `SELECT` + `INSERT` on `entity_canonical`, `entity_aliases`, `entity_merge_proposals` (only the columns the resolver reads or writes), plus **exactly one UPDATE: `UPDATE (subject_evidence_digest)` on `entity_aliases`** (the conditional marker update of D-S13-16.7). **No UPDATE on proposals or canonicals, no other UPDATE, no DELETE, TRUNCATE or REFERENCES; no other table** (FK checks run as the owner, so `connectors` is not granted). Its proposal inserts use `ON CONFLICT DO NOTHING`, which needs no SELECT on the conflict target |
-| `orqentra-api` | `orqentra_api` (existing) | unchanged | adds `SELECT` on all three entity tables; `UPDATE (status, reviewed_by, reviewed_at)` on `entity_merge_proposals`; `UPDATE (canonical_id)` on `entity_aliases`; `UPDATE (status, merged_into_id, merged_at)` on `entity_canonical`. **No INSERT / DELETE** on entity tables (the API never creates or deletes entities in v1). `audit_log` INSERT already granted |
+| `orqentra-resolve` | **`orqentra_resolve` (NEW, S13-2)** | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing; created by an operator bootstrap that refuses any other posture | `CONNECT`, `USAGE` on `public`; column-scoped `SELECT` + `INSERT` on `entity_canonical`, `entity_aliases`, `entity_merge_proposals` (only the columns the resolver reads or writes), plus exactly two column-scoped UPDATEs: **`UPDATE (subject_evidence_digest)` on `entity_aliases`** (the marker; it also enables the alias `FOR UPDATE` lock) and **`UPDATE (status, superseded_at, superseded_reason)` on `entity_merge_proposals`** (the transition guard limits it to `pending → superseded (evidence_changed)`; correction 2026-10-06). **No right to set `reviewed_by`, `reviewed_at`, approval, rejection, pair, fingerprint, confidence or `subject_alias_id`; no UPDATE on canonicals; no DELETE, TRUNCATE or REFERENCES; no other table** (FK checks run as the owner, so `connectors` is not granted). Its proposal inserts use `ON CONFLICT DO NOTHING`, which needs no SELECT on the conflict target |
+| `orqentra-api` | `orqentra_api` (existing) | unchanged | adds `SELECT` on all three entity tables; `UPDATE (status, reviewed_by, reviewed_at, superseded_at, superseded_reason)` on `entity_merge_proposals` (the transition guard limits it to approve / reject plus `superseded (entity_merged)` inside the merge transaction); `UPDATE (canonical_id)` on `entity_aliases`; `UPDATE (status, merged_into_id, merged_at)` on `entity_canonical`. **No INSERT / DELETE** on entity tables (the API never creates or deletes entities in v1). `audit_log` INSERT already granted |
 
 Every resolver and API transaction sets `set_config('app.current_organization_id', <verified org>, true)` first. No
 SECURITY DEFINER, no BYPASSRLS, no new policy.
