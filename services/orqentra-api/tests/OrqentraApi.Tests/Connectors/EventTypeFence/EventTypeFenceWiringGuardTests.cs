@@ -242,7 +242,7 @@ public sealed class EventTypeFenceWiringGuardTests
         Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__"))
             .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(43, "V043 (the scheduler enumeration policy) is the highest migration: no V044 exists");
+            .Max().Should().Be(44, "V044 (the Step 13 entity registry authority, S13-2) is the highest migration; it names no fence object");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

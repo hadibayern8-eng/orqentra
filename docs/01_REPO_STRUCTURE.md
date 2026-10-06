@@ -96,13 +96,13 @@ orqentra/
 ```
 
 **Build Order Step 13 — future files (design 2026-10-05; only S13-1's exist (2026-10-06), and no other file may be created
-before its slice is authorized).** All of them extend existing services and directories. **No new service** is introduced. `orqentra-graph`
+before its slice is authorized).** *(S13-2's files exist too since 2026-10-06.)* All of them extend existing services and directories. **No new service** is introduced. `orqentra-graph`
 stays README-only until the Step 12 graph engine exists.
 
 | Slice | Future location |
 |---|---|
 | S13-1 *(DONE 2026-10-06)* | `services/orqentra-api/src/OrqentraApi/Connectors/Framework/EntitySubjectTypes.cs` (approved vocabulary) and `.../Connectors/Odoo/Adapters/OdooEntitySubject.cs` (descriptor + the one stamping step), plus `EntitySubject` on `IOdooModelSyncAdapter` / `OdooAdapterBase`; tests in `tests/OrqentraApi.Tests/Connectors/OdooEntitySubjectContractTests.cs` (Business Central unchanged) |
-| S13-2 | `migrations/postgresql/V044__…sql`; `infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql`; amended `orqentra_api_grants.sql` |
+| S13-2 *(DONE 2026-10-06)* | `migrations/postgresql/V044__entity_registry_authority.sql` (frozen, not applied live); `infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql`; the V044-conditional entity section of `orqentra_api_grants.sql`; `scripts/test-entity-registry-authority-harness.ps1`; `tests/OrqentraApi.Tests/Migration/EntityRegistryDatabaseAuthorityGuardTests.cs` |
 | S13-3 / S13-4 | registry modules under `services/orqentra-resolve/src/entity/` (carrier reader, name normalizer, Jaro-Winkler, decision core, PostgreSQL registry) |
 | S13-5 | `scripts/resolve-db-credential.ps1`, `infra/docker/docker-compose.resolve-db.yml` (never auto-merged), `scripts/resolve-runtime.ps1` — the E5 validate pattern |
 | S13-6 | entity / proposal service, repository and DTOs in `services/orqentra-api`, behind the existing `EntitiesController` routes |

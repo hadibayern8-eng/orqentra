@@ -276,7 +276,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
 
     Write-Host ''
     Write-Host '=== 3. Sequence A: no scheduler role -> Flyway refuses V043 ===' -ForegroundColor Cyan
-    $a = Flyway $null
+    $a = Flyway '043'
     Check 'Flyway migrate REFUSES V043 without the role' (($a.ExitCode -ne 0) -and ($a.Output -match 'Prerequisite role orqentra_scheduler does not exist')) (FirstError $a.Output)
     Check '  ... the database stays at V042' ((Head) -eq '042')
     Check '  ... no V043 history row (not even a failed one)' ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '043'") -eq '0')
@@ -299,7 +299,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     Expect-V043Refusal 'owns a function' $exact "CREATE FUNCTION public.scheduler_harness_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION public.scheduler_harness_fn() OWNER TO $Role;" 'DROP FUNCTION public.scheduler_harness_fn();' 'owns an object'
     # The real Flyway path with a privileged role, end to end.
     $null = OwnerSql "CREATE ROLE $Role LOGIN NOSUPERUSER BYPASSRLS NOINHERIT"
-    $fb2 = Flyway $null
+    $fb2 = Flyway '043'
     Check 'Flyway migrate REFUSES V043 with a BYPASSRLS role' (($fb2.ExitCode -ne 0) -and ($fb2.Output -match 'exact posture')) (FirstError $fb2.Output)
     Check '  ... still V042, no V043 row, no policy' (((Head) -eq '042') -and ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '043'") -eq '0') -and ((PolicyCount) -eq '0'))
     $null = OwnerSql "DROP ROLE $Role"
@@ -344,10 +344,10 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
 
     Write-Host ''
     Write-Host '=== 7. Sequence C: exact role -> Flyway applies exactly V043, once ===' -ForegroundColor Cyan
-    $c = Flyway $null
+    $c = Flyway '043'
     Check 'Flyway migrate applies V043' (($c.ExitCode -eq 0) -and ($c.Output -match 'Successfully applied 1 migration')) (FirstError $c.Output)
     Check 'head 043, exactly one successful V043 row, no V044' (((Head) -eq '043') -and ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '043' AND success") -eq '1') -and ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version::int > 43") -eq '0'))
-    $c2 = Flyway $null
+    $c2 = Flyway '043'
     Check 'a second migrate applies nothing' (($c2.ExitCode -eq 0) -and ($c2.Output -match 'No migration necessary|up to date') -and ((OwnerSql "SELECT count(*) FROM flyway_schema_history WHERE version = '043'") -eq '1'))
 
     Write-Host ''

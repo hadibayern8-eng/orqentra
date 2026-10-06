@@ -1650,3 +1650,109 @@ adapter-display and Business Central suites; each file was restored byte-identic
 | subject name normalized (Trim) | UsableName_IsTransportedVerbatim_NotNormalizedAndNotSourceRaw (1) | CAUGHT |
 | Odoo `False` read as a name through `GetStr` | EligibleRecordWithoutAUsableName_* (odoo False), AMapperThatLeaks… (4) | CAUGHT |
 | stamping step bypassed in `MapRecord` | Partner_*, ProductTemplate_*, probe, path tests (11) | CAUGHT |
+
+### S13-2 — what was proven and how (2026-10-06)
+
+**`scripts/test-entity-registry-authority-harness.ps1`** (new; disposable `postgres:16-alpine` 16.14, labelled, own
+network, **no published port, no init mount**, per-run passwords never printed). Final run: **ALL 195 CHECKS PASSED**.
+It proves:
+
+- **Migration chain:** F2a + scheduler bootstraps → Flyway V001…V043 → template copies at V043 / V044. Flyway applies
+  exactly V044 (head 044, one successful row, zero failed rows, `validate` clean, a second `migrate` applies nothing).
+  pg_trgm is created by V044 itself in the clean cluster, and the pre-existing pg_trgm path (the container-init path)
+  applies with no duplicate.
+- **Empty-table refusal:** a row in each table separately, and in all three, makes V044 refuse **with the guard's own
+  message**. Nothing changes (columns, extension, function, the old V009 key), and Flyway records no V044 row. A
+  non-migration identity (`orqentra_api`) is refused.
+- **Exact catalog pin:** every column (type, nullability, default), constraint, index, trigger, guard metadata
+  (`definer=false`, `search_path=pg_catalog`, no PUBLIC EXECUTE), RLS + FORCE, the three `tenant_isolation` policies and
+  pg_trgm in `public`.
+- **Authority:**
+  - the resolver bootstrap and grants: exact posture, no password, owns nothing, the exact 50-column surface, no
+    table-level privilege, CONNECT + USAGE without CREATE, no DELETE / TRUNCATE / REFERENCES / TRIGGER, idempotent
+    re-runs, grants refused before V044 (with and without the role);
+  - the API entity section: nothing before V044, the exact 47-column surface after, no digest columns, every other API /
+    ingest / validate / scheduler grant unchanged, idempotent.
+- **Behaviour, as the literal `orqentra_resolve` and `orqentra_api` logins (scram over the container network):**
+  - vocabulary, id format and canonical lifecycle;
+  - cross-org refusal for alias canonical, founding canonical, connector, proposal source, target and subject alias;
+  - exact identity: a duplicate is refused; another connector, model or organization is accepted;
+  - U1 (both directions and across statuses), U2, U3, and new evidence after rejection accepted;
+  - the lifecycle CHECKs;
+  - the transition role matrix: resolver `evidence_changed` passes; resolver `entity_merged`, approve and reject are
+    refused, by privilege and by the guard even with a temporary column grant; API approve, reject and `entity_merged`
+    pass; API `evidence_changed` is refused; the owner is refused; every terminal status is immutable for both roles; an
+    immutable or attribution change is refused by the guard even with a temporary column grant;
+  - RLS: no context sees nothing; org A sees only A; B sees no A row; WITH CHECK refuses another organization.
+- **Resolver DML path:** canonical + alias + proposal (`ON CONFLICT DO NOTHING`), alias and proposal row locks, the digest
+  update. Eleven denials: DELETE, TRUNCATE, an unlisted column, `SELECT *`, rename, alias move, `reviewed_by`, connectors,
+  `audit_log`, CREATE TABLE, SET ROLE.
+- **pg_trgm:** the bounded candidate query runs as the resolver, index-backed with `LIMIT 50`, tenant- and type-bounded.
+  The trigram predicate is served by `entity_canonical_name_key_trgm_idx`. No Jaro-Winkler function exists in the
+  database.
+- **Drift:** six privilege drifts are each refused by the bootstrap and normalized by the grant script. BYPASSRLS,
+  SUPERUSER, CREATEROLE, membership and table ownership are each refused by both scripts. INHERIT is normalized.
+- **Mutation matrix, on fresh template copies:** three **controls** (the committed V044, the committed grant scripts,
+  and the committed bootstrap with a fresh role) produce **no finding**. Then **26 / 26 mutations caught**, with
+  attributable reasons:
+
+| mutation | catching test |
+|---|---|
+| empty-table guard removed | the guard-specific refusal on a non-empty copy |
+| party / product omitted | shape pin + `type party/product accepted` (+ fixtures) |
+| unapproved type accepted | shape pin + `type customer refused` |
+| exact key falls back to source_system | shape pin + `other connector same id accepted` |
+| connector_id removed from identity | shape pin + `other connector same id accepted` |
+| cross-tenant alias canonical FK weakened | shape pin + `cross-org alias canonical refused` |
+| subject_alias_id FK removed | shape pin + `cross-org subject alias refused` |
+| U1 removed | shape pin + both U1 probes |
+| pair normalization removed | shape pin + `U2 second pending same pair refused` |
+| U2 removed | shape pin + `U2 …` |
+| U3 removed | shape pin + `U3 …` |
+| pg_trgm index removed | shape pin + `trigram GIN index present` |
+| candidate support index removed | shape pin + `candidate support index present` |
+| terminal rows mutable | the six terminal-mutation probes |
+| resolver can approve | `resolver approve refused (guard, with column privilege)` |
+| resolver can reject | `resolver reject refused (guard, with column privilege)` |
+| resolver can use entity_merged | `resolver supersede(entity_merged) refused` |
+| API can use evidence_changed | `api supersede(evidence_changed) refused` |
+| INVOKER → DEFINER | grant-script precondition + shape pin + the role matrix |
+| FORCE RLS removed | grant-script precondition + shape pin + `FORCE RLS on all three` |
+| resolver table-level UPDATE (grant script) | the script's own verification + surface check |
+| resolver DELETE (grant script) | the script's own verification + surface check |
+| resolver BYPASSRLS (bootstrap) | the bootstrap's posture assertion |
+| role gains membership (bootstrap) | the bootstrap's posture assertion |
+| role owns a table (grant script) | the script's own verification + surface check |
+| API receives evidence_fingerprint | the API script's own check + API surface check |
+
+  Every mutated file is restored (the harness never edits committed files), the real role and grants are re-verified
+  after each script mutation, and the final head is still exactly V044.
+
+**`EntityRegistryDatabaseAuthorityGuardTests`** (10 static guards):
+
+- V044 frozen at its SHA and the highest migration;
+- no role / grant / password / definer / BYPASSRLS / policy / NO FORCE / DML / ownership / SET ROLE / fence / scheduler
+  token, with exactly one REVOKE (the guard's PUBLIC revoke), one function (INVOKER, fixed `search_path`), one trigger and
+  one `CREATE EXTENSION IF NOT EXISTS pg_trgm`;
+- the empty refusal precedes every change;
+- the guard's exact per-role conditions, immutable columns and no dynamic SQL;
+- the resolver matrix byte-identical in both scripts (50 rows, exactly four UPDATE columns, no review column);
+- the grant statements equal the matrix, column grants only;
+- the bootstrap's single exact CREATE ROLE;
+- the API entity section's six exact grants, with no digest, INSERT or DELETE, conditional on V044;
+- no other operator script grants entity authority;
+- no runtime use: no `pg` dependency in resolve, no `orqentra_resolve` in runtime code, no credential tool or overlay.
+
+Two further C# mutation probes (a GRANT and a CREATE ROLE appended to V044) were each caught by
+`V044_CreatesNoRoleGrantPolicyOrDefinerFunction_AndNeverWeakensRls`, and V044 was restored to its exact SHA.
+
+**Regression:**
+
+- API aggregate 4853 total / 4375 passed / **0 failed** / 478 infrastructure-gated skips. The migration-head pins moved
+  to V044 deliberately (scheduler, fence-wiring, fence-bootstrap and V039 sequence guards; the fence-persistence tail
+  pin), and the new harness is registered in the event-type fixture gate (three valid seeded declarations).
+- `test-scheduler-authority-harness.ps1`: **200 / 200** (now `-target=043`, with the changed API grant script).
+- `test-scheduler-e2e-harness.ps1`: **82 / 82** (`-target=043`).
+- `test-scheduler-credential-harness.ps1` and `test-scheduler-runtime-harness.ps1` **did not execute**. Their pre-flight
+  refuses, by design, because the operator's live scheduler credential exists in the profile (provisioned by the SI-5
+  cutover on 2026-10-04). This is a pre-existing environmental gate; their only S13-2 change is the `-target=043` pin.

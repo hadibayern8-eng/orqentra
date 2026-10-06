@@ -136,16 +136,92 @@ GRANT INSERT ON audit_log TO orqentra_api;
 -- The only BIGSERIAL sequence the runtime advances.
 GRANT USAGE ON SEQUENCE odoo_sync_run_models_id_seq TO orqentra_api;
 
+-- ── Entity registry (Build Order Step 13, S13-2) ─────────────────────────────
+-- THE ONE DELIBERATE EXCEPTION to "no pre-grant for anticipated work", explicitly
+-- authorized by S13-2: the exact column authority the APPROVED S13-6 entity /
+-- merge-review design needs (docs/03 D-S13-8 / D-S13-17, docs/05 "Step 13"), and
+-- nothing more. No orqentra-api code path uses it until S13-6.
+--
+--   reads        entity / alias / proposal columns for list, detail and the
+--                proposal queue — but NEVER entity_aliases.subject_evidence_digest
+--                or entity_merge_proposals.evidence_fingerprint (never exposed)
+--   merge        UPDATE entity_canonical (status, merged_into_id, merged_at)
+--                UPDATE entity_aliases (canonical_id)        - also the row lock
+--                UPDATE entity_merge_proposals (status, reviewed_by, reviewed_at,
+--                                               superseded_at, superseded_reason)
+--   never        INSERT or DELETE on any entity table (the resolver creates
+--                entities; nothing deletes them), founding_canonical_id, or any
+--                identity / evidence column
+--
+-- V044's transition guard is the second, independent boundary: for orqentra_api
+-- it permits only pending -> approved | rejected and pending -> superseded
+-- (entity_merged), never the resolver's evidence_changed.
+--
+-- CONDITIONAL ON V044. Earlier schemas lack these columns, and several disposable
+-- harnesses apply this script to a V042 / V043 database: there the section grants
+-- nothing (a NOTICE says so). With V044 present, a missing column fails the script.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('public.entity_merge_proposals')
+                      AND attname = 'subject_alias_id' AND attnum > 0 AND NOT attisdropped) THEN
+        RAISE NOTICE 'V044 is not applied: orqentra_api receives no entity registry privilege.';
+        RETURN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = 'public.entity_merge_proposals'::regclass
+                      AND tgname = 'entity_merge_proposal_guard_transition' AND NOT tgisinternal) THEN
+        RAISE EXCEPTION 'Refusing to grant entity authority: the V044 transition guard is absent.';
+    END IF;
+
+    GRANT SELECT (id, organization_id, name, name_key, type, department, criticality, status, merged_into_id,
+                  merged_at, created_at, updated_at)
+        ON TABLE public.entity_canonical TO orqentra_api;
+    GRANT UPDATE (status, merged_into_id, merged_at)
+        ON TABLE public.entity_canonical TO orqentra_api;
+
+    GRANT SELECT (id, canonical_id, founding_canonical_id, organization_id, connector_id, source_system,
+                  source_model, source_id, confidence_score, link_method, created_at)
+        ON TABLE public.entity_aliases TO orqentra_api;
+    GRANT UPDATE (canonical_id)
+        ON TABLE public.entity_aliases TO orqentra_api;
+
+    GRANT SELECT (id, organization_id, source_entity_id, target_entity_id, subject_alias_id, confidence_score,
+                  status, proposed_by, reviewed_by, reviewed_at, created_at, evidence_type, origin, superseded_at,
+                  superseded_reason)
+        ON TABLE public.entity_merge_proposals TO orqentra_api;
+    GRANT UPDATE (status, reviewed_by, reviewed_at, superseded_at, superseded_reason)
+        ON TABLE public.entity_merge_proposals TO orqentra_api;
+
+    IF has_table_privilege('orqentra_api', 'public.entity_canonical', 'INSERT')
+       OR has_table_privilege('orqentra_api', 'public.entity_aliases', 'INSERT')
+       OR has_table_privilege('orqentra_api', 'public.entity_merge_proposals', 'INSERT')
+       OR has_any_column_privilege('orqentra_api', 'public.entity_canonical', 'INSERT')
+       OR has_any_column_privilege('orqentra_api', 'public.entity_aliases', 'INSERT')
+       OR has_any_column_privilege('orqentra_api', 'public.entity_merge_proposals', 'INSERT')
+       OR has_table_privilege('orqentra_api', 'public.entity_canonical', 'DELETE')
+       OR has_table_privilege('orqentra_api', 'public.entity_aliases', 'DELETE')
+       OR has_table_privilege('orqentra_api', 'public.entity_merge_proposals', 'DELETE')
+       OR has_column_privilege('orqentra_api', 'public.entity_aliases', 'subject_evidence_digest', 'SELECT')
+       OR has_column_privilege('orqentra_api', 'public.entity_merge_proposals', 'evidence_fingerprint', 'SELECT')
+       OR has_column_privilege('orqentra_api', 'public.entity_aliases', 'founding_canonical_id', 'UPDATE') THEN
+        RAISE EXCEPTION 'orqentra_api entity authority exceeds the approved S13-6 column matrix.';
+    END IF;
+END
+$$;
+
 -- ── Deliberately NOT granted ─────────────────────────────────────────────────
 --   user_sessions          identity/session writes belong to orqentra-iam
---   tenant_plans, org_quotas, entity_canonical, entity_aliases,
---   entity_merge_proposals, alert_rules, forecast_models, incident_reports
+--   tenant_plans, org_quotas, alert_rules, forecast_models, incident_reports
 --                          no orqentra-api code path reads or writes these
+--   entity tables before V044, and any entity INSERT / DELETE at all
+--                          (see the entity registry section above)
 --   connector_secrets      dropped by V031 (Vault Phase D); credentials live
 --                          only in Vault and must never return to PostgreSQL
 --
 -- Adding a table here requires a corresponding, reviewed code path. Do not
--- pre-grant for anticipated work.
+-- pre-grant for anticipated work (the entity section above is the one
+-- explicitly authorized exception).
 
 -- ── Verification ─────────────────────────────────────────────────────────────
 \echo ''

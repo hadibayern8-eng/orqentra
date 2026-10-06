@@ -229,7 +229,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
     $a1 = Tool 'provision-credential' -AsOwner
     Check 'REFUSED on V042 (no V043 policy, no grants): posture mismatch' (($a1.Code -ne 0) -and ($a1.Out -match 'does not have the SI-1 scheduler posture')) (Err $a1.Out)
     Check '  ... no password set, no credential stored' (((PwState) -eq 'none') -and -not (Test-Path -LiteralPath $StoreFile))
-    $fv = Flyway $Db $null; $g = SqlFile $Db (Join-Path $Operator 'orqentra_scheduler_grants.sql')
+    $fv = Flyway $Db '043'; $g = SqlFile $Db (Join-Path $Operator 'orqentra_scheduler_grants.sql')
     Check 'main database: V043 applied, SI-1 grants applied' (($fv.Code -eq 0) -and ($g.Code -eq 0) -and ((Sql $Db 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '043')) ((Err $fv.Out) + ' ' + (Err $g.Out))
     $a2 = Tool 'provision-credential' -AsOwner -Database $DbV042
     Check 'REFUSED against the V042-only side database' (($a2.Code -ne 0) -and ($a2.Out -match 'posture')) (Err $a2.Out)

@@ -213,7 +213,8 @@ documentation-only commits do not move the functional baseline.
 > - **DONE + PUSHED (2026-10-05, docs only):** **Step 13 design correction + operator decision closeout** (commit `docs: close entity registry design decisions`). D-S13-16 freezes evidence-versioned proposals: an unkeyed SHA-256 `evidence_fingerprint` (`v<policy>:<hex>`) over a length-prefixed, tenant- and unordered-pair-bound tuple of type, normalized names and `MATCHING_POLICY_VERSION`; a per-alias `subject_evidence_digest` trigger; two evaluation points (canonical birth + evidence-change re-evaluation, proposal band only, never a re-link); V044 U1 (pair + fingerprint, all statuses) and U2 (one pending per pair) plus a terminal-row guard trigger. Same-evidence rejection is suppressed; materially changed evidence reopens exactly once. The earlier "only at birth" and "never re-proposed" statements are superseded.
 > - **DONE + PUSHED (2026-10-06, docs only):** **Step 13 pending-proposal staleness + attribution correction** (commit `docs: fix entity proposal staleness design`; D-S13-17). Stale pending rows are superseded (`evidence_changed`) and never left approvable. Attribution is through `subject_alias_id`. U3 allows one pending row per alias. Supersede metadata is separate from review metadata. A DB transition guard separates the resolver (supersede only) from the API (approve / reject / `entity_merged`).
 > - **DONE + PUSHED (2026-10-06):** **S13-1 — entity subject contract** (commit `feat: add Odoo entity subject carriers`). Odoo stamps adapter-owned, catalog-driven `_source_entity_type` / `_source_entity_name` only for `res.partner` → `party` and `product.template` → `product`. Ineligible models are byte-identical, the resolver is unchanged and not consuming the carriers, and nothing is deployed.
-> - **NEXT: S13-2 — database authority.** NOT STARTED; requires separate explicit authorization.
+> - **DONE + PUSHED (2026-10-06):** **S13-2 — database authority** (commit `feat: add entity registry database authority`). V044 in source, frozen `e85b76e6…167c`, **NOT applied live**; pg_trgm proved on disposable PostgreSQL only; `orqentra_resolve` bootstrap and grants plus the V044-conditional API entity grants are source tooling only (not provisioned, no credential); FORCE RLS retained. Harness 195 / 195 with 26 / 26 mutations caught.
+> - **NEXT: S13-3 — resolver core, NOT MOUNTED.** NOT STARTED; requires separate explicit authorization.
 > - **BLOCKED:** Step 13 dependency-graph implementation, on the Step 12 graph engine (no AGE / Neo4j; `orqentra-graph` is README-only).
 > - **UNTOUCHED by Step 13 so far:** E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the connectors and Vault. Real development is unchanged.
 > - *(Superseded wording, kept for history: "NOT STARTED: Connector Scheduler Identity; the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED.)*
@@ -406,11 +407,12 @@ Build Order Step 13 — entity registry / alias / proposals   IN PROGRESS — 20
   Step 13 design correction / decision closeout            DONE + PUSHED — 2026-10-05 (docs only; D-S13-16 evidence-versioned proposals)
   Pending-proposal staleness / attribution correction       DONE + PUSHED — 2026-10-06 (docs only; D-S13-17)
   S13-1 entity subject contract                            DONE + PUSHED — 2026-10-06 (Odoo res.partner → party, product.template → product; resolver not consuming)
-  S13-2 database authority                                 NEXT — NOT STARTED (requires separate explicit authorization)
-  S13-3 … S13-9 (resolver core / mount / tooling, API,      NOT STARTED
+  S13-2 database authority                                 DONE + PUSHED — 2026-10-06 (V044 in source, frozen e85b76e6…167c, NOT applied live; resolver role tooling not provisioned)
+  S13-3 resolver core, NOT MOUNTED                         NEXT — NOT STARTED (requires separate explicit authorization)
+  S13-4 … S13-9 (resolver mount / tooling, API,            NOT STARTED
         UI, disposable E2E, live cutover)
   S13-G dependency-graph bootstrapping                     BLOCKED — Step 12 graph engine (AGE / Neo4j) absent
-  (V043 live / frozen; V044 ABSENT — FUTURE V044 REQUIRED, not created; no runtime change)
+  (V043 live / frozen; V044 CREATED IN SOURCE + FROZEN, NOT APPLIED live; pg_trgm not installed live; no runtime change)
 
 Developer tooling (outside Item 11):
   local dev launcher ingest url        DONE — c1b31f5, PUSHED
@@ -420,6 +422,8 @@ Also delivered outside the connector D-series:
 
 - `7ba0891` security: harden local credential and Vault tooling (post-D5)
 - `c6c05af` feat: add secure company-name tenant login (PRE-D6)
+
+**Migration state (2026-10-06): the highest COMMITTED and PUSHED migration is V044** (`V044__entity_registry_authority.sql`, S13-2, SHA-256 `e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c`, FROZEN, **NOT APPLIED** to real development, whose applied head remains **V043**). The next migration number is V045, NOT RESERVED.
 
 **Migration state (2026-10-04): the highest COMMITTED, PUSHED and APPLIED migration is V043** (`V043__scheduler_enumeration_policy.sql`, applied to real development 2026-10-04 09:07:47Z by `orqentra_dev`, Flyway checksum `-2097496559`, SHA-256 `bbd644872fc3b685ddcda3344a7384ce98464ab0bd48f6ab083eede5b2fa266d`); V042 (2026-10-03, checksum `-525464683`) and everything beneath it remain FROZEN FOREVER. **The next migration number is V044 — NOT RESERVED.** *(Superseded wording below: "V041 is the highest" — true until 2026-10-03.)*
 
@@ -5374,10 +5378,17 @@ permissive placeholders.
     - **Not touched:** resolver, API outside the Odoo adapter, frontend, Business Central, migrations, SQL, operator scripts, configuration and real development. V043 is unchanged; V044 and pg_trgm are absent.
     - **Tests:** `OdooEntitySubjectContractTests` 38/38. API aggregate 4843 total / 4365 passed / 0 failed / 478 infrastructure-gated skips. Odoo filter 1114/1062/0/52; Business Central filter 770/744/0/26. The pipeline jest suites pass unchanged. The ingest pipe probe was temporary and not committed. Mutation probes: **19/19 caught**, restored byte-identically.
     - **Recorded impact:** eligible events get a one-time new ingest idempotency key after deployment. Not deployed.
-73. **NEXT: S13-2 — DATABASE AUTHORITY** — NOT STARTED; requires separate explicit authorization. The resolver does not consume the carriers yet. **Future V044: REQUIRED / ABSENT. S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+73. *(Superseded by items 74–75.)* **NEXT: S13-2 — DATABASE AUTHORITY** — NOT STARTED; requires separate explicit authorization. The resolver does not consume the carriers yet. **Future V044: REQUIRED / ABSENT. S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+74. **S13-2 — DATABASE AUTHORITY — DONE + PUSHED** (2026-10-06; commit `feat: add entity registry database authority`; migration + operator SQL + tests / harness + docs only; record in `docs/04_DATABASE_SCHEMA.md` → "S13-2").
+    - **V044:** `migrations/postgresql/V044__entity_registry_authority.sql`, **FROZEN at SHA-256 `e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c`, NOT APPLIED to real development**. It refuses unless SUPERUSER / BYPASSRLS and unless all three entity tables are empty, before any change. It adds pg_trgm (IF NOT EXISTS + assertion); the canonical type vocabulary, `name_key`, status / merge pointer, CHECKs, composite key, self FK and trigram + candidate indexes; the alias exact identity `(organization_id, connector_id, source_model, source_id)` with founding / link-method / digest and tenant-safe FKs (the V009 key retired); proposal attribution, evidence, origin, supersede metadata, the four-status CHECK and U1 / U2 / U3; and the SECURITY INVOKER role-aware transition guard. RLS and FORCE are unchanged; no role, grant or policy.
+    - **Operator tooling (source only; NOT provisioned live; no credential):** `orqentra_resolve_bootstrap.sql` and `orqentra_resolve_grants.sql` (exact posture; the 50-column matrix byte-identical in both); a V044-conditional entity section in `orqentra_api_grants.sql` (S13-6 columns only; no digests, INSERT or DELETE; the other grants unchanged).
+    - **pg_trgm migration-authority gate** passed on disposable PostgreSQL 16.14 (trusted extension; the migration identity installs it; IF NOT EXISTS is idempotent; the container-init path is proved).
+    - **Proof:** `scripts/test-entity-registry-authority-harness.ps1` **195 / 195** (3 clean controls, **26 / 26 mutations caught**). `EntityRegistryDatabaseAuthorityGuardTests` 10 / 10, plus 2 / 2 C# mutation probes. API aggregate 4853 / 4375 / 0 failed / 478 skipped. Scheduler authority harness 200 / 200 and scheduler e2e harness 82 / 82 (both now `-target=043`). Scheduler credential / runtime harnesses: unexecuted (pre-flight refusal: the live SI-5 credential is present).
+    - **Untouched:** resolver, API C#, frontend, Odoo, Business Central, configuration, Docker runtime, Polling, Scheduler Identity, E6 / F3 / F4 / F5 / barrier, and real development. V043 is frozen and unchanged.
+75. **NEXT: S13-3 — RESOLVER CORE, NOT MOUNTED** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 
 **Build Order Step 13: IN PROGRESS** (design checkpoint). **Dependency-graph implementation: BLOCKED on the Step 12 graph
-engine.** V043 live / frozen; **V044 ABSENT** unless a later slice is separately authorized to create it. Untouched by the
+engine.** V043 live / frozen; **V044 CREATED IN SOURCE (S13-2), FROZEN, NOT APPLIED live** *(superseded: "V044 ABSENT")*. Untouched by the
 design: E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the Odoo and
 Business Central adapters, and the Vault secret model.
 

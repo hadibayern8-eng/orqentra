@@ -89,12 +89,13 @@ public sealed class V039MigrationFreezeTests
     /// </para>
     /// </summary>
     [Fact]
-    public void V039_IsFollowedOnlyByTheFrozenV040AndTheApprovedV041V042AndV043()
+    public void V039_IsFollowedOnlyByTheFrozenV040AndTheApprovedV041ThroughV044()
     {
         const string v040 = "V040__odoo_rls_policy_normalisation.sql";
         const string v041 = "V041__event_type_declaration_seed_repair.sql";
         const string v042 = "V042__event_type_fence_persistence.sql";
         const string v043 = "V043__scheduler_enumeration_policy.sql";
+        const string v044 = "V044__entity_registry_authority.sql";
 
         var successors = Directory
             .GetFiles(Path.GetDirectoryName(MigrationPath(FileName))!, "V*.sql")
@@ -103,10 +104,11 @@ public sealed class V039MigrationFreezeTests
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
 
-        successors.Should().Equal([v040, v041, v042, v043],
+        successors.Should().Equal([v040, v041, v042, v043, v044],
             "exactly V040 (Item 11, O5), V041 (the event-type declaration seed repair) and V042 (the event-type fence "
-            + "persistence, H1c-F2) and V043 (the scheduler enumeration policy, Connector Scheduler Identity SI-1) may follow "
-            + "V039, and nothing may be reserved beyond them — no V044 or higher, no placeholder");
+            + "persistence, H1c-F2), V043 (the scheduler enumeration policy, Connector Scheduler Identity SI-1) and V044 (the "
+            + "Step 13 entity registry authority, S13-2) may follow V039, and nothing may be reserved beyond them — no V045 "
+            + "or higher, no placeholder");
 
         // FROZEN pin. V040 was applied to real development on 2026-09-24 and its checksum is recorded
         // in flyway_schema_history, so the file is immutable from that moment. Any correction is V041+.

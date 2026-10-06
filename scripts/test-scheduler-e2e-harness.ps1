@@ -240,7 +240,7 @@ try {
     }
     Check 'V042 is the frozen bytes' ((Get-Sha256 $V042) -eq $V042Sha)
     Check 'V043 is the frozen bytes' ((Get-Sha256 $V043) -eq $V043Sha)
-    Check 'no V044 exists' (-not (Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V044*'))
+    Check 'only V044 (Step 13 S13-2) follows V043, and this harness pins Flyway to -target=043' (@(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V*__*.sql' | Where-Object { ($_.Name -match '^V(\d+)__') -and ([int]$Matches[1] -gt 44) }).Count -eq 0)
     Check "disposable port $HostPort is not a real development port" ($HostPort -notin 5432, 5433)
     foreach ($f in 'appsettings.json', 'appsettings.Development.json') {
         $json = Get-Content -LiteralPath (Join-Path $ApiProj $f) -Raw | ConvertFrom-Json
@@ -277,7 +277,7 @@ try {
     $owned = Q "SELECT (SELECT count(*) FROM pg_class WHERE relowner = r.oid) + (SELECT count(*) FROM pg_namespace WHERE nspowner = r.oid) + (SELECT count(*) FROM pg_proc WHERE proowner = r.oid) + (SELECT count(*) FROM pg_type WHERE typowner = r.oid) + (SELECT count(*) FROM pg_database WHERE datdba = r.oid) FROM pg_roles r WHERE rolname = '$Scheduler'"
     Check 'role owns nothing' ($owned -eq '0') $owned
     Check 'role has no password yet (SI-1 sets none)' ((Q "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = '$Scheduler'") -eq 't')
-    $fw = Flyway $null
+    $fw = Flyway '043'
     Check 'Flyway applies exactly V043' (($fw -notmatch '(?m)^ERROR') -and ((Q 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '043'))
     Check 'V043 recorded exactly once, successfully' ((Q "SELECT count(*) || '|' || bool_and(success) FROM flyway_schema_history WHERE version = '043'") -eq '1|true')
     Check 'nothing beyond V043 in the history' ((Q "SELECT count(*) FROM flyway_schema_history WHERE version IS NOT NULL AND version::int > 43") -eq '0')

@@ -1347,7 +1347,7 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   even for a privileged writer. (4) The cache key's first component is the verified organization. The resolver's
   organization is the **verified envelope organization** (header == body). The API's is the **validated JWT**. Neither ever
   comes from a body field.
-- **Resolver identity `orqentra_resolve`** (new, S13-2): LOGIN NOSUPERUSER **NOBYPASSRLS** NOCREATEDB NOCREATEROLE
+- **Resolver identity `orqentra_resolve`** (S13-2 — IMPLEMENTED IN SOURCE 2026-10-06 as `infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql`; NOT provisioned live; no password, credential, connection string or launcher injection exists — S13-5): LOGIN NOSUPERUSER **NOBYPASSRLS** NOCREATEDB NOCREATEROLE
   NOREPLICATION NOINHERIT, no membership, owns nothing. Column-scoped SELECT + INSERT on the three entity tables only,
   plus column-scoped `UPDATE (subject_evidence_digest)` on `entity_aliases` (the evidence marker; 2026-10-05) and
   `UPDATE (status, superseded_at, superseded_reason)` on `entity_merge_proposals`. The V044 transition guard limits that
@@ -1409,3 +1409,25 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   API-exposed. Rejection suppression is evidence-versioned: it is neither permanent nor reopened by mere redelivery.
 - **RLS unchanged:** `tenant_isolation` with ENABLE + FORCE on all entity tables, no new policy, no BYPASSRLS, no SECURITY
   DEFINER. pg_trgm (D-S13-12, approved for the future V044) adds an extension and indexes, not an authority path.
+
+### S13-2 — entity registry database authority, as delivered (2026-10-06)
+
+- **V044 never creates a role or grants runtime privilege.** Its only privilege statement revokes PUBLIC's EXECUTE on the
+  guard function. Its empty-table refusal requires a SUPERUSER / BYPASSRLS runner precisely so FORCE RLS cannot make the
+  check vacuous.
+- **The transition guard is SECURITY INVOKER with `search_path = pg_catalog` and no dynamic SQL.** It binds each
+  transition to `current_user`:
+  - `orqentra_resolve` may only perform `pending → superseded (evidence_changed)`;
+  - `orqentra_api` may perform `pending → approved | rejected` and `pending → superseded (entity_merged)`;
+  - everything else is refused, including the owner and superusers.
+  Terminal rows and the identity / evidence columns are immutable.
+- **Column grants are the second, independent boundary.** The resolver has no table-level privilege and no DELETE /
+  TRUNCATE / REFERENCES / TRIGGER, sequence, function, unrelated-table or schema CREATE. Its matrix is one byte-identical
+  block in its bootstrap (the drift check) and its grant script (the grant set and the verification). The API reads
+  every entity column except `subject_evidence_digest` and `evidence_fingerprint`, never inserts or deletes an entity
+  row, and its other grants are unchanged.
+- **RLS is unchanged** (`tenant_isolation`, ENABLE + FORCE, asserted by both grant scripts). No BYPASSRLS anywhere. Tenant
+  safety is also structural: every entity cross-reference is a composite `(organization_id, …)` FK, so a cross-tenant
+  link is refused even for a privileged writer.
+- Proved only on disposable PostgreSQL: `scripts/test-entity-registry-authority-harness.ps1`. Real development is
+  untouched.

@@ -102,7 +102,7 @@ try {
         Check "present: $(Split-Path -Leaf $f)" (Test-Path -LiteralPath $f)
     }
     Check 'V043 is the frozen bytes' ((Get-FileHash -LiteralPath $V043 -Algorithm SHA256).Hash.ToLowerInvariant() -eq $V043Sha)
-    Check 'no V044 exists' (-not (Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V044*'))
+    Check 'only V044 (Step 13 S13-2) follows V043, and this harness pins Flyway to -target=043' (@(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'migrations\postgresql') -Filter 'V*__*.sql' | Where-Object { ($_.Name -match '^V(\d+)__') -and ([int]$Matches[1] -gt 44) }).Count -eq 0)
     Check "the operator's profile scheduler credential is absent (and will not be touched)" (-not $profileBefore)
     if ($script:Failures -gt 0) { throw 'Pre-flight failed.' }
     Remove-Disposable
@@ -122,7 +122,7 @@ try {
     $f2a = Run ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_event_type_fence_grants.sql'))); Check 'F2a fence-owner bootstrap' ($f2a.ExitCode -eq 0) $f2a.Output
     $fw = Flyway '042'; Check 'Flyway to V042' (($fw -notmatch '(?m)^ERROR') -and ((Q 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '042'))
     $boot = Run ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_scheduler_bootstrap.sql'))); Check 'SI-1 scheduler bootstrap (role, no password)' ($boot.ExitCode -eq 0) $boot.Output
-    $fw = Flyway $null; Check 'Flyway V043 (prerequisite satisfied)' (($fw -notmatch '(?m)^ERROR') -and ((Q 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '043'))
+    $fw = Flyway '043'; Check 'Flyway V043 (prerequisite satisfied)' (($fw -notmatch '(?m)^ERROR') -and ((Q 'SELECT max(version) FROM flyway_schema_history WHERE success') -eq '043'))
     $create = Run "CREATE ROLE $Api LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '$ApiPw';"
     Check "$Api created out-of-band" ($create.ExitCode -eq 0)
     $g1 = Run ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_api_grants.sql'))); Check 'committed API grants' ($g1.ExitCode -eq 0) $g1.Output

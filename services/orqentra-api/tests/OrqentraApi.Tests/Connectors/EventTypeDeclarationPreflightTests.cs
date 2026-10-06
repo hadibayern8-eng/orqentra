@@ -364,6 +364,7 @@ public sealed class EventTypeDeclarationPreflightTests
         ("scripts/test-fleet-coverage-preflight-harness.ps1", 2),
         ("scripts/test-scheduler-authority-harness.ps1", 5),
         ("scripts/test-scheduler-credential-harness.ps1", 5),
+        ("scripts/test-entity-registry-authority-harness.ps1", 3),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/SchedulerRuntimeRlsTests.cs", 2),
         ("services/orqentra-api/tests/OrqentraApi.Tests/Tenancy/SchedulerEndToEndRehearsalTests.cs", 2),
         ("services/orqentra-ingest/src/auth/connector-binding.integration.spec.ts", 1),

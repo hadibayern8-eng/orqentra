@@ -92,7 +92,7 @@ Neither application service connects as the schema owner.
 | `orqentra-validate` (E1 grants → F5 posture; E3/F5 source; E5 tooling) | `orqentra_validate` | false | false | Connector-**contract** read only, generation-bound since H1c-F5: `SELECT (id, organization_id, source_system)` on `connectors` + `SELECT (organization_id, connector_id, fence_generation, event_type_definitions)` on `connector_event_type_declaration_generations` (V042 required; the E1 `connectors.event_type_definitions` grant is REVOKED; never `event_type_fence_generation`, the hash or the timestamps). Grants in `infra/docker/postgres/operator/orqentra_validate_grants.sql` — the only grant authority. Created only by `scripts/validate-db-credential.ps1 -Action provision-role` (E5: `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`, then that committed script byte-for-byte; an existing role is refused, never altered). **NOT PROVISIONED in real development**: no role, grant or credential there, and no real-development service connects as it (E3 not deployed); the tooling has been exercised only in disposable infrastructure. No migration owns the role |
 | (function owner) | `orqentra_bootstrap_resolver` | false | false | NOLOGIN. Owns the two routing functions only |
 | (function owner, H1c-F2a bootstrap + H1c-F2 V042; NOT created in real development) | `orqentra_event_type_fence` | false | false | NOLOGIN NOINHERIT, no password, no membership. Created by `infra/docker/postgres/operator/orqentra_event_type_fence_grants.sql` before V042. V042 (FROZEN, not applied to real development) embeds its posture contract, refuses on absence / drift, transfers the five `public.event_type_fence_*` functions to it, and grants it exactly `USAGE` on `public` + `SELECT, INSERT, UPDATE` on `connector_event_type_declaration_generations` (no connectors privilege, no DELETE, no CREATE). V042 adds `connectors.event_type_fence_generation BIGINT NOT NULL DEFAULT 1` and the RLS-forced, trigger-maintained `connector_event_type_declaration_generations` (per-generation declaration history), written only by SECURITY DEFINER triggers. since H1c-F5 (committed source; NOT applied to real development) `orqentra_validate` holds exactly a 4-column SELECT on it; `orqentra_ingest` needs no change (its table-level `connectors` SELECT already covers the new column). Since H1c-F3 `orqentra-api` reads `connectors.event_type_fence_generation` in its H1b ownership statement only, under its existing table-level `connectors` SELECT — no grant change; the API never reads the history table. See docs/06 → "Runtime Event-Type H1c-F2" |
-| `orqentra-resolve` (Step 13 design only; NOT CREATED anywhere) | `orqentra_resolve` | false | false | **Future** (slice S13-2): column-scoped SELECT + INSERT on the three entity tables, nothing else. Today resolve has no PostgreSQL access at all. See "Step 13 — Entity registry schema audit" below |
+| `orqentra-resolve` (S13-2: bootstrap + grants IN SOURCE; NOT provisioned anywhere live; no credential) | `orqentra_resolve` | false | false | LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT. The 50-column matrix on the three entity tables only, as column grants (`infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql`, `orqentra_resolve_grants.sql`). UPDATE only on `entity_aliases(subject_evidence_digest)` and `entity_merge_proposals(status, superseded_at, superseded_reason)`. Resolve has no runtime PostgreSQL access yet (S13-3/4) |
 | Flyway / operator | `orqentra_dev` | true | true | Schema owner and migration identity **only** — never an application runtime identity |
 
 **Runtime Event-Type H1 is DONE + VERIFIED (2026-10-03) in source and disposable infrastructure only:** V042 exists in the repository (SHA-256 `5eca2401…5225`) but is NOT APPLIED to real development (head V041), and the `orqentra_event_type_fence` owner and the F5 validate grants are NOT provisioned there; applying them is E6.
@@ -570,7 +570,7 @@ orqentra:rca:lock:{correlation_id}           → RCA deduplication lock
 
 ## Step 13 — Entity registry schema audit and V044 decision (design 2026-10-05; NOT IMPLEMENTED)
 
-Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". **V044 does NOT exist and is not created by the design.** *(Status 2026-10-06: S13-1 — the Odoo entity subject carriers — is DONE + PUSHED. It made no database change, and the V044 design below is unchanged. S13-2 is NEXT.)*
+Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". *(Superseded 2026-10-06: "V044 does NOT exist".)* **V044 EXISTS IN SOURCE (S13-2, 2026-10-06), FROZEN at SHA-256 `e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c`, NOT APPLIED to real development.** See "S13-2 — V044 DELIVERED IN SOURCE" at the end of this section. S13-1 made no database change.
 The tables below were read from the migrations themselves, not from prose. The `entity_canonical` / `entity_aliases`
 summary tables earlier in this file are the original V008/V009 intent; where they differ, this audit is authoritative.
 
@@ -737,3 +737,44 @@ This replaces today's `entity:{org}:{source_system}:{source_raw}`, which puts ra
 identity authority: entries are written only from committed PostgreSQL state. A merge is not actively invalidated (no
 cross-service cache coupling): staleness is bounded by the TTL, and a stale value names a retired id that stays resolvable
 through `merged_into_id`.
+
+### S13-2 — V044 DELIVERED IN SOURCE (2026-10-06; NOT APPLIED to real development)
+
+**`migrations/postgresql/V044__entity_registry_authority.sql` — FROZEN, SHA-256
+`e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c`** (pinned by
+`EntityRegistryDatabaseAuthorityGuardTests`). It implements the design above exactly. Any correction is V045. It has not
+been applied to real development, nobody has queried whether the real entity tables are empty, and pg_trgm is installed
+nowhere live.
+
+| Area | Delivered |
+|---|---|
+| Authority + empty guard | Refuses unless the runner is SUPERUSER or BYPASSRLS. Under FORCE RLS any other identity would see no rows and pass the check vacuously; the repository migration identity `orqentra_dev` is both. It then refuses if any of the three tables holds a row, **before any change**. Flyway's per-migration transaction rolls everything back: no column, extension, function or `flyway_schema_history` row appears |
+| pg_trgm | `CREATE EXTENSION IF NOT EXISTS pg_trgm`, then a fail-closed assertion that it is in schema `public`. The container init script (`infra/docker/postgres/init/01_extensions.sql`) may already have created it; both paths are proved |
+| `entity_canonical` | `name_key` NOT NULL, `status` (`active`/`merged`, default `active`), `merged_into_id`, `merged_at`. CHECKs: the type vocabulary (seven literals), the `ent_<uuid>` id format, status, lifecycle (active ⇔ no merge metadata) and no self merge. `UNIQUE (organization_id, id)` plus the self FK `(organization_id, merged_into_id)`. GIN `entity_canonical_name_key_trgm_idx (name_key gin_trgm_ops)` and btree `entity_canonical_candidate_idx (organization_id, type, status)` |
+| `entity_aliases` | `connector_id`, `source_model`, `founding_canonical_id`, `link_method` (`created`/`auto_linked`) and `subject_evidence_digest` (`^v[1-9][0-9]*:[0-9a-f]{64}$`), all NOT NULL. Length CHECKs on `source_model` (1–128) and `source_id` (1–256). `UNIQUE (organization_id, id)` and **`UNIQUE (organization_id, connector_id, source_model, source_id)`**. The retired `uq_entity_alias_source` and the redundant `idx_entity_aliases_source` are dropped. Composite FKs: canonical, founding canonical and connector (`connectors (organization_id, id)`) |
+| `entity_merge_proposals` | `subject_alias_id` NOT NULL (composite FK to `entity_aliases (organization_id, id)`), `evidence_type` (`name_similarity`), `evidence_fingerprint` (versioned digest CHECK), `origin` (`canonical_birth`/`evidence_change`), `superseded_at` and `superseded_reason` (`evidence_changed`/`entity_merged`). Status adds `superseded`. The four-status lifecycle CHECK (pending: no review / supersede fields; approved / rejected: review fields only; superseded: supersede fields only). Composite source and target FKs. **U1** `entity_merge_proposals_evidence_key`, **U2** `entity_merge_proposals_pending_pair_key`, **U3** `entity_merge_proposals_pending_alias_key` (pair expressions use `LEAST` / `GREATEST` under `COLLATE "C"`) |
+| Transition guard | `public.entity_merge_proposal_guard_transition()`: plpgsql, SECURITY INVOKER, `SET search_path = pg_catalog`, `REVOKE ALL … FROM PUBLIC`. Bound by the BEFORE UPDATE trigger `entity_merge_proposal_guard_transition`. `current_user = 'orqentra_resolve'` may only supersede with `evidence_changed`; `current_user = 'orqentra_api'` may approve, reject, or supersede with `entity_merged`; every other role (owner and superusers included) is refused. A terminal row is never updatable, and the organization, pair, attribution, fingerprint, score, origin, evidence type, proposer and creation time are immutable. Decision times can't precede creation. No dynamic SQL |
+| Unchanged | V016 `tenant_isolation` and ENABLE + FORCE on all three tables (policy text and count asserted). No role, no grant (except the guard's PUBLIC revoke), no policy, no SECURITY DEFINER, no DML |
+
+**Operator scripts (not migrations):**
+
+- `infra/docker/postgres/operator/orqentra_resolve_bootstrap.sql` creates or asserts `orqentra_resolve` (LOGIN
+  NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing, **no password**).
+  It refuses every dangerous drift and any privilege outside the approved surface. INHERIT is the one drift it normalizes.
+- `orqentra_resolve_grants.sql` refuses without V044, the exact RLS topology and an invoker guard. It then grants exactly
+  the 50-row **RESOLVER COLUMN MATRIX**, as column grants only. That block is carried byte-for-byte in both scripts. The
+  script verifies the surface in both directions, with no table-level, DELETE / TRUNCATE / REFERENCES / TRIGGER,
+  sequence, function, unrelated-table or schema-CREATE privilege.
+- `orqentra_api_grants.sql` gains a **V044-conditional entity section**. Before V044 it grants nothing (a NOTICE). With
+  V044 it grants the S13-6 column authority below, and refuses if the guard is absent or the surface exceeds the matrix.
+
+| Role | SELECT | INSERT | UPDATE |
+|---|---|---|---|
+| `orqentra_resolve` | canonical (id, organization_id, name, name_key, type, status, merged_into_id); aliases (id, canonical_id, organization_id, connector_id, source_model, source_id, subject_evidence_digest); proposals (id, organization_id, source_entity_id, target_entity_id, subject_alias_id, evidence_fingerprint, status) | canonical (id, organization_id, name, name_key, type); aliases (id, canonical_id, founding_canonical_id, organization_id, connector_id, source_system, source_model, source_id, confidence_score, link_method, subject_evidence_digest); proposals (organization_id, source_entity_id, target_entity_id, subject_alias_id, confidence_score, proposed_by, evidence_type, evidence_fingerprint, origin) | aliases (subject_evidence_digest); proposals (status, superseded_at, superseded_reason) |
+| `orqentra_api` | every entity column **except** `entity_aliases.subject_evidence_digest` and `entity_merge_proposals.evidence_fingerprint` | — | canonical (status, merged_into_id, merged_at); aliases (canonical_id); proposals (status, reviewed_by, reviewed_at, superseded_at, superseded_reason) |
+
+The API's pre-existing authority on every other table is unchanged, which the harness proves.
+
+**Proof (disposable PostgreSQL 16.14 only):** `scripts/test-entity-registry-authority-harness.ps1` and
+`EntityRegistryDatabaseAuthorityGuardTests` (results in `docs/09_TESTING_RULES.md` → "S13-2"). The real-development
+cutover (preflight with an empty-table check, backup, bootstrap, V044, grants, credential) belongs to S13-9.
