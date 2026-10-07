@@ -1913,3 +1913,70 @@ compose, code default flipped) 4 / 4 caught, control passed, all restored.
 **Downstream:** classify / enrich unchanged and not re-run as part of the mount (their interfaces type entity fields as free
 strings and the persistent output keeps every field present); the UES sub-schema check runs in the resolver suite.
 For confirmation the unchanged suites were run: orqentra-classify 333 passed / 10 infrastructure-gated skips, orqentra-enrich 439 passed / 10 skipped.
+
+### S13-5 — what was proven and how (2026-10-07; resolver credential + runtime tooling, nothing live)
+
+**Rule for the slice:** the REAL committed tools run only against a disposable compose project and a temporary DPAPI
+root; the operator profile is fingerprinted (read-only) and must be unchanged; no real resolver store may exist before
+or after; every child process runs through `scripts/lib/bounded-process.ps1` (real exit codes, wall-clock bound,
+whole-tree kill; an unknown exit code is never success).
+
+| Gate | Proves |
+|---|---|
+| `scripts/test-bounded-process.ps1` (8) | exit 0 / 7 reported exactly; stdout / stderr captured; environment reaches the child only; a hung parent + grandchild is killed as a TREE within the bound and reported as failure (124); an unknown exit code is never success |
+| `scripts/test-resolve-tooling-guard.ps1` (49, permanent, hermetic) | V044 bytes, no V045, no tool runs Flyway; the overlay digest pinned in the runtime tool, its literal role, exact gate value, `:?` interpolations only, resolver-only; base compose / tracked `.env.example` never enable or name the persistent registry; credential tool: role not a parameter, store under the profile (never the repository), DPAPI SecureString, atomic writes, no CREATE ROLE / GRANT / posture ALTER, never composes or calls the runtime tool, no password in argv or output, status read-only, committed-script verification; runtime tool: no role / grant / Flyway, two `up` calls only (activate with overlay + child environment, deactivate with neither), no secret argument, no file write, status / preflight start nothing; the harness passes an isolated `-StoreDir` to every tool call and uses the bounded helper; the bounded-process self-test passes |
+| `scripts/test-resolve-credential-runtime-harness.ps1` (**89 / 89 suite checks (run 2); the matrix run 214 / 214 checks**) | disposable postgres:16 (V044 + a V043 refusal database), Kafka (KRaft, auto-create off), Redis and the real S13-4 resolver image; **credential**: status absent / ready; V043 refusal; SUPERUSER / BYPASSRLS / grant-widening refusals with the drift left intact; provision (48-char, DPAPI, no plaintext in the file; independent scram login with session / current user, NOSUPERUSER, NOBYPASSRLS; wrong password refused; loopback trust control); second provision refused; status consistent and read-only (password hash and container unchanged); verify-role; rotate (new works, old refused, no pending artifact); stale out-of-band password → verify fails, status MISMATCH, rotate recovers; corrupt / missing / foreign-role store fail closed; **runtime**: status starts nothing; DISABLED launch (no gate, no `POSTGRES_*`, readiness without the persistent field, eligible event legacy, no registry row, no session); 13 activation refusals before anything is recreated (missing / corrupt / wrong-password store, V043, SUPERUSER, BYPASSRLS, grant widening, `POSTGRES_USER` / invalid gate / password in the caller, `.env` defining the gate, missing host, modified overlay); preflight read-only; unreachable target fails at readiness; ACTIVATE (role / gate / password recorded, readiness persistent + database healthy, no credential in readiness); eligible event → persistent `ent_<uuid>`, replay → same id (exact), ineligible → legacy; one canonical + one alias; status ENABLED; clean shutdown (exit 0, no registry session left); deactivate → legacy, role and store untouched; **secrets**: no password in any tool output, container / PostgreSQL log, container command line, project file or the temporary root |
+
+**Run history (honest record):** run 1 (89 checks) failed at one point: the first `activate` after the deliberate
+unreachable-target case got a non-zero `docker compose up` while the tool still withheld compose's error text, and every
+later enabled-mode check cascaded (80 / 89). The runtime tool now shows compose's own error lines (the injected password
+scrubbed). Run 2 passed 89 / 89. Because an intermittent failure could falsely "catch" a mutant, every dynamically
+attributed mutation records the exact suite checks it failed (its evidence), reviewed below.
+
+**Mutation matrix** (`-MutationMatrix`; the static guard first, the disposable suite when it does not catch; control green
+before and after): **28 / 28 caught (21 by the static guard, 7 by the disposable suite with recorded evidence)**, every file restored byte-identically.
+
+| Mutation | Caught by | Evidence (dynamic catches) |
+|---|---|---|
+| role becomes user-selectable | static guard | — |
+| password printed | static guard | — |
+| password passed in argv | static guard | — |
+| password written to the tracked env | static guard | — |
+| credential stored plaintext | static guard | — |
+| credential store path points to the repository | static guard (static only by design) | — |
+| credential presence auto-enables persistent mode | static guard | — |
+| tracked compose enables persistent mode | static guard | — |
+| launcher injects orqentra_dev instead of orqentra_resolve | static guard | — |
+| SCRAM verification removed | disposable suite | stale out-of-band password no longer fails verify-role; wrong stored password no longer refuses activation |
+| role-posture verification removed | disposable suite | BYPASSRLS drift no longer refuses provisioning (SUPERUSER drift is still refused by the column-matrix check: a superuser holds every column privilege) |
+| grant verification removed | disposable suite | the widened-grant provision was still stopped, by the scram denial probe ("UPDATE a canonical" no longer denied); the recorded failure is the follow-on check (a credential had been stored, so the next provision was refused). The refusal check's pattern also matched the tool's success line — an attribution weakness recorded here |
+| V044 / schema gate removed (V043 accepted) | disposable suite | the V043-only database is no longer refused for the V044 reason |
+| wrong password accepted | disposable suite | provision / verify / rotate fail on the tool's own wrong-password probe |
+| corrupt store accepted (read as absent) | disposable suite | corrupt store, status, and foreign-role store checks |
+| status mutates the password | static guard | — |
+| status starts the resolver | static guard | — |
+| disabled launch injects the DB secret | static guard | — |
+| enabled launch omits the activation flag | static guard | — |
+| child receives the secret through the command line | static guard | — |
+| unknown / null exit code counted as success | static guard (bounded-process self-test) | — |
+| timeout does not kill the child tree | static guard (bounded-process self-test, orphan check) | — |
+| test touches the real operator credential path | static guard (static only by design: never run dynamically) | — |
+| runtime tool applies Flyway | static guard | — |
+| activation skips the verify-role preflight | disposable suite | every drift / wrong-store / V043 activation recreated the container instead of refusing first |
+| activation does not wait for readiness | static guard | — |
+| V044 modified | static guard | — |
+| V045 created | static guard | — |
+
+*Matrix run history:* the first matrix attempt was STOPPED by hand. It exposed a defect in the static guard: three of its
+regex checks had been corrupted when written (`\b` became a backspace character, `\n` a real newline), so they could
+never fail. They were rewritten, each proven against a deliberate mutant, the whole session's files were scanned for
+control characters (none elsewhere), and the matrix was re-run unattended: the record above.
+
+**C# (test only):** `EntityRegistryDatabaseAuthorityGuardTests` now asserts the tool / overlay exist with the authority
+split (no CREATE ROLE / GRANT in the credential tool, literal role, gate only in the overlay, password interpolated, no owner
+role); the event-type fixture gate registers the harness's one seeded connector. 64 / 64.
+
+**Regression (executed):** the S13-4 resolver suite was not re-run (no resolver source changed in this slice); the tooling
+guard, bounded-process self-test, C# guard + fixture gate and the disposable harness above were run. **Not executed:** the
+API aggregate (one test file changed; its class and the fixture gate were run), the validate / scheduler credential
+harnesses (no shared code changed).

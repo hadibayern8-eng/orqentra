@@ -246,8 +246,16 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         foreach (var file in RepositoryFiles(Path.Combine(RepoRoot(), "services", "orqentra-api", "src")))
             File.ReadAllText(file).Should().NotContain("orqentra_resolve", "{0}", file);
 
-        File.Exists(Path.Combine(RepoRoot(), "scripts", "resolve-db-credential.ps1")).Should().BeFalse("S13-5 owns the credential tool");
-        File.Exists(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.resolve-db.yml")).Should().BeFalse("S13-5 owns the overlay");
+        // S13-5: the credential tool and the overlay exist, but stay separate from the S13-2 authority and from the base
+        // configuration. The credential tool never creates a role or grants; the overlay is the ONLY place that enables
+        // the persistent registry, names the literal role and interpolates (never stores) the target and the password.
+        var credentialTool = File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "resolve-db-credential.ps1"));
+        Regex.IsMatch(credentialTool, @"CREATE\s+ROLE\s+\$|GRANT\s+(SELECT|INSERT|UPDATE)").Should().BeFalse("the S13-2 scripts own the role and its grants");
+        credentialTool.Should().Contain("$Role        = 'orqentra_resolve'", "the resolver role is a literal, never a parameter");
+        var overlay = File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.resolve-db.yml"));
+        overlay.Should().Contain("POSTGRES_USER: orqentra_resolve").And.Contain("ENTITY_REGISTRY_PERSISTENT_ENABLED: \"true\"");
+        Regex.IsMatch(overlay, @"(?m)^\s+POSTGRES_PASSWORD: \$\{ORQENTRA_PG_RESOLVE_PASSWORD:\?").Should().BeTrue("the password is interpolated, never stored");
+        overlay.Should().NotContain("orqentra_dev");
         var compose = File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.yml"));
         compose.Should().NotContain("orqentra_resolve");
         compose.Should().NotContain("ENTITY_REGISTRY_PERSISTENT_ENABLED", "S13-5 / S13-9 own runtime activation");

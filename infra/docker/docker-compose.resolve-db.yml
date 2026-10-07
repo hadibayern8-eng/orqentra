@@ -1,0 +1,35 @@
+# =============================================================================
+# Orqentra - orqentra-resolve PERSISTENT ENTITY REGISTRY runtime overlay (Build Order Step 13, S13-5)
+# =============================================================================
+# NOT AUTO-MERGED. Docker Compose only reads this file when it is named with -f, and only
+# scripts/resolve-runtime.ps1 -Action activate does that (together with docker-compose.yml and, when present,
+# docker-compose.override.yml, so every other setting stays exactly what the stack already runs). The base
+# docker-compose.yml never enables the persistent registry: without this overlay orqentra-resolve runs the legacy
+# resolver (ENTITY_REGISTRY_PERSISTENT_ENABLED absent).
+#
+# CONTAINS NO SECRET, NO TARGET AND NO DEFAULT FOR EITHER. Every ${...:?} value comes only from the environment of the
+# ONE docker compose child process scripts/resolve-runtime.ps1 starts: the password decrypted from resolve's own DPAPI
+# store (scripts/resolve-db-credential.ps1), the target from the operator's explicit parameters. `:?` makes an unset
+# or empty value a hard compose error rather than a blank setting. The launcher refuses to run if infra/docker/.env
+# defines any of these names.
+#
+# THE ROLE IS A LITERAL. POSTGRES_USER is fixed to orqentra_resolve and is not interpolated: there is no variable
+# through which the owner or any other role could be substituted. The service also refuses any other value at startup
+# and then verifies the role posture and the frozen V044 contract before its Kafka consumer exists.
+#
+# THE ACTIVATION IS EXPLICIT. ENTITY_REGISTRY_PERSISTENT_ENABLED is set to the exact S13-4 enabling value only here.
+# =============================================================================
+
+services:
+
+  orqentra-resolve:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENTITY_REGISTRY_PERSISTENT_ENABLED: "true"
+      POSTGRES_HOST: ${ORQENTRA_RESOLVE_PG_HOST:?the resolver database host is supplied only by scripts/resolve-runtime.ps1}
+      POSTGRES_PORT: ${ORQENTRA_RESOLVE_PG_PORT:?the resolver database port is supplied only by scripts/resolve-runtime.ps1}
+      POSTGRES_DB: ${ORQENTRA_RESOLVE_PG_DB:?the resolver database name is supplied only by scripts/resolve-runtime.ps1}
+      POSTGRES_USER: orqentra_resolve
+      POSTGRES_PASSWORD: ${ORQENTRA_PG_RESOLVE_PASSWORD:?the orqentra_resolve password is supplied only by scripts/resolve-runtime.ps1}

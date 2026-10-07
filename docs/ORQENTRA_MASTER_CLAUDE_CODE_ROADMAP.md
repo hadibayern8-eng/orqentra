@@ -218,7 +218,9 @@ documentation-only commits do not move the functional baseline.
 > - **DONE + PUSHED (2026-10-07):** **S13-3 — resolver core, NOT MOUNTED** (commit `feat: add unmounted entity resolver core`). The persistent registry core lives in `services/orqentra-resolve/src/entity-registry/`: subject reader, exact identity `(organization_id, connector_id, source_model, source_id)`, shared-vector name key, Jaro-Winkler (code points, p 0.1, prefix 4), bounded pg_trgm retrieval (`LIMIT 50`), the frozen classifier (`> 0.92` / `0.75–0.92` / `< 0.75`), D-S13-16 digests, PostgreSQL-authoritative birth / auto-link / proposal / evidence-change transactions (D-S13-17.7 order), single-retry 23505 concurrency and a positive-only cache contract. **NOT MOUNTED** (permanent guard); live resolver behaviour unchanged; V044 frozen, NOT applied live; no resolver credential. Disposable harness 128 / 128 checks with 36 / 36 mutations caught.
 > - *(Superseded 2026-10-07: "NEXT: S13-4 — resolver mount. NOT STARTED".)*
 > - **DONE + PUSHED (2026-10-07):** **S13-4 — resolver mount** (commit `feat: mount persistent entity resolver`). The S13-3 core is **MOUNTED IN SOURCE** behind `ENTITY_REGISTRY_PERSISTENT_ENABLED`, **checked-in activation FALSE** (disabled = the exact legacy resolver, no database, no new required variable). Enabled: startup verifies the `orqentra_resolve` posture and the frozen V044 contract (fail closed); events with a valid approved subject resolve through PostgreSQL; the cache is a PostgreSQL-confirmed hint (**survivor-safe**: a merged canonical can never be emitted from a TTL); eligible infrastructure failures throw and redeliver, never degrade to `ent_proposed_*`; all other events keep the legacy path; the resolved-event wire contract is unchanged (no classify / enrich change). **Live deployment NOT performed; V044 frozen / NOT applied live; no live resolver credential.** Disposable Kafka + Redis + PostgreSQL harness 74 / 74 checks, mounted E2E 34 / 34, mutations 21 / 21 caught (4 E2E-required mutations additionally failed the mounted E2E on its own).
-> - **NEXT: S13-5 — credential + runtime tooling.** NOT STARTED; requires separate explicit authorization.
+> - *(Superseded 2026-10-07: "NEXT: S13-5 — credential + runtime tooling. NOT STARTED".)*
+> - **DONE + PUSHED (2026-10-07):** **S13-5 — credential + runtime tooling** (commit `feat: add resolver credential runtime tooling`). CurrentUser-DPAPI `orqentra_resolve` password tooling (`scripts/resolve-db-credential.ps1`) and the explicit persistent-resolver runtime tool + resolver-only overlay (`scripts/resolve-runtime.ps1`, `infra/docker/docker-compose.resolve-db.yml`): IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, **NOT PROVISIONED / NOT ACTIVATED LIVE**. Credential presence never activates; tracked activation stays disabled; V044 frozen, NOT applied live; real development unchanged (V043). Harness 89 / 89 suite checks (run 2); the matrix run 214 / 214 checks, mutations 28 / 28 caught (21 by the static guard, 7 by the disposable suite with recorded evidence). S13-3 corrected evidence retained: 127 / 127, 36 / 36.
+> - **NEXT: S13-6 — entity / proposal API.** NOT STARTED; requires separate explicit authorization.
 > - **BLOCKED:** Step 13 dependency-graph implementation, on the Step 12 graph engine (no AGE / Neo4j; `orqentra-graph` is README-only).
 > - **UNTOUCHED by Step 13 so far:** E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the connectors and Vault. Real development is unchanged.
 > - *(Superseded wording, kept for history: "NOT STARTED: Connector Scheduler Identity; the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED.)*
@@ -414,8 +416,9 @@ Build Order Step 13 — entity registry / alias / proposals   IN PROGRESS — 20
   S13-2 database authority                                 DONE + PUSHED — 2026-10-06 (V044 in source, frozen e85b76e6…167c, NOT applied live; resolver role tooling not provisioned)
   S13-3 resolver core, NOT MOUNTED                         DONE + PUSHED — 2026-10-07 (src/entity-registry; unmounted; live behaviour unchanged)
   S13-4 resolver mount                                     DONE + PUSHED — 2026-10-07 (mounted in source; activation checked in FALSE; not deployed)
-  S13-5 credential + runtime tooling                       NEXT — NOT STARTED (requires separate explicit authorization)
-  S13-6 … S13-9 (API, UI, disposable E2E, live cutover)    NOT STARTED
+  S13-5 credential + runtime tooling                       DONE + PUSHED — 2026-10-07 (disposable-proven; not provisioned or activated live)
+  S13-6 entity / proposal API                              NEXT — NOT STARTED (requires separate explicit authorization)
+  S13-7 … S13-9 (UI, disposable E2E, live cutover)         NOT STARTED
   S13-G dependency-graph bootstrapping                     BLOCKED — Step 12 graph engine (AGE / Neo4j) absent
   (V043 live / frozen; V044 CREATED IN SOURCE + FROZEN, NOT APPLIED live; pg_trgm not installed live; no runtime change)
 
@@ -5403,14 +5406,21 @@ permissive placeholders.
     - **Proof:** `scripts/test-resolve-mount-harness.ps1` 74 / 74 checks (disposable Kafka + Redis + PostgreSQL, literal `orqentra_resolve`); mounted E2E 34 / 34; resolver suite 546 passed / 40 infrastructure-gated skips (in-harness); mutations 21 / 21 caught (4 E2E-required mutations additionally failed the mounted E2E on its own); C# guard advanced (64 / 64 with the fixture gate, 4 / 4 probes).
     - **Not done (by design):** no live deployment, no V044 application, no pg_trgm install, no credential, no compose / launcher change, no API / UI, no V045.
     - **S13-3 evidence correction:** the S13-3 record's "second, fully unattended" mutation run was invalid (a `$null` exit code from `Start-Process` counted every mutant as caught). The harness was fixed and the S13-3 matrix re-run on 2026-10-07: 127 / 127 checks, 36 / 36 caught with real exit codes (`docs/09_TESTING_RULES.md` → S13-3, corrected run note).
-79. **NEXT: S13-5 — CREDENTIAL + RUNTIME TOOLING** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+79. *(Superseded by items 80–81.)* **NEXT: S13-5 — CREDENTIAL + RUNTIME TOOLING** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+80. **S13-5 — CREDENTIAL + RUNTIME TOOLING — DONE + PUSHED** (2026-10-07; commit `feat: add resolver credential runtime tooling`; record in `docs/03_BACKEND_RULES.md` → "S13-5 — resolver credential + runtime tooling, as delivered", proof in `docs/09_TESTING_RULES.md` → "S13-5").
+    - **Resolver credential tooling:** IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, **NOT PROVISIONED LIVE** (`scripts/resolve-db-credential.ps1`; store `%USERPROFILE%\.orqentra-pg-resolve.xml`, never created on this workstation).
+    - **Runtime launcher / tooling:** IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, **NOT ACTIVATED LIVE** (`scripts/resolve-runtime.ps1`, `infra/docker/docker-compose.resolve-db.yml`).
+    - **Proof:** `scripts/test-resolve-credential-runtime-harness.ps1` 89 / 89 suite checks (run 2); the matrix run 214 / 214 checks; static guard `scripts/test-resolve-tooling-guard.ps1` 49 / 49; bounded-process self-test 8 / 8; mutations 28 / 28 caught (21 by the static guard, 7 by the disposable suite with recorded evidence); C# guard + fixture gate 64 / 64.
+    - **Unchanged:** V044 (frozen, source only, NOT applied live), real development (V043), the live resolver, Kafka, Redis, Odoo, Business Central, Scheduler Identity, Polling. No V045, no API / UI.
+    - **S13-3 evidence (corrected record retained):** 127 / 127 checks, 36 / 36 mutations caught with real exit codes.
+81. **NEXT: S13-6 — ENTITY / PROPOSAL API** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 
 **Build Order Step 13: IN PROGRESS** (design checkpoint). **Dependency-graph implementation: BLOCKED on the Step 12 graph
 engine.** V043 live / frozen; **V044 CREATED IN SOURCE (S13-2), FROZEN, NOT APPLIED live** *(superseded: "V044 ABSENT")*. Untouched by the
 design: E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the Odoo and
 Business Central adapters, and the Vault secret model.
 
-**Still NOT STARTED:** Step 13 slices S13-5 … S13-9 (S13-1 … S13-4 are DONE) and the graph slice S13-G; connector suites beyond Odoo and Business
+**Still NOT STARTED:** Step 13 slices S13-6 … S13-9 (S13-1 … S13-5 are DONE) and the graph slice S13-G; connector suites beyond Odoo and Business
 Central; the other downstream platform services. *(Superseded wording: "Connector Scheduler Identity (separate security
 frontier); the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED, items 55 and 63.)*
 

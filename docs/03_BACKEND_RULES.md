@@ -583,6 +583,10 @@ reaches it (record: "S13-3 — resolver registry core, as delivered" below the s
 **S13-4 (resolver mount) is DONE + PUSHED (2026-10-07)**: the core is MOUNTED IN SOURCE behind the explicit activation gate
 `ENTITY_REGISTRY_PERSISTENT_ENABLED`, whose checked-in value is **false** (record: "S13-4 — resolver mount, as delivered").
 Nothing is deployed: the running real-development resolver still RUNS the placeholder registry (live output unchanged).
+**S13-5 (credential + runtime tooling) is DONE + PUSHED (2026-10-07)**: `scripts/resolve-db-credential.ps1`,
+`scripts/resolve-runtime.ps1` and `infra/docker/docker-compose.resolve-db.yml` exist and are proved on disposable
+infrastructure only; no real credential was created and nothing was activated (record: "S13-5 — resolver credential +
+runtime tooling, as delivered").
 Everything else here is still unimplemented: `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder. **V044 exists in source since S13-2 (2026-10-06; frozen SHA-256 `e85b76e6…167c`, NOT applied to real development)**, and `orqentra_resolve` is bootstrap / grant tooling only (not provisioned, no credential). **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
@@ -1248,7 +1252,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-2** database authority — **DONE + PUSHED 2026-10-06** | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
 | **S13-3** resolver registry core (NOT MOUNTED) — **DONE + PUSHED 2026-10-07** | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
 | **S13-4** resolver mount (source) — **DONE + PUSHED 2026-10-07** (activation gate checked in OFF) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
-| **S13-5** resolver credential + runtime tooling | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
+| **S13-5** resolver credential + runtime tooling — **DONE + PUSHED 2026-10-07** (disposable-proven; not provisioned or activated live) | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
 | **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
@@ -1383,8 +1387,34 @@ Kafka connected AND Redis connected.
 **S13-1 cutover note (carried to S13-9):** when the S13-1 Odoo adapter build is deployed, eligible payload bytes change
 and re-emitted pre-S13-1 records get one new idempotency-key generation. Not deployed or remediated here.
 
-**Next (S13-5):** the resolver credential tooling and runtime injection (POSTGRES_* + the gate) and the activate /
-rollback overlay. S13-9 owns real-development activation.
+*(Superseded by S13-5 below: "Next (S13-5)".)*
+
+### S13-5 — resolver credential + runtime tooling, as delivered (2026-10-07; disposable-proven, nothing live)
+
+**Precedent reused:** the E5 validate pattern (`validate-db-credential.ps1`, `validate-runtime.ps1`,
+`docker-compose.validate-db.yml`) and the shared `scripts/lib/native-stdin.ps1`, `db-target-guard.ps1`,
+`local-postgres-credential.ps1`. No shared tool was changed; no new secret architecture.
+
+**Authority boundaries (explicit):** V044 = schema; `orqentra_resolve_bootstrap.sql` = role and posture;
+`orqentra_resolve_grants.sql` = grant surface; **`scripts/resolve-db-credential.ps1` = password, DPAPI store and read-only
+verification**; **`scripts/resolve-runtime.ps1` = child-only injection, start, status**. The credential tool never runs
+`CREATE ROLE`, `GRANT`, `REVOKE`, a posture `ALTER` or Flyway; its only `ALTER ROLE` sets the password.
+
+| Piece | Behaviour |
+|---|---|
+| `scripts/resolve-db-credential.ps1` | role is the LITERAL `orqentra_resolve` (no parameter); store `%USERPROFILE%\.orqentra-pg-resolve.xml`, CurrentUser DPAPI CLIXML, atomic temp + move (`-StoreDir` is the test seam); 48-character CSPRNG password (the shared 64-symbol alphabet); actions `status` (read-only; `-IncludeDatabase` adds role / posture / matrix / V044 / scram state), `load`, `provision-password` (one-way: no stored or pending credential, the bootstrapped role must exist WITHOUT a password and verify; store FIRST, then `ALTER ROLE ... PASSWORD` on STDIN in a quiet session; a failed ALTER removes the store), `rotate-password` (staged pending → ALTER → promote; new proven, old refused), `verify-role`. No delete action (validate's precedent omits one; the local store lifecycle never touches the database). `-PostgresContainer` and `-Database` are required: no tracked default target |
+| Verification | one read-only owner query: posture (LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOINHERIT), no membership, owns nothing, CONNECT + USAGE without CREATE, the effective column privileges EXACTLY equal to the matrix PARSED from the committed grant script (blob == HEAD; the tool carries no matrix), no table-level / other-relation / sequence privilege, a successful Flyway V044 row, the 14 V044 columns, the alias identity key, the trigram + U1 / U2 / U3 indexes, the SECURITY INVOKER guard, pg_trgm, FORCE RLS on all three tables. Then a direct scram login over the container's network address (never the trusted loopback): `session_user` = `current_user` = `orqentra_resolve`, NOSUPERUSER, NOBYPASSRLS, zero rows without tenant context, seven denials, a wrong password refused. Drift is never normalized |
+| `infra/docker/docker-compose.resolve-db.yml` | resolver-only, never auto-merged: the gate `"true"`, the literal role, and `${…:?}` interpolation for host / port / db / password — no value, no default |
+| `scripts/resolve-runtime.ps1` | `preflight` (read-only: clean environment, reviewed overlay digest, committed authority scripts, credential loads, `verify-role` child with the owner password read in memory from the compose env file), `render` (safe summary + password fingerprint), `activate` (preflight, then ONLY orqentra-resolve rebuilt / recreated with the overlay; password + explicit `-PostgresHost/-PostgresPort/-Database` only in ONE compose child's environment; complete only when readiness reports `entity_registry_persistent` and `entity_registry_database_healthy` and the container records the role and the gate), `deactivate` (recreate WITHOUT the overlay and with nothing injected: the legacy resolver), `status` (read-only). Refuses a caller environment holding the gate, `POSTGRES_*`, the password, another service's secret or a privileged credential, and a `.env` defining the gate / password / target |
+| `scripts/lib/bounded-process.ps1` (+ `scripts/test-bounded-process.ps1`) | `Process.Start` (handle owned from creation), wall-clock bound, whole-tree kill (`taskkill /T /F`), timeout = failure (124), unknown exit code = `-999` and never success |
+
+**Activation contract kept (S13-4):** disabled = the gate ABSENT (the tools never write `false`); enabled = exactly
+`true`, set only by the overlay. **Credential presence never activates:** the credential tool never composes, starts
+the resolver or calls the runtime tool, and status in both tools is read-only (pinned by the static guard).
+
+**Recorded for S13-9:** the tools are ready but were not run against real development. The live sequence (preflight,
+backup, bootstrap, V044, grants, `provision-password`, image build, `activate`, verification, `deactivate` as the
+rollback) belongs to S13-9. The S13-1 payload / idempotency-key note still applies there.
 
 ### Live cutover (S13-9, later, separately authorized)
 

@@ -1488,3 +1488,32 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   user or connection string.
 - **Logs:** closed codes and the canonical id only; never a subject name, normalized key, source id, payload, digest or
   fingerprint (asserted in the unit suite and over every log line of the mounted E2E).
+
+### S13-5 — resolver credential + runtime tooling security, as delivered (2026-10-07; nothing provisioned or activated live)
+
+- **One store, one role, one user.** `%USERPROFILE%\.orqentra-pg-resolve.xml`, CurrentUser DPAPI (CLIXML SecureString),
+  outside the repository, written atomically (temp + move); the role is the literal `orqentra_resolve` and cannot be
+  selected by any parameter. No plaintext file, no `.env` credential, no Vault secret, no tracked value. No real store was
+  created: every proof used a temporary `-StoreDir`, and the operator profile's `.orqentra*` files were fingerprinted
+  (read-only) unchanged before and after.
+- **Password handling.** 48-character CSPRNG password (the repository's runtime-role alphabet); stored before the
+  database changes; set with `ALTER ROLE ... PASSWORD` on psql STDIN in a session that suppresses statement / error
+  logging; never printed, never in argv (PGPASSWORD is forwarded to docker BY NAME), never in an exception message.
+  Rotation stages a pending file and promotes it only after the ALTER; the old password must then fail.
+- **Fail-closed verification, no repair.** Dangerous drift (SUPERUSER, BYPASSRLS, widened grants, missing V044 / pg_trgm /
+  invoker guard, a V043 database) refuses provisioning, rotation, verification and activation; the tools never
+  normalize posture or grants (the S13-2 scripts own them) and never run Flyway.
+- **Real scram proof.** Health requires a direct login over the container network address (pg_hba scram), never the
+  trusted loopback; the proof asserts `session_user` / `current_user`, NOSUPERUSER, NOBYPASSRLS, RLS-zero rows, denials
+  and a refused wrong password. Stale, corrupt, missing and foreign-role stores fail closed.
+- **Child-only injection.** The runtime tool decrypts the password into one hashtable, passes it (with the explicit
+  target) ONLY as the environment of the single `docker compose` child, and clears it; the overlay interpolates it with
+  `:?`. Nothing is written to any file. The caller's environment and `.env` are refused if they carry the gate, the
+  password, `POSTGRES_*`, another service's secret or a privileged credential. `render` shows only a 12-hex fingerprint.
+- **Explicit activation only.** Base compose never enables the gate (static guard + C# guard); a stored credential never
+  activates (the credential tool never composes or calls the runtime tool); status actions are read-only; activation is
+  complete only when readiness proves the persistent registry healthy. `deactivate` injects nothing.
+- **Accepted limitation (unchanged from E5):** a container's environment is visible to whoever can `docker inspect` it.
+- **Proof:** `scripts/test-resolve-credential-runtime-harness.ps1` scans every tool output, the resolver and PostgreSQL
+  logs, the container command line, the generated project files and the whole temporary root (including the DPAPI store
+  file) for every password used — none found.
