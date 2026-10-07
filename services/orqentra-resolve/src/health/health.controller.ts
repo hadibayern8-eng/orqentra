@@ -1,12 +1,17 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Inject, Optional } from '@nestjs/common';
 import { KafkaConsumerService } from '../kafka/kafka.consumer';
 import { RedisService } from '../redis/redis.service';
+import { PERSISTENT_ENTITY_RESOLVER } from '../entity-mount/entity-mount.module';
+import type { PersistentEntityResolver } from '../entity-mount/persistent-entity-resolver';
 
 @Controller('health')
 export class HealthController {
   constructor(
     private readonly kafkaConsumer: KafkaConsumerService,
     private readonly redis: RedisService,
+    // S13-4: null when the persistent entity registry is disabled (the default) — readiness is then unchanged.
+    @Optional() @Inject(PERSISTENT_ENTITY_RESOLVER)
+    private readonly persistentResolver: PersistentEntityResolver | null = null,
   ) {}
 
   /**
@@ -36,14 +41,31 @@ export class HealthController {
     const redisConnected = this.redis.isConnected();
     const lastProcessedAt = this.kafkaConsumer.getLastProcessedAt();
 
+    if (this.persistentResolver === null) {
+      return {
+        status: kafkaConnected && redisConnected ? 'ok' : 'degraded',
+        service: 'orqentra-resolve',
+        ready: kafkaConnected && redisConnected,
+        kafka_connected: kafkaConnected,
+        redis_connected: redisConnected,
+        // Null when nothing has been processed yet. An idle service is NOT unhealthy -
+        // the aggregator treats a live consumer with no backlog as healthy/idle.
+        last_processed_at: lastProcessedAt ? lastProcessedAt.toISOString() : null,
+      };
+    }
+
+    // ENABLED: the registry database was posture-verified at startup (or the service would not exist); this reports
+    // the in-process outcome of its latest operation. A boolean only — never a host, user or connection string.
+    const registryHealthy = this.persistentResolver.isDatabaseHealthy();
+    const ready = kafkaConnected && redisConnected && registryHealthy;
     return {
-      status: kafkaConnected && redisConnected ? 'ok' : 'degraded',
+      status: ready ? 'ok' : 'degraded',
       service: 'orqentra-resolve',
-      ready: kafkaConnected && redisConnected,
+      ready,
       kafka_connected: kafkaConnected,
       redis_connected: redisConnected,
-      // Null when nothing has been processed yet. An idle service is NOT unhealthy -
-      // the aggregator treats a live consumer with no backlog as healthy/idle.
+      entity_registry_persistent: true,
+      entity_registry_database_healthy: registryHealthy,
       last_processed_at: lastProcessedAt ? lastProcessedAt.toISOString() : null,
     };
   }

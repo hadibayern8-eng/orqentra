@@ -580,7 +580,10 @@ attribution and authority-separation design (D-S13-17). **S13-1 (entity subject 
 **S13-3 (resolver registry core) is DONE + PUSHED (2026-10-07) and NOT MOUNTED**: the persistent core lives in
 `services/orqentra-resolve/src/entity-registry/`, is proved on disposable PostgreSQL only, and nothing in the running service
 reaches it (record: "S13-3 — resolver registry core, as delivered" below the slice table).
-Everything else here is still unimplemented: `services/orqentra-resolve` still RUNS the placeholder registry (live output unchanged), `EntitiesController`
+**S13-4 (resolver mount) is DONE + PUSHED (2026-10-07)**: the core is MOUNTED IN SOURCE behind the explicit activation gate
+`ENTITY_REGISTRY_PERSISTENT_ENABLED`, whose checked-in value is **false** (record: "S13-4 — resolver mount, as delivered").
+Nothing is deployed: the running real-development resolver still RUNS the placeholder registry (live output unchanged).
+Everything else here is still unimplemented: `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder. **V044 exists in source since S13-2 (2026-10-06; frozen SHA-256 `e85b76e6…167c`, NOT applied to real development)**, and `orqentra_resolve` is bootstrap / grant tooling only (not provisioned, no credential). **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
@@ -1244,7 +1247,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-1** entity subject contract — **DONE + PUSHED 2026-10-06** | catalog entity class per source model + `_source_entity_type` / `_source_entity_name` carriers on eligible Odoo events | D-S13-2 approved; separate connector authorization | `orqentra-api` Odoo adapter catalog / mappers only (Business Central unchanged) | catalog ↔ mapper guard, adapter mock-source tests, payload/idempotency impact recorded |
 | **S13-2** database authority — **DONE + PUSHED 2026-10-06** | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
 | **S13-3** resolver registry core (NOT MOUNTED) — **DONE + PUSHED 2026-10-07** | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
-| **S13-4** resolver mount (source) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
+| **S13-4** resolver mount (source) — **DONE + PUSHED 2026-10-07** (activation gate checked in OFF) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
 | **S13-5** resolver credential + runtime tooling | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
 | **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
@@ -1315,11 +1318,73 @@ two placeholders that always miss) → `buildEntities` (`ent_proposed_<uuid>`, t
 - **Public read surface** for tests and S13-4: `findExact(subject)` (throws on failure; `null` only for "no alias") and
   `findCandidates(org, type, key, exclude?)`.
 
-**What S13-4 must still do:** mount the core behind `ResolutionService` (cache → registry, the no-entity path, removing
-the `FUZZY_*` thresholds and the duplicated threshold logic), the `POSTGRES_*` pool with statement / connection timeouts
-and the startup posture check, the output contract (D-S13-11, classify / enrich optionality), removal of the `source_raw`
-cache log line, and updating the not-mounted guards (resolver spec and `EntityRegistryDatabaseAuthorityGuardTests`) in the
-same change.
+*(Superseded by S13-4 below: "What S13-4 must still do".)*
+
+### S13-4 — resolver mount, as delivered (2026-10-07; source mount, activation checked in OFF)
+
+**Scope.** `services/orqentra-resolve` mount, configuration, readiness, tests and the disposable full-stack harness
+(`scripts/test-resolve-mount-harness.ps1`); docs; one C# guard advanced. The S13-3 core algorithms are unchanged. V044
+frozen; no V045; no classify / enrich / validate / ingest change; no credential, compose or launcher change; nothing
+deployed.
+
+**Audited active path (before the mount, re-pinned at `be8d71e`):** `main.ts` → `AppModule` (static) →
+`KafkaConsumerService.eachMessage` → `ResolutionService.handleRecord` → `resolve` → placeholder
+`EntityRegistryService.lookup(org, source_system, source_raw)` → `buildEntities` (`ent_proposed_<uuid>`, `unknown`) →
+`RoutingConfigService` (Redis) → `KafkaProducerService.publish` (awaited) → return → KafkaJS auto-commit. Readiness =
+Kafka connected AND Redis connected.
+
+**The mount:**
+
+| Piece | File | Behaviour |
+|---|---|---|
+| Activation gate + config | `src/config/resolve-env.ts` | `ENTITY_REGISTRY_PERSISTENT_ENABLED` absent / `false` → DISABLED (default); exactly `true` → ENABLED; anything else → startup refusal. Only when enabled: `POSTGRES_HOST/PORT/DB/USER/PASSWORD` (user exactly `orqentra_resolve`) and `ENTITY_CACHE_TTL_SEC`. Refusals name variables, never values |
+| Startup | `src/bootstrap.ts`, `src/main.ts` | `prepareResolveRuntime(env)` runs BEFORE Nest exists. Disabled → no pool, no database variable read. Enabled → bounded pool + PostgreSQL-reported posture check; any failure closes the pool and exits (fail closed, requirement-only message) |
+| Pool + posture | `src/entity-mount/registry-database.ts` | `max 5`, connect 3 s, `statement_timeout` 5 s, `application_name orqentra-resolve`, idle errors swallowed. The check requires `session_user` = `current_user` = `orqentra_resolve`, LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, no membership, no schema CREATE, EXACTLY the S13-2 50-column matrix (pinned equal to the grant script), no DELETE / TRUNCATE / TRIGGER / REFERENCES, no other relation, plus the frozen V044 artifacts (14 columns, the alias identity key, the trigram + U1 / U2 / U3 indexes, the invoker transition guard, pg_trgm, FORCE RLS on all three tables) |
+| DI | `src/entity-mount/entity-mount.module.ts`, `src/app.module.ts` | `AppModule.forRoot(runtime)`; `EntityMountModule.register(runtime)` provides `PERSISTENT_ENTITY_RESOLVER` (`null` when disabled) and ends the pool on shutdown (shutdown hooks only when enabled) |
+| Orchestrator | `src/entity-mount/persistent-entity-resolver.ts` | PostgreSQL (`PgEntityRegistry.resolve`) decides EVERY eligible subject; the cache is a hint that is confirmed (`exact_cache`) or refreshed |
+| Cache store | `src/entity-mount/redis-entity-cache-store.ts` | the S13-3 `EntityCacheStore` over the EXISTING `RedisService`, every command bounded to 1 s |
+| Routing | `src/resolution/resolution.service.ts` | persistent resolver mounted AND `readEntitySubject` = `subject` → persistent path; otherwise the legacy code, untouched |
+| Readiness | `src/health/health.controller.ts` | disabled: byte-identical response. Enabled: adds `entity_registry_persistent: true` and `entity_registry_database_healthy` (in-process outcome of the latest registry operation); `ready` requires it |
+
+**Decisions recorded (S13-4):**
+
+- **Eligible infrastructure failure never degrades.** The persistent call throws → `resolve` throws before routing and
+  publish → no resolved event, no DLQ, offset uncommitted, redelivery. There is no try / catch around it.
+- **Ineligible events keep the legacy path** (no carriers, invalid carriers, every non-subject Odoo model, Business
+  Central) — no PostgreSQL entity call, no registry row. Consequently D-S13-11's optionality (empty `entities`, absent
+  `entity_resolution_status`) is **not exercised** by S13-4: every resolved event still carries one entity and a status, so
+  **classify and enrich need no change** (their interfaces type `type` / `canonical_id` as free strings; the UES schema
+  constrains neither). Proved by a resolver-side check against the UES `entities` / status sub-schemas.
+- **Wire contract unchanged.** Persistent entities use exactly the existing fields: `canonical_id` (`ent_<uuid>`), `type`
+  (approved vocabulary), `name` (the canonical's founding display name), `role: 'affected'`, `resolution_method`
+  (`exact | fuzzy | proposed`), `similarity` only for auto-links; the status comes from the registry decision. A proposal-band
+  birth emits the NEW subject canonical, never the proposed merge target.
+- **Merged-canonical cache correctness (hard gate).** The S13-3 `CachedEntityRegistry` trusts a matching hit and is
+  therefore NOT mounted. The mounted orchestrator always asks PostgreSQL (one-hop survivor, committed digest) and then
+  confirms or overwrites the cache. **Cost:** the positive cache no longer saves the PostgreSQL round trip; it is retained
+  as a non-authoritative hint (observability of stale entries) until an equally strong mechanism is designed.
+- **Flyway head is not readable by the role.** S13-2 grants `orqentra_resolve` nothing outside the entity tables, so the
+  startup check proves V044 from what V044 creates (catalog), not from `flyway_schema_history`. A V043 database fails it
+  (proved). The resolver never runs Flyway.
+- **Redis outage.** The entity path survives it (bounded cache waits → miss → PostgreSQL commits). The event's
+  publication still waits for the PRE-EXISTING routing-config Redis dependency (`RoutingConfigService`, unchanged by
+  design, D-S13-9); the record is redelivered and then publishes the same committed canonical. Not a correctness outage.
+- **Legacy carried debt untouched (disabled mode must be byte-identical):** the placeholder's `source_raw` cache-hit log
+  line and the `FUZZY_*` thresholds remain on the legacy path only; they disappear when the legacy path is retired.
+- **Logging:** the existing "Event resolved and published" line gains, only when the registry is mounted,
+  `entity_resolution_path` (`persistent | no_entity_subject | entity_subject_invalid`), `entity_decision` and
+  `canonical_id`. Cache observations are closed codes at debug level. No metrics framework exists in resolve; none added.
+- **Guards:** the S13-3 not-mounted spec is REPLACED by `src/entity-mount/mount-boundary.spec.ts` (gate default and
+  parsing, no pool when disabled, the Nest graph in both modes, the import graph of the gate path, the consumer path,
+  `CachedEntityRegistry` mounted nowhere, `pg` loaded only by the registry database module).
+  `EntityRegistryDatabaseAuthorityGuardTests` now allows the role literal only in `config/resolve-env.ts` and the driver
+  only in `entity-mount/registry-database.ts`, and requires the checked-in gate `false`.
+
+**S13-1 cutover note (carried to S13-9):** when the S13-1 Odoo adapter build is deployed, eligible payload bytes change
+and re-emitted pre-S13-1 records get one new idempotency-key generation. Not deployed or remediated here.
+
+**Next (S13-5):** the resolver credential tooling and runtime injection (POSTGRES_* + the gate) and the activate /
+rollback overlay. S13-9 owns real-development activation.
 
 ### Live cutover (S13-9, later, separately authorized)
 

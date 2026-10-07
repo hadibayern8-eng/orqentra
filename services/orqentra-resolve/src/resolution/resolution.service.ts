@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { IHeaders } from 'kafkajs';
 import { v4 as uuidv4 } from 'uuid';
 import { KafkaProducerService } from '../kafka/kafka.producer';
@@ -20,6 +20,10 @@ import {
   verifyValidatedEnvelope,
 } from './validated-envelope';
 import { buildDlqPublication, DlqRefusal, SourceCoordinates } from './dlq-record';
+import { PERSISTENT_ENTITY_RESOLVER } from '../entity-mount/entity-mount.module';
+import type { PersistentEntityResolver } from '../entity-mount/persistent-entity-resolver';
+import { readEntitySubject } from '../entity-registry/subject-carrier';
+import type { EntityRegistryResolution } from '../entity-registry/registry-result';
 
 export type { SourceCoordinates } from './dlq-record';
 
@@ -44,6 +48,9 @@ export class ResolutionService {
     private readonly kafka: KafkaProducerService,
     private readonly entityRegistry: EntityRegistryService,
     private readonly routingConfig: RoutingConfigService,
+    // S13-4: the mounted persistent entity registry, or null when the activation gate is off (the default).
+    @Optional() @Inject(PERSISTENT_ENTITY_RESOLVER)
+    private readonly persistentResolver: PersistentEntityResolver | null = null,
   ) {
     this.resolvedTopic =
       process.env.KAFKA_RESOLVED_TOPIC ?? 'orqentra.pipeline.resolved';
@@ -145,13 +152,25 @@ export class ResolutionService {
     }
 
     // ── 2. Entity resolution ─────────────────────────────────────────────────
-    const lookupResult = await this.entityRegistry.lookup(
-      event.organization_id,
-      event.source_system,
-      event.source_raw,
-    );
-
-    const { entities, status } = this.buildEntities(lookupResult, event);
+    // S13-4: with the persistent registry ENABLED, an event carrying a VALID approved entity subject is resolved by
+    // PostgreSQL (the S13-3 core) under its verified organization. Any persistent failure THROWS — the record is
+    // redelivered; it never falls back to the legacy placeholder. Every other event (persistent registry disabled,
+    // no subject carriers, invalid carriers) takes the legacy path below, unchanged.
+    const subject = this.persistentResolver !== null ? readEntitySubject(event, envelope.organizationId) : null;
+    let persistent: EntityRegistryResolution | null = null;
+    let entities: ResolvedEntity[];
+    let status: EntityResolutionStatus;
+    if (subject !== null && subject.status === 'subject') {
+      persistent = await (this.persistentResolver as PersistentEntityResolver).resolve(subject.subject);
+      ({ entities, status } = this.persistentEntities(persistent));
+    } else {
+      const lookupResult = await this.entityRegistry.lookup(
+        event.organization_id,
+        event.source_system,
+        event.source_raw,
+      );
+      ({ entities, status } = this.buildEntities(lookupResult, event));
+    }
 
     // ── 3. Routing config lookup ─────────────────────────────────────────────
     const routing = await this.routingConfig.lookup(event.organization_id);
@@ -165,7 +184,9 @@ export class ResolutionService {
       resolution_time: new Date().toISOString(),
     };
 
-    // ── 5. Publish to resolved topic (Kafka before any DB write) ─────────────
+    // ── 5. Publish to resolved topic ─────────────────────────────────────────
+    // The legacy path writes nothing. On the persistent path the registry transaction COMMITTED in step 2, before this
+    // publish (D-S13-10): the event carries the committed canonical, and an ambiguous publish replays to the same one.
     await this.kafka.publish({
       topic: this.resolvedTopic,
       key: `${event.organization_id}:${event.connector_id}`,
@@ -192,8 +213,36 @@ export class ResolutionService {
         entities_count: entities.length,
         request_id: requestId,
         topic: this.resolvedTopic,
+        // Present only when the persistent registry is mounted: closed codes and the canonical id, never a name.
+        ...(this.persistentResolver !== null
+          ? {
+              entity_resolution_path: persistent !== null ? 'persistent' : subject?.status ?? 'legacy',
+              entity_decision: persistent?.decision ?? null,
+              canonical_id: persistent?.canonicalId ?? null,
+            }
+          : {}),
       }),
     );
+  }
+
+  /** The persistent registry's committed decision, in the EXISTING resolved-entity shape — no new wire field. */
+  private persistentEntities(resolution: EntityRegistryResolution): {
+    entities: ResolvedEntity[];
+    status: EntityResolutionStatus;
+  } {
+    return {
+      entities: [
+        {
+          canonical_id: resolution.canonicalId,
+          type: resolution.canonicalType,
+          name: resolution.canonicalName,
+          role: 'affected',
+          resolution_method: resolution.method,
+          ...(resolution.similarity !== undefined ? { similarity: resolution.similarity } : {}),
+        },
+      ],
+      status: resolution.status,
+    };
   }
 
   private buildEntities(

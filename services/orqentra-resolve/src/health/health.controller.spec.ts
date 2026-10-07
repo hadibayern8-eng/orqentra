@@ -63,4 +63,26 @@ describe('HealthController (orqentra-resolve)', () => {
     expect(json).not.toContain('consumer_group');
     expect(json).not.toContain('active_members');
   });
+
+  describe('S13-4 persistent entity registry', () => {
+    const registry = (healthy: boolean) => ({ isDatabaseHealthy: () => healthy }) as any;
+
+    it('disabled (null): readiness is byte-identical to the legacy response', () => {
+      const legacy = new HealthController(makeKafka(true), makeRedis(true)).ready();
+      const disabled = new HealthController(makeKafka(true), makeRedis(true), null).ready();
+      expect(Object.keys(disabled)).toEqual(Object.keys(legacy));
+      expect(disabled).not.toHaveProperty('entity_registry_persistent');
+    });
+
+    it('enabled + healthy database: ready, with a boolean field only', () => {
+      const body = new HealthController(makeKafka(true), makeRedis(true), registry(true)).ready();
+      expect(body).toMatchObject({ ready: true, status: 'ok', entity_registry_persistent: true, entity_registry_database_healthy: true });
+    });
+
+    it('enabled + a failed registry operation: NOT ready', () => {
+      const body = new HealthController(makeKafka(true), makeRedis(true), registry(false)).ready();
+      expect(body).toMatchObject({ ready: false, status: 'degraded', entity_registry_database_healthy: false });
+      expect(JSON.stringify(body)).not.toMatch(/postgres|5432|orqentra_resolve|password/i);
+    });
+  });
 });

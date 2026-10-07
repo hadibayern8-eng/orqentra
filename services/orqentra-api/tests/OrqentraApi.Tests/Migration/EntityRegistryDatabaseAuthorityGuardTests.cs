@@ -212,32 +212,45 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         }
     }
 
-    // ── No runtime use yet ─────────────────────────────────────────────────────────────────────────────
+    // ── Gated runtime use only (S13-4) ─────────────────────────────────────────────────────────────────────────────
 
     [Fact]
     public void NoRuntimeCode_UsesTheResolverIdentity_AndNoCredentialExists()
     {
         var resolve = Path.Combine(RepoRoot(), "services", "orqentra-resolve");
-        // S13-3 added the PostgreSQL driver for the UNMOUNTED registry core (src/entity-registry, proved unreachable from
-        // the running service by its entity-registry-not-mounted.spec.ts). The mounted runtime — everything else under
-        // src, tests aside — still neither loads the driver nor names the resolver identity; S13-4 owns the mount.
+        // S13-4 MOUNTED the S13-3 core behind an explicit, checked-in-DISABLED activation gate (the resolver's
+        // mount-boundary.spec.ts pins the gate path). Outside the core and tests, the resolver identity is named by
+        // exactly one runtime file (the configuration that requires it) and the driver is loaded by exactly one (the
+        // registry pool). The checked-in activation stays false and no database value or credential is tracked.
+        var src = Path.Combine(resolve, "src") + Path.DirectorySeparatorChar;
         var core = Path.Combine(resolve, "src", "entity-registry") + Path.DirectorySeparatorChar;
         File.ReadAllText(Path.Combine(resolve, "package.json")).Should().MatchRegex("\"pg\"\\s*:",
-            "S13-3 adds the PostgreSQL driver for the unmounted registry core");
-        Directory.Exists(core).Should().BeTrue("the S13-3 core lives in its own unmounted directory");
-        foreach (var file in RepositoryFiles(Path.Combine(resolve, "src"))
-                     .Where(f => !f.StartsWith(core, StringComparison.Ordinal) && !f.EndsWith(".spec.ts", StringComparison.Ordinal)))
-        {
-            var text = File.ReadAllText(file);
-            text.Should().NotContain("orqentra_resolve", "{0}: no resolver database identity in runtime code yet", file);
-            text.Should().NotMatchRegex(@"from\s+'pg'|require\('pg'\)", "{0}: the mounted runtime does not load the driver yet", file);
-        }
+            "S13-3 added the PostgreSQL driver for the registry core");
+        Directory.Exists(core).Should().BeTrue("the S13-3 core lives in its own directory");
+        var runtime = RepositoryFiles(Path.Combine(resolve, "src"))
+            .Where(f => !f.StartsWith(core, StringComparison.Ordinal) && !f.EndsWith(".spec.ts", StringComparison.Ordinal))
+            .ToList();
+        runtime.Where(f => File.ReadAllText(f).Contains("'orqentra_resolve'"))
+            .Select(f => f[src.Length..].Replace('\\', '/'))
+            .Should().BeEquivalentTo(["config/resolve-env.ts"], "only the gated configuration names the resolver identity");
+        runtime.Where(f => Regex.IsMatch(File.ReadAllText(f), @"import\s+\{[^}]*\}\s+from\s+'pg'|require\('pg'\)"))
+            .Select(f => f[src.Length..].Replace('\\', '/'))
+            .Should().BeEquivalentTo(["entity-mount/registry-database.ts"], "only the gated registry pool loads the driver");
+
+        // The checked-in activation is the code default (absent = OFF); no tracked runtime configuration may switch it on
+        // or carry the resolver identity (service .env.example files are untracked by repository convention).
+        File.ReadAllText(Path.Combine(resolve, "src", "config", "resolve-env.ts"))
+            .Should().Contain("if (gate === undefined || gate === 'false') return", "absent means disabled");
+        File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", ".env.example"))
+            .Should().NotContain("ENTITY_REGISTRY_PERSISTENT_ENABLED").And.NotContain("orqentra_resolve");
         foreach (var file in RepositoryFiles(Path.Combine(RepoRoot(), "services", "orqentra-api", "src")))
             File.ReadAllText(file).Should().NotContain("orqentra_resolve", "{0}", file);
 
         File.Exists(Path.Combine(RepoRoot(), "scripts", "resolve-db-credential.ps1")).Should().BeFalse("S13-5 owns the credential tool");
         File.Exists(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.resolve-db.yml")).Should().BeFalse("S13-5 owns the overlay");
-        File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.yml")).Should().NotContain("orqentra_resolve");
+        var compose = File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", "docker-compose.yml"));
+        compose.Should().NotContain("orqentra_resolve");
+        compose.Should().NotContain("ENTITY_REGISTRY_PERSISTENT_ENABLED", "S13-5 / S13-9 own runtime activation");
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────────────────────────────

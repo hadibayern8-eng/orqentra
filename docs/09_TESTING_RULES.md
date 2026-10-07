@@ -1826,7 +1826,14 @@ disposable cluster, each file restored and SHA-verified): **36 / 36 caught**, co
 
 *Run note:* on the first matrix run the endless-retry mutant never settled (its promise loop starves the event loop, so
 Jest's own timeouts cannot fire) and was killed by hand; the harness now bounds every mutant run by wall clock (5 min,
-process tree killed, counted as a failure). The recorded result is the second, fully unattended run.
+process tree killed, counted as a failure). *(Corrected 2026-10-07, S13-4: "The recorded result is the second, fully
+unattended run" is WITHDRAWN.)* That second run was **not valid evidence**: the wall-clock helper read `ExitCode` from a
+`Start-Process -PassThru` process without taking its `Handle`, so Windows PowerShell returned `$null` and `$null -ne 0`
+counted every mutant as caught. The first run (plain `& npx`, real exit codes) was valid apart from the hand-killed
+mutant. The harness was fixed in S13-4 (handle taken at start; an unknown exit code is `-999` and never counts as caught)
+and the matrix was re-run unattended on 2026-10-07: **ALL 127 CHECKS PASSED, 36 / 36 caught with real exit codes**
+(the endless-retry mutant killed at the wall-clock bound), integration 32 / 32, control green. Its mount-boundary
+mutations are now caught by `src/entity-mount/mount-boundary.spec.ts`, which replaced the S13-3 not-mounted spec.
 
 **C# guard advanced (test only):** `EntityRegistryDatabaseAuthorityGuardTests.NoRuntimeCode_UsesTheResolverIdentity_AndNoCredentialExists`
 pinned "no `pg` in resolve" for S13-2 and said so ("S13-3 / S13-4 add the PostgreSQL driver"). It now requires the driver
@@ -1835,3 +1842,74 @@ resolver file (outside that directory and outside tests). The credential-tool, o
 unchanged. Filtered run of the class: 10 / 10; together with the fixture gate (`EventTypeDeclarationPreflightTests`) 64 / 64. Two probes — a `pg` import in `redis.service.ts` and the role name in `resolution.service.ts` — were each caught; a control (the role name inside the core) passed; every file restored byte-identically.
 
 **Regression:** orqentra-resolve 464 passed / 8 skipped (the pre-existing `structural-verification.integration.spec.ts`, gated on `scripts/test-resolve-structural-harness.ps1`, not run in this slice); the 32 integration tests ran live; `tsc --noEmit` and `npm run build` clean. orqentra-validate 693 passed / 155 infrastructure-gated skips (shared toolchain check). The full API aggregate was not re-run: the only C# change is one method of `EntityRegistryDatabaseAuthorityGuardTests`, whose class and the fixture gate were run.
+
+### S13-4 — what was proven and how (2026-10-07; resolver mounted in source, activation checked in OFF)
+
+**Rule for the slice:** the mounted behaviour is proved through the PRODUCTION startup path (`prepareResolveRuntime` →
+`AppModule.forRoot`) against real disposable Kafka, Redis and PostgreSQL at the frozen V044, as the literal
+`orqentra_resolve` login. No mocks for PostgreSQL authority / RLS or for the Kafka handoff in that gate.
+
+| Suite (`services/orqentra-resolve/src/`) | Proves |
+|---|---|
+| `config/resolve-env.spec.ts` | disabled needs nothing; enabled requires every `POSTGRES_*` (user exactly `orqentra_resolve`) and a positive TTL; refusals name variables, never values |
+| `bootstrap.spec.ts` | disabled → no pool; enabled + verified → runtime; failed posture (e.g. V043) → refusal AND pool closed; missing config → refusal before any pool |
+| `entity-mount/registry-database.spec.ts` | `RESOLVER_COLUMN_MATRIX` equals the committed grant-script block; the V044 artifacts the check requires are what frozen V044 creates; the posture SQL reads catalogs only (no flyway table, no DML / DDL); every posture / contract property refuses on its own; driver text never surfaces |
+| `entity-mount/persistent-entity-resolver.spec.ts` | a cache hit is CONFIRMED by PostgreSQL; a merged cached canonical → survivor emitted, cache refreshed, retired id absent; PostgreSQL failure on a hit → throw, nothing written; read failure → miss; write failure → decision stands; corrupt → miss + overwrite; readiness recovers |
+| `entity-mount/redis-entity-cache-store.spec.ts` | delegation to the existing `RedisService`; a never-settling command rejects within the bound |
+| `entity-mount/mount-boundary.spec.ts` (replaces S13-3's not-mounted spec) | gate default / parsing; no tracked runtime config enables it; disabled → no pool, `null` resolver in the Nest graph; enabled → one shared resolver, no DB touched at composition; legacy `EntityModule` unchanged; consumer path unchanged; only the gate path imports the mount; only the mount + ResolutionService reach the core; `CachedEntityRegistry` mounted nowhere; `pg` loaded only by `registry-database.ts`; `main.ts` prepares the runtime before Nest |
+| `resolution/resolution.service.persistent.spec.ts` | eligible → persistent with verified org + connector; proposal birth emits the subject canonical; auto-link similarity only; four failure kinds throw with no legacy lookup and no publish; ineligible Odoo / BC / no-carrier / half-pair → legacy; disabled → exact legacy; logs carry no name / source id; the output satisfies the UES entities / status sub-schemas |
+| `health/health.controller.spec.ts` (+3) | disabled readiness byte-identical; enabled adds booleans only; a failed registry operation → not ready |
+| `entity-mount/mounted-resolver.e2e.spec.ts` (**34 tests**, real stack) | MODE A (disabled): eligible event → `ent_proposed_*` / `unknown`, no session, no row. Startup refusals: missing config, V043 database, owner role, unreachable, wrong password, SUPERUSER and BYPASSRLS drift. MODE B (enabled, session / current user proved, NOSUPERUSER, NOBYPASSRLS): new → replay same id; cache-assisted hit; **merged cached canonical → survivor emitted, cache converges (hard gate)**; merged follow; auto-link; proposal birth emits the subject; below threshold; same-connector; tie; evidence unchanged / same candidate / different candidate / auto-link band (no re-point) / rejected suppression / rejected reopen / U2 limit; tenant isolation; two connector instances; ineligible Odoo / BC / no carriers → legacy, no row; Redis outage (entity commits; publication waits for routing; same id after); PostgreSQL outage (no fallback, no output, offset held, readiness false → recovery → persistent id, one output); RLS policy removed (nothing created or published → repaired → resolved); resolved topic deleted after the DB commit (redelivery → same canonical, one alias, one proposal, one publish); no PII in any log line |
+
+**Harness:** `scripts/test-resolve-mount-harness.ps1` — labelled postgres:16-alpine (55445), cp-kafka 7.6.1 KRaft
+(59095, per-run cluster id, auto-create off) and redis:7-alpine (56382) on their own network, 127.0.0.1 only; Flyway
+V001 → V044 (main) and V001 → V043 (refusal database); the committed resolver bootstrap + grants; per-run password;
+the mounted E2E must run with nothing skipped; then the whole resolver suite. **Result: 74 / 74 checks** (E2E 34 / 34;
+suite 546 passed / 40 skipped = the S13-3 integration and structural specs, each gated on its own harness).
+
+**Exit-code integrity (harness defect found and fixed in this slice).** Windows PowerShell reports `ExitCode` as `$null`
+for a `Start-Process -PassThru` process unless its `Handle` is taken at start. Both resolver harnesses now take it, treat an
+unknown exit code as `-999`, and count a mutation as caught only on a REAL non-zero exit. See the S13-3 correction below.
+
+**Mutation matrix** (`-MutationMatrix`; unit suites first, the mounted E2E when they do not catch it, and ALWAYS for
+`E2E:` mutations, which must then fail the E2E on its own): **21 / 21 caught (4 E2E-required mutations additionally failed the mounted E2E on its own)**, every file restored byte-identically, control
+(unit + mounted E2E) green afterwards.
+
+| Mutation | Caught by | Result |
+|---|---|---|
+| persistent activation default changed to true | `mount-boundary.spec.ts` | caught |
+| disabled mode opens a DB pool | `mount-boundary.spec.ts`, `bootstrap.spec.ts` | caught |
+| eligible DB failure falls back to legacy *(E2E-required)* | `resolution.service.persistent.spec.ts`; mounted E2E PostgreSQL outage | caught by both |
+| RLS / statement failure treated as a miss | `persistent-entity-resolver.spec.ts` | caught |
+| ineligible event writes registry rows *(E2E-required)* | `resolution.service.persistent.spec.ts`; mounted E2E ineligible cases | caught by both |
+| connector_id replaced by source_system (exact identity) | `pg-entity-registry.spec.ts` (mounted E2E two-instance case also covers it) | caught |
+| persistent result emits the proposal candidate | `pg-entity-registry.spec.ts` | caught |
+| **MANDATORY: cache hit emitted without PostgreSQL survivor validation** *(E2E-required)* | `persistent-entity-resolver.spec.ts`; **mounted E2E merged-cache survivor test** | caught by both |
+| cache confirmation keeps a stale id in the cache | `persistent-entity-resolver.spec.ts` | caught |
+| Redis error fails a healthy PostgreSQL resolution | `persistent-entity-resolver.spec.ts` | caught |
+| Redis wait unbounded | `redis-entity-cache-store.spec.ts` | caught |
+| publish failure swallowed (offset commits, no redelivery) *(E2E-required)* | legacy `resolution.service.spec.ts`; mounted E2E publish-failure test | caught by both |
+| replay skips the exact path (birth again) | S13-3 scripted + core specs | caught |
+| evidence-change auto-link re-points the alias | S13-3 scripted spec | caught |
+| subject digest updated before the durable decision | S13-3 scripted spec | caught |
+| startup posture skipped (V043 / SUPERUSER accepted) | `bootstrap.spec.ts` | caught |
+| real-development connection default (`POSTGRES_HOST ?? 'localhost'`) | `resolve-env.spec.ts` (absent-variable cases) | caught |
+| subject name logged | `resolution.service.persistent.spec.ts` | caught |
+| Kafka consumer reaches the mount directly | `mount-boundary.spec.ts` | caught |
+| V044 modified | `entity-registry-contract.spec.ts` | caught |
+| V045 created | `entity-registry-contract.spec.ts` | caught |
+
+*Run history (honest record):* run 1 found two TEST gaps, both fixed before the recorded run. (a) The publish-failure E2E
+recreated the topic within KafkaJS's producer retry window, so the publish never truly failed; it now holds the topic
+absent 60 s and asserts the source offset stays uncommitted. (b) The config spec tested an empty `POSTGRES_HOST` but not an
+ABSENT one; every variable now has an absent case. The recorded result is run 3, fully unattended: **74 / 74 checks**.
+
+**C# guard advanced (test only):** `NoRuntimeCode_UsesTheResolverIdentity_AndNoCredentialExists` now allows the quoted role
+literal only in `config/resolve-env.ts` and the driver only in `entity-mount/registry-database.ts`, requires the
+absent-means-disabled code default, and forbids the gate / role in `infra/docker/docker-compose.yml` and
+`infra/docker/.env.example`. 64 / 64 with the fixture gate; probes (role literal elsewhere, `pg` elsewhere, gate in
+compose, code default flipped) 4 / 4 caught, control passed, all restored.
+
+**Downstream:** classify / enrich unchanged and not re-run as part of the mount (their interfaces type entity fields as free
+strings and the persistent output keeps every field present); the UES sub-schema check runs in the resolver suite.
+For confirmation the unchanged suites were run: orqentra-classify 333 passed / 10 infrastructure-gated skips, orqentra-enrich 439 passed / 10 skipped.

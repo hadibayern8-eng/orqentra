@@ -118,8 +118,12 @@ function Jest {
         $log = [IO.Path]::GetTempFileName()
         $cmdLine = '/c npx jest ' + ($Paths -join ' ') + ' > "' + $log + '" 2>&1'
         $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine -WorkingDirectory $ResolveDir -NoNewWindow -PassThru
+        # The handle MUST be taken now: without it Windows PowerShell reports ExitCode as $null after exit, and a
+        # $null exit code would read as "failed" (a vacuous mutation catch) or "passed" depending on the check.
+        $null = $p.Handle
         if ($p.WaitForExit(300000)) {
             $code = $p.ExitCode
+            if ($code -isnot [int]) { $code = -999 }
         } else {
             & taskkill /PID $p.Id /T /F 2>&1 | Out-Null
             $code = 124
@@ -278,14 +282,14 @@ try {
             if (-not $applied) { Check "mutation applies: $name" $false 'find text not present'; continue }
             try {
                 [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding($false)))
-                $r = Jest @('src/entity-registry') -Mutant
-                Check "caught: $name" ($r.ExitCode -ne 0) $r.Summary
+                $r = Jest @('src/entity-registry', 'src/entity-mount') -Mutant
+                Check "caught: $name" (($r.ExitCode -ne 0) -and ($r.ExitCode -ne -999)) $r.Summary
             } finally {
                 [IO.File]::WriteAllBytes($file, $original)
             }
             Check "  ... restored byte-identically" ((Sha $file) -eq $originalSha)
         }
-        $control = Jest @('src/entity-registry')
+        $control = Jest @('src/entity-registry', 'src/entity-mount')
         Check 'control: the unmutated entity-registry suites pass after the matrix' ($control.ExitCode -eq 0) $control.Summary
     }
 }

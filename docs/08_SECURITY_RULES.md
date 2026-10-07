@@ -1459,4 +1459,32 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   or returned in the resolution result.
 - **Redis is not authority.** A cache hit is honoured only when its stored subject digest equals the one computed from the
   event; a read failure or corrupt value is a miss; nothing negative is cached; a write never precedes the PostgreSQL
-  commit.
+  commit. *(Tightened by S13-4: the MOUNTED path never honours a hit without PostgreSQL — see below.)*
+
+### S13-4 — resolver mount security, as delivered (2026-10-07; activation checked in OFF)
+
+- **Explicit, fail-closed activation.** `ENTITY_REGISTRY_PERSISTENT_ENABLED` is OFF by the code default (absent =
+  disabled) and appears in no tracked runtime configuration (`infra/docker/docker-compose.yml`, `infra/docker/.env.example`;
+  pinned by `EntityRegistryDatabaseAuthorityGuardTests` and `mount-boundary.spec.ts`; service `.env.example` files are
+  untracked by repository convention); only the exact string `true`
+  enables it and any other value refuses startup. Disabled needs no database configuration and constructs no pool.
+- **No credential, anywhere.** No password, connection string, Vault secret, DPAPI blob, overlay or launcher injection was
+  added (S13-5); no tracked file carries a resolver database value. The disposable harness generates per-run passwords
+  inside its own containers, passes them through process environment (never argv) and clears them.
+- **Least-privilege identity proved by PostgreSQL itself at startup:** `session_user` = `current_user` =
+  `orqentra_resolve`, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, no membership, no schema CREATE, exactly the S13-2 column
+  matrix and nothing else, FORCE RLS on all three entity tables. A drifted role (SUPERUSER / BYPASSRLS), the owner role, a
+  V043 database, a wrong password or an unreachable host refuses startup (proved on the disposable stack). Refusals name
+  properties or variables, never values; driver text is never surfaced.
+- **Tenant isolation.** Every registry transaction uses the header-verified organization (envelope organization ==
+  body organization, refused otherwise before any lookup) as its transaction-local RLS context; connector_id is passed
+  through so instances never collapse onto source_system.
+- **Infrastructure failure never degrades identity.** A PostgreSQL, RLS, statement or unexpected failure on an eligible
+  subject throws: no legacy `ent_proposed_*`, no resolved event, no DLQ conversion, the offset stays uncommitted.
+- **Cache cannot decide identity.** The mounted orchestrator asks PostgreSQL for every eligible subject (merged
+  canonicals resolve one hop to the active survivor) and only then confirms or overwrites the cached hint; a retired id
+  can never be emitted from a TTL. Keys stay the S13-3 hashed source identity.
+- **Readiness exposes booleans only** (`entity_registry_persistent`, `entity_registry_database_healthy`), never a host,
+  user or connection string.
+- **Logs:** closed codes and the canonical id only; never a subject name, normalized key, source id, payload, digest or
+  fingerprint (asserted in the unit suite and over every log line of the mounted E2E).
