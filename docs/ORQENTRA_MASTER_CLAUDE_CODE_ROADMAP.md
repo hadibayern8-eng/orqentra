@@ -214,7 +214,9 @@ documentation-only commits do not move the functional baseline.
 > - **DONE + PUSHED (2026-10-06, docs only):** **Step 13 pending-proposal staleness + attribution correction** (commit `docs: fix entity proposal staleness design`; D-S13-17). Stale pending rows are superseded (`evidence_changed`) and never left approvable. Attribution is through `subject_alias_id`. U3 allows one pending row per alias. Supersede metadata is separate from review metadata. A DB transition guard separates the resolver (supersede only) from the API (approve / reject / `entity_merged`).
 > - **DONE + PUSHED (2026-10-06):** **S13-1 — entity subject contract** (commit `feat: add Odoo entity subject carriers`). Odoo stamps adapter-owned, catalog-driven `_source_entity_type` / `_source_entity_name` only for `res.partner` → `party` and `product.template` → `product`. Ineligible models are byte-identical, the resolver is unchanged and not consuming the carriers, and nothing is deployed.
 > - **DONE + PUSHED (2026-10-06):** **S13-2 — database authority** (commit `feat: add entity registry database authority`). V044 in source, frozen `e85b76e6…167c`, **NOT applied live**; pg_trgm proved on disposable PostgreSQL only; `orqentra_resolve` bootstrap and grants plus the V044-conditional API entity grants are source tooling only (not provisioned, no credential); FORCE RLS retained. Harness 195 / 195 with 26 / 26 mutations caught.
-> - **NEXT: S13-3 — resolver core, NOT MOUNTED.** NOT STARTED; requires separate explicit authorization.
+> - *(Superseded 2026-10-07: "NEXT: S13-3 — resolver core, NOT MOUNTED. NOT STARTED".)*
+> - **DONE + PUSHED (2026-10-07):** **S13-3 — resolver core, NOT MOUNTED** (commit `feat: add unmounted entity resolver core`). The persistent registry core lives in `services/orqentra-resolve/src/entity-registry/`: subject reader, exact identity `(organization_id, connector_id, source_model, source_id)`, shared-vector name key, Jaro-Winkler (code points, p 0.1, prefix 4), bounded pg_trgm retrieval (`LIMIT 50`), the frozen classifier (`> 0.92` / `0.75–0.92` / `< 0.75`), D-S13-16 digests, PostgreSQL-authoritative birth / auto-link / proposal / evidence-change transactions (D-S13-17.7 order), single-retry 23505 concurrency and a positive-only cache contract. **NOT MOUNTED** (permanent guard); live resolver behaviour unchanged; V044 frozen, NOT applied live; no resolver credential. Disposable harness 128 / 128 checks with 36 / 36 mutations caught.
+> - **NEXT: S13-4 — resolver mount.** NOT STARTED; requires separate explicit authorization.
 > - **BLOCKED:** Step 13 dependency-graph implementation, on the Step 12 graph engine (no AGE / Neo4j; `orqentra-graph` is README-only).
 > - **UNTOUCHED by Step 13 so far:** E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the connectors and Vault. Real development is unchanged.
 > - *(Superseded wording, kept for history: "NOT STARTED: Connector Scheduler Identity; the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED.)*
@@ -408,8 +410,9 @@ Build Order Step 13 — entity registry / alias / proposals   IN PROGRESS — 20
   Pending-proposal staleness / attribution correction       DONE + PUSHED — 2026-10-06 (docs only; D-S13-17)
   S13-1 entity subject contract                            DONE + PUSHED — 2026-10-06 (Odoo res.partner → party, product.template → product; resolver not consuming)
   S13-2 database authority                                 DONE + PUSHED — 2026-10-06 (V044 in source, frozen e85b76e6…167c, NOT applied live; resolver role tooling not provisioned)
-  S13-3 resolver core, NOT MOUNTED                         NEXT — NOT STARTED (requires separate explicit authorization)
-  S13-4 … S13-9 (resolver mount / tooling, API,            NOT STARTED
+  S13-3 resolver core, NOT MOUNTED                         DONE + PUSHED — 2026-10-07 (src/entity-registry; unmounted; live behaviour unchanged)
+  S13-4 resolver mount                                     NEXT — NOT STARTED (requires separate explicit authorization)
+  S13-5 … S13-9 (resolver credential / tooling, API,       NOT STARTED
         UI, disposable E2E, live cutover)
   S13-G dependency-graph bootstrapping                     BLOCKED — Step 12 graph engine (AGE / Neo4j) absent
   (V043 live / frozen; V044 CREATED IN SOURCE + FROZEN, NOT APPLIED live; pg_trgm not installed live; no runtime change)
@@ -5385,14 +5388,20 @@ permissive placeholders.
     - **pg_trgm migration-authority gate** passed on disposable PostgreSQL 16.14 (trusted extension; the migration identity installs it; IF NOT EXISTS is idempotent; the container-init path is proved).
     - **Proof:** `scripts/test-entity-registry-authority-harness.ps1` **195 / 195** (3 clean controls, **26 / 26 mutations caught**). `EntityRegistryDatabaseAuthorityGuardTests` 10 / 10, plus 2 / 2 C# mutation probes. API aggregate 4853 / 4375 / 0 failed / 478 skipped. Scheduler authority harness 200 / 200 and scheduler e2e harness 82 / 82 (both now `-target=043`). Scheduler credential / runtime harnesses: unexecuted (pre-flight refusal: the live SI-5 credential is present).
     - **Untouched:** resolver, API C#, frontend, Odoo, Business Central, configuration, Docker runtime, Polling, Scheduler Identity, E6 / F3 / F4 / F5 / barrier, and real development. V043 is frozen and unchanged.
-75. **NEXT: S13-3 — RESOLVER CORE, NOT MOUNTED** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+75. *(Superseded by items 76–77.)* **NEXT: S13-3 — RESOLVER CORE, NOT MOUNTED** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+76. **S13-3 — RESOLVER CORE, NOT MOUNTED — DONE + PUSHED** (2026-10-07; commit `feat: add unmounted entity resolver core`; resolver-local code + tests / harness + the `pg` dependency + docs; record in `docs/03_BACKEND_RULES.md` → "S13-3 — resolver registry core, as delivered").
+    - **Core:** `services/orqentra-resolve/src/entity-registry/` — `subject-carrier.ts`, `entity-vocabulary.ts`, `name-key.ts`, `jaro-winkler.ts`, `matching-policy.ts`, `evidence-digest.ts`, `canonical-id.ts`, `pg-entity-registry.ts`, `entity-cache.ts`, `registry-errors.ts`, `registry-result.ts`. PostgreSQL is the authority; one transaction per operation with a transaction-local tenant context; only the alias-identity 23505 is retried, exactly once; U1 / U2 / U3 suppress through `ON CONFLICT DO NOTHING`; infrastructure failure always throws.
+    - **NOT MOUNTED:** `entity-registry-not-mounted.spec.ts` pins the `main.ts` import closure, the `AppModule` provider graph, `ResolutionService`, the placeholder `EntityRegistryService` and the Kafka consumer; `EntityRegistryDatabaseAuthorityGuardTests` now allows the `pg` dependency and keeps the driver and `orqentra_resolve` out of every mounted resolver file. The live path still emits `ent_proposed_<uuid>`.
+    - **Proof:** `scripts/test-resolve-registry-core-harness.ps1` 128 / 128 checks (disposable PostgreSQL 16, Flyway V001 → V044, committed bootstrap + grants, a DIRECT LOGIN as `orqentra_resolve`); integration 32 / 32; resolver suite 464 passed / 8 infrastructure-gated skips; mutation matrix 36 / 36 caught, every file restored byte-identically.
+    - **Untouched:** V043, V044 (SHA re-verified), Kafka runtime, API production, frontend, Odoo, Business Central, configuration, Docker runtime, Polling, Scheduler, and real development. No V045, no credential.
+77. **NEXT: S13-4 — RESOLVER MOUNT** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 
 **Build Order Step 13: IN PROGRESS** (design checkpoint). **Dependency-graph implementation: BLOCKED on the Step 12 graph
 engine.** V043 live / frozen; **V044 CREATED IN SOURCE (S13-2), FROZEN, NOT APPLIED live** *(superseded: "V044 ABSENT")*. Untouched by the
 design: E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the Odoo and
 Business Central adapters, and the Vault secret model.
 
-**Still NOT STARTED:** Step 13 slices S13-1 … S13-9 and the graph slice S13-G; connector suites beyond Odoo and Business
+**Still NOT STARTED:** Step 13 slices S13-4 … S13-9 (S13-1 … S13-3 are DONE) and the graph slice S13-G; connector suites beyond Odoo and Business
 Central; the other downstream platform services. *(Superseded wording: "Connector Scheduler Identity (separate security
 frontier); the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED, items 55 and 63.)*
 

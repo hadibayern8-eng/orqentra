@@ -577,7 +577,10 @@ evidence-versioned proposal design (D-S13-16) is frozen, as corrected on 2026-10
 attribution and authority-separation design (D-S13-17). **S13-1 (entity subject contract) is DONE + PUSHED
 (2026-10-06)**: Odoo stamps adapter-owned, catalog-driven `_source_entity_type` / `_source_entity_name` for
 `res.partner` → `party` and `product.template` → `product` only (record: `docs/06_CONNECTOR_FRAMEWORK.md` → "S13-1").
-Everything else here is still unimplemented: `services/orqentra-resolve` still runs the placeholder registry, `EntitiesController`
+**S13-3 (resolver registry core) is DONE + PUSHED (2026-10-07) and NOT MOUNTED**: the persistent core lives in
+`services/orqentra-resolve/src/entity-registry/`, is proved on disposable PostgreSQL only, and nothing in the running service
+reaches it (record: "S13-3 — resolver registry core, as delivered" below the slice table).
+Everything else here is still unimplemented: `services/orqentra-resolve` still RUNS the placeholder registry (live output unchanged), `EntitiesController`
 still returns 501, `EntitiesPage` is still a placeholder. **V044 exists in source since S13-2 (2026-10-06; frozen SHA-256 `e85b76e6…167c`, NOT applied to real development)**, and `orqentra_resolve` is bootstrap / grant tooling only (not provisioned, no credential). **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
@@ -1240,7 +1243,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 |---|---|---|---|---|
 | **S13-1** entity subject contract — **DONE + PUSHED 2026-10-06** | catalog entity class per source model + `_source_entity_type` / `_source_entity_name` carriers on eligible Odoo events | D-S13-2 approved; separate connector authorization | `orqentra-api` Odoo adapter catalog / mappers only (Business Central unchanged) | catalog ↔ mapper guard, adapter mock-source tests, payload/idempotency impact recorded |
 | **S13-2** database authority — **DONE + PUSHED 2026-10-06** | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
-| **S13-3** resolver registry core (NOT MOUNTED) | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
+| **S13-3** resolver registry core (NOT MOUNTED) — **DONE + PUSHED 2026-10-07** | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
 | **S13-4** resolver mount (source) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
 | **S13-5** resolver credential + runtime tooling | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
 | **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
@@ -1248,6 +1251,75 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
 | **S13-9** real-development cutover | preflight (read only), then execution | S13-8; separate authorization | operational | gates in "Live cutover" below |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
+
+### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
+
+**Scope.** New resolver-local code in `services/orqentra-resolve/src/entity-registry/` plus tests, a disposable harness
+(`scripts/test-resolve-registry-core-harness.ps1`), the `pg` driver dependency and docs. **V044 is unchanged and frozen**
+(`e85b76e6…167c`); no V045. **Nothing is mounted**: AppModule, `ResolutionService`, the placeholder `EntityRegistryService`,
+the Kafka consumer / producer, offsets, DLQ, topics, Redis wiring and configuration are byte-identical, and the live path
+still emits `ent_proposed_<uuid>`. No connection string, environment variable, credential or compose change exists.
+
+**Audited runtime call graph (unchanged):** `main.ts` → `AppModule` → `KafkaConsumerService.eachMessage` →
+`ResolutionService.handleRecord` → `resolve` → `EntityRegistryService.lookup(org, source_system, source_raw)` (Redis, then
+two placeholders that always miss) → `buildEntities` (`ent_proposed_<uuid>`, type `unknown`) → `RoutingConfigService` →
+`KafkaProducerService.publish`; the offset commits only after `handleRecord` returns.
+
+| File | What it is |
+|---|---|
+| `entity-vocabulary.ts` | the seven D-S13-2 literals (pinned equal to V044's CHECK) |
+| `subject-carrier.ts` | the ONE subject reader: `subject` / `no_entity_subject` / `entity_subject_invalid` |
+| `name-key.ts` | service-local copy of IAM's `normalizeCompanyName`, pinned by the shared vectors and a byte-parity test |
+| `jaro-winkler.ts` | Jaro-Winkler over code points, p = 0.1, max prefix 4, no boost threshold |
+| `matching-policy.ts` | `MATCHING_POLICY_VERSION = 1`, the threshold constants, `rankCandidates`, `classifyMatch` |
+| `evidence-digest.ts` | D-S13-16.3 fingerprint and D-S13-16.4 subject digest |
+| `canonical-id.ts` | `ent_<lowercase uuidv4>` |
+| `registry-errors.ts` | `EntityRegistryFailure` (closed code + SQLSTATE only) |
+| `registry-result.ts` | the typed result for S13-4 (existing `resolved | unresolved | new`, `exact | fuzzy | proposed`) |
+| `pg-entity-registry.ts` | `PgEntityRegistry`: exact lookup, bounded candidates, birth / auto-link / proposal, evidence change |
+| `entity-cache.ts` | positive cache key / value codec and `CachedEntityRegistry` over an injected store (no Redis client) |
+
+**Implementation decisions inside the frozen design (recorded so S13-4 does not re-derive them):**
+
+- **Subject reader.** Identity is exactly `(verified organization, body connector_id, _source_record_model,
+  _source_record_id)`; `source_system` is metadata only. Both entity carriers absent (or no payload object) →
+  `no_entity_subject`; anything else that is not a full valid set → `entity_subject_invalid`. In addition to the D-S13-1
+  bounds (code points), a carrier holding U+0000 or a lone surrogate is invalid (PostgreSQL text cannot store it, so it
+  would otherwise be a permanently redelivered statement failure), a name whose normalized key is empty is blank, and a
+  `connector_id` that is not a canonical lowercase UUID is invalid. A non-canonical verified organization, or a body that
+  names another organization, is a caller defect and throws.
+- **Subject digest field order** is the 16.3 construction applied to the 16.4 field list: domain tag
+  `orqentra.entity-subject-evidence`, policy version, organization, connector, model, source id, registry type, normalized
+  name. Organization and connector are the canonical lowercase UUID text. Pinned vectors in `evidence-digest.spec.ts`.
+- **Candidates.** `set_config('pg_trgm.similarity_threshold', '0.3', true)` per transaction; the query filters
+  organization, type, `status = 'active'`, `name_key % key`, `id IS DISTINCT FROM <subject>` (NULL at birth), orders by
+  `similarity DESC, id COLLATE "C" ASC`, `LIMIT 50`, and returns only `id, name_key`. Merged ancestors are excluded by the
+  active filter.
+- **Classifier.** The same-connector EXISTS query runs only for the unique `> 0.92` candidate. The proposal target is
+  always the top-ranked candidate (Jaro-Winkler DESC, id ASC).
+- **Birth status.** A proposal-band birth reports `unresolved` / `created_with_proposal` (D-S13-4 step 6) and
+  `proposal: created | suppressed`; at birth only a replay could suppress, and a replay takes the exact path first.
+- **Evidence change** runs inside the exact-hit transaction in the D-S13-17.7 order: alias `FOR UPDATE` → digest re-check →
+  active subject → candidates → pending `FOR UPDATE` → supersede (row count must be 1) → at most one replacement →
+  conditional digest update LAST (row count must be 1) → COMMIT. A pending row identical to the decision (same pair, same
+  fingerprint) is kept.
+- **Concurrency.** Only SQLSTATE 23505 on `entity_aliases_source_identity_key` is handled: rollback (the loser's canonical
+  and proposal disappear with it), exactly one retry from exact lookup, a second loss throws `alias_conflict_unresolved`.
+- **Transactions.** One checked-out client per operation; the tenant context is transaction-local and its echo is
+  verified; a client whose BEGIN, COMMIT or ROLLBACK failed is destroyed, never returned to the pool.
+- **Cache.** Key `orqentra:entity:src:{org}:{connector}:{sha256(model U+0000 id)}`; value `{v, canonical_id, type, name,
+  digest}`; a corrupt value or a read error is a miss; a write happens only after the committed outcome and its failure
+  is swallowed (observed as a closed code); no negative entry. **Recorded for S13-4:** a cached canonical id can be retired
+  by a later merge until its TTL expires; every reader follows `merged_into_id` (D-S13-8), so the mount must either do so for
+  cache hits or keep the TTL bounded.
+- **Public read surface** for tests and S13-4: `findExact(subject)` (throws on failure; `null` only for "no alias") and
+  `findCandidates(org, type, key, exclude?)`.
+
+**What S13-4 must still do:** mount the core behind `ResolutionService` (cache → registry, the no-entity path, removing
+the `FUZZY_*` thresholds and the duplicated threshold logic), the `POSTGRES_*` pool with statement / connection timeouts
+and the startup posture check, the output contract (D-S13-11, classify / enrich optionality), removal of the `source_raw`
+cache log line, and updating the not-mounted guards (resolver spec and `EntityRegistryDatabaseAuthorityGuardTests`) in the
+same change.
 
 ### Live cutover (S13-9, later, separately authorized)
 

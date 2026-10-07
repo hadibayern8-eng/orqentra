@@ -1431,3 +1431,32 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   link is refused even for a privileged writer.
 - Proved only on disposable PostgreSQL: `scripts/test-entity-registry-authority-harness.ps1`. Real development is
   untouched.
+
+### S13-3 — resolver registry core security, as delivered (2026-10-07; NOT MOUNTED)
+
+- **Not reachable.** The core (`services/orqentra-resolve/src/entity-registry/`) is imported by tests only. A permanent
+  guard proves it is outside the transitive import closure of `main.ts`, outside the Nest provider graph of `AppModule`,
+  and that the runtime does not load `pg`; `EntityRegistryDatabaseAuthorityGuardTests` keeps `orqentra_resolve` and the
+  driver out of every mounted resolver file.
+- **No credential, anywhere.** The core reads no environment and receives its pool by construction. No password,
+  connection string, Vault secret, DPAPI blob, compose overlay or launcher injection was created (S13-5). The disposable
+  harness gives the role a per-run password inside its own container only, never printed or placed on a command line.
+- **Tenant isolation.** Every operation is one transaction with a TRANSACTION-LOCAL `app.current_organization_id`
+  (echo-verified); every statement also repeats the organization predicate; RLS stays FORCE, and the role has no
+  BYPASSRLS. A subject naming another tenant's connector is refused by the composite FK (proved: 23503, nothing
+  persisted). A client whose transaction state is unknown is destroyed, so no tenant context can leak to the next borrower.
+- **Parameterized SQL only.** Every statement is a frozen constant (`ENTITY_REGISTRY_SQL`, pinned by test); organization,
+  connector, model, source id, names, digests and fingerprints are always bound parameters.
+- **Least privilege holds in code.** The core touches only the S13-2 column matrix: no canonical UPDATE, no alias re-point,
+  no DELETE, no review metadata; its only proposal UPDATE is `pending → superseded (evidence_changed)`, which the V044
+  guard enforces again for the role.
+- **Fail closed.** Infrastructure, tenant-context, row-shape and invariant failures throw `EntityRegistryFailure`
+  (closed code + SQLSTATE; the driver message is never wrapped or chained) — never "not found", never a new canonical.
+  `ON CONFLICT DO NOTHING` absorbs only the unique indexes (U1 / U2 / U3); FK, RLS, CHECK and connection errors throw.
+- **No PII in logs, keys or results.** The core contains no logger (pinned). The cache key hashes `source_model U+0000
+  source_id` under the organization and connector UUIDs, so no name, model or record id appears in a key. Digests and
+  fingerprints are unkeyed SHA-256 over the frozen tenant- and identifier-bound tuples (D-S13-16.5) and are never logged
+  or returned in the resolution result.
+- **Redis is not authority.** A cache hit is honoured only when its stored subject digest equals the one computed from the
+  event; a read failure or corrupt value is a miss; nothing negative is cached; a write never precedes the PostgreSQL
+  commit.

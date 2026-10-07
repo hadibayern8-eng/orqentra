@@ -1756,3 +1756,82 @@ Two further C# mutation probes (a GRANT and a CREATE ROLE appended to V044) were
 - `test-scheduler-credential-harness.ps1` and `test-scheduler-runtime-harness.ps1` **did not execute**. Their pre-flight
   refuses, by design, because the operator's live scheduler credential exists in the profile (provisioned by the SI-5
   cutover on 2026-10-04). This is a pre-existing environmental gate; their only S13-2 change is the `-target=043` pin.
+
+### S13-3 — what was proven and how (2026-10-07; resolver core NOT MOUNTED)
+
+**Rule for the slice:** the core is proved by direct calls only — unit specs, a scripted-client spec, and real PostgreSQL
+through the disposable harness. No Kafka, no Redis, no real development, no runtime mount.
+
+| Suite (`services/orqentra-resolve/src/entity-registry/`) | Proves |
+|---|---|
+| `subject-carrier.spec.ts` | the exact four-carrier identity + trusted binding; verbatim values; `no_entity_subject` vs `entity_subject_invalid` (half pair, `customer` / `vendor` / `company` / `inventory_item` / `unknown` / case variants, blank / non-string / oversized names, missing / numeric / oversized model and id, U+0000, lone surrogates, non-canonical connector); no `source_raw` / event-id fallback; inherited carriers ignored; caller defects throw |
+| `name-key.spec.ts` | every shared `company-name-normalization.vectors.json` vector; byte parity of the whitespace set and step sequence with IAM's `normalizeCompanyName`; punctuation, suffixes, digits and diacritics preserved; İ and final-sigma folds; no locale-sensitive call |
+| `jaro-winkler.spec.ts` | MARTHA / MARHTA 0.9611…, DWAYNE / DUANE 0.84, DIXON / DICKSONX 0.8133…; prefix cap 4; no boost threshold; code points (astral symbols); exact symmetry over 20 000 seeded pairs; determinism |
+| `matching-policy.spec.ts` | constants (policy v1, 0.92, 0.75, 50, 0.3); exactly 0.92 → proposal; 0.9200000000000001 → auto-link; exactly 0.75 → proposal; 0.7499999999999999 → new; same-connector → proposal; two above 0.92 → proposal on the top-ranked; exact ties → lowest id under every permutation; the JW order beats retrieval order |
+| `evidence-digest.spec.ts` | independently computed pinned vectors for the subject digest and the pair fingerprint; length-prefix bytes; unordered pair; position-bound names; tenant / type / pair / name / policy binding; event id, offsets, timestamps, `source_raw`, `source_system`, payload and score excluded |
+| `canonical-id.spec.ts` | `ent_<lowercase uuidv4>`; V044's id CHECK read from the frozen file; never `ent_proposed_`; no repeats in 10 000 |
+| `entity-cache.spec.ts` | the privacy-safe key; codec round-trip; nine corrupt shapes → miss; positive hit with current digest → no DB; changed digest → DB; read failure → DB; write strictly after the DB outcome; write failure keeps the decision; DB failure caches nothing; TTL validation |
+| `pg-entity-registry.spec.ts` (scripted client) | the frozen SQL text (identity, candidate filters / order / `LIMIT 50`, transaction-local `set_config`, the only two UPDATEs); exact statement sequences and bound values for birth, proposal, auto-link, exact hit, merged follow, type drift; the D-S13-17.7 order with the digest update LAST; keep-identical; zero-row supersede / digest update throw; 23505 → one retry → winner, second loss → `alias_conflict_unresolved` after exactly two transactions, other 23505 → no retry; connect / BEGIN / tenant / lookup / candidate / proposal-FK-RLS / ROLLBACK / COMMIT failures throw with client destruction where the state is unknown; no driver text in the failure |
+| `pg-entity-registry.integration.spec.ts` (real PostgreSQL, **32 tests**) | posture of the literal role; RLS with no context / org B; transaction-local context on a single pooled connection; two-tenant isolation; cross-tenant connector refused (23503) with nothing persisted; birth rows and digest; retrieved-but-below-0.75 → new; trigram-best loses to JW-best; proposal birth row (attribution, origin, proposer, evidence type, fingerprint, score); cross-connector auto-link; same-connector proposal; tie → lowest id; no cross-type match; exact hit without cache; identity across connector / model / instance; merged follow; bad credentials and a failing lookup throw and create nothing; **> 50 candidates → exactly the reference top 50**, tenant / type / active filtered, exclusion; **two concurrent workers → one alias, one canonical, one answer**; redelivery; evidence change: different candidate, same pair pending, rejected reopen, U1 suppression, U2 conservative limit, auto-link band without re-point, new band, same-evidence no-op, merged ancestor never proposed, alias-lock serialization, U2 race between aliases, terminal history byte-identical |
+| `entity-registry-not-mounted.spec.ts` | the `main.ts` import closure contains no core file and no `pg`; no non-test file imports the core; no barrel; `AppModule`'s provider graph holds the placeholder pipeline and no core class; `EntityModule`, `ResolutionService` and `KafkaConsumerService` constructor dependencies unchanged; the live `ent_proposed_` / `source_raw` placeholder path unchanged |
+| `entity-registry-contract.spec.ts` | V043 and V044 SHA-256; V044 is the head (no V045); the TS vocabulary equals V044's CHECK; the core has no environment read, logger, Redis / Kafka / Nest import, `source_raw`, locale call or interpolated SQL |
+
+**Harness:** `scripts/test-resolve-registry-core-harness.ps1` — postgres:16-alpine on its own network, loopback-only port
+55444, no init mount; pre-flight pins V043 / V044 and refuses V045; fence + scheduler bootstraps; Flyway V001 → V044;
+the committed resolver bootstrap and grants unmodified (50-entry column matrix asserted); a per-run password; the
+integration spec as a DIRECT LOGIN of `orqentra_resolve` (must run, nothing skipped); the whole resolver suite; cleanup
+and SHA checks of every core file and the operator scripts. **Result: 128 / 128 checks.**
+
+**Mutation matrix** (`-MutationMatrix`, every mutation applied to source, the entity-registry suites run against the same
+disposable cluster, each file restored and SHA-verified): **36 / 36 caught**, control green afterwards.
+
+| Mutation | Caught by | Result |
+|---|---|---|
+| `source_system` replaces `connector_id` in exact identity | `pg-entity-registry.spec.ts` (SQL pin), integration identity tests | caught |
+| organization omitted from exact identity | `pg-entity-registry.spec.ts` (SQL pin) | caught |
+| `source_model` omitted from exact identity | SQL pin; integration "identity is (org, connector, model, source id)" | caught |
+| unsupported entity type (`customer`) accepted | `subject-carrier.spec.ts`, `entity-registry-contract.spec.ts` (V044 CHECK parity) | caught |
+| subject name falls back to `source_raw` | `subject-carrier.spec.ts` | caught |
+| normalization strips punctuation | `name-key.spec.ts` (vectors + IAM byte parity) | caught |
+| exactly 0.92 becomes auto-link | `matching-policy.spec.ts` | caught |
+| exactly 0.75 becomes new | `matching-policy.spec.ts` | caught |
+| cross-type fuzzy matching allowed | SQL pin; integration "never fuzzy-matches across entity types" | caught |
+| candidate `LIMIT 50` removed (unbounded) | SQL pin; integration "> 50 candidates → exactly 50" | caught |
+| pg_trgm order used as the final score | integration "trigram-best loses to the Jaro-Winkler-best" | caught |
+| deterministic id tie-break removed | `matching-policy.spec.ts` (permutations), scripted tie test | caught |
+| active-only candidate filter removed | SQL pin; integration candidate bound (merged rows) | caught |
+| same-connector auto-link rule removed | `matching-policy.spec.ts`; integration same-connector proposal | caught |
+| merged canonical not followed to its survivor | scripted + integration merged follow | caught |
+| tenant context made session-level | SQL pin; integration transaction-local context | caught |
+| DB exception on exact lookup treated as a miss | scripted "exact-lookup query error THROWS" | caught |
+| duplicate canonical under concurrency (23505 swallowed) | scripted 23505 tests; integration two-worker race (one canonical) | caught |
+| alias uniqueness conflict retried indefinitely | scripted "second loss THROWS — never a loop" (the mutant never settles; the harness kills it at its wall-clock bound) | caught |
+| U1 suppression bypassed (fresh fingerprint per insert) | scripted bound values; integration U1 / redelivery | caught |
+| U2 bypassed (pair-based pending lookup) | SQL pin; integration U2 conservative limit (Y untouched) | caught |
+| U3 ignored (own pending never found) | integration different candidate / same pair supersede | caught |
+| rejected same evidence reopened (timestamp in fingerprint) | `evidence-digest.spec.ts` vectors; integration U1 | caught |
+| changed evidence permanently suppressed (names dropped) | vectors; integration rejected reopen | caught |
+| stale pending proposal remains actionable | scripted order; integration supersede tests | caught |
+| evidence-change auto-link re-points the alias | scripted (unexpected SQL); integration (the role cannot UPDATE `canonical_id`) | caught |
+| digest updated before the proposal decision | scripted D-S13-17.7 order | caught |
+| raw subject name logged | `entity-registry-contract.spec.ts` (no logging in the core) | caught |
+| Redis treated as authority (stale digest still a hit) | `entity-cache.spec.ts` | caught |
+| Redis read failure treated as an error | `entity-cache.spec.ts` | caught |
+| new core mounted into AppModule (import) | `entity-registry-not-mounted.spec.ts` (static closure) | caught |
+| new core provided by EntityModule | not-mounted spec (closure + provider graph) | caught |
+| ResolutionService calls the new core | not-mounted spec | caught |
+| current EntityRegistryService replaced | not-mounted spec (EntityModule providers) | caught |
+| Kafka consumer reaches the new core | not-mounted spec (consumer imports pinned) | caught |
+| V044 modified | `entity-registry-contract.spec.ts` (SHA) | caught |
+
+*Run note:* on the first matrix run the endless-retry mutant never settled (its promise loop starves the event loop, so
+Jest's own timeouts cannot fire) and was killed by hand; the harness now bounds every mutant run by wall clock (5 min,
+process tree killed, counted as a failure). The recorded result is the second, fully unattended run.
+
+**C# guard advanced (test only):** `EntityRegistryDatabaseAuthorityGuardTests.NoRuntimeCode_UsesTheResolverIdentity_AndNoCredentialExists`
+pinned "no `pg` in resolve" for S13-2 and said so ("S13-3 / S13-4 add the PostgreSQL driver"). It now requires the driver
+dependency and the `src/entity-registry` directory, and forbids `orqentra_resolve` and any `pg` import in every mounted
+resolver file (outside that directory and outside tests). The credential-tool, overlay and compose assertions are
+unchanged. Filtered run of the class: 10 / 10; together with the fixture gate (`EventTypeDeclarationPreflightTests`) 64 / 64. Two probes — a `pg` import in `redis.service.ts` and the role name in `resolution.service.ts` — were each caught; a control (the role name inside the core) passed; every file restored byte-identically.
+
+**Regression:** orqentra-resolve 464 passed / 8 skipped (the pre-existing `structural-verification.integration.spec.ts`, gated on `scripts/test-resolve-structural-harness.ps1`, not run in this slice); the 32 integration tests ran live; `tsc --noEmit` and `npm run build` clean. orqentra-validate 693 passed / 155 infrastructure-gated skips (shared toolchain check). The full API aggregate was not re-run: the only C# change is one method of `EntityRegistryDatabaseAuthorityGuardTests`, whose class and the fixture gate were run.

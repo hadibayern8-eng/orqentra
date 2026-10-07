@@ -593,6 +593,9 @@ importers:
       nestjs-pino:
         specifier: ^4.1.0
         version: 4.6.1(@nestjs/common@10.4.22(class-transformer@0.5.1)(class-validator@0.14.4)(reflect-metadata@0.2.2)(rxjs@7.8.2))(pino-http@10.5.0)(pino@9.14.0)(rxjs@7.8.2)
+      pg:
+        specifier: ^8.12.0
+        version: 8.21.0
       pino-http:
         specifier: ^10.1.0
         version: 10.5.0
@@ -615,6 +618,9 @@ importers:
       '@types/node':
         specifier: ^20.11.0
         version: 20.19.42
+      '@types/pg':
+        specifier: ^8.11.6
+        version: 8.20.0
       '@types/uuid':
         specifier: ^9.0.7
         version: 9.0.8

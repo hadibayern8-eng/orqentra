@@ -218,10 +218,20 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
     public void NoRuntimeCode_UsesTheResolverIdentity_AndNoCredentialExists()
     {
         var resolve = Path.Combine(RepoRoot(), "services", "orqentra-resolve");
-        File.ReadAllText(Path.Combine(resolve, "package.json")).Should().NotMatchRegex("\"pg\"\\s*:",
-            "S13-3 / S13-4 add the PostgreSQL driver; S13-2 is database authority only");
-        foreach (var file in RepositoryFiles(Path.Combine(resolve, "src")))
-            File.ReadAllText(file).Should().NotContain("orqentra_resolve", "{0}: no resolver database identity in runtime code yet", file);
+        // S13-3 added the PostgreSQL driver for the UNMOUNTED registry core (src/entity-registry, proved unreachable from
+        // the running service by its entity-registry-not-mounted.spec.ts). The mounted runtime — everything else under
+        // src, tests aside — still neither loads the driver nor names the resolver identity; S13-4 owns the mount.
+        var core = Path.Combine(resolve, "src", "entity-registry") + Path.DirectorySeparatorChar;
+        File.ReadAllText(Path.Combine(resolve, "package.json")).Should().MatchRegex("\"pg\"\\s*:",
+            "S13-3 adds the PostgreSQL driver for the unmounted registry core");
+        Directory.Exists(core).Should().BeTrue("the S13-3 core lives in its own unmounted directory");
+        foreach (var file in RepositoryFiles(Path.Combine(resolve, "src"))
+                     .Where(f => !f.StartsWith(core, StringComparison.Ordinal) && !f.EndsWith(".spec.ts", StringComparison.Ordinal)))
+        {
+            var text = File.ReadAllText(file);
+            text.Should().NotContain("orqentra_resolve", "{0}: no resolver database identity in runtime code yet", file);
+            text.Should().NotMatchRegex(@"from\s+'pg'|require\('pg'\)", "{0}: the mounted runtime does not load the driver yet", file);
+        }
         foreach (var file in RepositoryFiles(Path.Combine(RepoRoot(), "services", "orqentra-api", "src")))
             File.ReadAllText(file).Should().NotContain("orqentra_resolve", "{0}", file);
 
