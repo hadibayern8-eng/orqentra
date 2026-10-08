@@ -583,7 +583,8 @@ reaches it (record: "S13-3 — resolver registry core, as delivered" below the s
 **S13-4 (resolver mount) is DONE + PUSHED (2026-10-07)**: the core is MOUNTED IN SOURCE behind the explicit activation gate
 `ENTITY_REGISTRY_PERSISTENT_ENABLED`, whose checked-in value is **false** (record: "S13-4 — resolver mount, as delivered").
 Nothing is deployed: the running real-development resolver still RUNS the placeholder registry (live output unchanged).
-**S13-5 (credential + runtime tooling) is DONE + PUSHED (2026-10-07)**: `scripts/resolve-db-credential.ps1`,
+**S13-5 (credential + runtime tooling) is DONE + VERIFIED (implementation pushed 2026-10-07; verification closeout
+2026-10-08 — grant-verification non-vacuity DIRECTLY PROVED)**: `scripts/resolve-db-credential.ps1`,
 `scripts/resolve-runtime.ps1` and `infra/docker/docker-compose.resolve-db.yml` exist and are proved on disposable
 infrastructure only; no real credential was created and nothing was activated (record: "S13-5 — resolver credential +
 runtime tooling, as delivered").
@@ -1252,7 +1253,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-2** database authority — **DONE + PUSHED 2026-10-06** | V044 + `orqentra_resolve` bootstrap + grants scripts + `orqentra_api` entity grants | S13-1 vocabulary; D-S13-12 approved | migration + operator SQL only | disposable-cluster RLS / authority harness (09) green; no runtime uses it |
 | **S13-3** resolver registry core (NOT MOUNTED) — **DONE + PUSHED 2026-10-07** | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
 | **S13-4** resolver mount (source) — **DONE + PUSHED 2026-10-07** (activation gate checked in OFF) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
-| **S13-5** resolver credential + runtime tooling — **DONE + PUSHED 2026-10-07** (disposable-proven; not provisioned or activated live) | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
+| **S13-5** resolver credential + runtime tooling — **DONE + VERIFIED** (pushed 2026-10-07; verification closeout 2026-10-08; disposable-proven; not provisioned or activated live) | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
 | **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
@@ -1415,6 +1416,17 @@ the resolver or calls the runtime tool, and status in both tools is read-only (p
 **Recorded for S13-9:** the tools are ready but were not run against real development. The live sequence (preflight,
 backup, bootstrap, V044, grants, `provision-password`, image build, `activate`, verification, `deactivate` as the
 rollback) belongs to S13-9. The S13-1 payload / idempotency-key note still applies there.
+
+**Refusal classes (S13-5 verification closeout, 2026-10-08).** Every verification failure of
+`scripts/resolve-db-credential.ps1` is tagged with one closed, secret-free class and reported as
+`<reasons> [refusal: CLASS,...]` (`Format-Refusal`; `Assert-Verified` and `status -IncludeDatabase` only):
+`ROLE_ABSENT`; `ROLE_DRIFT` (posture, membership, ownership); `GRANT_DRIFT` (CONNECT / USAGE / no CREATE, the committed
+column matrix, table-level, other-relation and sequence privileges); `V044_CONTRACT` (Flyway V044, columns, identity key,
+indexes, invoker guard, pg_trgm, FORCE RLS); `PASSWORD_STATE`. The verification SUCCESS line never carries the token.
+Exit codes, gate logic, the matrix source and every other behaviour are unchanged; `scripts/resolve-runtime.ps1` is
+unchanged (its preflight forwards the verify-role child's line, token included). Callers and harnesses identify a
+gate refusal by a KNOWN non-zero exit AND the class token — never by verification prose, which success output also
+contains.
 
 ### Live cutover (S13-9, later, separately authorized)
 

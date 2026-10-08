@@ -16,8 +16,16 @@
     overlay is a byte-identical copy of the committed one (the runtime tool verifies its reviewed digest). Every child
     process runs through scripts/lib/bounded-process.ps1: a real exit code or failure, a wall-clock bound, whole-tree kill.
 
-    PROVES (the suite; -MutationMatrix re-runs it per mutation after the static guard):
-      C. credential: status (no store); V043 refusal; SUPERUSER / BYPASSRLS / grant-widening refusal (nothing changed);
+    REFUSALS ARE IDENTIFIED BY CLASS, NEVER BY PROSE. A gate refusal counts only with a KNOWN non-zero exit AND the
+    tool's closed `[refusal: CLASS,...]` token (GRANT_DRIFT, ROLE_DRIFT, V044_CONTRACT, ...): the verification prose
+    ("column matrix", "posture", "Flyway V044") also appears in SUCCESS output, so matching it proves nothing.
+
+    PROVES (the suite; -MutationMatrix re-runs it per mutation after the static guard; -MutationFilter narrows it):
+      G. the grant gate, DIRECTLY: one unauthorized resolver privilege (UPDATE (status) on entity_canonical - outside the
+         committed matrix, and invisible to every other check) with a valid credential and SCRAM: verify-role, rotate
+         and the activation preflight each refuse with exactly [refusal: GRANT_DRIFT]; nothing started, the store and
+         the password unchanged, the drift NOT repaired; success output never satisfies the matcher; clean again after
+      C. credential: status (no store); V043 refusal; SUPERUSER / BYPASSRLS / grant-drift refusal (nothing changed);
          provision-password (DPAPI store first, password set, independent scram login, NOSUPERUSER / NOBYPASSRLS, wrong
          password refused, loopback trust control); second provision refused; status read-only (database password and
          container untouched) and consistent; verify-role; rotate (new works, old refused); stale database password
@@ -33,7 +41,7 @@
          temporary root (the DPAPI store holds no plaintext); the operator profile is unchanged
 #>
 [CmdletBinding()]
-param([switch]$MutationMatrix)
+param([switch]$MutationMatrix, [string]$MutationFilter)
 
 $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -62,6 +70,10 @@ $Overlay   = Join-Path $RepoRoot 'infra\docker\docker-compose.resolve-db.yml'
 $Operator  = Join-Path $RepoRoot 'infra\docker\postgres\operator'
 $Migrations = Join-Path $RepoRoot 'migrations\postgresql'
 $RealResolveStore = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.orqentra-pg-resolve.xml'
+# THE grant-drift fixture: one unauthorized privilege outside the committed RESOLVER COLUMN MATRIX. A column grant
+# (attacl, not relacl), on an entity table, that no direct-login denial probe exercises: only the column-matrix gate
+# can see it, so its refusal is attributable to that gate alone.
+$GrantDriftSql = "GRANT UPDATE (status) ON public.entity_canonical TO $Role;"
 $OrgA  = '5e150000-0000-4000-8000-0000000000a1'
 $ConnA = '5e15c000-0000-4000-8000-0000000000a1'
 
@@ -106,6 +118,7 @@ function Cred {
     $a = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $CredTool) + $ToolArgs + @(
            '-StoreDir', $Store, '-PostgresContainer', $PgC, '-OwnerUser', $Owner, '-Database', $TargetDb, '-AllowNonDevDatabase')
     $r = Invoke-BoundedProcess -FilePath 'powershell.exe' -ArgumentList $a -Environment @{ PGPASSWORD = $OwnerPw } -TimeoutSeconds 300
+    if (-not ($r.Known -and -not $r.TimedOut)) { $script:UnknownChildren++ }
     $out = $r.StdOut + $r.StdErr; [void]$AllOutput.AppendLine($out)
     return [pscustomobject]@{ Out = $out; Exit = $r.ExitCode; Ok = (Test-BoundedSuccess $r); Known = ($r.Known -and -not $r.TimedOut) }
 }
@@ -117,6 +130,7 @@ function Rt {
            '-HealthTimeoutSeconds', '150')
     if ($TargetHost) { $a += @('-PostgresHost', $TargetHost) }
     $r = Invoke-BoundedProcess -FilePath 'powershell.exe' -ArgumentList $a -Environment $ExtraEnv -TimeoutSeconds 1200
+    if (-not ($r.Known -and -not $r.TimedOut)) { $script:UnknownChildren++ }
     $out = $r.StdOut + $r.StdErr; [void]$AllOutput.AppendLine($out)
     return [pscustomobject]@{ Out = $out; Exit = $r.ExitCode; Ok = (Test-BoundedSuccess $r); Known = ($r.Known -and -not $r.TimedOut) }
 }
@@ -215,32 +229,57 @@ function Reset-State {
     New-Item -ItemType Directory -Path $Store -Force | Out-Null
 }
 
-# Expect a refusal with nothing recreated: the resolver container (if any) is the one before the call, unchanged.
-function Expect-Refused {
-    param([string]$Name, $Result, [string]$Pattern, [string]$IdBefore)
-    $ok = $Result.Known -and $Result.Exit -ne 0 -and ($Result.Out -match $Pattern)
-    $idAfter = Get-ContainerId
-    Check $Name ($ok -and $idAfter -eq $IdBefore) "exit=$($Result.Exit) known=$($Result.Known) same-container=$($idAfter -eq $IdBefore)"
+# The closed refusal classes a tool emitted ('[refusal: A,B]'), sorted and distinct; empty when it emitted none.
+function Get-RefusalClasses {
+    param([string]$Out)
+    $c = foreach ($m in [regex]::Matches([string]$Out, '\[refusal: ([A-Z0-9_]+(?:,[A-Z0-9_]+)*)\]')) { $m.Groups[1].Value -split ',' }
+    return @($c | Sort-Object -Unique)
 }
+# A GATE REFUSAL: a KNOWN non-zero exit AND the expected class token (with -Only: no other class). Prose never counts.
+function Test-Refusal {
+    param($Result, [string]$Class, [switch]$Only)
+    $classes = @(Get-RefusalClasses $Result.Out)
+    return ($Result.Known -and $Result.Exit -ne 0 -and $classes -contains $Class -and (-not $Only -or $classes.Count -eq 1))
+}
+
+<#
+    Expect a refusal with nothing recreated: the resolver container (if any) is the one before the call, unchanged.
+    -Class: the refusal must be that gate's (Test-Refusal); -Pattern only for refusals that carry no gate class (store,
+    caller environment, overlay). Every assertion records an OBSERVATION for mutation attribution:
+    refused | not-refused (known exit, gate did not refuse) | unknown (no trustworthy exit - never evidence).
+#>
+function Expect-Refused {
+    param([string]$Name, $Result, [string]$Pattern, [string]$IdBefore, [string]$Class, [switch]$OnlyClass)
+    $classes = @(Get-RefusalClasses $Result.Out)
+    $ok = if ($Class) { Test-Refusal $Result $Class -Only:$OnlyClass } else { $Result.Known -and $Result.Exit -ne 0 -and ($Result.Out -match $Pattern) }
+    $script:Observed[$Name] = if (-not $Result.Known) { 'unknown' } elseif ($ok) { 'refused' } else { 'not-refused' }
+    $script:ObservedDetail[$Name] = "exit=$($Result.Exit) known=$($Result.Known) classes=$(if ($classes.Count) { $classes -join ',' } else { 'none' })"
+    $idAfter = Get-ContainerId
+    Check $Name ($ok -and $idAfter -eq $IdBefore) "$($script:ObservedDetail[$Name]) same-container=$($idAfter -eq $IdBefore)"
+}
+$script:Observed = @{}; $script:ObservedDetail = @{}; $script:UnknownChildren = 0
+function Get-StoreHash { $p = Join-Path $Store '.orqentra-pg-resolve.xml'; if (Test-Path -LiteralPath $p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } else { 'absent' } }
 
 function Invoke-Suite {
     $failuresBefore = $script:Failures
+    $script:Observed = @{}; $script:ObservedDetail = @{}
     Reset-State
 
     Write-Host ''
     Write-Host '=== C. credential tool (real tool, disposable target, temporary DPAPI store) ===' -ForegroundColor Cyan
     $s0 = Cred @('-Action', 'status', '-IncludeDatabase')
     Check 'status with no store: absent, ready for provision-password' ($s0.Ok -and $s0.Out -match 'stored\s+: absent' -and $s0.Out -match 'ready for -Action provision-password')
-    Expect-Refused 'provision refused on a V043-only database' (Cred @('-Action', 'provision-password') $DbV043) 'Flyway V044|V044 entity columns' (Get-ContainerId)
+    Expect-Refused 'provision refused on a V043-only database' (Cred @('-Action', 'provision-password') $DbV043) -Class V044_CONTRACT -IdBefore (Get-ContainerId)
     Check '  ... nothing stored' (-not (Test-Path (Join-Path $Store '.orqentra-pg-resolve.xml')))
     foreach ($drift in @(@('SUPERUSER', 'NOSUPERUSER'), @('BYPASSRLS', 'NOBYPASSRLS'))) {
         $null = OwnerSql "ALTER ROLE $Role $($drift[0]);"
-        Expect-Refused "provision refused while the role has $($drift[0]) (dangerous drift is never normalized)" (Cred @('-Action', 'provision-password')) 'posture' (Get-ContainerId)
+        Expect-Refused "provision refused while the role has $($drift[0]) (dangerous drift is never normalized)" (Cred @('-Action', 'provision-password')) -Class ROLE_DRIFT -IdBefore (Get-ContainerId)
         Check "  ... the drift is left for the operator: $($drift[0]) still set, no password set" ((OwnerSql "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = '$Role';").Out -eq 't' -and (OwnerSql "SELECT (rolpassword IS NULL)::text FROM pg_authid WHERE rolname = '$Role';").Out -eq 'true')
         $null = OwnerSql "ALTER ROLE $Role $($drift[1]);"
     }
-    $null = OwnerSql "GRANT UPDATE (name) ON public.entity_canonical TO $Role;"
-    Expect-Refused 'provision refused while the grant surface is widened' (Cred @('-Action', 'provision-password')) 'column matrix' (Get-ContainerId)
+    $null = OwnerSql $GrantDriftSql
+    Expect-Refused 'provision refused while the grant surface drifts' (Cred @('-Action', 'provision-password')) -Class GRANT_DRIFT -OnlyClass -IdBefore (Get-ContainerId)
+    Check '  ... nothing stored, no password set' (-not (Test-Path (Join-Path $Store '.orqentra-pg-resolve.xml')) -and (OwnerSql "SELECT (rolpassword IS NULL)::text FROM pg_authid WHERE rolname = '$Role';").Out -eq 'true')
     $null = OwnerSql ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_resolve_grants.sql')))
 
     $p = Cred @('-Action', 'provision-password')
@@ -261,7 +300,31 @@ function Invoke-Suite {
     $st = Cred @('-Action', 'status', '-IncludeDatabase')
     Check 'status -IncludeDatabase: consistent' ($st.Ok -and $st.Out -match 'state\s+: consistent')
     Check 'status is read-only: the database password is unchanged and no resolver was started' ((OwnerSql "SELECT rolpassword FROM pg_authid WHERE rolname = '$Role';").Out -eq $hashBefore -and -not (Get-ResolveEnv).Exists)
-    Check 'verify-role passes' ((Cred @('-Action', 'verify-role')).Ok)
+    $vr = Cred @('-Action', 'verify-role')
+    Check 'verify-role passes' $vr.Ok
+
+    Write-Host ''
+    Write-Host '=== G. the grant-verification gate, DIRECTLY (one unauthorized resolver privilege; nothing else differs) ===' -ForegroundColor Cyan
+    Check 'G: the refusal matcher cannot be satisfied by SUCCESS output (verify-role passed; no class token, Test-Refusal false)' ($vr.Ok -and (Get-RefusalClasses $vr.Out).Count -eq 0 -and -not (Test-Refusal $vr 'GRANT_DRIFT'))
+    $pfClean = Rt @('-Action', 'preflight')
+    Check 'G: clean grants + valid credential -> activation preflight passes, starts nothing' ($pfClean.Ok -and $pfClean.Out -match 'preflight: PASSED' -and -not (Test-Refusal $pfClean 'GRANT_DRIFT') -and -not (Get-ResolveEnv).Exists)
+    $gStore = Get-StoreHash
+    $gPw = (OwnerSql "SELECT rolpassword FROM pg_authid WHERE rolname = '$Role';").Out
+    $driftHeld = "SELECT has_column_privilege('$Role', 'public.entity_canonical', 'status', 'UPDATE')::text;"
+    $null = OwnerSql $GrantDriftSql
+    Check 'G: the drift fixture is in place (UPDATE (status) on entity_canonical held); credential valid over SCRAM; posture exact' ((OwnerSql $driftHeld).Out -eq 'true' -and (RoleLogin (Read-Stored)).Exit -eq 0 -and (OwnerSql "SELECT rolcanlogin::text||rolsuper::text||rolbypassrls::text||rolinherit::text FROM pg_roles WHERE rolname='$Role';").Out -eq 'truefalsefalsefalse')
+    $gs = Cred @('-Action', 'status', '-IncludeDatabase')
+    Check 'G: status reports the drift by class, read-only ([refusal: GRANT_DRIFT] only, NOT READY)' ($gs.Ok -and ((Get-RefusalClasses $gs.Out) -join ',') -eq 'GRANT_DRIFT' -and $gs.Out -match 'NOT READY')
+    Expect-Refused 'GRANT GATE: verify-role refuses resolver grant drift' (Cred @('-Action', 'verify-role')) -Class GRANT_DRIFT -OnlyClass -IdBefore (Get-ContainerId)
+    Expect-Refused 'GRANT GATE: rotate-password refuses resolver grant drift before rotating' (Cred @('-Action', 'rotate-password')) -Class GRANT_DRIFT -OnlyClass -IdBefore (Get-ContainerId)
+    Expect-Refused 'GRANT GATE: activation preflight refuses resolver grant drift before starting the resolver' (Rt @('-Action', 'preflight')) -Class GRANT_DRIFT -OnlyClass -IdBefore (Get-ContainerId)
+    Check 'G: under drift no resolver was started' (-not (Get-ResolveEnv).Exists)
+    Check 'G: under drift the credential is untouched (store byte-identical, database password unchanged, no pending file)' ((Get-StoreHash) -eq $gStore -and (OwnerSql "SELECT rolpassword FROM pg_authid WHERE rolname = '$Role';").Out -eq $gPw -and -not (Test-Path (Join-Path $Store '.orqentra-pg-resolve.xml.pending')))
+    Check 'G: the drift was NOT repaired by any tool (still held after every refusal)' ((OwnerSql $driftHeld).Out -eq 'true')
+    $null = OwnerSql ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_resolve_grants.sql')))
+    Check 'G: clean grants restored (operator, committed grant script) -> verify-role passes again' ((OwnerSql $driftHeld).Out -eq 'false' -and (Cred @('-Action', 'verify-role')).Ok)
+    $pfAfter = Rt @('-Action', 'preflight')
+    Check 'G: clean grants restored -> activation preflight passes again, starts nothing' ($pfAfter.Ok -and $pfAfter.Out -match 'preflight: PASSED' -and -not (Get-ResolveEnv).Exists)
 
     $rot = Cred @('-Action', 'rotate-password')
     $pw2 = Read-Stored; $Secrets.Add($pw2)
@@ -313,16 +376,16 @@ function Invoke-Suite {
     [IO.File]::WriteAllText($storeFile, 'corrupt')
     Expect-Refused 'activate refused: corrupt credential store' (Rt @('-Action', 'activate')) 'not available|Could not decrypt' $id0
     Write-StoreWith -Password ('wrong-' + [guid]::NewGuid().ToString('N'))
-    Expect-Refused 'activate refused: wrong stored password' (Rt @('-Action', 'activate')) 'did not verify' $id0
+    Expect-Refused 'activate refused: wrong stored password' (Rt @('-Action', 'activate')) 'Direct login as orqentra_resolve did not prove out' $id0
     [IO.File]::WriteAllBytes($storeFile, $storeBytes)
-    Expect-Refused 'activate refused: V043-only database' (Rt @('-Action', 'activate') $DbV043) 'did not verify' $id0
+    Expect-Refused 'activate refused: V043-only database' (Rt @('-Action', 'activate') $DbV043) -Class V044_CONTRACT -IdBefore $id0
     foreach ($drift in @(@('SUPERUSER', 'NOSUPERUSER'), @('BYPASSRLS', 'NOBYPASSRLS'))) {
         $null = OwnerSql "ALTER ROLE $Role $($drift[0]);"
-        Expect-Refused "activate refused: role $($drift[0]) drift" (Rt @('-Action', 'activate')) 'did not verify' $id0
+        Expect-Refused "activate refused: role $($drift[0]) drift" (Rt @('-Action', 'activate')) -Class ROLE_DRIFT -IdBefore $id0
         $null = OwnerSql "ALTER ROLE $Role $($drift[1]);"
     }
-    $null = OwnerSql "GRANT UPDATE (name) ON public.entity_canonical TO $Role;"
-    Expect-Refused 'activate refused: grant widening' (Rt @('-Action', 'activate')) 'did not verify' $id0
+    $null = OwnerSql $GrantDriftSql
+    Expect-Refused 'activate refused: grant drift' (Rt @('-Action', 'activate')) -Class GRANT_DRIFT -OnlyClass -IdBefore $id0
     $null = OwnerSql ([IO.File]::ReadAllText((Join-Path $Operator 'orqentra_resolve_grants.sql')))
     Expect-Refused 'activate refused: POSTGRES_USER set in the caller (owner substitution)' (Rt @('-Action', 'activate') -ExtraEnv @{ POSTGRES_USER = $Owner }) 'POSTGRES_USER is set' $id0
     Expect-Refused 'activate refused: an invalid activation value in the caller' (Rt @('-Action', 'activate') -ExtraEnv @{ ENTITY_REGISTRY_PERSISTENT_ENABLED = 'TRUE' }) 'ENTITY_REGISTRY_PERSISTENT_ENABLED is set' $id0
@@ -425,6 +488,17 @@ $Mutations = @(
 )
 # Mutations that must never run dynamically (they would point a tool at the operator profile): static guard only.
 $StaticOnly = @('test touches the real operator credential path', 'credential store path points to the repository')
+<#
+    DIRECT ATTRIBUTION. A gate-removal mutant counts as caught ONLY when its targeted gate assertion observes
+    'not-refused': the tool returned a KNOWN exit and did not emit the gate's refusal class for the drift that gate
+    exists to refuse. Any other failing check (a later probe, readiness, login) is never evidence; an unknown exit never
+    is. These always run the disposable suite, whatever the static guard says.
+#>
+$DirectTargets = @{
+    'grant verification removed'                 = 'GRANT GATE: verify-role refuses resolver grant drift'
+    'role-posture verification removed'          = 'provision refused while the role has BYPASSRLS (dangerous drift is never normalized)'
+    'V044 / schema gate removed (V043 accepted)' = 'provision refused on a V043-only database'
+}
 
 $realBefore = Get-OperatorStoreFingerprint
 $realResolveBefore = Test-Path -LiteralPath $RealResolveStore
@@ -563,6 +637,7 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
         Write-Host '=== M. Mutation matrix (static guard first; the disposable suite when it does not catch) ===' -ForegroundColor Cyan
         foreach ($m in $Mutations) {
             $name = $m[0]
+            if ($MutationFilter -and $name -notlike "*$MutationFilter*") { continue }
             $create = $m[1].StartsWith('@create:')
             $file = Join-Path $RepoRoot (($m[1] -replace '^@create:', '') -replace '/', '\')
             $original = if ($create) { $null } else { [IO.File]::ReadAllBytes($file) }
@@ -581,15 +656,26 @@ INSERT INTO connectors (id, organization_id, connector_type, source_system, cred
                 $sg = Invoke-BoundedProcess -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $Guard) -TimeoutSeconds 600
                 $by = 'static guard'
                 $caught = $sg.Known -and -not $sg.TimedOut -and $sg.ExitCode -ne 0
-                if (-not $caught -and -not ($StaticOnly -contains $name)) {
+                $target = $DirectTargets[$name]
+                if ($target -or (-not $caught -and -not ($StaticOnly -contains $name))) {
                     $by = 'disposable suite'
                     Write-Host "    (running the disposable suite for: $name)" -ForegroundColor DarkGray
                     $script:FailedNames.Clear()
+                    $unknownMark = $script:UnknownChildren
                     Invoke-Suite | Out-Null
-                    $caught = -not $script:LastSuiteOk
+                    $unknownSeen = $script:UnknownChildren - $unknownMark
+                    # An unknown / timed-out child exit is never evidence of a catch.
+                    $caught = (-not $script:LastSuiteOk) -and $unknownSeen -eq 0
+                    if ($target) {
+                        $obs = $script:Observed[$target]
+                        $by = "DIRECTLY by '$target'"
+                        $caught = ($obs -eq 'not-refused') -and $unknownSeen -eq 0
+                        $verdict = if ($obs -eq 'not-refused') { 'GATE DRIFT WAS NOT REJECTED' } elseif ($obs -eq 'refused') { 'the gate still refused (mutant not effective)' } else { "no trustworthy observation ($obs)" }
+                        Write-Host "    targeted assertion: $verdict - $($script:ObservedDetail[$target])" -ForegroundColor DarkGray
+                    }
                     # Attribution evidence: exactly which suite checks the mutant failed.
                     $evidence = ($script:FailedNames | Select-Object -Unique) -join ' || '
-                    Write-Host "    evidence: $evidence" -ForegroundColor DarkGray
+                    Write-Host "    evidence: $evidence (unknown child exits: $unknownSeen)" -ForegroundColor DarkGray
                     # The suite's own failures are the EXPECTED evidence here; they are not harness failures.
                     $script:Failures = $failuresMark; $script:Checks = $checksMark
                 }

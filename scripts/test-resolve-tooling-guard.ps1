@@ -96,6 +96,14 @@ Check 'the password is never written to output' (@([regex]::Matches($credCode, '
 $status = Get-Branch $credCode 'status'
 Check 'status is read-only (no password generation, store write, ALTER, rotation)' ($status -and $status -notmatch 'New-RolePassword|Write-Credential|ALTER|Move-Item|Remove-Item|Set-Item')
 Check 'verification compares against the COMMITTED bootstrap / grant scripts' ($credCode -match 'Assert-AuthorityScriptsCommitted' -and $credCode -match 'rev-parse "HEAD:\$rel"' -and $credCode -match 'Get-ExpectedMatrix')
+# Refusal classification (S13-5 closeout). Deliberately does NOT pin the individual gate comparisons: removing a gate
+# must be caught by the disposable suite's targeted assertion, not here.
+$classes = @([regex]::Matches($credCode, "Add-Failure ([A-Z0-9_]+) '") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Check 'verification failures carry only the closed refusal classes' (($classes -join ',') -eq 'GRANT_DRIFT,ROLE_ABSENT,ROLE_DRIFT,V044_CONTRACT') ($classes -join ',')
+Check 'a failed verification is reported with its [refusal: CLASS] token (Assert-Verified and status)' (@([regex]::Matches($credCode, 'Format-Refusal \$f')).Count -eq 2 -and $credCode -match '\[refusal: \$\(\$classes -join')
+$okLine = [regex]::Match($credCode, '(?m)^\s*Write-Host "  verified \$When :[^\n]*').Value
+Check 'the verification SUCCESS line carries no refusal token' ($okLine -and $okLine -notmatch 'refusal')
+Check 'the only producer of a refusal token is Format-Refusal' (@([regex]::Matches($credCode, '\[refusal: ')).Count -eq 1)
 
 Write-Host '=== runtime tool ===' -ForegroundColor Cyan
 Check 'never creates a role, grants or runs Flyway' ($rtCode -cnotmatch 'CREATE\s+ROLE|\bGRANT\b|flyway/flyway|''migrate''')
@@ -123,6 +131,10 @@ if ($harness) {
     $profileLines = @(($harness -split "`n") | Where-Object { $_ -match 'USERPROFILE' })
     Check 'the operator profile is only fingerprinted, never passed to a tool' (@($profileLines | Where-Object { $_ -notmatch 'Get-OperatorStoreFingerprint|RealResolveStore|GetFolderPath|^\s*#|^\s*@\(''' }).Count -eq 0) ($profileLines -join ' / ')
     Check 'the harness waits for children through the bounded-process helper' ($harness -match "lib\\bounded-process\.ps1" -and $harness -notmatch 'Start-Process')
+    Check 'gate refusals are matched by class token, never by verification prose that success output also contains' ($harness -notmatch "Expect-Refused[^\n]*'(column matrix|posture|Flyway V044[^']*|did not verify)'" -and $harness -match 'Test-Refusal \$Result \$Class')
+    Check 'a gate refusal requires a KNOWN non-zero exit AND the class token' ($harness -match '\$Result\.Known -and \$Result\.Exit -ne 0 -and \$classes -contains \$Class')
+    Check 'the grant-drift assertions require exactly GRANT_DRIFT' (@([regex]::Matches($harness, '-Class GRANT_DRIFT -OnlyClass')).Count -ge 5)
+    Check 'the grant-gate mutant is attributed DIRECTLY to its targeted assertion; unknown exits never count' ($harness -match "'grant verification removed'\s+=\s+'GRANT GATE: verify-role refuses resolver grant drift'" -and $harness -match "\(\`$obs -eq 'not-refused'\) -and \`$unknownSeen -eq 0")
 }
 else { Check 'disposable harness present' $false }
 

@@ -1195,7 +1195,7 @@ worth stealing.
 **Two trust levels: root bootstraps once, routine reads are non-root.**
 
 ```
-& .\infra\dockeraultootstrap-local.ps1 -Action metadata-bootstrap   # ONE-TIME, uses root
+& .\infra\docker\vault\bootstrap-local.ps1 -Action metadata-bootstrap   # ONE-TIME, uses root
 ```
 
 `metadata-bootstrap` is the only place root appears. Vault cannot mint a token without a token, so
@@ -1517,3 +1517,16 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
 - **Proof:** `scripts/test-resolve-credential-runtime-harness.ps1` scans every tool output, the resolver and PostgreSQL
   logs, the container command line, the generated project files and the whole temporary root (including the DPAPI store
   file) for every password used — none found.
+- **Least-privilege grant gate — non-vacuity DIRECTLY PROVED (verification closeout, 2026-10-08).** The gate that the
+  resolver's effective privileges equal EXACTLY the committed column matrix is now proved on its own: one unauthorized
+  privilege outside the matrix (`UPDATE (status)` on `entity_canonical` — a column grant no direct-login denial probe
+  exercises) with a valid credential and scram makes verify-role, rotate-password and the activation preflight each
+  exit non-zero with exactly `[refusal: GRANT_DRIFT]`, BEFORE anything starts, with the store and the database password
+  unchanged and the drift left for the operator (never repaired). With ONLY that comparison removed, the same fixture
+  passes verify-role (known exit 0, no class) and the targeted assertion catches the mutant directly. Refusals are
+  classified by a closed, secret-free token (`ROLE_ABSENT`, `ROLE_DRIFT`, `GRANT_DRIFT`, `V044_CONTRACT`,
+  `PASSWORD_STATE`) because verification prose also appears in success output. The S13-5 implementation record's
+  "caught indirectly" grant-mutation evidence is SUPERSEDED / NOT AUTHORITATIVE.
+- **Documentation hygiene (2026-10-08).** Two accidental C0 control bytes in this file (VT and BS where `\vault` and
+  `\bootstrap` had been decoded as escapes, in the Vault metadata-bootstrap command) were restored to the intended path
+  `.\infra\docker\vault\bootstrap-local.ps1`; the file now contains no C0 control character other than TAB / LF / CR.

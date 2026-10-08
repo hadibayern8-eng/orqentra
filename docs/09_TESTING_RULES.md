@@ -1949,7 +1949,7 @@ before and after): **28 / 28 caught (21 by the static guard, 7 by the disposable
 | launcher injects orqentra_dev instead of orqentra_resolve | static guard | — |
 | SCRAM verification removed | disposable suite | stale out-of-band password no longer fails verify-role; wrong stored password no longer refuses activation |
 | role-posture verification removed | disposable suite | BYPASSRLS drift no longer refuses provisioning (SUPERUSER drift is still refused by the column-matrix check: a superuser holds every column privilege) |
-| grant verification removed | disposable suite | the widened-grant provision was still stopped, by the scram denial probe ("UPDATE a canonical" no longer denied); the recorded failure is the follow-on check (a credential had been stored, so the next provision was refused). The refusal check's pattern also matched the tool's success line — an attribution weakness recorded here |
+| grant verification removed | disposable suite — **SUPERSEDED / NOT AUTHORITATIVE** (indirect; see "S13-5 verification closeout" below: now caught DIRECTLY) | the widened-grant provision was still stopped, by the scram denial probe ("UPDATE a canonical" no longer denied); the recorded failure is the follow-on check (a credential had been stored, so the next provision was refused). The refusal check's pattern also matched the tool's success line — an attribution weakness recorded here |
 | V044 / schema gate removed (V043 accepted) | disposable suite | the V043-only database is no longer refused for the V044 reason |
 | wrong password accepted | disposable suite | provision / verify / rotate fail on the tool's own wrong-password probe |
 | corrupt store accepted (read as absent) | disposable suite | corrupt store, status, and foreign-role store checks |
@@ -1980,3 +1980,50 @@ role); the event-type fixture gate registers the harness's one seeded connector.
 guard, bounded-process self-test, C# guard + fixture gate and the disposable harness above were run. **Not executed:** the
 API aggregate (one test file changed; its class and the fixture gate were run), the validate / scheduler credential
 harnesses (no shared code changed).
+
+### S13-5 verification closeout — grant-verification non-vacuity, DIRECTLY PROVED (2026-10-08)
+
+**Why.** The implementation record's grant-verification mutant was "caught indirectly": the refusal check matched
+`'column matrix'`, which the tool's SUCCESS line also prints, and the recorded failure came from a follow-on check (the
+direct-login probe, then the next provision). That is not evidence that the least-privilege grant gate itself works. The
+same prose-matching weakness affected the posture (`'posture'`) and V043 (`'Flyway V044'`) refusal checks.
+
+**Audit (pinned from the code).** Verifier: `Get-StateFailures` in `scripts/resolve-db-credential.ps1`, the comparison of
+the effective column privileges (one read-only owner query, `has_column_privilege` over the three entity tables ×
+SELECT / INSERT / UPDATE) with `Get-ExpectedMatrix`, which parses the `RESOLVER COLUMN MATRIX` block of the committed
+`orqentra_resolve_grants.sql` (blob == HEAD). Drift = any difference; plus CONNECT / USAGE / no CREATE, no table-level,
+other-relation or sequence privilege. Every action that verifies (`provision-password`, `rotate-password`, `verify-role`)
+stops through `Assert-Verified` with exit 1 BEFORE any change; `status -IncludeDatabase` reports (exit 0, read-only);
+`scripts/resolve-runtime.ps1` preflight / activate run `verify-role` as a child and refuse on its non-zero exit.
+
+**Change (minimal, no behaviour change).** Each verification failure carries one closed, secret-free class and the
+refusal ends with `[refusal: CLASS,...]`: `ROLE_ABSENT`, `ROLE_DRIFT`, `GRANT_DRIFT`, `V044_CONTRACT`, `PASSWORD_STATE`.
+Exit codes, gate logic and the runtime tool are unchanged. The harness accepts a gate refusal ONLY as a KNOWN non-zero
+exit AND the expected class token (`Test-Refusal`; `-OnlyClass` = no other class); prose never counts. Every assertion
+records an observation (`refused` / `not-refused` / `unknown`); a gate-removal mutant counts as caught only when its
+targeted assertion observes `not-refused` with a known exit, and an unknown child exit is never evidence of any catch.
+
+**The fixture.** One unauthorized privilege outside the committed matrix: `GRANT UPDATE (status) ON
+public.entity_canonical TO orqentra_resolve` — a column grant (attacl, so the table-level check is unaffected) that no
+direct-login denial probe exercises. Only the column-matrix comparison can see it.
+
+| Gate | Result |
+|---|---|
+| G (unmutated, 12 checks) | success output never satisfies the matcher (verify-role passes, no token); clean grants → activation preflight PASSED, nothing started; fixture in place with a valid credential (independent scram login) and exact posture; `status` reports exactly `[refusal: GRANT_DRIFT]`, NOT READY, exit 0; **verify-role, rotate-password and the activation preflight each exit non-zero with exactly `[refusal: GRANT_DRIFT]`**; no resolver started; store byte-identical, database password unchanged, no pending file; the drift NOT repaired; committed grant script restores → verify-role and preflight pass again |
+| Direct mutation (`$S.Matrix -ne (Get-ExpectedMatrix)` → `$false`; nothing else) | same fixture: verify-role **known exit 0, no class** → targeted assertion "GATE DRIFT WAS NOT REJECTED" → **caught DIRECTLY**; rotate and preflight also passed the drift (the mutant rotated the credential and later activated under drift) — recorded as evidence only, never as the reason |
+| Focused run (`-MutationMatrix -MutationFilter 'grant verification removed'`) | **186 / 186**: control suite green, the mutant caught directly, restored byte-identically, static guard and suite green after |
+| Full matrix (`-MutationMatrix`) | **240 / 240 checks; 28 / 28 caught** — 21 static guard, 7 disposable suite; of those, three DIRECT: grant verification removed (exit 0, no class), role-posture verification removed (BYPASSRLS: exit 1 from the later scram probe, no `ROLE_DRIFT` — the posture gate did not refuse), V044 / schema gate removed (V043 database refused only as `GRANT_DRIFT`, never `V044_CONTRACT`); the other four (SCRAM removed, wrong password accepted, corrupt store accepted, activation skips verify-role) caught by the suite as before; unknown child exits: 0 in every dynamic run; controls green before and after; every file restored byte-identically (also re-verified by SHA-256 outside the harness) |
+| Suite size | 80 checks per suite run (was 67: + 12 G, + 1 "nothing stored" after the grant-drift provision refusal); a plain run is 102 |
+| `scripts/test-resolve-tooling-guard.ps1` | **57 / 57** (was 49): closed class set; `Format-Refusal` is the only token producer and is used by `Assert-Verified` and status; the success line carries no token; the harness matches gate refusals by class (never `'column matrix'` / `'posture'` / `'Flyway V044'` / `'did not verify'`), requires a known non-zero exit AND the class, requires exactly `GRANT_DRIFT` for grant drift, and attributes the grant mutant directly. It deliberately does NOT pin the gate comparisons, so their removal must be caught dynamically |
+| `scripts/test-bounded-process.ps1` | 8 / 8 (unchanged; the S13-3 null-exit defect does not recur) |
+
+The R-section refusals now also match by class (V043 → `V044_CONTRACT`, SUPERUSER / BYPASSRLS → `ROLE_DRIFT`, grant
+drift → exactly `GRANT_DRIFT`); the wrong-stored-password activation refusal matches the child's failure-only line
+`Direct login as orqentra_resolve did not prove out` instead of the generic `did not verify`.
+
+**Isolation (re-proved).** Temporary `-StoreDir` only; the operator profile's `.orqentra*` files byte-identical before /
+after (fingerprinted by the harness and independently); no `%USERPROFILE%\.orqentra-pg-resolve.xml`; real development
+not contacted; live container start times unchanged; V043 / V044 bytes unchanged, no V045.
+
+**Superseded:** the implementation record's grant-verification row ("caught indirectly") is NOT AUTHORITATIVE. **Retained:**
+S13-3 corrected evidence 127 / 127 checks, 36 / 36 genuine mutations caught.

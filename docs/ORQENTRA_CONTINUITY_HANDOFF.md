@@ -16,7 +16,7 @@ the validate credential + runtime tooling, proven only in disposable infrastruct
 enforcement is ACTIVE in real development; see START HERE.)* *(Update 2026-10-05: Scheduler Identity and the Add Connector
 workflow are DONE + VERIFIED; the operator selected **Build Order Step 13** as the named frontier, and its **entity registry
 AUDIT + DESIGN is DONE + PUSHED** (docs only). D-S13-2 and D-S13-12 are APPROVED, and the design-decision closeout is DONE +
-PUSHED. S13-1 … S13-5 are DONE (S13-4 mounted the resolver core in source, activation checked in FALSE; S13-5 added disposable-proven credential + runtime tooling; nothing provisioned, activated or deployed); NEXT is **S13-6 — entity / proposal API** (separately authorized); graph bootstrapping is BLOCKED on Step 12; V044 is in source, frozen, NOT applied live; no resolver credential exists. See WHAT IS
+PUSHED. S13-1 … S13-5 are DONE (S13-4 mounted the resolver core in source, activation checked in FALSE; S13-5 added disposable-proven credential + runtime tooling, DONE + VERIFIED 2026-10-08 with the grant gate directly proved non-vacuous; nothing provisioned, activated or deployed); NEXT is **S13-6 — entity / proposal API** (separately authorized); graph bootstrapping is BLOCKED on Step 12; V044 is in source, frozen, NOT applied live; no resolver credential exists. See WHAT IS
 NEXT? and ledger items 65–81; the staleness / attribution correction, S13-1 and S13-2 landed 2026-10-06, S13-3 … S13-5 on 2026-10-07; NEXT is S13-6.)*\
 **Repository:** `E:\orqentra`\
 **Branch:** `main`\
@@ -477,7 +477,7 @@ Build Order Step 13 — entity registry / alias / proposals   IN PROGRESS — 20
   S13-2 database authority                                 DONE + PUSHED — 2026-10-06 (V044 in source, frozen e85b76e6…167c, NOT applied live; resolver role tooling not provisioned)
   S13-3 resolver core, NOT MOUNTED                         DONE + PUSHED — 2026-10-07 (src/entity-registry; unmounted; live behaviour unchanged)
   S13-4 resolver mount                                     DONE + PUSHED — 2026-10-07 (mounted in source; activation checked in FALSE; not deployed)
-  S13-5 credential + runtime tooling                       DONE + PUSHED — 2026-10-07 (disposable-proven; not provisioned or activated live)
+  S13-5 credential + runtime tooling                       DONE + VERIFIED — 2026-10-08 (pushed 2026-10-07; grant-gate non-vacuity directly proved; not provisioned or activated live)
   S13-6 entity / proposal API                              NEXT — NOT STARTED (requires separate explicit authorization)
   S13-7 … S13-9 (UI, disposable E2E, live cutover)         NOT STARTED
   S13-G dependency-graph bootstrapping                     BLOCKED — Step 12 graph engine (AGE / Neo4j) absent
@@ -8706,6 +8706,7 @@ permissive placeholders.
     - **Proof:** `scripts/test-resolve-credential-runtime-harness.ps1` 89 / 89 suite checks (run 2); the matrix run 214 / 214 checks; static guard `scripts/test-resolve-tooling-guard.ps1` 49 / 49; bounded-process self-test 8 / 8; mutations 28 / 28 caught (21 by the static guard, 7 by the disposable suite with recorded evidence); C# guard + fixture gate 64 / 64.
     - **Unchanged:** V044 (frozen, source only, NOT applied live), real development (V043), the live resolver, Kafka, Redis, Odoo, Business Central, Scheduler Identity, Polling. No V045, no API / UI.
     - **S13-3 evidence (corrected record retained):** 127 / 127 checks, 36 / 36 mutations caught with real exit codes.
+    - **Verification closeout (2026-10-08; commit `test: harden resolver grant verification proof`): S13-5 — DONE + VERIFIED.** Credential / runtime tooling: DONE + PUSHED. Grant-verification non-vacuity: **DIRECTLY PROVED** (grant drift refused with exactly `[refusal: GRANT_DRIFT]` by verify-role, rotate and the activation preflight; the gate-removal mutant passes the same fixture and is caught by the targeted assertion itself). The earlier indirect grant-mutation evidence is **SUPERSEDED / NOT AUTHORITATIVE**. Full matrix 240 / 240, 28 / 28 caught (grant / posture / V044 gate removals each DIRECT). V044 FROZEN / NOT APPLIED LIVE; real development UNCHANGED / V043. Record: `docs/09_TESTING_RULES.md` → "S13-5 verification closeout".
 81. **NEXT: S13-6 — ENTITY / PROPOSAL API** — NOT STARTED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 
 **Build Order Step 13: IN PROGRESS** (design checkpoint). **Dependency-graph implementation: BLOCKED on the Step 12 graph

@@ -266,38 +266,51 @@ function Get-State {
     }
 }
 
-# Every refusal reason, as closed property names. Empty = verified.
+<#
+    Every refusal reason, as closed property names, each tagged with a closed machine-safe REFUSAL CLASS (no value, no
+    secret): ROLE_ABSENT, ROLE_DRIFT (posture / membership / ownership), GRANT_DRIFT (the privilege surface),
+    V044_CONTRACT (the frozen schema contract), PASSWORD_STATE. Empty = verified. Refusals are identified by the
+    `[refusal: CLASS,...]` token (Format-Refusal), never by prose - verification prose also appears in success output.
+#>
 function Get-StateFailures {
     param($S)
-    $f = @()
-    if (-not $S.RoleExists) { return @('role exists (run the committed S13-2 bootstrap first)') }
+    $f = New-Object System.Collections.Generic.List[object]
+    function Add-Failure { param([string]$Class, [string]$Reason) $f.Add([pscustomobject]@{ Class = $Class; Reason = $Reason }) }
+    if (-not $S.RoleExists) { Add-Failure ROLE_ABSENT 'role exists (run the committed S13-2 bootstrap first)'; return $f }
     # login, super, bypassrls, createdb, createrole, replication, inherit
-    if ($S.Posture -ne 'truefalsefalsefalsefalsefalsefalse') { $f += 'posture LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT' }
-    if ($S.Memberships -ne '0') { $f += 'no role membership' }
-    if ($S.Owned -ne '0') { $f += 'owns nothing' }
-    if ($S.ConnectUsageCreate -ne 'truetruefalse') { $f += 'CONNECT, USAGE on public, no CREATE on public' }
-    if ($S.Matrix -ne (Get-ExpectedMatrix)) { $f += 'exactly the committed resolver column matrix' }
-    if ($S.TableAcl -ne '0') { $f += 'no table-level privilege' }
-    if ($S.OtherRelations -ne '0') { $f += 'no privilege on any other relation' }
-    if ($S.Sequences -ne '0') { $f += 'no sequence privilege' }
-    if (-not $S.FlywayV044 -or $S.FlywayHead -lt '044') { $f += 'Flyway V044 applied successfully (a V043 database is not activation-ready)' }
-    if ($S.V044Columns -ne '14') { $f += 'V044 entity columns' }
-    if ($S.IdentityKey -ne '1') { $f += 'V044 alias identity key' }
-    if ($S.V044Indexes -ne '4') { $f += 'V044 trigram + U1 / U2 / U3 indexes' }
-    if ($S.InvokerGuard -ne '1') { $f += 'V044 SECURITY INVOKER transition guard' }
-    if ($S.PgTrgm -ne '1') { $f += 'pg_trgm' }
-    if ($S.RlsForced -ne '3') { $f += 'RLS enabled and forced on the three entity tables' }
+    if ($S.Posture -ne 'truefalsefalsefalsefalsefalsefalse') { Add-Failure ROLE_DRIFT 'posture LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT' }
+    if ($S.Memberships -ne '0') { Add-Failure ROLE_DRIFT 'no role membership' }
+    if ($S.Owned -ne '0') { Add-Failure ROLE_DRIFT 'owns nothing' }
+    if ($S.ConnectUsageCreate -ne 'truetruefalse') { Add-Failure GRANT_DRIFT 'CONNECT, USAGE on public, no CREATE on public' }
+    if ($S.Matrix -ne (Get-ExpectedMatrix)) { Add-Failure GRANT_DRIFT 'exactly the committed resolver column matrix' }
+    if ($S.TableAcl -ne '0') { Add-Failure GRANT_DRIFT 'no table-level privilege' }
+    if ($S.OtherRelations -ne '0') { Add-Failure GRANT_DRIFT 'no privilege on any other relation' }
+    if ($S.Sequences -ne '0') { Add-Failure GRANT_DRIFT 'no sequence privilege' }
+    if (-not $S.FlywayV044 -or $S.FlywayHead -lt '044') { Add-Failure V044_CONTRACT 'Flyway V044 applied successfully (a V043 database is not activation-ready)' }
+    if ($S.V044Columns -ne '14') { Add-Failure V044_CONTRACT 'V044 entity columns' }
+    if ($S.IdentityKey -ne '1') { Add-Failure V044_CONTRACT 'V044 alias identity key' }
+    if ($S.V044Indexes -ne '4') { Add-Failure V044_CONTRACT 'V044 trigram + U1 / U2 / U3 indexes' }
+    if ($S.InvokerGuard -ne '1') { Add-Failure V044_CONTRACT 'V044 SECURITY INVOKER transition guard' }
+    if ($S.PgTrgm -ne '1') { Add-Failure V044_CONTRACT 'pg_trgm' }
+    if ($S.RlsForced -ne '3') { Add-Failure V044_CONTRACT 'RLS enabled and forced on the three entity tables' }
     return $f
+}
+
+# '<reasons> [refusal: CLASS,...]' - the classes distinct and sorted; emitted ONLY on a failed verification.
+function Format-Refusal {
+    param($Failures)
+    $classes = [string[]]@($Failures | ForEach-Object { $_.Class } | Select-Object -Unique); [Array]::Sort($classes, [StringComparer]::Ordinal)
+    return "$((@($Failures | ForEach-Object { $_.Reason })) -join '; ') [refusal: $($classes -join ',')]"
 }
 
 function Assert-Verified {
     param([string]$When, [switch]$RequirePassword, [switch]$RequireNoPassword)
     $s = Get-State
     $f = @(Get-StateFailures $s)
-    if ($RequirePassword -and $s.RoleExists -and -not $s.HasPassword) { $f += 'the role has a password' }
-    if ($RequireNoPassword -and $s.HasPassword) { $f += 'the role has NO password yet (use -Action rotate-password to replace one)' }
+    if ($RequirePassword -and $s.RoleExists -and -not $s.HasPassword) { $f += [pscustomobject]@{ Class = 'PASSWORD_STATE'; Reason = 'the role has a password' } }
+    if ($RequireNoPassword -and $s.HasPassword) { $f += [pscustomobject]@{ Class = 'PASSWORD_STATE'; Reason = 'the role has NO password yet (use -Action rotate-password to replace one)' } }
     if ($f.Count -gt 0) {
-        Stop-ResolveTool "orqentra_resolve is not ready $When; failed: $($f -join '; '). Nothing was altered - this tool never creates the role, grants, repairs posture or applies a migration."
+        Stop-ResolveTool "orqentra_resolve is not ready $When; failed: $(Format-Refusal $f). Nothing was altered - this tool never creates the role, grants, repairs posture or applies a migration."
     }
     Write-Host "  verified $When : exact bootstrap posture, exactly the committed column matrix, frozen V044 contract (Flyway V044, columns, identity key, U1/U2/U3 + trigram indexes, invoker guard, pg_trgm, FORCE RLS)"
 }
@@ -362,7 +375,7 @@ switch ($Action) {
             $f = @(Get-StateFailures $s)
             Write-Host "  database role    : $(if ($s.RoleExists) { 'present' } else { 'absent' })"
             Write-Host "  role password    : $(if ($s.HasPassword) { 'set' } else { 'not set' })"
-            Write-Host "  verification     : $(if ($f.Count -eq 0) { 'exact (posture, column matrix, V044 contract)' } else { 'FAILED: ' + ($f -join '; ') })"
+            Write-Host "  verification     : $(if ($f.Count -eq 0) { 'exact (posture, column matrix, V044 contract)' } else { 'FAILED: ' + (Format-Refusal $f) })"
             $state = if (-not $s.RoleExists) { 'absent (run the S13-2 bootstrap; this tool never creates the role)' }
                      elseif ($f.Count -gt 0) { 'NOT READY - see verification' }
                      elseif (-not $stored -and -not $s.HasPassword) { 'ready for -Action provision-password' }
