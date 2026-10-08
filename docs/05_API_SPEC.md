@@ -132,7 +132,7 @@ No response echoes a token, claim, organization, connector id, source system or 
 | Connectors & Agents | 15 | `POST /v1/connectors`, `GET /v1/connectors`, `GET /v1/connectors/{id}/capabilities`, `POST /v1/connectors/{id}/test-connection`, `POST /v1/connectors/{id}/discovery` (execute), `GET /v1/connectors/{id}/discovery` (read latest persisted snapshot), `GET /v1/connectors/{id}/odoo/discovery-detail`, `POST /v1/connectors/{id}/sync`, `POST /v1/connectors/{id}/backfill`, `GET /v1/connectors/{id}/logs`, `GET /v1/connectors/{id}/sync-history`, `POST /v1/agents` |
 | Organizations & Users | 18 | `POST /v1/users/invite`, `PATCH /v1/users/{id}/role`, `GET /v1/organizations/me`, `PATCH /v1/organizations/me/settings`, `POST /v1/organizations/me/plan/upgrade` |
 | Alerts & Notifications | 18 | `POST /v1/alert-rules`, `GET /v1/alert-rules`, `POST /v1/alert-rules/{id}/test`, escalation chain management, delivery log |
-| Entities | 8 | `GET /v1/entities`, `GET /v1/entities/{id}`, `GET /v1/entities/proposals`, `POST /v1/entities/proposals/{id}/approve`, `POST /v1/entities/proposals/{id}/reject` — **all five currently return 501**; Step 13 contract (EntityRead / EntityManage, `ent_<uuid>` ids) in "Step 13 — Entity registry API contract" below |
+| Entities | 8 | `GET /v1/entities`, `GET /v1/entities/{id}`, `GET /v1/entities/proposals`, `POST /v1/entities/proposals/{id}/approve`, `POST /v1/entities/proposals/{id}/reject` — **all five IMPLEMENTED (S13-6, 2026-10-08)** over EntityRead / EntityManage with `ent_<uuid>` ids; exact contract in "Step 13 — Entity registry API contract" below. No PATCH, create, delete, manual alias, manual merge or graph route |
 | **Total REST** | **112** | + 2 super-admin = 114 total |
 
 **Routing & ownership.** The **Auth** group is served by `orqentra-iam`. Non-auth groups are served by their documented resource owner, currently primarily `orqentra-api`. Identity-affecting writes — invitation acceptance, account lifecycle (activation/deactivation), and role/membership changes — are **owned by `orqentra-iam`**, and direct API mutation of IAM-owned tables (`users`, `organization_memberships`, session tables) is prohibited. The resource API may expose **read-only** identity views (e.g., list users/memberships). The eventual public route arrangement for user-management mutations — a direct IAM route versus an API façade — remains an explicit design decision to be finalized before those endpoints are implemented; neither design is selected yet.
@@ -386,8 +386,8 @@ The four source-wide execution routes — `POST /v1/connectors/odoo/test-connect
 | POST /v1/connectors | ✓ | ✗ | ✗ | ✗ | ✗ |
 | POST /v1/alert-rules | ✓ | ✗ | ✓ | ✗ | ✗ |
 | GET /v1/audit-log | ✓ | ✓ | ✗ | ✗ | ✗ |
-| GET /v1/entities, /v1/entities/{id}, /v1/entities/proposals *(Step 13 design; not implemented)* | ✓ | ✗ | ✗ | ✓ | ✗ |
-| POST /v1/entities/proposals/{id}/approve \| reject *(Step 13 design; not implemented)* | ✓ | ✗ | ✗ | ✗ | ✗ |
+| GET /v1/entities, /v1/entities/{id}, /v1/entities/proposals *(EntityRead; S13-6, implemented)* | ✓ | ✗ | ✗ | ✓ | ✗ |
+| POST /v1/entities/proposals/{id}/approve \| reject *(EntityManage; S13-6, implemented)* | ✓ | ✗ | ✗ | ✗ | ✗ |
 
 ---
 
@@ -463,12 +463,15 @@ API Gateway (Kong)
 
 ---
 
-## Step 13 — Entity registry API contract (design 2026-10-05; NOT IMPLEMENTED)
+## Step 13 — Entity registry API contract (design 2026-10-05; IMPLEMENTED S13-6 2026-10-08)
 
-**Current reality:** `Controllers/EntitiesController.cs` (`[Route("v1/entities")]`, bare `[Authorize]`) exposes
-`GET /v1/entities`, `GET /v1/entities/{id:guid}`, `GET /v1/entities/proposals`,
-`POST /v1/entities/proposals/{id:guid}/approve` and `POST /v1/entities/proposals/{id:guid}/reject`. Every route returns 501
-`NOT_IMPLEMENTED`. There are no DTOs, service or repository. The master's `PATCH /v1/entities/{id}` has no route.
+**Current reality (S13-6, 2026-10-08): IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, NOT DEPLOYED.**
+`Controllers/EntitiesController.cs` (class-level `EntityRead`; approve / reject additionally `EntityManage`) serves exactly
+the five routes below through `Entities/PostgresEntityRegistryRepository.cs` as `orqentra_api` under RLS, with explicit DTOs
+(`Entities/Dto/EntityResponses.cs`), the opaque cursor (`Entities/EntityRegistryCursor.cs`) and the in-transaction audit
+writer (`Entities/EntityMergeAuditWriter.cs`). The former 501 stubs and the `{id:guid}` defect are gone. The master's
+`PATCH /v1/entities/{id}` still has no route. *(Superseded: "Every route returns 501 `NOT_IMPLEMENTED`. There are no DTOs,
+service or repository.")* The exact as-built contract is "S13-6 — the contract as implemented" at the end of this section.
 **Contract defect:** `{id:guid}` on the entity route cannot match the real `TEXT` id (`ent_<uuid>`). The design replaces it
 with a pattern constraint `^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. A non-matching id
 (including any historical `ent_proposed_*`) gets a 404, identical to an unknown id. Literal `proposals` cannot collide
@@ -537,3 +540,70 @@ An analyst can read everything, including proposals, but can mutate nothing.
 `entity.merge_proposal.approved` (with `changes = {survivor_entity_id, retired_entity_id, aliases_moved, superseded_count,
 confidence_score}`) or `entity.merge_proposal.rejected` (with `changes = {source_entity_id, target_entity_id,
 confidence_score}`). Ids and counts only: **no names, no source ids, no payload.**
+
+### S13-6 — the contract as implemented (2026-10-08)
+
+**Routes and authorization.** `EntityRead` = `admin`, `analyst`; `EntityManage` = `admin` (the shared
+`OrganizationRoleRequirement`: exact ordinal role match, no rank arithmetic, `platform_role` never a bypass, a missing role
+claim fails closed). Authorization runs before any lookup: unauthenticated is the existing 401; a caller outside the role
+set gets 403 for every id, real, invented or malformed. The tenant is the token's `org` claim only; the reviewer is the
+token's `sub` claim only (orqentra-iam mints it as `users.id`); a `sub` that is not a canonical lowercase UUID is 401 on a
+decision, never a fake or system reviewer. `GET /v1/entities/proposals` is a literal segment and is never an entity id.
+
+**Identifiers.** Entity ids must match `ent_` + a lowercase UUID; anything else (including `ent_proposed_*`, upper case,
+braces, the bare UUID) is answered with the SAME 404 as an unknown id, without a database lookup. Proposal ids must be the
+canonical lowercase hyphenated UUID; anything else is the same 404 as an unknown proposal, without a lookup.
+
+**Query parameters** (read raw; each at most once; unknown parameters such as `organization_id` are ignored):
+
+| Parameter | List | Rule | Error |
+|---|---|---|---|
+| `type` | entities | exactly one of `equipment`, `team`, `location`, `system`, `person`, `party`, `product` | 400 `VALIDATION_INVALID_ENUM` |
+| `status` | entities | `active` (default) or `merged` | 400 `VALIDATION_INVALID_ENUM` |
+| `status` | proposals | `pending` (default), `approved`, `rejected` or `superseded` | 400 `VALIDATION_INVALID_ENUM` |
+| `q` | entities | 1 to 100 characters as sent; company-name normalized (`Organizations/CompanyName.cs`); must normalize to at least one character; matched as a literal substring of `name_key` (`LIKE` with `%`, `_` and the escape character escaped) | 400 `VALIDATION_OUT_OF_RANGE` (length); 400 `VALIDATION_INVALID_FORMAT` (blank) |
+| `limit` | both | integer 1 to 100, default 50; refused, never clamped | 400 `VALIDATION_INVALID_FORMAT` (not an unsigned integer); 400 `VALIDATION_OUT_OF_RANGE` |
+| `cursor` | both | the opaque value from the previous page of the SAME list | 422 `VALIDATION_ERROR` (the existing invalid-cursor contract; fixed message) |
+| any of these, repeated | both | — | 400 `VALIDATION_INVALID_FORMAT` |
+
+**Cursor.** Keyset over `(created_at DESC, id DESC)` (entity ids compared under `COLLATE "C"`); a page reads `limit + 1`
+rows. The wire value is URL-safe unpadded Base64 over `{v: 1, k: "entity" or "proposal", c: created_at (ISO 8601
+round-trip), i: id}`. It carries no organization; unknown members, the other list's kind, another version or a malformed
+id are refused (422). A cursor built from another tenant's row still selects only the caller's tenant (RLS plus predicate).
+
+**Responses** (the standard envelope; lists also fill `pagination` = `{total: null, limit, cursor: next_cursor, has_more}`):
+
+| Route | `data` |
+|---|---|
+| `GET /v1/entities` | `{items: [{id, name, type, status, alias_count, source_systems[], created_at}], next_cursor}` |
+| `GET /v1/entities/{id}` | `{id, name, type, status, merged_into_id, merged_at, created_at, aliases: [{connector_id, source_system, source_model, source_id, link_method, confidence_score, created_at}], alias_count, aliases_truncated, pending_proposal_count}`. `merged_into_id` / `merged_at` are null for an active entity; a merged entity is returned as history, never redirected; aliases are those of the entity and of everything merged into it (one hop), ordered by `created_at, id`, at most 200 |
+| `GET /v1/entities/proposals` | `{items: [{id, status, origin, confidence_score, evidence_type, created_at, reviewed_at, reviewed_by, superseded_at, superseded_reason, stale, source, target}], next_cursor}`, `source` / `target` = `{id, name, type, status, alias_count, source_systems[]}`; `stale` = pending and its pair can no longer merge (an entity retired since, or a type mismatch) |
+| `POST .../approve` | 200 `{proposal_id, status: "approved", survivor_entity_id, retired_entity_id}` |
+| `POST .../reject` | 200 `{proposal_id, status: "rejected"}` |
+
+Never present in any response: `evidence_fingerprint` and `subject_evidence_digest` (neither is even granted to
+`orqentra_api`), `subject_alias_id`, `founding_canonical_id`, alias row ids, raw payloads, SQL text, role or connection detail.
+
+**Errors.** 400 as above, plus 400 `VALIDATION_INVALID_FORMAT` (`field: "body"`) for any request body on approve / reject:
+a decision takes no input (no survivor, reviewer, organization or anything else). 401 / 403 as above. 404
+`ENTITY_NOT_FOUND` ("Entity not found.") and 404 `ENTITY_PROPOSAL_NOT_FOUND` ("Entity merge proposal not found."): fixed and
+byte-identical, apart from the per-request `meta.request_id` / `meta.timestamp`, for unknown, foreign and impossible ids.
+409 `ENTITY_MERGE_CONFLICT`: the proposal is not pending (approved, rejected or superseded, including a lost race and a
+resolver supersede that won first), or on approve its pair can no longer merge (retired or type-mismatched), or a deadlock
+/ serialization failure lost a race; nothing changed. 5xx: any database, RLS, query or audit failure is the existing 500
+`INTERNAL_ERROR` with the fixed generic message (never an empty list, a 404 or PostgreSQL text), after a full rollback.
+
+**Approve, exactly** (one READ COMMITTED transaction as `orqentra_api`): tenant context (`set_config(..., true)`); read the
+proposal's `subject_alias_id` without a lock (none: 404); lock that alias `FOR UPDATE`; lock the proposal `FOR UPDATE` (not
+pending: 409); lock both canonicals `FOR UPDATE` in `COLLATE "C"` id order (not both active and of one type: 409); move the
+retired SOURCE's aliases to the surviving TARGET (`canonical_id` only); lock the other pending proposals touching the
+source, in id order; take ONE decision timestamp (`clock_timestamp()`, after every lock, so no row the transaction can see
+was created after it); re-point canonicals merged into the source to the target (their `merged_at` unchanged, so every
+retired id stays one hop from an active one); retire the source (`merged`, `merged_into_id` = target, `merged_at`); approve
+the proposal (`reviewed_by` = token `sub`, `reviewed_at`); supersede the locked siblings (`superseded`,
+`superseded_reason = 'entity_merged'`, `superseded_at`, never review metadata); write the audit row; commit. The target
+always survives. **Reject:** tenant context; lock the proposal (none: 404; not pending: 409); `rejected`, `reviewed_by`,
+`reviewed_at`; audit; commit. Neither touches Redis, Kafka, stored events or the graph. *(Recorded deviation from the design
+order: the approve audit row is written last inside the transaction rather than first, so that it can carry
+`aliases_moved` and `superseded_count`; it is the same transaction, so atomicity is identical. Both audit `changes` also
+carry the `request_id`, as the organization audit does.)*

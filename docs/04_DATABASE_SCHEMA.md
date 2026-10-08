@@ -800,3 +800,12 @@ verifies it read-only against the committed bootstrap posture, the committed gra
 (as the owner it CAN read `flyway_schema_history` and requires a successful V044 row; a V043 database is refused). It
 never creates a role, grants, alters posture, installs an extension or runs Flyway. V044 remains frozen, source only and
 NOT applied live; no V045; no real `orqentra_resolve` password exists.
+**S13-6 (2026-10-08) — the entity / proposal API is the second runtime CONSUMER of V044; no schema or grant change.**
+`orqentra-api` (`Entities/PostgresEntityRegistryRepository.cs`) uses exactly the S13-2 `orqentra_api` entity section as
+committed: the granted read columns (never `entity_aliases.subject_evidence_digest` or
+`entity_merge_proposals.evidence_fingerprint`), `UPDATE (canonical_id)` on aliases (also the alias row lock),
+`UPDATE (status, merged_into_id, merged_at)` on canonicals, `UPDATE (status, reviewed_by, reviewed_at, superseded_at,
+superseded_reason)` on proposals under the V044 transition guard, and its existing `audit_log` INSERT. It never inserts or
+deletes an entity row. Proved as the literal `orqentra_api` on disposable PostgreSQL at V044
+(`scripts/test-entity-api-harness.ps1`). V044 remains frozen (`e85b76e6…167c`), source only and NOT applied live; no V045;
+real development is still at V043.

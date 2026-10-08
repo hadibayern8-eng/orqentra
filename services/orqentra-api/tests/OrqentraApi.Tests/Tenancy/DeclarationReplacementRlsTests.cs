@@ -54,9 +54,10 @@ public sealed class DeclarationReplacementRlsTests
     public async Task TheHarness_IsTheRestrictedApiRole_OnAV042Database_WithNoHistoryPrivilege()
     {
         await GenericPersistenceRlsFixture.AssertRestrictedRoleAsync();
-        // V042 (the H1c harness pins -target=042) or V043 (the SI-3 harness runs every Tenancy suite on the scheduler
-        // policy's database): both carry the V042 fence this suite proves; V043 grants the API nothing.
-        (await AdminScalarAsync<string>("SELECT max(version) FROM flyway_schema_history WHERE success")).Should().BeOneOf("042", "043");
+        // V042 (the H1c harness pins -target=042), V043 (the SI-3 harness runs every Tenancy suite on the scheduler
+        // policy's database) or V044 (the S13-6 entity API harness runs every Tenancy suite on the frozen entity schema):
+        // all carry the V042 fence this suite proves; neither V043 nor V044 grants the API anything on the history table.
+        (await AdminScalarAsync<string>("SELECT max(version) FROM flyway_schema_history WHERE success")).Should().BeOneOf("042", "043", "044");
         (await AdminScalarAsync<bool>(
             $"SELECT has_table_privilege('orqentra_api', '{History}', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')"))
             .Should().BeFalse("the API is never granted history access; V042's definer triggers own it");

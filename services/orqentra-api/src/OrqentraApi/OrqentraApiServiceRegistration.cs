@@ -153,6 +153,10 @@ public static class OrqentraApiServiceRegistration
         // Tests override with InMemoryOrganizationRepository via WebApplicationFactory.
         services.AddScoped<IOrganizationRepository, PostgresOrganizationRepository>();
 
+        // Entity registry read / merge-review repository (Build Order Step 13, S13-6) — scoped, PostgreSQL authority as
+        // orqentra_api under RLS; no cache, Kafka or Redis dependency.
+        services.AddScoped<OrqentraApi.Entities.IEntityRegistryRepository, OrqentraApi.Entities.PostgresEntityRegistryRepository>();
+
         // User repository — read-only for Step 6B (list users per org, no auth endpoints yet).
         // Tests override with InMemoryUserRepository via WebApplicationFactory.
         services.AddScoped<IUserRepository, PostgresUserRepository>();
@@ -863,6 +867,20 @@ public static class OrqentraApiServiceRegistration
             {
                 policy.RequireAuthenticatedUser();
                 policy.AddRequirements(new OrganizationRoleRequirement(ConnectorAuthorization.ManageRoles));
+            });
+
+            // ── Entity registry surface (Build Order Step 13, S13-6) ───────────────────
+            // The same shared requirement and explicit role sets; no rank arithmetic, no platform-role bypass.
+            options.AddPolicy(EntityAuthorization.ReadPolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationRoleRequirement(EntityAuthorization.ReadRoles));
+            });
+
+            options.AddPolicy(EntityAuthorization.ManagePolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.AddRequirements(new OrganizationRoleRequirement(EntityAuthorization.ManageRoles));
             });
 
             // Every endpoint requires an authenticated user unless it opts out with [AllowAnonymous].

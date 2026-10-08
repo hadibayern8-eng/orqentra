@@ -1336,7 +1336,7 @@ trigger is a guard nobody knows still works.
 
 ---
 
-## Entity registry authority, tenancy and privacy (Step 13 design 2026-10-05; NOT IMPLEMENTED)
+## Entity registry authority, tenancy and privacy (Step 13 design 2026-10-05; resolver S13-3 … S13-5 and API S13-6 IMPLEMENTED IN SOURCE, nothing live)
 
 Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and grants: `docs/04_DATABASE_SCHEMA.md` → "Step
 13". Nothing here is provisioned.
@@ -1530,3 +1530,30 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
 - **Documentation hygiene (2026-10-08).** Two accidental C0 control bytes in this file (VT and BS where `\vault` and
   `\bootstrap` had been decoded as escapes, in the Vault metadata-bootstrap command) were restored to the intended path
   `.\infra\docker\vault\bootstrap-local.ps1`; the file now contains no C0 control character other than TAB / LF / CR.
+
+### S13-6 — entity / proposal API security, as delivered (2026-10-08; disposable-proven, NOT deployed)
+
+- **RBAC.** `EntityRead` (admin, analyst) gates every read; `EntityManage` (admin) additionally gates approve / reject.
+  Explicit role sets on the shared `OrganizationRoleRequirement` (exact ordinal match; a missing role claim fails closed;
+  `platform_role=super_admin` is never a tenant bypass). Authorization precedes every lookup, so 401 / 403 say nothing
+  about any target. No IAM, token, claim, issuer, audience or service-principal change.
+- **Tenancy.** The organization is the validated token's `org` claim only; every operation is one transaction as the
+  literal `orqentra_api` with transaction-local `set_config('app.current_organization_id', ..., true)` first; FORCE RLS is
+  the boundary and `organization_id` predicates are defence in depth. No route, query parameter, body or cursor can name a
+  tenant: the cursor carries none, and a smuggled field is refused.
+- **Privacy-safe 404.** Unknown, foreign and impossible (malformed, `ent_proposed_*`) ids give one fixed 404 per resource
+  (`ENTITY_NOT_FOUND` / `ENTITY_PROPOSAL_NOT_FOUND`), byte-identical apart from the per-request meta; impossible ids never
+  reach the database. Errors never carry names, source ids, organization ids or database text; every database or audit
+  failure is the fixed 500 `INTERNAL_ERROR`.
+- **Data minimization.** Explicit DTOs; `subject_evidence_digest` and `evidence_fingerprint` are not granted to
+  `orqentra_api` at all; `subject_alias_id` is read only inside the approval transaction (the lock order) and never
+  returned; `founding_canonical_id` and alias row ids are never returned. Audit rows hold ids, counts, the score and the
+  request id only.
+- **Decision integrity.** Pending-only, row-locked, bodiless decisions: the caller can choose neither the survivor (the
+  proposal's target always survives) nor the reviewer (`reviewed_by` is the token's `sub`; a non-UUID subject is 401,
+  never a fake or system reviewer). Terminal history is immutable (API pending checks + the V044 transition guard, the
+  final authority). The API never uses the resolver-only `evidence_changed` supersede (permanent guard; the guard would
+  refuse it anyway). Merge and audit commit atomically or not at all.
+- **No new secret, grant, role or migration.** The API uses the existing `orqentra_api` login and the committed S13-2 entity
+  section; the disposable harness generates per-run passwords and passes connection strings only through the test child's
+  environment. Nothing live was contacted, deployed or activated.

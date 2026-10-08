@@ -254,13 +254,21 @@ Design must precede engineering for every new interface:
 
 ---
 
-## Entities page and merge review (Step 13 design 2026-10-05; implementation NOT STARTED)
+## Entities page and merge review (Step 13 design 2026-10-05; UI NOT STARTED — backend contract READY since S13-6)
 
 **Current reality:** `apps/web-dashboard/src/pages/EntitiesPage.tsx` is a `PlaceholderPage` (static columns Name / Type /
 Aliases / Source Systems / Risk Score / Last Event / Status, no data), routed at `ROUTES.ENTITIES`. There is no entity API
 client, no proposal UI and no graph view. Backend contract: `docs/05_API_SPEC.md` → "Step 13". Navigation visibility stays
 as specified above: **Analyst, Admin**. The backend `EntityRead` / `EntityManage` policies are the boundary; the UI only
 hides controls.
+
+**Backend READY for S13-7 (2026-10-08).** S13-6 implemented the five routes in `orqentra-api` (source only, disposable-proven,
+not deployed); the exact as-built wire contract, validation codes, cursor and error semantics are in `docs/05_API_SPEC.md` →
+"S13-6 — the contract as implemented". What the UI can rely on: list and proposal pages with an opaque `next_cursor`
+("Load more"); a `stale` flag on pending proposals (offer Reject only); a 409 `ENTITY_MERGE_CONFLICT` on any decision that
+lost a race or targets a no-longer-pending proposal (refresh and re-read); bodiless approve / reject; one fixed 404 for
+unknown, foreign and malformed ids. **No frontend was delivered by S13-6**: the page above is still the placeholder and is
+S13-7's to build, separately authorized.
 
 Smallest v1 page, in the existing Fluent admin-console idiom (the Connectors page patterns: table, side drawer,
 confirmation dialog, MessageBar):

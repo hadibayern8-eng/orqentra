@@ -1540,7 +1540,7 @@ refused). The disposable harnesses still pin their Flyway target below V043 or b
 | PII surfaces | the persisted fingerprint / digest columns and every log, API, Kafka, DLQ and audit output contain no raw or normalized name, `source_id`, `source_raw` or payload; no fingerprint or digest in any log line |
 | pg_trgm / Jaro-Winkler | candidate retrieval returns ≤ 50 rows, organization / type / active filtered, ordered `similarity DESC, id ASC`; the decision uses the Jaro-Winkler score (a fixture where trigram and Jaro-Winkler disagree across 0.75 / 0.92 decides by Jaro-Winkler); `confidence_score` equals the Jaro-Winkler score |
 | Output contract | no-entity path: `entities: []`, status and header absent; classify and enrich accept an absent status and an empty array (tolerance tests in both); `canonical_id` matches `^ent_<uuid>$`; no `unknown` type |
-| API (S13-6) | 401 unauthenticated; 403 for employee / manager / executive on reads and for analyst on approve / reject (for every id, real or invented); 404 cross-tenant byte-identical to unknown; malformed / `ent_proposed_*` id → 404; query validation (type / status enums, limit range, invalid cursor); pagination stable; approve moves aliases, retires the loser, re-points prior merges, supersedes sibling proposals; reject persists; two concurrent approvals → one 200 + one 409; approve of a stale / type-mismatched pair → 409; audit row in the same transaction (audit insert failure rolls the merge back); no name / source id in errors or audit |
+| API (S13-6) — **implemented and proved 2026-10-08, see "S13-6 — what was proven and how"** | 401 unauthenticated; 403 for employee / manager / executive on reads and for analyst on approve / reject (for every id, real or invented); 404 cross-tenant byte-identical to unknown; malformed / `ent_proposed_*` id → 404; query validation (type / status enums, limit range, invalid cursor); pagination stable; approve moves aliases, retires the loser, re-points prior merges, supersedes sibling proposals; reject persists; two concurrent approvals → one 200 + one 409; approve of a stale / type-mismatched pair → 409; audit row in the same transaction (audit insert failure rolls the merge back); no name / source id in errors or audit |
 | UI (S13-7) | list / detail / proposal queue render from fixtures; evidence shows score + band; Approve / Reject only for admin; double-submit sends one request; 409 → refresh message; keyboard open / close / focus return; responsive stacking; no organization id rendered or sent |
 | Browser | the existing Playwright / Chromium harness (AF-5-H1) with a synthetic entity world and the fail-closed network guard |
 | Multi-tenant | two organizations with identical source ids and names: no cross-org link, proposal, cache hit or API visibility |
@@ -2027,3 +2027,73 @@ not contacted; live container start times unchanged; V043 / V044 bytes unchanged
 
 **Superseded:** the implementation record's grant-verification row ("caught indirectly") is NOT AUTHORITATIVE. **Retained:**
 S13-3 corrected evidence 127 / 127 checks, 36 / 36 genuine mutations caught.
+### S13-6 — what was proven and how (2026-10-08; entity / proposal API, NOT deployed)
+
+**Rule for the slice:** the API is proved through the real host (routing, JWT validation, policies, controller, validation,
+the production repository) against disposable PostgreSQL at the frozen V044 as the literal restricted `orqentra_api`; the
+owner identity only seeds fixtures and reads back what was committed (including the columns the API is not granted); the
+race against the resolver uses the literal `orqentra_resolve` login. Real development is never contacted.
+
+| Gate | Proves |
+|---|---|
+| `tests/OrqentraApi.Tests/Entities/EntityEndpointTests.cs` (no database; a recording repository as the tripwire) | 401 on every route; 403 for employee / manager / executive and case-variant roles on every route, real or invented ids, with no lookup; `platform_role=super_admin` and a missing role claim fail closed; analyst reads but cannot decide; the reviewer is the token `sub` and the tenant the token `org` (query parameters ignored); a non-UUID `sub` is 401; `/v1/entities/proposals` is the proposal list; ten impossible entity ids and four impossible proposal ids give the unknown 404 byte-for-byte with no lookup; no PATCH / DELETE / create / merge / graph route; a decision body is 400 with no lookup; 409 mapping; every invalid query (enum, range, format, blank `q`, over-long `q`, cursor of the other list, a cursor smuggling an extra field) refused with the contract code and no lookup; normalized `q` and defaults reach the repository; the exact wire key sets; the PRODUCTION repository with an unreachable database is a fixed 500 on all five routes, never empty / 404 / database text |
+| `.../Entities/EntityRegistryCursorTests.cs` | exact round trip for both kinds; URL-safe, no tenant; 14 malformed / foreign / tampered cursors refused; proposal cursors require a canonical lowercase UUID |
+| `.../Entities/EntityApiGuardTests.cs` (permanent) | the policy names and exact role sets, registered in the host with the shared requirement; exactly the five routes with their policies (no `:guid`, nothing anonymous); no API source names `evidence_changed`, the alias evidence digest, the fingerprint or the resolver role; the repository's UPDATE statements are exactly the granted columns and it never inserts, deletes or alters; `subject_alias_id` appears once (the lock-order read) and nowhere in DTOs / controller; no cache, Kafka, Redis, graph or HTTP dependency; no connection string or credential in the module |
+| `.../Tenancy/EntityRegistryApiRlsTests.cs` (35 real-PostgreSQL cases, fixture `EntityRegistryRlsFixture.cs`) | the restricted role sees nothing without context; list tenant scoping (no query parameter widens it); type / status / normalized-substring filters with `%` and `_` literal; exact item fields; keyset pages complete, duplicate-free and ordered across `created_at` ties (ordinal ids); a cursor from another tenant's row selects only the caller's tenant; proposal pages; detail unknown vs foreign byte-identical 404 with no foreign text; detail fields with no digest / founding / alias id; merged entity as history plus late aliases under the survivor; the 200-alias cap with truncation; proposal summaries, the stale flag and no fingerprint / attribution values; status history and foreign invisibility; the whole merge (target survives, source retired, one-hop re-pointing with `merged_at` kept, aliases moved with founding identity and digest unchanged, both sibling directions superseded `entity_merged` without review metadata, unrelated and terminal rows byte-identical, org B untouched, exactly one ids-only audit row); a body refused with nothing changed and the reviewer from the token; retired and type-mismatched pairs 409 and still rejectable; rejection touching nothing but the review; six terminal × action combinations 409 with the whole org state byte-identical; unknown vs foreign decisions byte-identical 404; approve + approve, approve + reject and reject + reject released together from a held lock (exactly one 200, one 409, one audit, aliases and retirement once); the resolver's evidence-change supersede winning the race (approval 409, nothing merged) and losing it (resolver finds nothing pending; a direct update hits the V044 guard, 23514); an injected audit failure rolls back approve and reject completely as a safe 500; a wrong database password is a safe 500 on every route; the API role's 12 forbidden operations (digest / fingerprint reads, digest / founding / fingerprint writes, `evidence_changed`, DELETE ×3, TRUNCATE, INSERT, CREATE) each refused with 42501 |
+| `scripts/test-entity-api-harness.ps1` | the disposable cluster (fresh, loopback-only, per-run passwords), committed bootstraps, Flyway to V044, `orqentra_api` + the committed grant script unmodified (entity section applied), the resolver bootstrap + grants; suites run through `scripts/lib/bounded-process.ps1` (connection strings in the child environment only; an unknown exit is never success or a catch); role surfaces byte-identical before / after; V044 bytes; no V045 |
+
+**Results (2026-10-08):** control 119 / 119 (74 no-database + 35 real-PostgreSQL + 10 S13-2 guard), **0 skipped**.
+**Mutation matrix: 36 / 36 caught DIRECTLY**; a catch requires a known non-zero exit AND the mutation's named target test
+among the failures, so a compile failure or an unrelated failure never counts. Harness 107 / 107 checks; controls 119 / 119
+before and after; no unknown exit; every file restored byte-identically; the four environment mutations (`BYPASSRLS`)
+reverted with both role surfaces byte-identical.
+
+| Mutation | Caught directly by |
+|---|---|
+| EntityRead authorization removed | `ARoleOutsideEntityRead_Is403_OnEveryRoute_ForRealAndInventedIds_WithNoLookup` |
+| EntityManage authorization removed | `Analyst_ReadsEverything_ButCannotDecide` |
+| cross-tenant entity detail visible (BYPASSRLS + predicate removed) | `EntityDetail_UnknownAndForeign_AreTheSameFixed404` |
+| cross-tenant proposal visible (BYPASSRLS + predicate removed) | `ProposalList_StatusFilter_ShowsHistory_AndForeignProposalsAreInvisible` |
+| tenant context not established | `EntityList_IsTenantScoped_AndNoQueryParameterWidensIt` |
+| unknown vs malformed entity 404 differs | `AnImpossibleEntityId_IsTheUnknown404_WithoutALookup` |
+| unknown vs malformed proposal 404 differs | `AnImpossibleProposalId_IsTheUnknown404_WithoutALookup` |
+| subject_alias_id leaked | `ProposalList_CarriesSummariesAndTheStaleFlag_AndNeverTheFingerprintOrAttribution` |
+| evidence_fingerprint leaked | same (the column is not granted: the read fails) |
+| subject_evidence_digest leaked | `EntityDetail_ReturnsOnlyTheContractFields_AndNoEvidenceDigestOrFoundingIdentity` |
+| entity route accepts arbitrary text id | `AnImpossibleEntityId_IsTheUnknown404_WithoutALookup` |
+| proposals route captured by the dynamic route | `Proposals_IsTheProposalList_NeverAnEntityId` |
+| cursor page bound removed | `InvalidQueries_AreRefusedWithTheContractCodes_WithoutALookup` |
+| cursor tenant value trusted (smuggled fields accepted) | `ACursorFromTheOtherList_OrCarryingAnyExtraField_IsRefused` |
+| proposal terminal check removed (approve) | `ATerminalProposal_IsImmutable_Every409LeavesItByteIdentical` |
+| FOR UPDATE proposal lock removed | `TwoConcurrentDecisions_ExactlyOneWins_TheOtherIs409` |
+| target-survives rule reversed | `Approve_RunsTheWholeMergeTransaction_TargetSurvives_AndTouchesNothingElse` |
+| source aliases not moved | same |
+| founding_canonical_id changed during merge | same |
+| source canonical not retired | same |
+| merged_into_id wrong | same |
+| one-hop predecessor not re-pointed | same |
+| sibling obsolete proposal remains pending | same |
+| API uses evidence_changed | same |
+| rejected row later mutated (reject terminal check removed) | `ATerminalProposal_IsImmutable_Every409LeavesItByteIdentical` |
+| superseded row approved (both API checks removed; V044 guard final) | same |
+| reviewed_by accepted from the request (body accepted) | `ADecisionBody_Is400_AndNeverReachesTheRepository` |
+| audit removed | `Approve_RunsTheWholeMergeTransaction_TargetSurvives_AndTouchesNothingElse` |
+| audit failure still commits | `AnAuditFailure_RollsTheWholeDecisionBack_AndIsASafe500` |
+| approve / reject race permits two successes | `TwoConcurrentDecisions_ExactlyOneWins_TheOtherIs409` |
+| DB failure becomes 404 | `TheRealRepository_WithAnUnreachableDatabase_IsASafe500_NeverEmptyOr404` |
+| DB failure becomes an empty list | same |
+| raw PostgreSQL error returned | same |
+| V044 modified | `V044_IsFrozen_AndIsTheHighestMigration` |
+| V045 created | same |
+| live connection / config added | `TheEntityModule_CarriesNoConnectionStringOrCredential_AndConnectsOnlyThroughConfiguration` |
+
+**Regression (executed):** `-FullTenancy`: every real-PostgreSQL Tenancy suite on the same V044 database, 427 passed / 0
+failed / 38 skipped (Vault-gated). The first run failed one precondition only: `DeclarationReplacementRlsTests` pinned the
+database head to V042 / V043; it now also accepts V044 (which, like V043, grants the API nothing on the history table), and
+every privilege assertion is unchanged. The API aggregate (`dotnet test`, no database) 4449 passed / 0 failed / 503
+infrastructure-gated skips; its first run failed only the connector fixture gate, which now registers
+`EntityRegistryRlsFixture.cs` (one valid Odoo declaration). **Not executed:** the resolver suites (no resolver file
+changed), the frontend and browser suites (no frontend change), the IAM suites (no IAM change).
+
+**Retained evidence (unchanged):** S13-3 127 / 127 checks, 36 / 36 genuine mutations; S13-5 240 / 240 checks, 28 / 28
+mutations with the direct `GRANT_DRIFT` catch.

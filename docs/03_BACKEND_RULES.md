@@ -588,8 +588,10 @@ Nothing is deployed: the running real-development resolver still RUNS the placeh
 `scripts/resolve-runtime.ps1` and `infra/docker/docker-compose.resolve-db.yml` exist and are proved on disposable
 infrastructure only; no real credential was created and nothing was activated (record: "S13-5 — resolver credential +
 runtime tooling, as delivered").
-Everything else here is still unimplemented: `EntitiesController`
-still returns 501, `EntitiesPage` is still a placeholder. **V044 exists in source since S13-2 (2026-10-06; frozen SHA-256 `e85b76e6…167c`, NOT applied to real development)**, and `orqentra_resolve` is bootstrap / grant tooling only (not provisioned, no credential). **Dependency-graph bootstrapping is
+**S13-6 (entity / proposal API) is DONE + PUSHED (2026-10-08)**: the five frozen `/v1/entities` routes are IMPLEMENTED IN
+SOURCE and DISPOSABLE-PROVEN as the literal `orqentra_api` over the frozen V044 / S13-2 grant surface; NOT DEPLOYED (record:
+"S13-6 — entity / proposal API, as delivered"). *(Superseded: "`EntitiesController` still returns 501".)*
+Everything else here is still unimplemented: `EntitiesPage` is still a placeholder (S13-7). **V044 exists in source since S13-2 (2026-10-06; frozen SHA-256 `e85b76e6…167c`, NOT applied to real development)**, and `orqentra_resolve` is bootstrap / grant tooling only (not provisioned, no credential). **Dependency-graph bootstrapping is
 DEFERRED until the Step 12 graph engine (PostgreSQL+AGE / Neo4j) exists**: no graph engine is provisioned and
 `services/orqentra-graph` holds a README only. Schema detail is in `docs/04_DATABASE_SCHEMA.md`, routes in
 `docs/05_API_SPEC.md`, UX in `docs/07_UI_UX_SPEC.md`, authority / privacy in `docs/08_SECURITY_RULES.md`, and tests in
@@ -1254,7 +1256,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-3** resolver registry core (NOT MOUNTED) — **DONE + PUSHED 2026-10-07** | carrier reader, normalizer, Jaro-Winkler, decision core, `PgEntityRegistry` as `orqentra_resolve` | S13-2 | new resolve modules behind a permanent not-mounted guard | unit + disposable-PostgreSQL tests, threshold / tie / concurrency proofs |
 | **S13-4** resolver mount (source) — **DONE + PUSHED 2026-10-07** (activation gate checked in OFF) | wire into `ResolutionService`; mandatory `POSTGRES_*` (literal `orqentra_resolve`); startup posture check; output contract; classify / enrich tolerance | S13-3 | resolve (+ classify / enrich interface optionality) | disposable Kafka + Redis + PostgreSQL harness: redelivery, ambiguous publish, outages, concurrent workers |
 | **S13-5** resolver credential + runtime tooling — **DONE + VERIFIED** (pushed 2026-10-07; verification closeout 2026-10-08; disposable-proven; not provisioned or activated live) | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
-| **S13-6** entity / proposal API | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
+| **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
 | **S13-9** real-development cutover | preflight (read only), then execution | S13-8; separate authorization | operational | gates in "Live cutover" below |
@@ -1427,6 +1429,34 @@ Exit codes, gate logic, the matrix source and every other behaviour are unchange
 unchanged (its preflight forwards the verify-role child's line, token included). Callers and harnesses identify a
 gate refusal by a KNOWN non-zero exit AND the class token — never by verification prose, which success output also
 contains.
+### S13-6 — entity / proposal API, as delivered (2026-10-08; disposable-proven, NOT deployed)
+
+**Scope:** exactly the five frozen routes (docs/05 → "Step 13", including "S13-6 — the contract as implemented"). No PATCH,
+create, delete, manual alias, manual merge, graph or provisioning route. No IAM, token, claim, migration, grant, resolver,
+connector or frontend change.
+
+| Piece | Behaviour |
+|---|---|
+| `Auth/EntityAuthorizationPolicies.cs` + registration | `EntityRead` (admin, analyst) and `EntityManage` (admin) over the V028 vocabulary, on the existing `OrganizationRoleRequirement` / handler; no rank arithmetic; `platform_role` never a bypass |
+| `Controllers/EntitiesController.cs` | class-level `EntityRead`, approve / reject also `EntityManage`; tenant from `org`, reviewer from `sub` (canonical UUID or 401); raw query validation (docs/05 codes); impossible ids → the unknown 404 with no lookup; decisions are bodiless (a body is 400) |
+| `Entities/EntityRegistryContracts.cs` | id formats, the closed vocabularies, paging bounds, minimized read models (no digest, fingerprint, attribution or founding identity), the repository interface, decision outcomes |
+| `Entities/EntityRegistryCursor.cs` | the opaque versioned keyset cursor: `(created_at, id)`, kind-bound, no organization, unknown members refused |
+| `Entities/PostgresEntityRegistryRepository.cs` | every operation one transaction as `orqentra_api` with `set_config('app.current_organization_id', org, true)` first (reads `READ ONLY`); RLS is the boundary, `organization_id` predicates are defence in depth; the approve / reject transactions exactly as docs/05 records (D-S13-8 / D-S13-17.9 lock order, one post-lock decision timestamp, target survives, one-hop re-pointing, sibling `entity_merged` supersession, 40P01 / 40001 → Conflict); no cache, Kafka or Redis |
+| `Entities/EntityMergeAuditWriter.cs` | `entity.merge_proposal.approved` / `.rejected` audit rows inside the decision transaction (fail closed by construction): ids, counts, score, request id; never names, source ids, payload, digest or fingerprint |
+| `Entities/Dto/EntityResponses.cs` | explicit public DTOs mapped field by field |
+
+**API / resolver authority separation (unchanged, proved):** the API's only proposal writes are pending → approved,
+pending → rejected and pending → superseded (`entity_merged`); no API source names `evidence_changed`, the alias evidence
+digest or the proposal fingerprint (permanent guard). The V044 transition guard stays the independent final authority
+(proved: with both API checks removed, a terminal proposal still cannot be approved).
+
+**Not changed:** V044 (frozen `e85b76e6…167c`, source only, NOT applied live), no V045, the S13-2 grant scripts, the
+resolver (S13-3 / S13-4 algorithms, cache, Kafka, activation) and its S13-5 tooling, Odoo, Business Central, Scheduler
+Identity, Polling, the frontend. Cache invalidation is not owned here: the S13-4 resolver confirms cached canonical
+liveness against PostgreSQL, so an approved merge is honoured without a cache delete. Stored events are never rewritten.
+
+**Recorded for S13-7 / S13-9:** S13-7 builds the merge-review UI against this contract. Deployment of the API build belongs
+to S13-9 (after V044 and the grants are applied live).
 
 ### Live cutover (S13-9, later, separately authorized)
 
