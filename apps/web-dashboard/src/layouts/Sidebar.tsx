@@ -2,6 +2,7 @@ import { makeStyles } from '@fluentui/react-components';
 import { Link, useLocation } from 'react-router-dom';
 import { navigationGroups } from '@/data/placeholderNavigation';
 import { useAuth } from '@/context/AuthContext';
+import { entityPermissionsForRole } from '@/auth/entityPermissions';
 import { orqentraColors, sidebarWidth, topBarHeight } from '@/theme/tokens';
 import type { NavItem } from '@/types/navigation';
 
@@ -139,7 +140,9 @@ export function Sidebar({ collapsed }: SidebarProps) {
    * platform_role claim does.
    */
   const canSee = (item: NavItem): boolean =>
-    !item.platformOnly || user?.platformRole === 'super_admin';
+    (!item.platformOnly || user?.platformRole === 'super_admin') &&
+    // EntityRead (admin, analyst) from the ORGANIZATION role only; same UX-not-security rule as above.
+    (!item.entityRead || entityPermissionsForRole(user?.role).canRead);
 
   function isActive(path: string) {
     return path === '/' ? location.pathname === '/' : location.pathname.startsWith(path);

@@ -1541,7 +1541,7 @@ refused). The disposable harnesses still pin their Flyway target below V043 or b
 | pg_trgm / Jaro-Winkler | candidate retrieval returns ≤ 50 rows, organization / type / active filtered, ordered `similarity DESC, id ASC`; the decision uses the Jaro-Winkler score (a fixture where trigram and Jaro-Winkler disagree across 0.75 / 0.92 decides by Jaro-Winkler); `confidence_score` equals the Jaro-Winkler score |
 | Output contract | no-entity path: `entities: []`, status and header absent; classify and enrich accept an absent status and an empty array (tolerance tests in both); `canonical_id` matches `^ent_<uuid>$`; no `unknown` type |
 | API (S13-6) — **implemented and proved 2026-10-08, see "S13-6 — what was proven and how"** | 401 unauthenticated; 403 for employee / manager / executive on reads and for analyst on approve / reject (for every id, real or invented); 404 cross-tenant byte-identical to unknown; malformed / `ent_proposed_*` id → 404; query validation (type / status enums, limit range, invalid cursor); pagination stable; approve moves aliases, retires the loser, re-points prior merges, supersedes sibling proposals; reject persists; two concurrent approvals → one 200 + one 409; approve of a stale / type-mismatched pair → 409; audit row in the same transaction (audit insert failure rolls the merge back); no name / source id in errors or audit |
-| UI (S13-7) | list / detail / proposal queue render from fixtures; evidence shows score + band; Approve / Reject only for admin; double-submit sends one request; 409 → refresh message; keyboard open / close / focus return; responsive stacking; no organization id rendered or sent |
+| UI (S13-7) — **implemented and proved 2026-10-09, see "S13-7 — what was proven and how"** | list / detail / proposal queue render from fixtures; evidence shows score + band; Approve / Reject only for admin; double-submit sends one request; 409 → refresh message; keyboard open / close / focus return; responsive stacking; no organization id rendered or sent |
 | Browser | the existing Playwright / Chromium harness (AF-5-H1) with a synthetic entity world and the fail-closed network guard |
 | Multi-tenant | two organizations with identical source ids and names: no cross-org link, proposal, cache hit or API visibility |
 
@@ -2097,3 +2097,82 @@ changed), the frontend and browser suites (no frontend change), the IAM suites (
 
 **Retained evidence (unchanged):** S13-3 127 / 127 checks, 36 / 36 genuine mutations; S13-5 240 / 240 checks, 28 / 28
 mutations with the direct `GRANT_DRIFT` catch.
+
+### S13-7 — what was proven and how (2026-10-09; Entities / Merge Review UI, frontend only, NOT deployed)
+
+**Rule for the slice:** frontend proof only. Vitest (jsdom) drives the page against a mocked entity client; Playwright
+drives real Chromium against the existing fail-closed mocked network (`browser/harness.ts`) with a synthetic, stateful
+`browser/entityWorld.ts` behind the five S13-6 routes. No API, IAM, PostgreSQL, resolver, Kafka, Redis or Vault is
+started or contacted; the real cross-service proof is S13-8's. Mocked responses deliberately carry sentinel values for
+`evidence_fingerprint`, `subject_evidence_digest`, `subject_alias_id` and a connector secret, and the tests prove none of
+them reaches the DOM, the console or browser storage.
+
+| Gate | Proves |
+|---|---|
+| `src/__tests__/pages/EntitiesPage.test.tsx` (44) | roles: manager / executive / employee / unknown get a no-access state and no request; analyst reads list + queue with no actions; admin gets both actions. List: default `status=active`, safe columns, frozen type vocabulary, server-side `q` (debounced), Clear filters, verbatim opaque cursor, de-duplicated append, no total, filter change discards pages + cursor, late answers dropped, separate empty states, safe list / load-more errors. Detail: aliases, no sentinel, truncation copy, merged history + explicit survivor + Back, neutral 404, Retry. Queue: pending default, direction / survivor / score + band / origin, read-only approved / rejected / superseded (reason copy), terminal row in the pending list stays read-only, stale → Reject only, empty states, safe error. Approve / reject: direction copy, Cancel sends nothing and precedes confirm, one request under triple click, not optimistic, success re-reads (approve also re-reads entities; reject does not), 409 / 404 re-read with their messages, 5xx / network / 403 keep the dialog and the proposal |
+| `src/__tests__/services/entitiesApi.test.ts` (12) | paths and parameters (no organization id, cursor verbatim), envelope unwrapping without a total, error = status + stable code only (never server text), bodiless POST with no `Content-Type`, 409 typed, network failure propagates |
+| `src/__tests__/auth/entityPermissions.test.ts` (16) | EntityRead = admin, analyst; EntityManage = admin; whole V028 vocabulary; fail closed on case / whitespace / unknown / `super_admin` |
+| `src/__tests__/layouts/EntitiesNavigation.test.tsx` (10) | sidebar + global-search shortcut offered only to admin / analyst; a platform operator who is an organization employee is not |
+| `src/__tests__/entities/entityContractGuard.test.ts` (11, permanent) | no internal field name in any entity source; the public types carry exactly the S13-6 fields; the client has exactly the five routes, GET + bodiless POST, five exported methods; no other module calls `/v1/entities`; no cursor decoding; no storage / console / cookie / beacon; no matching algorithm or entity-edit method; no graph file, component or library and an unchanged dependency list; the S13-6 controller and DTO file hashes pinned; V043 / V044 hashes pinned and V044 the highest migration |
+| `browser/entities.pw.ts` (23 x desktop 1440x900 + tablet 1024x768 = 46) | admin / analyst nav + functional page; manager / executive / employee: no nav, no-access page, zero entity requests; mouse and keyboard-only (Tab, Enter, Space, Escape) detail with settled focus return; merged history → survivor → Back; Load more + no total + filter reset; `q` search; analyst read-only across all statuses; admin direction-safe actions and read-only history; approve dialog title / survivor copy, initial focus on Cancel, focus trap, Escape and Cancel focus return, no POST; approve success under a held response (one bodiless POST despite click + forced click + Enter, still pending in flight, removed after the re-read, focus on the next proposal, entity list re-read, approved history read-only); 409 / 5xx / network / 404; reject cancel focus, double-click one POST, history; reject 409; stale Reject-only; side-by-side on desktop vs stacked on tablet with hittable actions and no horizontal overflow; sentinel absence; the harness refuses and records an invented graph route and an outside host; `expectCleanModalHistory` (never two dialogs, focus never outside an open modal or on BODY) after every test; zero unexpected requests (fixture teardown) |
+| `scripts/test-entity-ui-mutation-harness.ps1` | controls before / after, then each mutation applied (find text exactly once), ONE runner, CAUGHT only with a known non-zero exit AND the named target test failed; byte-identical restore verified by SHA-256; created files removed and verified |
+
+**Harness change:** `browser/harness.ts` gained `MockReply.abort` — an explicit, recorded network failure for a request the
+test registered (the network-failure proofs). Unregistered requests are still aborted, recorded and fail the test.
+
+**Results (2026-10-09):** S13-7 Vitest 93 / 93 (5 files); S13-7 Playwright 46 / 46. **Mutation matrix:** **32 / 32 caught DIRECTLY** (a catch requires a known non-zero exit AND the named target test among the failures; harness 73 / 73 checks; controls 93 Vitest + 46 Playwright green before and after; no unknown or timed-out child exit; every file restored byte-identically, created files removed and verified)
+
+| Mutation | Caught directly by |
+|---|---|
+| Entities nav visible to an unauthorized role | `EntitiesNavigation` › manager does not see Entities in the sidebar |
+| Entities global-search shortcut offered to an unauthorized role | `EntitiesNavigation` › global search … to manager: false |
+| unauthorized role gets the functional page | `EntitiesPage` › manager gets no functional entity surface and no request |
+| analyst receives approve button | `EntitiesPage` › analyst reads the list and the queue, with no approve / reject controls |
+| admin approve button removed | `EntitiesPage` › admin gets Approve and Reject on every pending proposal |
+| stale proposal offers Approve | `EntitiesPage` › a stale pending proposal offers Reject only |
+| terminal proposal receives action controls | `EntitiesPage` › approved history is read-only |
+| source / target swapped (alphabetical UI sort) | `EntitiesPage` › defaults to pending and shows direction, survivor, … |
+| target-survives copy removed | `EntitiesPage` › approve states the direction and the survivor explicitly |
+| approve optimistic before response | `EntitiesPage` › approve one request only, nothing final until the server answers |
+| reject optimistic before response | `EntitiesPage` › reject one request, not optimistic, then a re-read |
+| double click sends two POSTs (guard + busy removed) | `EntitiesPage` › approve one request only, … |
+| approve sends a request body | `entitiesApi` › decisions approve is one bodiless POST to its route |
+| 409 treated as successful merge | `EntitiesPage` › approve 409 refreshes … and is not a success |
+| 409 leaves stale actions active (no re-read) | `EntitiesPage` › 409 with a still-stale client row: … stale actions are gone |
+| 5xx removes proposal | `EntitiesPage` › approve 5xx keeps the dialog and the proposal unchanged |
+| network failure marks proposal terminal | `EntitiesPage` › approve network keeps the dialog and the proposal unchanged |
+| proposal history hidden entirely | `EntitiesPage` › approved history is read-only |
+| internal fingerprint rendered (dynamic key, evades the static guard) | `EntitiesPage` › defaults to pending … (sentinel absent) |
+| subject_alias_id added to the public type | `entityContractGuard` › the public types carry exactly the S13-6 fields |
+| subject_evidence_digest rendered (dynamic key) | `EntitiesPage` › detail opens from the row, renders aliases and never an internal field |
+| entity cursor decoded / trusted | `EntitiesPage` › Load more sends the opaque cursor verbatim … |
+| page count shown as total | `EntitiesPage` › Load more … shows no total |
+| filter change keeps stale cursor pages | `EntitiesPage` › a filter change discards loaded pages and the old cursor |
+| detail drawer close loses focus | Playwright › entity list → detail (mouse) → aliases → close returns focus to the row |
+| confirmation cancel loses focus | Playwright › approve dialog: … Escape and Cancel return focus, no request |
+| tablet hides proposal actions | Playwright [tablet] › layout: … actions and rows stay reachable |
+| browser mock silently answers unexpected network | Playwright › harness: an unregistered request … is refused and recorded |
+| graph UI added | `entityContractGuard` › no graph UI |
+| backend / API production changed | `entityContractGuard` › the S13-6 backend contract the UI consumes is unchanged |
+| V044 modified | `entityContractGuard` › V043 and V044 are frozen and V045 does not exist |
+| V045 created | same |
+
+**Harness defects found and fixed during the proof (recorded, not hidden):** the first full run reported 30 / 32. Two
+focus mutations replaced a whole `if` line and orphaned its `else` (a syntax error, so every test failed; the harness
+correctly refused to count it); the tablet target was matched with PowerShell `-like`, which reads `[chromium-tablet]` as
+a wildcard class; and the Playwright JSON was read as ANSI, mangling `→` in a test name. After the fixes (valid mutation
+text, literal `.Contains`, UTF-8 report decoding) the authoritative full rerun is the 32 / 32 above.
+
+**Regression (executed):** Vitest aggregate (known-hanging `GlobalSearch.test.tsx` excluded, per the standing convention)
+**914 / 914 in 54 files**; the clean baseline at `7e1f792` is 821 / 821 in 49 files, so S13-7 adds exactly 93 tests and
+changes no existing outcome. `GlobalSearch.test.tsx` still hangs, identically at the baseline and with S13-7 (both killed
+at the 150 s bound; S13-7 touched `useGlobalSearch.ts`, whose new role filter is covered by `EntitiesNavigation.test.tsx`).
+Full Playwright suite (all `*.pw.ts`, both projects) **78 / 78**. `tsc --noEmit`: the same 9 pre-existing errors as the
+baseline (`TopCommandBar.test.tsx` x6, `GlobalSearchBox.tsx`, `OdooActionRow.tsx`, `EventsPage.tsx`), none in S13-7 code;
+`pnpm build` (`tsc && vite build`) therefore fails at the baseline and now for the same reasons; `vite build` alone
+succeeds. **Not executed:** the S13-6 PostgreSQL harness and any backend / resolver suite — no backend, resolver,
+connector, migration or grant file changed (the contract guard pins the consumed controller and DTO files).
+
+**Retained evidence (unchanged):** S13-6 API aggregate 4449 / 0 failed / 503 infrastructure-gated skips; V044 Tenancy 427 /
+0 / 38 Vault-gated skips; mutation 36 / 36, harness 107 / 107, controls 119 / 119 before and after. S13-3 127 / 127 checks,
+36 / 36 mutations; S13-5 240 / 240 checks, 28 / 28 mutations with the direct `GRANT_DRIFT` catch.

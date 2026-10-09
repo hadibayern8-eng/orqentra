@@ -3,6 +3,8 @@ import type { OrqentraEvent } from '@/types/event';
 import { fetchEvents } from '@/services/eventsApi';
 import { ROUTES } from '@/app/routes';
 import { useOrganization } from '@/context/OrganizationContext';
+import { useAuth } from '@/context/AuthContext';
+import { entityPermissionsForRole } from '@/auth/entityPermissions';
 
 export interface NavResult {
   label: string;
@@ -38,6 +40,9 @@ export interface GlobalSearchState {
 
 export function useGlobalSearch(): GlobalSearchState {
   const { organization }           = useOrganization();
+  const { user }                   = useAuth();
+  // The Entities shortcut follows the sidebar: offered only to EntityRead roles (UX; the API is the authority).
+  const canReadEntities            = entityPermissionsForRole(user?.role).canRead;
   const [query, setQueryState]     = useState('');
   const [isOpen, setIsOpen]        = useState(false);
   const [eventResults, setEvents]  = useState<OrqentraEvent[]>([]);
@@ -46,7 +51,8 @@ export function useGlobalSearch(): GlobalSearchState {
 
   const navResults = query.trim().length > 0
     ? ALL_NAV_ITEMS.filter(item =>
-        item.label.toLowerCase().includes(query.toLowerCase()),
+        item.label.toLowerCase().includes(query.toLowerCase()) &&
+        (item.path !== ROUTES.ENTITIES || canReadEntities),
       )
     : [];
 

@@ -254,11 +254,12 @@ Design must precede engineering for every new interface:
 
 ---
 
-## Entities page and merge review (Step 13 design 2026-10-05; UI NOT STARTED — backend contract READY since S13-6)
+## Entities page and merge review (Step 13 design 2026-10-05; IMPLEMENTED IN SOURCE by S13-7 2026-10-09 — not deployed)
 
-**Current reality:** `apps/web-dashboard/src/pages/EntitiesPage.tsx` is a `PlaceholderPage` (static columns Name / Type /
-Aliases / Source Systems / Risk Score / Last Event / Status, no data), routed at `ROUTES.ENTITIES`. There is no entity API
-client, no proposal UI and no graph view. Backend contract: `docs/05_API_SPEC.md` → "Step 13". Navigation visibility stays
+**S13-7 — MERGE REVIEW UI: DONE + PUSHED (2026-10-09; implemented in source, mocked-network browser-proven, NOT
+deployed).** The placeholder is replaced; the as-built record is "S13-7 — as delivered" at the end of this section.
+*(Superseded 2026-10-09: "`EntitiesPage.tsx` is a `PlaceholderPage` … there is no entity API client, no proposal UI".)*
+There is still no graph view. Backend contract: `docs/05_API_SPEC.md` → "Step 13". Navigation visibility stays
 as specified above: **Analyst, Admin**. The backend `EntityRead` / `EntityManage` policies are the boundary; the UI only
 hides controls.
 
@@ -267,8 +268,7 @@ not deployed); the exact as-built wire contract, validation codes, cursor and er
 "S13-6 — the contract as implemented". What the UI can rely on: list and proposal pages with an opaque `next_cursor`
 ("Load more"); a `stale` flag on pending proposals (offer Reject only); a 409 `ENTITY_MERGE_CONFLICT` on any decision that
 lost a race or targets a no-longer-pending proposal (refresh and re-read); bodiless approve / reject; one fixed 404 for
-unknown, foreign and malformed ids. **No frontend was delivered by S13-6**: the page above is still the placeholder and is
-S13-7's to build, separately authorized.
+unknown, foreign and malformed ids. No frontend was delivered by S13-6; S13-7 built it (below).
 
 Smallest v1 page, in the existing Fluent admin-console idiom (the Connectors page patterns: table, side drawer,
 confirmation dialog, MessageBar):
@@ -318,3 +318,65 @@ confirmation dialog, MessageBar):
 - **Cross-tenant:** the UI never shows or sends an organization id. Everything comes from tenant-scoped endpoints.
 
 **Graph visualization: NOT in Step 13 v1.** It waits for the Step 12 graph engine and the deferred graph slice.
+
+### S13-7 — as delivered (2026-10-09; frontend only, NOT deployed)
+
+**Files** (all under `apps/web-dashboard/src`): `pages/EntitiesPage.tsx` (replaces the placeholder at `ROUTES.ENTITIES`);
+`components/entities/` — `EntityRegistry.tsx` (filters, list, Load more, drawer host), `EntityDetailDrawer.tsx` (on the
+existing `DetailDrawer`), `MergeReviewQueue.tsx` (status tabs, proposal cards, post-decision refresh and focus),
+`ProposalDecisionDialog.tsx` (the one approve / reject confirmation), `EntityBadges.tsx`, `entityFormat.ts`;
+`services/entitiesApi.ts` (exactly the five S13-6 routes); `hooks/useEntities.ts` (cursor lists + detail, the dashboard's
+existing state / effect / `reload` idiom — there is no React Query in this app); `types/entity.ts`;
+`auth/entityPermissions.ts` + `hooks/useEntityPermissions.ts`.
+
+**Page shape.** One page, two Fluent tabs: **Entities** (default) and **Merge review**. Both panels stay mounted, so filters
+and loaded pages survive switching. No new top-level navigation item, no proposal route (no proposal-detail API exists), no
+URL state beyond the route.
+
+**Roles (UX only; `EntityRead` / `EntityManage` are the authority).** `auth/entityPermissions.ts` mirrors the S13-6 sets
+exactly (read = admin, analyst; manage = admin; exact membership, no rank arithmetic, `platform_role` never participates,
+fail closed). The sidebar item carries `entityRead: true` and the global-search Entities shortcut follows the same rule, so
+manager / executive / employee are not offered the surface. A direct visit by such a role renders a no-access empty state
+and makes **no** entity request. Analysts see the list, detail, queue and history with **no** action controls (absent, not
+disabled); admins additionally get Approve / Reject on server-`pending` rows only.
+
+**Entity list.** Columns Name / Type / Status / Aliases / Source systems / Created (no risk or last-event placeholders).
+Filters are only the frozen `type` (the seven-value vocabulary + "All types"), `status` (Active default / Merged) and the
+server-side `q` search (300 ms debounce as in global search, Enter submits, max 100 chars); "Clear filters" resets. A
+filter or search change discards every loaded page and the cursor; a generation guard drops late answers; appended pages
+are de-duplicated by id. The cursor is sent back verbatim and never decoded. **No total is shown**: the summary reads
+"N loaded · more entities are available" while a next cursor exists, and "N entities" only once the list is exhausted.
+Each row's name is a real button (Tab, Enter, Space). Separate empty states for an empty registry and an empty filter
+result; a safe error MessageBar shows a fixed sentence plus the backend error code only; a Load-more failure keeps the
+loaded rows.
+
+**Detail drawer.** `GET /v1/entities/{id}` only. Name, type, status badge, created, alias count, pending-proposal count,
+canonical id (monospace, secondary), and for a merged entity a "Merged" MessageBar, the `merged_into_id`, and an explicit
+**Open surviving entity** action (with **Back to previous entity**) — a merged entity is never silently replaced by its
+survivor. Alias table: source (label + short connector id), model, source record id, link method (Created / Auto-linked),
+confidence, linked at; `aliases_truncated` shows "Showing the first N of M aliases". 404 is one neutral "Entity not
+available" message (unknown and foreign are indistinguishable); other failures offer Retry. Closing returns focus to the
+row control that opened it (or the list heading if that row is gone).
+
+**Merge review.** Status tabs Pending (default) / Approved / Rejected / Superseded. Each proposal is a card: heading
+"Merge proposal: "{source}" into "{target}"", status badge, "Name similarity 0.87 (review band 0.75–0.92)" (the frozen band
+as explanation only; the browser computes nothing), origin ("Proposed when the entity was first seen" / "Re-proposed after a
+source-name change"), proposed time, then **SOURCE · will be merged → will be merged into → TARGET · survives** from the
+server's `source` / `target` fields (never sorted). The comparison is side by side at a viewport ≥ 1280 px and stacks source
+above target (arrow turned down) below that. History rows show "Approved … remains the canonical entity", "Rejected … kept
+separate", "Replaced — source details changed" (`evidence_changed`) or "Closed — one entity was merged elsewhere"
+(`entity_merged`). A stale pending proposal shows "Merged since proposed" and offers Reject only. No "AI" language.
+
+**Decisions.** One `ProposalDecisionDialog`: approve copy names direction and survivor ("Merge "{source}" into
+"{target}"?", ""{target}" will remain the canonical entity and keep its ID …", primary "Merge into "{target}""); reject copy
+says neither entity nor any alias changes. Cancel is first, so initial focus is safe. An in-flight ref plus
+`disabledFocusable` make a double submit impossible; Escape / backdrop cannot close mid-request; the POST is bodiless.
+Nothing is optimistic: the card stays `pending` until the server answers. Success → MessageBar + re-read of the queue (and,
+for approve, the entity list); 409 → "This proposal is no longer pending. The list has been refreshed." + re-read; 404 →
+"no longer available" + re-read; 5xx / network / 403 → the dialog stays open with a safe error, the proposal unchanged, no
+automatic retry. After a decision, focus goes to the card now at the decided position (next, else previous), else the
+"Merge proposals" heading — never BODY.
+
+**Deferred (not built, recorded honestly):** the "Previously reviewed" link from a re-proposed pair to its earlier history —
+there is no pair-history route, and scanning every history page in the browser is not acceptable; the origin label is
+shown instead. No graph view, no entity create / edit / delete, no manual alias or merge control.

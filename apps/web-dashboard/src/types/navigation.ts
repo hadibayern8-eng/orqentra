@@ -37,6 +37,11 @@ export interface NavItem {
    * 403 regardless of what the navigation chooses to render.
    */
   platformOnly?: boolean;
+  /**
+   * If true, the item is hidden unless the user's ORGANIZATION role satisfies EntityRead (admin, analyst — see
+   * `auth/entityPermissions.ts`). UX only: the API's EntityRead policy answers 403 regardless.
+   */
+  entityRead?: boolean;
 }
 
 export interface NavGroup {

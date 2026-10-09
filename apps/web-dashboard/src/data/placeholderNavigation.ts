@@ -53,7 +53,7 @@ export const navigationGroups: NavGroup[] = [
     id: 'management',
     label: 'Management',
     items: [
-      { id: 'entities', label: 'Entities', path: '/entities', icon: OrganizationRegular },
+      { id: 'entities', label: 'Entities', path: '/entities', icon: OrganizationRegular, entityRead: true },
       { id: 'connectors', label: 'Connectors', path: '/connectors', icon: PlugConnectedRegular },
       { id: 'alerts', label: 'Alerts', path: '/alerts', icon: AlertRegular },
     ],

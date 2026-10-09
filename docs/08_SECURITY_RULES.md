@@ -1336,7 +1336,7 @@ trigger is a guard nobody knows still works.
 
 ---
 
-## Entity registry authority, tenancy and privacy (Step 13 design 2026-10-05; resolver S13-3 … S13-5 and API S13-6 IMPLEMENTED IN SOURCE, nothing live)
+## Entity registry authority, tenancy and privacy (Step 13 design 2026-10-05; resolver S13-3 … S13-5, API S13-6 and UI S13-7 IMPLEMENTED IN SOURCE, nothing live)
 
 Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and grants: `docs/04_DATABASE_SCHEMA.md` → "Step
 13". Nothing here is provisioned.
@@ -1557,3 +1557,21 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
 - **No new secret, grant, role or migration.** The API uses the existing `orqentra_api` login and the committed S13-2 entity
   section; the disposable harness generates per-run passwords and passes connection strings only through the test child's
   environment. Nothing live was contacted, deployed or activated.
+
+### S13-7 — merge review UI privacy boundary, as delivered (2026-10-09; frontend only, NOT deployed)
+
+- **The browser has no model for internal evidence.** `src/types/entity.ts` carries exactly the S13-6 DTO fields; no
+  frontend type, component, log or storage names `evidence_fingerprint`, `subject_evidence_digest`, `subject_alias_id` or the
+  founding canonical id (permanent static guard `entityContractGuard.test.ts`). Browser tests feed sentinel values for all
+  of them plus a connector secret and prove none reaches the DOM, the console, `localStorage` or `sessionStorage`.
+- **Role gating is UX, never authority.** `auth/entityPermissions.ts` mirrors EntityRead (admin, analyst) / EntityManage
+  (admin) by exact membership, fails closed and ignores `platform_role`. Other roles get no navigation, no functional page
+  and no request; analysts get no action controls (absent, not disabled). The API remains the boundary.
+- **No tenant data in the client's requests or URLs.** No organization parameter is ever sent; filters are the only query
+  values; the cursor is opaque, sent back verbatim and never decoded; proposal ids appear only in the decision POST path.
+  Nothing is written to browser storage.
+- **Decisions are bodiless and never optimistic.** Approve / reject send no body; nothing is finalized on screen before the
+  server confirms; 409 / 404 re-read; 5xx / network leave everything unchanged with no automatic retry. Error UI shows fixed
+  copy plus the backend error code only, never server message text.
+- **No new secret, route, grant or migration.** Browser proofs run on the fail-closed mocked network only (unexpected
+  requests fail the test); nothing live was contacted, deployed or restarted.

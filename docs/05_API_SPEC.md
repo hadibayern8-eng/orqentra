@@ -465,7 +465,7 @@ API Gateway (Kong)
 
 ## Step 13 — Entity registry API contract (design 2026-10-05; IMPLEMENTED S13-6 2026-10-08)
 
-**Current reality (S13-6, 2026-10-08): IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, NOT DEPLOYED.**
+**Current reality (S13-6, 2026-10-08): IMPLEMENTED IN SOURCE, DISPOSABLE-PROVEN, NOT DEPLOYED.** *(Frontend consumer, S13-7 2026-10-09: the web dashboard's `src/services/entitiesApi.ts` consumes exactly these five routes — GET lists with `type` / `status` / `q` / `limit=50` / verbatim `cursor`, GET detail, bodiless approve / reject POSTs — and relies on `total: null` (it never shows a total), the 409 `ENTITY_MERGE_CONFLICT` re-read and the single 404. The contract is unchanged.)*
 `Controllers/EntitiesController.cs` (class-level `EntityRead`; approve / reject additionally `EntityManage`) serves exactly
 the five routes below through `Entities/PostgresEntityRegistryRepository.cs` as `orqentra_api` under RLS, with explicit DTOs
 (`Entities/Dto/EntityResponses.cs`), the opaque cursor (`Entities/EntityRegistryCursor.cs`) and the in-transaction audit

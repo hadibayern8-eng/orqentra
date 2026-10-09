@@ -36,6 +36,11 @@ export interface MockReply {
   json?: unknown;
   body?: string;
   headers?: Record<string, string>;
+  /**
+   * Simulates a NETWORK failure for a request the test registered and expects (the browser sees no response at all).
+   * It is a deliberate answer, so it is recorded as a call and never as an unexpected escape.
+   */
+  abort?: boolean;
 }
 
 type Handler = (call: RecordedCall, request: Request) => MockReply | Promise<MockReply>;
@@ -139,6 +144,10 @@ export class MockApi {
         };
         this.calls.push(call);
         const reply = await registration.handler(call, request);
+        if (reply.abort) {
+          await route.abort('connectionreset');
+          return;
+        }
         await route.fulfill({
           status: reply.status ?? 200,
           headers: { ...corsHeaders(request), ...(reply.json !== undefined ? { 'content-type': 'application/json' } : {}), ...reply.headers },
