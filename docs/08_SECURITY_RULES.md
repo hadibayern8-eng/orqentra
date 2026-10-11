@@ -1591,3 +1591,25 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
 - **Browser privacy against real responses.** The real API's responses, the DOM, the console and browser storage never
   carried an evidence digest, fingerprint, attributed alias id, a database password, the Redis password or a credential
   reference. Unknown network failed the test; nothing reached real development or the internet.
+
+### S13-9A — real-development cutover preflight security boundary (2026-10-11; read only)
+
+- **Human-only Vault unseal.** The durable Vault (`orqentra-vault-persistent`, :8210) was found SEALED. The operator ran
+  the existing manual unseal (`infra/docker/vault/bootstrap-local.ps1 -Action unseal`) in their own terminal; Claude never
+  requested, received, typed or stored unseal material, and only re-read the unauthenticated health / seal-status
+  endpoints afterwards (unsealed, raft, no restart). The same rule binds S13-9B.
+- **Docker health is not seal state.** The durable Vault's healthcheck maps "sealed" to 200, so `docker ps` showed it
+  healthy while sealed: readiness gates must read `/v1/sys/health` (or seal-status), never the container health flag.
+- **No secret surfaced.** Database work used read-only transactions (`default_transaction_read_only=on`) as the
+  migration owner over the container's loopback; the one Flyway `info` / `validate` received `FLYWAY_PASSWORD` in memory,
+  forwarded by name, cleared afterwards. The Redis password was redacted from the one container-command read; dev-mode
+  Vault log lines naming tokens or keys were filtered before display. No connection string, token, key or DPAPI plaintext
+  was printed.
+- **Operator stores unchanged and attributed.** The 13 `%USERPROFILE%/.orqentra*` files were hashed before, after the
+  read-only tools and after the unseal — identical; no resolver store exists. No unrelated launcher ran concurrently.
+- **Runtime identities found exact:** `orqentra_resolve` absent; `orqentra_api` = the committed non-entity grant set, no
+  entity privilege; `orqentra_scheduler` = its four `connectors` columns + the fleet policy, credential consistent over
+  scram. S13-9B provisions the resolver credential only through `resolve-db-credential.ps1` and injects it only into the
+  `docker compose` child of `resolve-runtime.ps1 -Action activate`.
+- **Preflight artifacts disposed.** The rehearsal dump (development tenant data) was deleted after its restore proof
+  (SHA-256 recorded); the disposable restore container ran with `--network none` and was removed with its volume.

@@ -1736,6 +1736,13 @@ The following sequence ensures every build dependency is resolved before work be
 > checkpoint).** Its registry / alias / merge-proposal part is designed. Its dependency-graph bootstrapping stays blocked
 > on Step 12's graph engine, which is not yet provisioned, so registry work proceeds ahead of Step 12's graph portion
 > by explicit operator selection.
+>
+> **S13-9A (2026-10-11, read only): PRE-CUTOVER READINESS GO.** Real development was verified ready for the Step 13
+> cutover (head V043, empty entity tables, pg_trgm already present, restricted roles exact, image supply restored,
+> durable Vault unsealed by the operator, backup / restore rehearsed). The forward-only S13-9B order — resolver first,
+> then the API with Polling off, then the frontend, a controlled smoke, then Polling — is frozen in
+> `docs/03_BACKEND_RULES.md` → "S13-9A". **S13-9B (execution) requires separate explicit authorization.** V044 is still
+> NOT applied live.
 
 ---
 

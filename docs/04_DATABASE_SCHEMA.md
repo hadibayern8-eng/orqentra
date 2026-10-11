@@ -811,3 +811,15 @@ deletes an entity row. Proved as the literal `orqentra_api` on disposable Postgr
 real development is still at V043.
 
 **S13-8 (2026-10-10) — no schema or grant change; V044 exercised end to end on disposable PostgreSQL only.** The frozen V044 was applied (Flyway V001 → V044) to a per-run disposable cluster, with the committed `orqentra_api` and `orqentra_resolve` bootstraps / grants unmodified; the persistent resolver wrote as `orqentra_resolve`, the API decided as `orqentra_api`, both NOSUPERUSER NOBYPASSRLS with FORCE RLS retained. V044 remains frozen (`e85b76e6…167c`), source only and NOT applied live; no V045; real development is still at V043.
+
+**S13-9A (2026-10-11) — real-development pre-cutover state, read only; no schema, grant or role change.** Real development
+is at Flyway head **043** (21 rows, 0 failed, no 044 row); `flyway validate -ignoreMigrationPatterns=*:pending` validates
+45 migrations with V044 the only pending. The three entity tables exist (pre-V044 shape) with RLS enabled + FORCED and are
+**empty (0 / 0 / 0)**, so V044's empty-table refusal will pass. **`pg_trgm` 1.6 is already installed in `public`** (owner
+`orqentra_dev`, no dependent index) by `infra/docker/postgres/init/01_extensions.sql` at cluster creation; V044's
+`CREATE EXTENSION IF NOT EXISTS` is therefore a no-op and its schema assertion holds *(this corrects earlier "pg_trgm not
+installed live" status lines)*. `orqentra_resolve` does not exist; `orqentra_api` holds exactly the committed non-entity
+grants and no entity privilege. **Restore-procedure amendment:** a post-V043 `pg_dump -Fc` restores into a disposable
+cluster only after `CREATE ROLE orqentra_scheduler NOLOGIN` there (V043's policy names that role; V044 adds no
+role-scoped policy); with it, the restore is fingerprint-identical to live. Full record and the frozen S13-9B order:
+`docs/03_BACKEND_RULES.md` → "S13-9A". V044 remains frozen (`e85b76e6…167c`) and NOT applied live; no V045.

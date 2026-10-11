@@ -1259,7 +1259,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
-| **S13-9** real-development cutover | preflight (read only), then execution | S13-8; separate authorization | operational | gates in "Live cutover" below |
+| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); S13-9B execution NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
@@ -1471,3 +1471,145 @@ behaviour; registry rows remain, harmlessly (V044 is forward-only). The API rout
 touches F3/F4/F5, V042, V043, Scheduler Identity, Add Connector or the event-type barrier**, and no Kafka barrier is reused:
 the validated-topic contract is unchanged, and pre-S13-1 records simply take the no-entity path. There is no runtime
 feature flag; the image is the switch.
+
+*(Superseded 2026-10-11 by S13-9A below: the gate ORDER above ("deploy the API … deploy resolve last") and "there is no
+runtime feature flag; the image is the switch" predate S13-4 / S13-5. Since S13-5 the persistent registry is switched by
+`scripts/resolve-runtime.ps1 -Action activate` / `deactivate` (the reviewed overlay sets `ENTITY_REGISTRY_PERSISTENT_ENABLED`),
+and the frozen order is RESOLVER FIRST, API SECOND.)*
+
+### S13-9A — real-development cutover preflight (2026-10-11, read only + docs) — PRE-CUTOVER READINESS GO
+
+Read-only against real development from HEAD `6e9c9e26…` (clean, 0 / 0). Nothing was migrated, granted, provisioned,
+deployed, restarted or toggled. **S13-9B (execution) is NOT authorized by this record.**
+
+**Live state found (runtime truth, not documentation):**
+
+- **Containers:** 12 running, all started 2026-10-11 18:26–18:27Z (the operator-approved restart that closed S13-8) and
+  unchanged for the whole preflight (same start times and restart counts at the start and the end). Images: ingest
+  `1e4e5751…` (F4), validate `5b15aa14…` (F5, `contract_database_verified`), resolve `00836480…` (`orqentra-resolve:local`,
+  built 8 weeks ago: **pre-S13 code, no persistent-registry flag in it**), classify `947b2aee…`, enrich `89a5aa65…`, store
+  `ff49e842…`, postgres `fff3594b…`, kafka `5b4c6359…`, redis `487efc06…`, both Vaults `775b23fe…`. The Node services show
+  restart count 1 each (one restart-policy restart at the 18:26 start, stable since); all six `/health/ready` = ready.
+- **API, IAM and frontend are host processes and were NOT running** (ports 5000 / 3101 / 5174 free). The last Odoo run is
+  2026-10-04 16:34Z. Polling therefore executes nothing; its committed default is `false` (both appsettings files) and no
+  `Odoo__PollingEnabled` exists in any environment scope. SI-5B's "Polling LIVE" was the launcher-process override.
+- **Vault:** the durable `orqentra-vault-persistent` (:8210, raft, restart count 0) was **SEALED** (Docker reports it
+  healthy because its healthcheck maps sealed to 200). The operator unsealed it in their own terminal; Claude never saw,
+  requested or handled unseal material. Re-check: HTTP 200, initialized, unsealed. The dev-mode `orqentra-vault` (:8200)
+  is unsealed and answers 200; its Docker "unhealthy" (and ClickHouse's) is a healthcheck defect — `wget localhost`
+  inside the container gets "connection refused" while the service answers on IPv4 — pre-existing and off the cutover path
+  (the pipeline uses no Vault; API / IAM use :8210).
+- **Kafka:** `orqentra-resolve` lag 0 (185 / 586 / 183). End offsets: `dlq.ingest` 0, `dlq.pipeline` 226, `dlq.ai` 0,
+  `raw.events.erp` 1000, validated / resolved / classified 954 each (these are the S13-9B "no surge" baselines).
+- **E6:** barrier `%USERPROFILE%/.orqentra-validate-raw-barrier.json` SHA-256 `95ce1450…8c6c` exact; no container runs the
+  legacy `orqentra-ingest:pre-f4` image (image retained).
+
+**Database (real development, read-only transactions as the migration owner):** Flyway head **043** (21 rows, 0 failed, no
+044 row; V043 checksum `-2097496559`); `flyway validate -ignoreMigrationPatterns=*:pending` (OSS 10.22.0) → 45 validated,
+V044 the only pending. `entity_canonical` / `entity_aliases` / `entity_merge_proposals` = **0 / 0 / 0** (empty-table
+guard satisfied), RLS enabled + FORCED on all three. **`pg_trgm` 1.6 is ALREADY INSTALLED in `public`** (owner
+`orqentra_dev`, zero dependent indexes): it comes from `infra/docker/postgres/init/01_extensions.sql` at cluster creation,
+so V044's `CREATE EXTENSION IF NOT EXISTS pg_trgm` will be a no-op and its "installed in schema public" assertion holds.
+*(Correction: earlier status lines said "pg_trgm not installed live"; the accurate statement is "no Step 13 slice
+installed pg_trgm live; it has been present since database creation".)* The migration identity `orqentra_dev` is
+SUPERUSER + BYPASSRLS, which V044's first guard requires.
+
+**Roles:** `orqentra_resolve` **ABSENT** (expected; S13-9B bootstraps it); no `%USERPROFILE%/.orqentra-pg-resolve.xml`.
+`orqentra_api`: LOGIN, every privileged attribute false, no membership, no routine grant, **no entity privilege**; its 15
+table grants are exactly the committed `orqentra_api_grants.sql` non-entity set, so re-running that script after V044 adds
+only the entity column grants. `orqentra_scheduler`: column `SELECT (enabled, id, organization_id, source_system)` on
+`connectors` only, policy `orqentra_scheduler_fleet_select` exact; `scheduler-db-credential.ps1 -Action status
+-IncludeDatabase` → consistent (stored password authenticates over scram). `orqentra_bootstrap_resolver` (NOLOGIN) is the
+IAM routing-function owner from `orqentra_iam_grants.sql` — unrelated to the entity resolver.
+
+**Image / artifact supply:** Docker 29.8.2 responsive. One bounded pull of `node:20-alpine` succeeded in 12 s (digest
+`fb4cd12c…2293`); the npm registry was reachable from the build. **Resolver:** a proof build of
+`infra/docker/Dockerfile.pipeline-service` (`SERVICE_NAME=orqentra-resolve`, `--pull=false`) under the non-live tag
+`orqentra-resolve:s139a-proof` → exit 0 in 160 s, image `ece297dd54d5…`, `dist/entity/entity-registry.service.js` and the
+`ENTITY_REGISTRY_PERSISTENT_ENABLED` config present; tag then removed (build cache kept); the live `:local` tag untouched.
+**API:** `dotnet build -c Release` of HEAD into a scratch directory → 0 errors, 2 pre-existing CS9113 warnings,
+`OrqentraApi.dll` SHA-256 `e4515712…fbae` (the live launcher's `bin/Release` untouched). **Frontend:** not rebuilt in this
+slice (memory); no production source changed since `6625c4f` (git), so S13-8's `vite build` PASS on identical source
+stands. Image ids are not reproducible across builds, so S13-9B records its own.
+
+**Resource finding (frozen as a gate):** host 15.9 GB, Docker VM 7.7 GB, the 12 live containers ≈ 1.7 GB. Immediately
+after the proof image was built, Docker Desktop's `docker-scout` grew to 3.8 GB, host free memory fell to 1.6 GB and the
+concurrent API build took **95 minutes** (normally minutes); once `docker-scout` exited, free memory recovered to 5.7 GB.
+S13-9B therefore builds strictly sequentially and starts a build only with ≥ 4 GB host free and no `docker-scout` process.
+
+**S13-1 idempotency boundary (operator ACCEPTED 2026-10-11):** the API's dispatch claim key is
+`sha256(org:connector:odoo:model:record:eventType:writeDate)` — payload-independent — so an unchanged, already-dispatched
+record is NOT re-emitted by the new API. Eligible live models: `res.partner` (11 records) and `product.template` (6), both
+in `odoo_model_sync_state` (success), all `dispatched`, **0 non-terminal claims**. A record re-emitted after the deployment
+(a real Odoo edit, a retry, a backfill / republish) carries the two carriers and gets ONE new ingest idempotency key.
+Algorithm unchanged. S13-9B runs no backfill / republish across the boundary.
+
+**Backup / restore rehearsal:** `pg_dump -Fc` of `orqentra` as the owner (streamed, no in-container copy) → 608,765 bytes,
+SHA-256 `8c830b2f…6185`; restored into a labelled disposable `postgres:16-alpine` with `--network none` and
+`pg_restore --no-owner --no-privileges --exit-on-error`. **Finding:** a post-V043 dump does not restore into an empty
+cluster — V043's policy is `TO orqentra_scheduler`, so `CREATE POLICY` fails. **Procedure amendment:** create
+`orqentra_scheduler` NOLOGIN in the disposable cluster first (the only role any live policy names; V044 adds no
+role-scoped policy). Then exit 0 and a fingerprint **identical** to live: head 043 / 21 rows / 0 failed, 30 tables, 2,665
+rows (row-count digest `f3297d9f…`), 0 entity rows, 26 FORCE-RLS tables, 27 policies, pg_trgm 1.6. Container, dump and
+role removed; the preflight dump is NOT the cutover backup.
+
+**Operator stores:** the 13 `%USERPROFILE%/.orqentra*` files were hashed before, after the read-only tools, and after the
+operator's unseal — identical each time; no unrelated launcher ran during the preflight.
+
+#### Frozen S13-9B execution order (not executed)
+
+Resolver first: an API that can emit carriers must never be live while the resolver is legacy — eligible events would
+take `ent_proposed_*` ids and are never re-resolved. Because the API is already down, no pause is needed: Polling stays off
+until step 18.
+
+1. **Entry gates:** HEAD reviewed, clean, synchronized; durable Vault unsealed; ≥ 4 GB host free, no `docker-scout`, no
+   disposable stack; no unrelated Orqentra launcher running.
+2. **Final live snapshot:** containers / images / start times / restart counts, the 13 stores, the database fingerprint
+   above, Kafka end offsets + resolve lag, barrier SHA.
+3. **Keep the rollback image:** `docker tag orqentra-resolve:local orqentra-resolve:pre-s13` (`00836480…`).
+4. **Fresh backup:** `pg_dump -Fc` as the owner → `%USERPROFILE%/orqentra-backups/orqentra-pre-v044-<UTC>.dump`, size and
+   SHA-256 recorded.
+5. **Restore proof** of that dump (amended procedure above): identical fingerprint, head 043, no V044 artifact.
+6. **Re-verify immediately before migrating:** head 043, no 044 row, 0 failed, entity tables 0 / 0 / 0.
+7. **V044 exactly once:** Flyway 10 container, `--network host`, `-user=orqentra_dev`, `FLYWAY_PASSWORD` forwarded by name;
+   `validate -ignoreMigrationPatterns=*:pending` → `-target=044 migrate` → `validate` (no ignore flag).
+8. **Verify:** head 044, V044 history checksum, file SHA `e85b76e6…167c`, pg_trgm in `public`, FORCE RLS on the three
+   tables, V044 objects and transition guard present.
+9. **`orqentra_resolve_bootstrap.sql`** (committed blob) → exact posture (LOGIN, NOINHERIT, nothing else, owns nothing).
+10. **`orqentra_resolve_grants.sql`**, then **`orqentra_api_grants.sql`** (committed blobs) → the resolver matrix exact; the
+    API gains only the S13-2 entity columns, its 15 other grants unchanged.
+11. **`resolve-db-credential.ps1 -Action provision-credential`** (`-PostgresContainer orqentra-postgres -Database orqentra`)
+    → `verify-role` and `verify-login` (scram, denials, wrong password refused).
+12. **`resolve-runtime.ps1 -Action preflight`, then `-Action activate`** — deploys AND enables in one step (rebuild of
+    `orqentra-resolve` from HEAD, reviewed overlay, child-only injection) → `/health/ready` with
+    `entity_registry_persistent` and `entity_registry_database_healthy` true; container `POSTGRES_USER=orqentra_resolve`.
+13. **Resource gate** again (the activation built an image).
+14. **Operator:** `scripts/start-local-dev.ps1 -SkipDockerStack -SkipFrontend` (human `CONFIRM` for the IAM token) → IAM
+    :3101 and the HEAD API :5000 (S13-1 + S13-6) with Polling at its committed default OFF.
+15. **Verify API:** readiness, Odoo `polling` absent, entity routes 401 anonymous / 200 admin and analyst over the registry,
+    manager 403 on decisions.
+16. **Frontend:** the S13-7 Vite server from HEAD on :5174 (as `start-local-dev.ps1` runs it); Entities renders for admin
+    and analyst, no mutation controls for analyst.
+17. **Controlled smoke** (vendor contact authorized only in S13-9B): every eligible record is already dispatched, so a sync
+    alone emits nothing (the E6-P2C lesson). One benign operator edit of one `res.partner` in Odoo, then one manual sync →
+    one eligible event → a persistent `ent_<uuid>` + one alias; a second benign edit of the same record → the SAME
+    canonical (`exact`). API list / detail and the browser show it; no digest / fingerprint / `subject_alias_id` in any
+    response; DLQ offsets unchanged; resolve lag 0.
+18. **Polling:** relaunch the API with `Odoo__PollingEnabled=true` in the launcher process only (the SI-5B stage-2 method)
+    → `scheduler_database_verified` healthy; first tick observed (unchanged records are not re-dispatched).
+19. **Final live snapshot**; store changes attributed (expected: the new resolver store and the launchers' Vault-token
+    state files).
+
+#### Failure boundaries (forward-only)
+
+- **Before V044 (steps 1–6):** stop; nothing changed. Retry later.
+- **After V044, before the resolver credential (7–11):** V044 stays (forward-only; never edited, never down-migrated,
+  objects never dropped). The empty registry is harmless; the legacy resolver keeps running; the API stays down. Grant
+  scripts are transactional. Fix forward.
+- **After resolver activation (12–13):** `resolve-runtime.ps1 -Action deactivate` (legacy behaviour, gate absent); the
+  `pre-s13` image is the secondary fallback. Registry rows remain, harmlessly.
+- **After the API / carriers (14–18):** stop the API (Polling stops with it; emergency disable = relaunch with
+  `-DisableOdooPolling`). The HEAD API stays compatible with a deactivated (legacy) resolver: carriers are just payload
+  fields there. Events already emitted keep their accepted new ingest keys; terminal claims prevent re-emission.
+- **After the frontend:** stop the Vite server; nothing persistent.
+- **Restoring the backup over live is disaster recovery only**, with separate explicit approval — never a way to undo V044.

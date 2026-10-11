@@ -2347,3 +2347,33 @@ before / after snapshot of them was identical.
 **Retained evidence (unchanged):** S13-7 Vitest 93 / 93, Playwright 46 / 46, mutation 32 / 32; S13-6 API aggregate
 4449 / 0 / 503 skips, V044 Tenancy 427 / 0 / 38, mutation 36 / 36, harness 107 / 107, controls 119 / 119; S13-3 127 / 127,
 36 / 36; S13-5 240 / 240, 28 / 28.
+
+### S13-9A — real-development cutover preflight evidence (2026-10-11; read only, no test code)
+
+A go / no-go gate, not a test slice: no test, harness or production file changed. Evidence (full record in
+`docs/03_BACKEND_RULES.md` → "S13-9A"):
+
+- **Database preconditions:** head 043 / 0 failed / no 044 row; Flyway `validate` (pending ignored) 45 validated; entity
+  tables 0 / 0 / 0; FORCE RLS on all three; pg_trgm 1.6 already in `public`; migration identity SUPERUSER + BYPASSRLS.
+- **Backup / restore rehearsal:** `pg_dump -Fc` 608,765 bytes (SHA-256 `8c830b2f…6185`) restored into a disposable
+  `--network none` `postgres:16-alpine`; fingerprint identical to live (head, 30 tables, 2,665 rows, row-count digest
+  `f3297d9f…`, 26 FORCE-RLS tables, 27 policies, pg_trgm). **Procedure amendment proven by the first attempt's failure:**
+  after V043 the disposable cluster needs `CREATE ROLE orqentra_scheduler NOLOGIN` before `pg_restore` (V043's policy
+  names it). A fresh backup and restore proof are still REQUIRED in S13-9B; this rehearsal dump was deleted.
+- **Artifact proof builds (non-live outputs):** resolver image from HEAD exit 0 (160 s; persistent-registry code present;
+  proof tag removed); API `dotnet build -c Release` from HEAD exit 0 / 0 errors / 2 pre-existing warnings into a scratch
+  directory. Frontend not rebuilt; no production source changed since `6625c4f`.
+- **Resource observation (a gate for S13-9B):** after the proof image was built, Docker Desktop's `docker-scout` held
+  3.8 GB, host free memory fell to 1.6 GB and the API build took 95 minutes; free memory returned to 5.7 GB when it exited.
+  Build one artifact at a time, with ≥ 4 GB free and no `docker-scout` running; no disposable stack beside the cutover.
+- **Stability:** the 12 live containers kept identical start times and restart counts from the first to the last check;
+  the operator stores were byte-identical before, during and after.
+
+**S13-8 evidence qualification retained (not rewritten):** 28 / 28 counted mutations caught directly across the
+operator-accepted run A + run B; CONTROL 29 / 29 before and after both runs; static guards 43 / 43. There was no single
+final complete harness invocation with exit 0, and the final dirty-state guard was parse / anchor checked, not exercised by
+a complete run. S13-9A did not rerun S13-8 (that would need the live stack stopped).
+
+**Frontend baseline debt retained:** Vitest 914 / 914, Playwright 78 / 78, `vite build` PASS, 9 pre-existing `tsc` errors
+(so `pnpm build` fails at the baseline), `GlobalSearch.test.tsx` hang by the established convention. S13-9 does not depend
+on repository TypeScript being clean.
