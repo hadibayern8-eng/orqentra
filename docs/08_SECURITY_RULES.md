@@ -1613,3 +1613,22 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   `docker compose` child of `resolve-runtime.ps1 -Action activate`.
 - **Preflight artifacts disposed.** The rehearsal dump (development tenant data) was deleted after its restore proof
   (SHA-256 recorded); the disposable restore container ran with `--network none` and was removed with its volume.
+
+### S13-9B1 — live restricted resolver identity and credential (2026-10-11)
+
+- **`orqentra_resolve` is LIVE + VERIFIED** in real development: LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB,
+  NOCREATEROLE, NOREPLICATION, NOINHERIT, no membership, owns nothing; column-level grants exactly the committed matrix
+  (no table-level, DELETE, TRUNCATE, REFERENCES, schema CREATE, sequence or routine privilege). Seven forbidden operations
+  are denied and zero entity rows are visible without tenant context (FORCE RLS).
+- **Credential: LIVE DPAPI + SCRAM VERIFIED.** Created only by `scripts/resolve-db-credential.ps1 -Action provision-password`
+  at `%USERPROFILE%/.orqentra-pg-resolve.xml` (CurrentUser DPAPI); stored before the `ALTER ROLE`, which received the value
+  on STDIN in a logging-suppressed session. Never in argv, stdout, stderr, `.env`, a compose file, the repository or a log.
+  Direct scram login proved `session_user = current_user = orqentra_resolve`; a wrong password is refused.
+- **Child-only injection.** `resolve-runtime.ps1 -Action activate` moved the value into the environment of one
+  `docker compose` child, interpolated by the reviewed overlay; nothing was written to a file. Accepted local limitation
+  (unchanged): a container's environment is visible to `docker inspect`. The resolver log (23 lines at activation)
+  carries no secret-shaped string.
+- **API grants widened only as frozen.** `orqentra_api` gained exactly the S13-2 entity columns (no evidence digest or
+  fingerprint, no INSERT / DELETE) while the API was DOWN; its other grants are byte-identical.
+- **Operator stores.** The 13 pre-existing `%USERPROFILE%/.orqentra*` files are unchanged; the only new store is the
+  intended `.orqentra-pg-resolve.xml`. The durable Vault stayed unsealed throughout; no unseal material was involved.

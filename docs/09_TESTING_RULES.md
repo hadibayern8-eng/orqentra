@@ -2377,3 +2377,15 @@ a complete run. S13-9A did not rerun S13-8 (that would need the live stack stopp
 **Frontend baseline debt retained:** Vitest 914 / 914, Playwright 78 / 78, `vite build` PASS, 9 pre-existing `tsc` errors
 (so `pnpm build` fails at the baseline), `GlobalSearch.test.tsx` hang by the established convention. S13-9 does not depend
 on repository TypeScript being clean.
+
+### S13-9B1 — live cutover verification evidence (2026-10-11; operational, no test code)
+
+No test, harness or production file changed. Every gate was a direct live check (record: `docs/03_BACKEND_RULES.md` →
+"S13-9B1"): restore proof of the fresh pre-V044 backup (one network-less PostgreSQL, the amended placeholder-role
+procedure, fingerprint identical); Flyway pre / post `validate` (45); a catalog proof of every V044 authority object; the
+committed resolver bootstrap / grant results read back from the catalog; the API grant diff (non-entity identical, entity
+columns exactly S13-2); the S13-5 tools' own proofs (`provision-password`, `verify-role`, `status -IncludeDatabase`,
+`resolve-runtime.ps1 -Action preflight` / `activate`), each exit 0; `/health/ready` with both registry fields true; a
+2-minute stability window (restart count 0, one consumer member on 3 partitions, lag 0, other containers unchanged).
+**Resource discipline held:** one build, one restore container, no parallel heavy work; the post-build `docker-scout` spike
+(1.9 GB free) was waited out (bounded) before the backup. No live entity smoke ran (that is S13-9B2); entity tables 0 / 0 / 0.

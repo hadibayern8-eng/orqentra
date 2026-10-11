@@ -823,3 +823,14 @@ grants and no entity privilege. **Restore-procedure amendment:** a post-V043 `pg
 cluster only after `CREATE ROLE orqentra_scheduler NOLOGIN` there (V043's policy names that role; V044 adds no
 role-scoped policy); with it, the restore is fingerprint-identical to live. Full record and the frozen S13-9B order:
 `docs/03_BACKEND_RULES.md` → "S13-9A". V044 remains frozen (`e85b76e6…167c`) and NOT applied live; no V045.
+
+**S13-9B1 (2026-10-11) — V044 APPLIED LIVE + FROZEN.** Real development moved V043 → **V044** exactly once (Flyway OSS
+10.22.0 as `orqentra_dev`, `-target=044`, 21:43:34Z; history row 044 success, checksum `865528881`; pre- and
+post-`validate` 45 validated; 0 failed; no V045) after a fresh restore-proven backup
+(`orqentra-pre-v044-20261011-214140.dump`, SHA-256 `750029e0…d002`). **pg_trgm PRE-EXISTED from database bootstrap**
+(1.6, `public`); V044's `CREATE EXTENSION IF NOT EXISTS` logged "already exists, skipping". Verified live: FORCE RLS on
+`entity_canonical` / `entity_aliases` / `entity_merge_proposals`; the SECURITY INVOKER transition guard and its trigger;
+U1 / U2 / U3 unique indexes; the alias source-identity key; tenant-composite FKs; tables still 0 / 0 / 0. The committed
+`orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql` created the exact restricted role and its column matrix;
+the committed `orqentra_api_grants.sql` re-run added only the S13-2 entity columns (its other 15 grants unchanged). Full
+record: `docs/03_BACKEND_RULES.md` → "S13-9B1". V044 is forward-only: never edited, never down-migrated.

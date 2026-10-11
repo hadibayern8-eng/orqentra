@@ -1259,7 +1259,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
-| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); S13-9B execution NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
+| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); S13-9B2 (API + frontend + smoke + Polling) NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
@@ -1578,8 +1578,10 @@ until step 18.
 9. **`orqentra_resolve_bootstrap.sql`** (committed blob) → exact posture (LOGIN, NOINHERIT, nothing else, owns nothing).
 10. **`orqentra_resolve_grants.sql`**, then **`orqentra_api_grants.sql`** (committed blobs) → the resolver matrix exact; the
     API gains only the S13-2 entity columns, its 15 other grants unchanged.
-11. **`resolve-db-credential.ps1 -Action provision-credential`** (`-PostgresContainer orqentra-postgres -Database orqentra`)
-    → `verify-role` and `verify-login` (scram, denials, wrong password refused).
+11. **`resolve-db-credential.ps1 -Action provision-password`** (`-PostgresContainer orqentra-postgres -Database orqentra`)
+    → `verify-role` (scram direct login, denials, wrong password refused) and `status -IncludeDatabase`. *(Corrected
+    2026-10-12 in S13-9B1: this tool's actions are `provision-password` / `verify-role`; `provision-credential` /
+    `verify-login` are the scheduler tool's names.)*
 12. **`resolve-runtime.ps1 -Action preflight`, then `-Action activate`** — deploys AND enables in one step (rebuild of
     `orqentra-resolve` from HEAD, reviewed overlay, child-only injection) → `/health/ready` with
     `entity_registry_persistent` and `entity_registry_database_healthy` true; container `POSTGRES_USER=orqentra_resolve`.
@@ -1613,3 +1615,62 @@ until step 18.
   fields there. Events already emitted keep their accepted new ingest keys; terminal claims prevent re-emission.
 - **After the frontend:** stop the Vite server; nothing persistent.
 - **Restoring the backup over live is disaster recovery only**, with separate explicit approval — never a way to undo V044.
+
+### S13-9B1 — database + resolver cutover (2026-10-11 21:16–21:52Z, operational) — DONE + VERIFIED
+
+Executed exactly steps 1–13 of the frozen order above, strictly one heavy operation at a time; then STOPPED. **S13-9B2
+(steps 14–19: IAM + API, frontend, live smoke, Polling) is NOT authorized by this record.**
+
+- **Entry:** HEAD `bf527d86…` clean / synchronized; V043 / V044 SHAs exact, no V045; host 5.4 GB free, no `docker-scout`;
+  durable Vault unsealed; ports 5000 / 3101 / 5174 free; no `Odoo__PollingEnabled` in any scope; 12 containers identical
+  to S13-9A; resolve lag 0; offsets `dlq` 0 / 226 / 0, `raw.events.erp` 1000, validated / resolved 954; barrier
+  `95ce1450…8c6c`; the 13 operator stores identical to S13-9A; live fingerprint identical; entity tables 0 / 0 / 0.
+- **Rollback image:** `orqentra-resolve:pre-s13` = the running image `sha256:00836480…ead3e` (created 2026-08-14, no repo
+  digest), tagged by image id before anything changed.
+- **Resolver artifact first:** the activation's own compose build (`--env-file .env -f docker-compose.yml -f
+  docker-compose.override.yml build orqentra-resolve`) warmed `orqentra-resolve:local` = **`sha256:998ce021…778d`** (363 s,
+  cached base layers, no pull) while the running container stayed on its old image id; the image carries the HEAD
+  persistent-registry code. `docker-scout` then started (host free fell to 1.9 GB); work waited (two bounded windows)
+  until it exited and 5.3 GB was free.
+- **Backup:** `%USERPROFILE%/orqentra-backups/orqentra-pre-v044-20261011-214140.dump` — 2026-10-11T21:41:40Z, 608,765
+  bytes, SHA-256 `750029e056863d158d8dd929d76a432fe7626e412c8175fac9265e712202d002`, streamed (no in-container copy).
+- **Restore proof (one `postgres:16-alpine`, `--network none`):** `CREATE ROLE orqentra_scheduler NOLOGIN` first, then
+  `pg_restore --no-owner --no-privileges --exit-on-error` exit 0; fingerprint identical to live (head 043 / 21 rows /
+  0 failed, 30 tables, 2,665 rows, row-count digest `f3297d9f…`, 0 entity rows, 26 FORCE-RLS tables, 27 policies,
+  pg_trgm 1.6). Container and its volume removed (the two dangling volumes left are unrelated `shoman_*` volumes from
+  2026-09-17; volume total unchanged at 14).
+- **V044, exactly once:** Flyway OSS 10.22.0 as `orqentra_dev` (`FLYWAY_PASSWORD` in memory, forwarded by name, cleared):
+  pre-validate 45 validated → `-target=044 migrate` at 21:43:34Z → "Successfully applied 1 migration … now at version
+  v044" (0.599 s; pg_trgm: "extension already exists, skipping") → post-validate 45 validated, no ignore flag. History
+  row 044: success, checksum **`865528881`**, installed by `orqentra_dev` at 21:43:38Z; 0 failed rows; nothing beyond 044.
+- **V044 authority verified:** RLS enabled + FORCED on the three tables; `entity_merge_proposal_guard_transition`
+  (plpgsql, SECURITY INVOKER) + its enabled trigger; U1 / U2 / U3 (`entity_merge_proposals_evidence_key`,
+  `_pending_pair_key`, `_pending_alias_key`) unique + valid; trigram and candidate indexes valid;
+  `entity_aliases_source_identity_key`; every entity FK tenant-composite `(organization_id, …)`; tables 0 / 0 / 0.
+- **`orqentra_resolve`:** committed bootstrap (HEAD blob) → LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE,
+  NOREPLICATION, NOINHERIT, 0 memberships, owns nothing, no password. Committed grants (HEAD blob) → column-level only:
+  aliases INSERT (11) / SELECT (7) / UPDATE (`subject_evidence_digest`); canonical INSERT (5) / SELECT (7); proposals
+  INSERT (9) / SELECT (7) / UPDATE (`status`, `superseded_at`, `superseded_reason`); 0 table-level grants, no schema
+  CREATE, no sequence or routine grant.
+- **API grants (API stayed DOWN):** the committed `orqentra_api_grants.sql` re-run → its 15 non-entity grants
+  byte-identical before / after; added only the S13-2 entity columns (SELECT without `subject_evidence_digest` /
+  `evidence_fingerprint`; UPDATE canonical `status, merged_into_id, merged_at`, alias `canonical_id`, proposal review
+  columns); no entity INSERT / DELETE; role attributes unchanged.
+- **Credential:** `resolve-db-credential.ps1 -Action provision-password` → verified before, stored DPAPI first
+  (`%USERPROFILE%/.orqentra-pg-resolve.xml`, 2,078 bytes), password set over STDIN, verified after; direct scram login
+  over the container network address: `session_user = current_user = orqentra_resolve`, NOSUPERUSER, NOBYPASSRLS, 0 rows
+  without tenant context; 7 denials; wrong password refused. `verify-role` exit 0; `status -IncludeDatabase` = consistent.
+- **Activation:** `resolve-runtime.ps1 -Action preflight` PASSED (nothing built / started), then `-Action activate`
+  (`-PostgresHost postgres -PostgresPort 5432 -Database orqentra -PostgresContainer orqentra-postgres`), 21:47:54–21:48:48Z:
+  only `orqentra-resolve` recreated with the reviewed overlay; `/health/ready` = ready, `kafka_connected`,
+  `redis_connected`, `entity_registry_persistent: true`, `entity_registry_database_healthy: true`; container
+  `POSTGRES_USER=orqentra_resolve`, `ENTITY_REGISTRY_PERSISTENT_ENABLED=true`; image `998ce021…`; log "entity registry
+  mode … persistent_registry_enabled: true", 0 error lines, no secret-shaped string. Only DB session of the role:
+  `orqentra_resolve` (non-privileged). After a 2-minute window: restart count 0, one consumer member on all 3 partitions,
+  lag 0; every other container's image / start / restart count unchanged.
+- **Stop state:** Flyway 044; entity tables 0 / 0 / 0 (no event arrived: validated / resolved stay 954, DLQ unchanged);
+  API / IAM / frontend DOWN; Polling OFF (no override; Odoo runs still 147, last 2026-10-04); Odoo and Business Central
+  not contacted; no smoke; barrier unchanged; Vault unsealed; operator stores: the 13 unchanged + the intended new
+  `.orqentra-pg-resolve.xml`.
+- **Rollback options from here (unused):** `resolve-runtime.ps1 -Action deactivate` (legacy, flag absent), then the
+  `pre-s13` image as a secondary fallback. V044, the role, its grants and the credential stay (forward-only).
