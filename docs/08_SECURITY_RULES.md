@@ -1575,3 +1575,19 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   copy plus the backend error code only, never server message text.
 - **No new secret, route, grant or migration.** Browser proofs run on the fail-closed mocked network only (unexpected
   requests fail the test); nothing live was contacted, deployed or restarted.
+
+### S13-8 — disposable cross-service E2E security boundary (2026-10-10; nothing live)
+
+- **Real authorization, no bypass.** The API ran with its real JWT validation (RS256, issuer, exact audience, `token_use`)
+  against a PER-RUN public key; the private half existed only in the temporary root and signed test principals. Analyst
+  approve → 403, manager → 403, no token → 401, foreign ids → the unknown-id 404, a decision body → 400. No production
+  authentication change, test header, role override or test controller exists.
+- **Restricted runtime identities.** The resolver ran only as `orqentra_resolve`, activated only by the reviewed S13-5
+  overlay through `resolve-runtime.ps1` (a modified overlay or an owner substitution is refused); the API only as
+  `orqentra_api`. Both NOSUPERUSER NOBYPASSRLS, FORCE RLS retained; tenant isolation held across resolver, API and browser.
+- **Credential isolation.** The resolver credential lived only in a TEMPORARY DPAPI store; the operator's stores were
+  fingerprinted before and after (byte-identical) and no `$HOME/.orqentra-pg-resolve.xml` was created. Passwords travel
+  only in a child process's environment.
+- **Browser privacy against real responses.** The real API's responses, the DOM, the console and browser storage never
+  carried an evidence digest, fingerprint, attributed alias id, a database password, the Redis password or a credential
+  reference. Unknown network failed the test; nothing reached real development or the internet.

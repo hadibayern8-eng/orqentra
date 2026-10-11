@@ -377,6 +377,8 @@ for approve, the entity list); 409 → "This proposal is no longer pending. The 
 automatic retry. After a decision, focus goes to the card now at the decided position (next, else previous), else the
 "Merge proposals" heading — never BODY.
 
+**S13-8 (2026-10-10):** the same UI was driven in real Chromium against the REAL disposable API (no mocked entity route): list, detail, alias provenance, analyst read-only, admin approve / reject, the real 409 refresh, tenant isolation and the tablet stacking all held. Observation (no change made): if `GET /v1/organizations/me` fails at load, the data hooks wait for the organization and the page stays in its loading state rather than showing an error (the app-wide hook pattern); left for a separately authorized UI change.
+
 **Deferred (not built, recorded honestly):** the "Previously reviewed" link from a re-proposed pair to its earlier history —
 there is no pair-history route, and scanning every history page in the browser is not acceptable; the origin label is
 shown instead. No graph view, no entity create / edit / delete, no manual alias or merge control.

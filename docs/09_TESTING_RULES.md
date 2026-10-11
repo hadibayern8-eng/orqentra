@@ -1516,7 +1516,7 @@ field becoming user-controlled; a partial creation shown as rolled back.
 
 ---
 
-### Step 13 entity registry — permanent test matrix + non-vacuity plan (design 2026-10-05; to be implemented with S13-1 … S13-8)
+### Step 13 entity registry — permanent test matrix + non-vacuity plan (design 2026-10-05; implemented by S13-1 … S13-8 — S13-8 cross-service proof 2026-10-10, see "S13-8 — what was proven and how")
 
 Design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Nothing below exists yet. Every PostgreSQL authority, RLS or
 concurrency proof runs on a **disposable** cluster (its own labelled container, loopback-only ephemeral port, 5432 / 5433
@@ -2176,3 +2176,174 @@ connector, migration or grant file changed (the contract guard pins the consumed
 **Retained evidence (unchanged):** S13-6 API aggregate 4449 / 0 failed / 503 infrastructure-gated skips; V044 Tenancy 427 /
 0 / 38 Vault-gated skips; mutation 36 / 36, harness 107 / 107, controls 119 / 119 before and after. S13-3 127 / 127 checks,
 36 / 36 mutations; S13-5 240 / 240 checks, 28 / 28 mutations with the direct `GRANT_DRIFT` catch.
+
+### S13-8 — what was proven and how (2026-10-10; disposable cross-service E2E, nothing live)
+
+**Rule for the slice:** a verification slice. It proves the Step 13 path across its REAL boundaries on disposable
+infrastructure and changes NO production code: the static cross-slice guard (`scripts/test-entity-registry-e2e-guard.ps1`)
+pins every S13-1 … S13-7 contract file plus V043 / V044, and fails if any tracked or untracked production file differs
+from HEAD. Real development is never contacted; the live containers and the operator's credential stores are only
+fingerprinted (read-only) before and after.
+
+**What is real (`scripts/test-entity-registry-e2e-harness.ps1`, stack operations in `scripts/test-support/entity-e2e-stack.ps1`):**
+
+- **PostgreSQL 16:** the committed fence + scheduler bootstraps; Flyway V001 → the frozen V044 (and a V001 → V043 database
+  for the refusal); `orqentra_api` created exactly as the operator step + the committed `orqentra_api_grants.sql`; the
+  committed `orqentra_resolve` bootstrap + grants. Both roles NOSUPERUSER NOBYPASSRLS; FORCE RLS on the three entity
+  tables (checked).
+- **Kafka (KRaft cp-kafka 7.6.1, auto-create off) and Redis 7 (per-run password):** one per-run compose project in a
+  temporary directory; every port bound to 127.0.0.1 on a non-development port (PostgreSQL 55447, Kafka 59197, Redis 56387,
+  resolver health 3398, API 55482, Vite 5197).
+- **Resolver:** the REAL `orqentra-resolve` image (built per run as `orqentra-resolve-s138test:local`), provisioned with the
+  real `scripts/resolve-db-credential.ps1` into a TEMPORARY DPAPI store and activated ONLY by the real
+  `scripts/resolve-runtime.ps1 -Action activate`. Proved: credential presence alone leaves it legacy (no gate, no database
+  user, no session); activation preflight against a V043-only database refuses with `[refusal: V044_CONTRACT]`; after
+  activation the container records `POSTGRES_USER=orqentra_resolve` and the gate, and `/health/ready` reports
+  `entity_registry_persistent` and `entity_registry_database_healthy`.
+- **API:** the REAL `OrqentraApi` build as a child process, `ASPNETCORE_ENVIRONMENT=Production`, connection string as the
+  literal `orqentra_api`, JWT validation against a PER-RUN RSA public key (the private half signs the test principals:
+  RS256, issuer, `aud` [orqentra-api, orqentra-iam], `token_use=user`, `sub` / `org` / `role`). Every dependency the entity
+  routes do not use points at an address that reaches nothing. No authentication bypass exists or was added.
+- **Browser:** `apps/web-dashboard/e2e` (Playwright / Chromium, its own Vite, desktop 1440x900 + tablet 1024x768). The
+  dashboard's API base URL is the real disposable API; the fail-closed gate (`e2e/support/network.ts`) FORWARDS every
+  allowed request unchanged to it (method, path, query, Authorization, body) and returns the real status and body, adding
+  only CORS headers (the API's CORS policy is Development-only for the operator's 5174 port; S13-8 changes no production
+  configuration). IAM's refresh is answered with a properly signed per-run token. The five entity routes are never mocked;
+  any other request is aborted, recorded and fails the test.
+- **S13-1 subject contract:** the validated payloads come from `apps/web-dashboard/e2e/fixtures/odoo-entity-subjects.json`,
+  which `EntityRegistryE2eFixtureTests` (OrqentraApi.Tests) requires to be byte-identical to what the REGISTERED Odoo
+  adapters produce for the fixture records (`MapRecord`), with the pre-S13-1 bytes (`MapRecordCore`) alongside. A carrier
+  rename, a catalog change or a hand edit fails it. No production hook. Events enter at `orqentra.pipeline.validated` with
+  the five-header envelope and ingest's own `generateIdempotencyKey`.
+
+**The scenarios (`apps/web-dashboard/e2e/entity-registry.e2e.pw.ts`, one serial suite; the registry is reset per invocation):**
+
+| Group | Proves |
+|---|---|
+| G0 | the gate refuses and records an invented API path, a real-development port and an outside host |
+| G1 | `res.partner` → one persistent `party` canonical + one exact alias (`created`, founding = canonical), emitted on the REAL resolved topic (`proposed` / `new`); the real API lists it; the real browser renders list, detail and alias provenance (Odoo, `res.partner`, source id, Created, short connector id) with no internal value in DOM, storage, console or forwarded responses; the SAME event replayed → the same canonical, `exact` / `resolved`, counts unchanged (at-least-once, not exactly-once); `product.template` → a `product` canonical (API + browser type filter); `product.product` (no carriers) → legacy `ent_proposed_*`, type `unknown`, no registry row, nothing in the API; the S13-1 cutover rehearsal (below) |
+| G2 | same source system / model / id on two connectors → two distinct canonicals and alias rows; "Acme Trading GmbH" (connector A2) auto-links to "Acme Trading" (A1): one canonical, two aliases (`auto_linked`), no proposal, `fuzzy` / `resolved`, `similarity` = the pinned Jaro-Winkler 0.9411764705882353 while `pg_trgm` scores the pair 0.7222 — the decision is the application scorer's |
+| G3 | proposal band: "Green Harbor Foods" (S) vs "Blue Harbor Foods" (T), Jaro-Winkler 0.7718643012760661 → the event carries S (`proposed` / `unresolved`), one pending S → T (`canonical_birth`); U "Green Harbour Foods" and V "Green Harbor Food" (same connector, 0.989 to S) → pending U → S and V → S; the analyst (real API + browser) reads list, detail, queue and history with NO action control, and a direct analyst approve is 403; a manager gets no navigation, a no-access page, zero entity requests and 403 (no token: 401); V → S approved through the real API (another actor), then the admin approves S → T IN THE BROWSER: SOURCE / TARGET labels and "Target · survives", score with band, origin, exact dialog copy; the POST is held at the gate and the UI shows no success while PostgreSQL still says pending; one bodiless POST (200); then: proposal approved, T active, S merged into T, V re-pointed to T (one hop), aliases 1300 / 1301 / 1303 all on T with founding T / S / V unchanged, U → S superseded (`entity_merged`), one `entity.merge_proposal.approved` audit row (actor, survivor / retired ids; no name, source id or digest); the browser shows approved and superseded history read-only and S as merged history → T; replaying S's event with NO cache → T through PostgreSQL (S never emitted, nothing new, no pair proposal); replaying V's event with V still CACHED → T, and the cache converges to T |
+| G4 | Kestral Paper Mill → Kestrel Paper (0.8929) pending; rejected IN THE BROWSER (one bodiless POST 200): rejected, both active, alias rows identical, one `entity.merge_proposal.rejected` audit row; the same evidence replayed → the same canonical, no new proposal; the renamed source record ("Kestral Paper Mills", still 0.8859) → exactly one new pending (`evidence_change`), the rejected row byte-identical; the browser labels it "Re-proposed after a source-name change" |
+| G5 | a REAL 409: the admin opens Approve on L → O (Orion, 0.9060); the resolver, given the renamed record "Orion Fright Lines Co" (0.8853), supersedes it (`evidence_changed`) and creates the replacement; the browser's confirm gets the real 409 `ENTITY_MERGE_CONFLICT`: "This proposal is no longer pending. The list has been refreshed.", no success copy, the stale card gone, the replacement shown, focus not on BODY, never retried, nothing merged; the superseded row is read-only history |
+| G6 | org B: the same Odoo record (B1 / 1001) is a different canonical; B's own proposal; the real API: A and B each see only themselves (entities and proposals); a foreign entity id and a foreign proposal id return the SAME error body as an unknown id (404); a cursor minted in B's list selects only A's rows for A; a decision body naming B is refused (400); the browser: B's admin sees exactly B's three rows and one proposal; A's admin sees no B row, name or id |
+| G7 | PostgreSQL stopped after admission: the resolver reports `entity_registry_database_healthy: false`, publishes nothing, does NOT fall back to the legacy resolver, holds the offset; after the restart exactly one persistent canonical / alias and one output; the real API answers each stale pooled connection with a safe 500 once, then recovers on its own; Redis stopped: the entity decision still commits through PostgreSQL, routing (the existing Redis dependency) holds publication, after recovery the same canonical; the resolved topic deleted for 60 s (longer than KafkaJS's retry budget): the decision commits, the publish GENUINELY fails, the offset is held, redelivery after re-creation → the same canonical, one alias, one publish |
+| G8 | the exact final state (full run only) |
+| tablet | a real pending proposal stacks SOURCE above TARGET with "will be merged into" and "Target · survives"; Approve / Reject hittable; no horizontal overflow |
+
+**Final state (asserted; matches the designed fixtures):** org A — 16 canonicals (14 active, 2 merged), 17 aliases,
+proposals 2 pending / 2 approved / 1 rejected / 2 superseded, 3 entity audit rows; org B — 3 canonicals (3 active),
+3 aliases, 1 pending, 0 audit rows.
+
+**Name vectors** (the resolver's own `jaroWinkler` over `entityNameKey`; every cross-family pair is below 0.70):
+acme trading / acme trading gmbh 0.9412 (auto-link); blue harbor foods / green harbor foods 0.7719, / green harbour foods
+0.7582; green harbor foods / green harbour foods 0.9895, / green harbor food 0.9889; kestrel paper / kestral paper mill
+0.8929, / kestral paper mills 0.8859; orion freight / orion fright lines 0.9060, / orion fright lines co 0.8853;
+juniper textiles / jupiter textiles 0.8867.
+
+**S13-1 cutover rehearsal (G1.6, nothing live):** for the same synthetic Odoo record, ingest's own `generateIdempotencyKey`
+over the pre-S13-1 payload and over the payload with the two carriers gives DIFFERENT keys (`partner_northwind`
+58457e17… → da7523ea…, `template_bracket` ec395e28… → b00eb368…); the only payload difference is the two carriers; an
+ineligible record (`product.product`) keeps its key. This quantifies the known S13-9 effect (the first post-cutover
+delivery of an already-ingested eligible record carries a new idempotency key); the algorithm is unchanged and the S13-9
+cutover gate stays.
+
+**Observation recorded (no change made):** when `GET /v1/organizations/me` fails at page load, the dashboard's data hooks
+(the app-wide pattern S13-7 followed) wait for the organization and the Entities page stays in its loading state instead
+of showing an error. Seen once after the PostgreSQL restart (a stale pooled connection's single 500). A frontend
+resilience gap, not a Step 13 contract defect; left for a separately authorized UI change.
+
+**Harness non-vacuity:** **28 / 28 counted mutants caught DIRECTLY** (a catch = a known outcome AND the named target failing; a rebuild that does not apply is never a catch), across two Docker-healthy runs on fresh disposable stacks: run A (2026-10-10) 25 of the 28 — the other three did not APPLY there and were not counted (see the defects below); run B (2026-10-11, the three repaired mutants only) 3 / 3. CONTROL 29 / 29 Playwright before and after the matrix in both runs; every file restored byte-identically; no unknown or timed-out child exit counted.
+
+| Mutation | Caught directly by |
+|---|---|
+| replay creates a second canonical (resolver: exact path skipped) | G1.3 |
+| multi-connector identity collapses (resolver: connector predicate dropped) | G2.1 |
+| auto-link produces a proposal (matching policy) | G2.2 |
+| proposal band emits the target candidate instead of the subject canonical | G3.1 |
+| stale cache emits the retired source (no PostgreSQL survivor validation) | G3.7 |
+| analyst can POST approve (EntityManage removed) | G3.2 |
+| approval does not move aliases | G3.4 |
+| approval changes founding_canonical_id | G3.4 |
+| rejection changes entity state (reject runs the merge) | G4.2 |
+| tenant A sees tenant B (orqentra_api BYPASSRLS + list predicate removed) | G6.2 |
+| browser proposal direction swapped (alphabetical UI sort) | G3.4 |
+| 409 treated as success in the real-browser E2E | G5.2 |
+| real browser entity routes mocked instead of hitting the disposable API | G1.2 |
+| unexpected external network permitted by the gate | G0.1 |
+| validated fixture hand-authored with the wrong carrier name | `EntityRegistryE2eFixtureTests` (parity) |
+| S13-1 party carrier drifts (C# carrier name) | same |
+| S13-1 product carrier drifts (product.template no longer product) | same |
+| V044 modified | static guard: V044 frozen bytes |
+| V045 created | static guard: V044 is the highest migration |
+| production source modified by S13-8 | static guard: production source unchanged against HEAD |
+| graph UI added | static guard: S13-7 no DependencyGraph |
+| resolver persistent activation omitted | RESOLVER IDENTITY |
+| resolver application runs as the owner (overlay owner substitution) | RESOLVER IDENTITY (the reviewed-overlay refusal leaves it unactivated) |
+| API application runs as the owner | API IDENTITY |
+| V043 accepted as registry-ready (the S13-5 V044 gate removed) | V043 REFUSAL |
+| unknown / null process exit counted as success | RUNNER CONTRACT |
+| cleanup leaves a labelled network | CLEANUP SELF-TEST |
+| real operator credential path used (static only; never executed) | CREDENTIAL ISOLATION (static) |
+
+**Equivalent, excluded (documented, not counted):** "the resolver follows no merged → survivor hop" (`activeCanonical`
+returns the merged canonical). Applied in the 2026-10-10 run: the whole G3 group still passed (exit 0). The S13-6 approval
+moves every source alias and re-points predecessors onto the survivor, and the cache confirmation re-reads by source
+identity, so after a REAL merge that hop is unreachable. "The resolver emits the retired source" is reachable only through
+the stale cache (G3.7) or an approval that leaves aliases behind (G3.4); both are counted. The hop itself stays proved by
+the S13-4 mounted E2E with seeded state.
+
+**Harness defects found and fixed while proving (recorded, not hidden):** the mutation writer detected a byte-order mark
+with a culture-sensitive `String.StartsWith`, which matches U+FEFF on EVERY string — it dropped each file's first
+character and wrote a BOM, so every resolver mutant failed to build (the harness correctly counted none of them); fixed
+with an ordinal check. The first "multi-connector" mutant read `entity_aliases.source_system`, on which `orqentra_resolve`
+has no SELECT (S13-2 column grants) — it failed closed at startup and could never be a catch; redefined as dropping the
+connector predicate. The first stale-cache mutant did not compile (its early return narrowed the cache hint to `never`);
+made non-narrowing. A gate teardown race (a boot request still being forwarded when a short test ended was reported
+against the next test) was fixed with `page.unrouteAll({ behavior: 'ignoreErrors' })` in the fixture teardown. Every
+non-application was reported as NOT a catch; none was counted.
+
+**Process / isolation (every run):** every child through `scripts/lib/bounded-process.ps1` (an unknown exit or a timeout is
+never success; a timeout kills the tree — both proved by the RUNNER CONTRACT self-check); cleanup in `finally` (proved by
+a labelled container / network CLEANUP SELF-TEST); checked after every run: no labelled container, network or image, no listener
+on the six harness ports, the temporary root (DPAPI store, JWT keys, API build, compose project) removed, the operator
+stores byte-identical (see the operator-activity note below), no `$HOME/.orqentra-pg-resolve.xml`, the live containers' ids / start times / restart counts
+unchanged, and the static guard green. A `-Hold` debugging option keeps the stack up, its coordinates only in the
+temporary root.
+
+**Frontend baseline (unchanged, retained honestly):** Vitest 914 / 914 with the known-hanging `GlobalSearch.test.tsx`
+excluded (it still hangs, unchanged); default Playwright suite 78 / 78; `vite build` passes; `tsc` shows the same 9
+pre-existing baseline errors and none in S13-8 files; `pnpm build` fails at the baseline for those same 9.
+
+**Later runs and environment (2026-10-11, recorded honestly):** three further full attempts each passed CONTROL 29 / 29
+with the FINAL suite (including the G3.1 cache-precondition wait and the gate teardown fix), and every mutant they evaluated
+on a proven baseline was caught (replay, multi-connector, auto-link, proposal band) — but none completed. The 16 GB host
+starved Docker's VM (the engine returned 500s; WSL hung), and after a build-cache prune the Docker daemon could not reach
+Docker Hub through Docker Desktop's proxy (TLS handshake timeouts) to fetch the Dockerfile syntax frontend that every
+resolver rebuild needs. The harness was hardened from them: bounded rebuild retries; a Docker-responsiveness gate before
+every mutant; a proven-unmutated-baseline requirement before every mutant and before the after-matrix CONTROL, with dirty
+tracking (a component built from mutated source is never treated as the baseline until a clean rebuild succeeds — added
+last: parse- and anchor-checked, not yet exercised by a complete run); disposable cleanup removing anonymous volumes
+(`rm -f -v`); Playwright error text in failure output. With the operator's approval the live development containers were
+stopped for those attempts and restarted afterwards (the same 12, no data removed), Docker's build cache (17.6 GB) and
+unused anonymous volumes (143.6 GB, mostly leftovers of disposable test containers; every live-stack volume verified
+intact) were pruned, and WSL / Docker Desktop were restarted. The operator chose to accept the run A + run B evidence.
+**Operating note:** on a 16 GB host, run this harness with the live development stack stopped.
+
+**Operator activity during runs (recorded):** the strict "operator credential stores byte-identical" check failed in two
+runs: `.orqentra-vault-mfa-state.xml` / `.orqentra-vault-api-state.xml` were rewritten at 2026-10-10 19:26–19:28 and
+2026-10-11 02:36, exactly when the operator's own `scripts/start-local-dev.ps1` (state files 19:27–19:28) and
+`scripts/run-iam-local.ps1` (process started 02:30:52) ran — their Vault bootstrap writes those files. No S13-8 file
+references that tooling (static grep: harness, guard, stack library, matrix, driver, the S13-5 tools); runs without
+concurrent operator activity pass the check. The check stays strict and now names the changed store.
+
+**Incident recorded:** the S13-7 baseline comparison removed a temporary git worktree whose `node_modules` was a symlink;
+`git worktree remove --force` followed it and emptied the dashboard's packages in the shared pnpm virtual store (no tracked
+file changed). Found by S13-8's first browser run; repaired with `pnpm install --frozen-lockfile --offline
+--ignore-scripts` (relinked from the local store; lockfile unchanged). Separately, Docker Desktop restarted on its own at
+2026-10-10 17:03 local (before any S13-8 stack existed), restarting the live development containers; every S13-8 run's
+before / after snapshot of them was identical.
+
+**Retained evidence (unchanged):** S13-7 Vitest 93 / 93, Playwright 46 / 46, mutation 32 / 32; S13-6 API aggregate
+4449 / 0 / 503 skips, V044 Tenancy 427 / 0 / 38, mutation 36 / 36, harness 107 / 107, controls 119 / 119; S13-3 127 / 127,
+36 / 36; S13-5 240 / 240, 28 / 28.

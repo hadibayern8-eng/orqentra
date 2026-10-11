@@ -1258,7 +1258,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-5** resolver credential + runtime tooling — **DONE + VERIFIED** (pushed 2026-10-07; verification closeout 2026-10-08; disposable-proven; not provisioned or activated live) | credential script, compose overlay, runtime activate / rollback | S13-4 | scripts + overlay only | disposable compose rehearsal |
 | **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
-| **S13-8** disposable end-to-end | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green |
+| **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
 | **S13-9** real-development cutover | preflight (read only), then execution | S13-8; separate authorization | operational | gates in "Live cutover" below |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
 
@@ -1455,7 +1455,7 @@ resolver (S13-3 / S13-4 algorithms, cache, Kafka, activation) and its S13-5 tool
 Identity, Polling, the frontend. Cache invalidation is not owned here: the S13-4 resolver confirms cached canonical
 liveness against PostgreSQL, so an approved merge is honoured without a cache delete. Stored events are never rewritten.
 
-**Recorded for S13-7 / S13-9:** S13-7 built the merge-review UI against this contract (DONE 2026-10-09) without changing it; the frontend contract guard pins `EntitiesController.cs` and `EntityResponses.cs` by hash, so a later backend change must be reviewed together with its consumer. Deployment of the API build belongs
+**Recorded for S13-7 / S13-8 / S13-9:** S13-8 (2026-10-10) ran this API build for real (Production environment, `orqentra_api`, per-run JWT key) against the real persistent resolver and the real browser on disposable infrastructure, without changing it; after a PostgreSQL restart each stale pooled connection answers one safe 500 and is evicted (no restart needed). S13-7 built the merge-review UI against this contract (DONE 2026-10-09) without changing it; the frontend contract guard pins `EntitiesController.cs` and `EntityResponses.cs` by hash, so a later backend change must be reviewed together with its consumer. Deployment of the API build belongs
 to S13-9 (after V044 and the grants are applied live).
 
 ### Live cutover (S13-9, later, separately authorized)

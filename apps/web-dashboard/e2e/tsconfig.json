@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    // The suite imports pure orqentra-resolve / orqentra-ingest modules; their transitive service files are written for
+    // those services' own compiler settings (no strictPropertyInitialization). Every S13-8 file is checked strictly.
+    "strictPropertyInitialization": false
+  },
+  "include": ["./**/*.ts"]
+}

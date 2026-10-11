@@ -809,3 +809,5 @@ superseded_reason)` on proposals under the V044 transition guard, and its existi
 deletes an entity row. Proved as the literal `orqentra_api` on disposable PostgreSQL at V044
 (`scripts/test-entity-api-harness.ps1`). V044 remains frozen (`e85b76e6…167c`), source only and NOT applied live; no V045;
 real development is still at V043.
+
+**S13-8 (2026-10-10) — no schema or grant change; V044 exercised end to end on disposable PostgreSQL only.** The frozen V044 was applied (Flyway V001 → V044) to a per-run disposable cluster, with the committed `orqentra_api` and `orqentra_resolve` bootstraps / grants unmodified; the persistent resolver wrote as `orqentra_resolve`, the API decided as `orqentra_api`, both NOSUPERUSER NOBYPASSRLS with FORCE RLS retained. V044 remains frozen (`e85b76e6…167c`), source only and NOT applied live; no V045; real development is still at V043.
