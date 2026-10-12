@@ -2411,3 +2411,26 @@ record; the resolved events read field-by-field without payload (`new` / `propos
 (`scheduler_database_verified`) and two successful scheduled ticks; a 6-minute two-snapshot stability diff with zero
 differences; DLQ, lag and barrier unchanged throughout. The live smoke proves the canonical-stability success gate frozen
 in S13-9A. **Graph work (S13-G) remains unimplemented and blocked on Step 12.**
+
+### S12-G0 — graph-engine audit evidence and the future test obligations (2026-10-12; design only)
+
+**Evidence (read only; no test code, build, pull, engine or heavy suite):** repository inventory (graph / correlate /
+provision / anomaly / vector README-only; enrich placeholder; resolver routing placeholder; no Neo4j or AGE code); live
+PostgreSQL catalog queries in read-only transactions (version, extensions, available extensions, schemas, roles,
+`shared_preload_libraries`, plans and org plans); a read-only listing of the server image's extension directory; container,
+process, image and environment-name checks for any graph engine (none); Kafka topic and ClickHouse schema sources.
+Live state was unchanged (Flyway 044, registry 1 / 1 / 0, Polling ticking normally).
+
+**Obligations frozen for the graph slices** (each must be proven before it may be called done):
+
+- isolation: two orgs' graphs on one engine — no read, traversal or edge across them; the graph name never comes from
+  input; a mutant that derives it from input is caught;
+- privilege: the runtime identities are NOSUPERUSER / NOBYPASSRLS and own nothing; loading AGE works without privilege
+  (or the slice reports a blocker);
+- bounds: > 5 hops refused or truncated, the result cap and timeout enforced, injection-shaped parameters stay data;
+- idempotency: replaying the same node / edge / evidence window leaves identical state (evidence is set, not
+  incremented);
+- merges: a retired canonical never surfaces as an independent result; reconciliation rewires to the survivor;
+- failure: engine down / timeout / write failure → retry without an offset commit, never an empty result as success;
+- backup: a `pg_dump` containing AGE graphs restores (into an AGE-capable image) with the graph intact;
+- resources: disposable proofs run one engine at a time, never beside the live stack on the 16 GB host.

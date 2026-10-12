@@ -170,3 +170,12 @@ identity are therefore allowed to differ; `connectors.source_system` is the auth
 | JWT validation, tenant (RLS) context, resource authorization, tenant-facing resource APIs | `orqentra-api` | Protected resource API. Never issues tokens, hashes passwords, or writes sessions; may expose read-only identity views. |
 | Edge JWT validation + OPA authorization, rate limiting | `orqentra-gateway` (Kong + OPA) | Approved target; gateway/OPA config lives under `infra/` and is **not yet present** in the repo. Primary edge control — backend services still enforce checks as defense in depth. |
 | Shared JWT-validation / RBAC / org-isolation helpers | `packages/shared-auth` | TypeScript helpers for TypeScript services. .NET resource services (e.g., `orqentra-api`) validate the same IAM JWT contract using native .NET middleware/components. Neither is a token issuer. |
+
+**S12-G0 (2026-10-12) — graph-related repository state (audit; nothing created).** `services/orqentra-graph`,
+`services/orqentra-correlate`, `services/orqentra-provision`, `services/orqentra-anomaly` and `services/orqentra-vector`
+contain a README only. Graph-related code that exists today: the enrich placeholder
+`services/orqentra-enrich/src/enrich/graph/graph-traversal.service.ts` (returns `[]`) and the resolver placeholder
+`services/orqentra-resolve/src/routing/routing-config.service.ts` (hardcoded `graph_engine: 'age'`). No Neo4j / AGE
+dependency in any manifest, no compose service, no PostgreSQL extension source for AGE. The future layout (an AGE-capable
+image source, a graph client port with AGE / Neo4j adapters, `orqentra-graph` as the sole writer, operator scripts for
+identities) is proposed in `docs/03_BACKEND_RULES.md` → "S12-G0" and is not authorized yet.

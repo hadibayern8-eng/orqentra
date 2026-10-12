@@ -1757,6 +1757,12 @@ The following sequence ensures every build dependency is resolved before work be
 > authorization was verified live without a bypass; scheduled Odoo Polling is restored (checked-in default still false).
 > **Step 13 entity-registry delivery is live and verified.** Dependency-graph bootstrapping (S13-G) remains BLOCKED on the
 > Step 12 graph engine.
+>
+> **S12-G0 (2026-10-12): Step 12 graph-engine gap audit + design DONE (documentation only).** No graph engine exists; the
+> official `postgres:16-alpine` cannot load AGE (an AGE-capable server image is needed); both development orgs are on the
+> `enterprise` plan (`neo4j`). The Starter / Growth AGE + Enterprise Neo4j target is retained unchanged; the frozen design,
+> the S13-G prerequisites and operator decisions D-G1…D-G7 are in `docs/03_BACKEND_RULES.md` → "S12-G0". The next
+> proposed slice (S12-G1, disposable only) is NOT authorized.
 
 ---
 

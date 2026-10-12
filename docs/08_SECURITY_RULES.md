@@ -1662,3 +1662,28 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   digest, fingerprint or subject-alias id; logs (86 API lines at relaunch) carry no secret-shaped value.
 - **Operator stores:** only `.orqentra-vault-api-state.xml` was rewritten (the API Vault-token rotation of the Polling
   relaunch, documented launcher behaviour); the resolver, scheduler, API, IAM, ingest and validate stores are unchanged.
+
+### S12-G0 — graph-engine security requirements (2026-10-12; design only)
+
+Frozen for every future graph slice (full design: `docs/03_BACKEND_RULES.md` → "S12-G0"):
+
+- **Tenant isolation is not inherited from RLS.** An AGE graph is a separate schema per org; PostgreSQL FORCE RLS on the
+  relational tables does not protect it, and a role able to use two org graphs can read both. Isolation = one graph
+  namespace per org (source truth: "AGE namespace per org"), the graph name derived only from the validated org id,
+  `organization_id` on every node and edge, and isolation tests; defense-in-depth RLS on AGE label tables to be proven in
+  S12-G1. Enterprise = a dedicated Neo4j instance per tenant.
+- **No arbitrary Cypher.** No tenant-facing client, API or UI submits Cypher. Queries are fixed templates with parameters
+  (AGE `cypher()` parameter argument; Neo4j driver parameters); graph names and labels are never built from input;
+  traversal is bounded (≤ 5 hops, result cap, timeout); no cross-org traversal; no unbounded scan.
+- **Service-mediated access only.** `orqentra-graph` is the sole writer; enrich / correlate read through a read-only
+  identity; no graph editing surface exists or is planned in Step 12.
+- **Least privilege.** Future `orqentra_graph` (writer) and a read-only traversal identity: LOGIN, NOSUPERUSER,
+  NOBYPASSRLS, NOINHERIT, no membership, own nothing; labels pre-created by bootstrap authority. If AGE cannot be loaded
+  without privilege, that is a blocker to escalate — SUPERUSER is never an answer.
+- **Credentials.** Neo4j credentials only as Vault references in a per-org routing record, never as environment
+  variables. The gitignored local `infra/docker/.env` currently has a `NEO4J_PASSWORD` value and a placeholder
+  `NEO4J_URI` that nothing reads; remove them when graph credentials are designed (recorded, not changed by S12-G0).
+- **Network.** Neo4j only over TLS (`neo4j+s`); its browser / admin endpoint is never published; local engines bind to
+  loopback or the compose network only.
+- **Data minimization.** Graph properties carry canonical ids, entity type and operational metadata only — never names,
+  aliases, source ids, evidence digests, fingerprints or raw payloads; graph logs carry ids and counts, never properties.

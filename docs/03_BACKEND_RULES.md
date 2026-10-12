@@ -1260,7 +1260,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
 | **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12**; **S13-9B2B smoke + Polling restore: DONE + VERIFIED 2026-10-12** — **S13-9 DONE + VERIFIED** | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
-| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
+| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** (gap audited + design frozen in S12-G0, 2026-10-12) | — | "S12-G0" below |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
 
@@ -1778,3 +1778,136 @@ backfill, no republish, no Business Central operation, no merge decision.
 - **S13-1 boundary:** exercised deliberately — record 9 was re-emitted after the carrier deployment and received new ingest
   keys; the other eligible records (res.partner 1 / 3 / 10, the six product.template records) were not re-emitted and stay
   untouched until a real source edit. No historical backfill, republish or rewrite; the algorithm is unchanged.
+
+## S12-G0 — Step 12 graph-engine foundation: gap audit + design (2026-10-12; read only + documentation)
+
+Build Order Step 12 lists "Neo4j/AGE"; Step 13's dependency-graph bootstrapping (S13-G) depends on it. S12-G0 audited
+the repository, the live development database and runtime, and the source documents, and freezes the design below.
+**Nothing was installed, built, migrated, provisioned or started. No implementation slice is authorized by this record.**
+Step 13's registry / alias / merge-proposal track stays LIVE (S13-9); S13-G stays BLOCKED; Step 14 is not started.
+
+### Audited reality (HEAD `4cf73cde…`, live 2026-10-12)
+
+| Area | Truth |
+|---|---|
+| `services/orqentra-graph`, `orqentra-correlate`, `orqentra-provision` | README only (no source, no manifest, no test) |
+| `orqentra-anomaly`, `orqentra-vector` | README only — so `final_severity` is never set on live events (enrich writes `null`) |
+| Enrich graph step | `GraphTraversalService.getDownstreamEntities()` is a **placeholder that returns `[]` as a normal result** for priority events (bulk events skip it); `checkGraphResult` validates shape only. The wire field `downstream_entities: string[]` cannot express "graph unavailable / not enabled" |
+| Routing | `orqentra-resolve` `RoutingConfigService` returns the hardcoded default `{ graph_engine: 'age', kafka_topic_mode: 'bulk' }` for every org (Redis-cached 60 s); its comment names a table `organization_routing_config` that **does not exist**. The value travels resolve → classify → enrich in `routing_config` and is read by nobody |
+| Plan authority | `tenant_plans.graph_engine` (V002, `CHECK IN ('age','neo4j')`), seeded by V015: starter → `age`, growth → `age`, enterprise → `neo4j`; `organizations.plan_id` → `tenant_plans`. There is no per-org engine, migration-state or Neo4j-endpoint field |
+| Development orgs | **both** `org-integration-test-001` and `org-isolation-test-002` are on **`enterprise`** (V018 seed) → their authoritative engine is **`neo4j`**, contradicting the `'age'` the routing placeholder stamps |
+| PostgreSQL | official `postgres:16-alpine` (16.14, musl; image `fff3594b…`, repo digest `postgres@sha256:16bc17c6…`); extensions citext, pg_trgm, pgcrypto, plpgsql, uuid-ossp; **no `age` control file or library** in the image (61 control files), `shared_preload_libraries` empty, no `ag_catalog`, no graph schema, no graph role |
+| Neo4j | no container, process, image, compose service or code. `infra/docker/.env.example` carries `NEO4J_URI/USER/PASSWORD` AuraDB placeholders; the gitignored local `infra/docker/.env` has an unreplaced `NEO4J_URI` and a short `NEO4J_PASSWORD` value read by nothing — a plaintext graph-credential slot that conflicts with the Vault-reference rule and should be removed when Step 12 graph credentials are designed |
+| Kafka | no graph topic and no entity-lifecycle topic. Canonical ids appear on `orqentra.pipeline.resolved` / `orqentra.normalized.events` (`entities[].canonical_id`); **merges publish nothing** (an API PostgreSQL transaction + audit row); `orqentra.enrich.backfill` exists (the correlate → enrich target) |
+| ClickHouse | `orqentra.events` (`ReplacingMergeTree`, 365-day TTL) stores `entities` as a **JSON string**; only `severity_counts_mv` exists; no per-entity projection and no `event_with_context` view; metadata queries need credentials (not used) |
+| Connectors | no connector declares entity dependencies — the "declarative seed" input has no contract |
+| Live graph engine | **none** |
+
+### Source-of-truth target (confirmed, with recorded conflicts)
+
+Starter / Growth: PostgreSQL + Apache AGE; Enterprise: dedicated Neo4j (graph README: "Dedicated Neo4j AuraDB"; Master
+§19: "dedicated Neo4j instance"); "AGE reuses existing PostgreSQL at zero extra cost" (Master data-platform table); "AGE
+namespace per org" (08). Traversal up to **5 hops** (Master §5.4 and the enrich / correlate text). `DEPENDS_ON` edges
+carry `confidence_score`, `evidence_count` and `avg_lag_sec`; the org-level `graph_maturity_score` (0.0–1.0) is read by
+correlate (graph context downweighted below 0.5). **Conflicts recorded, not resolved silently:** (1) co-occurrence
+cadence — Master §5.5 "nightly 90-day batch" vs the graph README / Master §19 "every 6 hours" (Master's Day 1–7 text
+calls 6 h "accelerated"); (2) the upgrade flow updates a per-org "`graph_engine` column", but the only column is
+plan-level on `tenant_plans`; (3) edge direction is never defined.
+
+### Frozen design
+
+- **Ownership.** `orqentra-graph` is the **sole graph writer** (nodes, edges, inference, retroactive updates, maturity).
+  `orqentra-enrich` and `orqentra-correlate` are **read-only traversers** through a shared engine-agnostic read client
+  with a read-only identity. `orqentra-provision` owns engine lifecycle (namespace creation at onboarding, AGE → Neo4j
+  migration, GDPR deletion); until it exists, operator tooling performs the same steps.
+- **Step 12 vs S13-G.** *Step 12 owns:* engine availability (an AGE-capable PostgreSQL image + extension; the Neo4j
+  instance basis), the engine-agnostic graph client port with AGE and Neo4j adapters, per-org engine routing, per-org
+  namespace primitives (create / verify / delete), least-privilege identities and credential tooling, health /
+  readiness, query guards (bounds, timeouts), backup / restore. *S13-G owns:* entity nodes, `DEPENDS_ON` edges,
+  declarative seed, co-occurrence inference, retroactive updates, evidence / maturity. *Later slices own:* the enrich
+  traversal mount, the correlate RCA consumer, the provision upgrade saga, any graph UI.
+- **Data model (minimum; PostgreSQL stays the entity authority).** Node `Entity` identity = (`organization_id`,
+  `canonical_id`) — the registry's `ent_<uuid>`; properties limited to `organization_id`, `canonical_id`, entity `type`,
+  `created_at`, `updated_at`. **No name, alias, source id, digest, fingerprint or payload** (names are PII-bearing and
+  stay in PostgreSQL). Edge `DEPENDS_ON` identity = (`organization_id`, from `canonical_id`, to `canonical_id`);
+  properties `organization_id`, `confidence_score`, `evidence_count`, `avg_lag_sec`, `origin` (`declared` and / or
+  `inferred`), `first_seen_at`, `updated_at`, and the inference-window id that last set the evidence. Proposed direction
+  (operator decision D-G5): **(dependent)-[:DEPENDS_ON]->(dependency)**, so `downstream(X)` = the nodes with a
+  `DEPENDS_ON` path to X.
+- **Merges.** No merge event exists on Kafka, so the graph never learns of a merge by event. Rule: **readers resolve
+  every returned id through the PostgreSQL survivor mapping (one hop via `merged_into_id`), and `orqentra-graph` runs a
+  reconciliation pass that rewires a retired canonical's edges to its survivor and removes the retired node.** A retired
+  canonical never surfaces as an independent result; the graph never becomes an identity authority; stored events are
+  never rewritten.
+- **Idempotency (at-least-once, never exactly-once).** Node upsert = MERGE on (org, canonical_id). Edge upsert = MERGE on
+  (org, from, to). Evidence is **set, never incremented**: each inference run computes absolute values for a
+  deterministic window and writes them keyed by that window, so a replay writes the same values. A failed write is
+  retried, and the source offset or batch is not acknowledged.
+- **Query safety.** Every query is bound to one org namespace derived from the validated org id (never from input); at
+  most `DEPENDS_ON*1..5` (5 hops); a result cap and a per-query timeout (values frozen in S12-G1 against the 5-second RCA
+  SLA); parameters only (AGE `cypher()` parameter argument / Neo4j driver parameters); **no user-supplied Cypher, no
+  graph name or label built from input, no unbounded scan, no cross-org traversal.**
+- **AGE isolation.** Source truth is a graph **namespace per org** (an AGE graph is its own PostgreSQL schema, and an AGE
+  edge joins vertices of one graph only, so cross-org edges are structurally impossible — to be confirmed in S12-G1).
+  **PostgreSQL FORCE RLS does not by itself isolate AGE:** a runtime role that can use two org graphs can read both.
+  Isolation therefore = per-org graph + service-derived graph name + `organization_id` on every element + tests;
+  defense-in-depth RLS on AGE label tables is to be proven feasible in S12-G1 (operator decision D-G2).
+- **Neo4j (Enterprise).** One dedicated instance per Enterprise tenant (AuraDB in production); the per-org endpoint and a
+  Vault credential reference (never a plaintext environment variable) live in the per-org routing record; TLS
+  (`neo4j+s`); the browser / admin endpoint is never exposed; provision owns creation, backup policy and upgrade.
+- **Routing authority.** `tenant_plans.graph_engine` stays the *intended* engine per plan. A **per-org routing record**
+  (effective engine, migration state, Neo4j endpoint + Vault credential ref) is needed for dual-write upgrades and
+  per-tenant Neo4j (operator decision D-G4; a future migration, separately authorized). The resolver's hardcoded `'age'`
+  must be replaced by that authority before any consumer relies on `routing_config.graph_engine`.
+- **Extension / migration separation.** OS / package / image work (an AGE-capable server image) is infrastructure, never
+  Flyway. `CREATE EXTENSION age` (superuser-only — to be confirmed in S12-G1) is a versioned Flyway migration run by the
+  migration identity. Per-org graph and label creation are operator / provision tooling (they depend on org existence).
+  Runtime roles and grants live in operator scripts (`infra/docker/postgres/operator/`), credentials in DPAPI tooling —
+  never in a migration.
+- **Identities (none created).** `orqentra_graph` (AGE writer): LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, no
+  membership, owns nothing; DML on the pre-created per-org label tables plus `USAGE` on `ag_catalog` and the org graph
+  schemas; labels pre-created by bootstrap authority so the runtime needs no DDL. A read-only traversal identity for
+  enrich / correlate (SELECT only). **Open technical risk for S12-G1:** loading AGE as a non-superuser (`LOAD 'age'` is
+  superuser-only unless the library is exposed under `$libdir/plugins` or preloaded) must be proven; if it cannot be done
+  without privilege, that is a blocker to escalate — never solved with SUPERUSER.
+- **Backup / upgrade.** AGE data lives inside PostgreSQL, so `pg_dump` covers it, but every restore proof then needs an
+  AGE-capable image. Neo4j backups belong to the managed service (AuraDB) or `neo4j-admin` locally. The AGE → Neo4j
+  dual-write migration, the `graph_engine` switch and the 30-day AGE retention are **aspirational** (no provision code).
+- **Health / failure.** A graph-dependent processor (the graph writer; enrich once traversal is mounted for an org)
+  **fails closed**: engine down, tenant graph absent, query timeout or write failure → retry without committing the
+  source offset, then DLQ under the existing pipeline rules — **never an empty `downstream_entities` presented as
+  success**. Until graph intelligence is enabled for an org, enrich's current `[]` remains the documented placeholder;
+  mounting traversal needs a wire decision (a status field or retry-only semantics, D-G7). Validate, resolve, classify,
+  store, ingest, API, IAM and the scheduler do not depend on the graph and keep running.
+
+### Prerequisites S13-G will need beyond Step 12
+
+A declarative-dependency contract in the connector framework (phase 1 input); a populated `final_severity`
+(`orqentra-anomaly` is README-only) or an approved alternative severity input for co-occurrence (phase 2); a ClickHouse
+per-entity projection (org / canonical id / event time / severity) instead of scanning the `entities` JSON string; a
+merge-reconciliation read of PostgreSQL; the cadence and maturity-formula decisions (D-G6).
+
+### Operator decisions
+
+| id | decision | options | recommendation |
+|---|---|---|---|
+| D-G1 | where AGE runs | A: inside the existing primary PostgreSQL via a **derived image** built on the same pinned `postgres:16-alpine` digest + AGE compiled from a pinned release (same libc, same data volume, one backup); B: a separate PostgreSQL + AGE instance | **A** — source truth ("reuses existing PostgreSQL"), no extra RAM, one backup / RLS / role model; cost: the primary database image changes in a restore-proven live cutover. B adds a second database to operate and back up and splits tenant authority. Avoid switching the primary to a Debian-based image (a libc collation change forces a dump / restore cutover) |
+| D-G2 | AGE tenant isolation | A: per-org graph namespace + service-derived graph name + `organization_id` on elements + tests (source truth); B: one shared graph + RLS on label tables | **A**, plus proving defense-in-depth RLS on label tables in S12-G1 |
+| D-G3 | engine for local development, given both dev orgs are `enterprise` | A: retier the two dev orgs to `growth` (AGE) by an audited, operator-approved dev-data change; B: run local Neo4j (≈1–1.5 GB each; two dedicated tenants means two instances); C: AuraDB free tier (external vendor) | **A** for ordinary local development on 16 GB; prove the Neo4j adapter on demand in a disposable slice. Needs approval because it changes development data and which engine the live smoke exercises |
+| D-G4 | per-org routing authority | A: a new per-org routing record (effective engine, migration state, Neo4j endpoint, Vault credential ref); B: plan-level `tenant_plans.graph_engine` only | **A** — B cannot represent a dual-write migration or a per-tenant Neo4j endpoint |
+| D-G5 | `DEPENDS_ON` direction | A: (dependent)->(dependency); B: (cause)->(effect) | **A** (it matches the edge name); it defines what "downstream" means for enrich and RCA |
+| D-G6 | co-occurrence cadence + maturity formula | the documented sources disagree | defer to S13-G design (6 h while immature, nightly 90-day steady state) — not needed for Step 12 |
+| D-G7 | enrich wire contract once traversal is mounted | A: add a graph-status field (UES schema change); B: retry / DLQ only, no field | defer to the enrich-mount slice — not needed for Step 12 |
+
+D-G1 and D-G2 must be decided before S12-G1; D-G3 and D-G4 before the live graph cutover; D-G5 before S13-G1.
+
+### Proposed sequence (NOT authorized)
+
+| slice | purpose | live mutation | depends on |
+|---|---|---|---|
+| S12-G1 | AGE-capable derived image source + engine-agnostic graph client port + AGE adapter + per-org namespace primitive; disposable proof (non-superuser load, isolation, bounds, backup / restore) | no | D-G1, D-G2 |
+| S12-G2 | `orqentra_graph` writer + read identities, bootstrap / grant scripts, DPAPI credential tooling, health / readiness | no | S12-G1 |
+| S12-G3 | per-org routing authority (migration + resolver routing wired to it) | no (source + disposable) | D-G4 |
+| S12-G4 | Neo4j adapter + single-instance disposable proof (on demand, never beside the live stack) | no | S12-G1 |
+| S12-G5 | real-development graph-engine cutover (derived image on the existing volume, `CREATE EXTENSION age`, per-org graphs, identities) | **yes** | S12-G1 … G3, D-G3 |
+| S13-G1 … G3 | dependency-graph model + bootstrap core (unmounted) → mount + disposable E2E → live bootstrap | G3 yes | Step 12 + the S13-G prerequisites above |

@@ -840,3 +840,15 @@ Odoo `res.partner` change (record 9) produced **one canonical** (`ent_818a2d02-3
 active) and **one alias** (`odoo` / `res.partner` / `9`, `created`, founding = canonical), written by `orqentra_resolve`
 under FORCE RLS; a second change to the same record resolved `exact` to the same canonical (no new row); 0 merge
 proposals. Rows were never inserted, edited or deleted by hand. V044 stays live and frozen; no V045.
+
+**S12-G0 (2026-10-12) — graph-engine schema facts and gaps; no schema change.** The only graph-engine field is
+`tenant_plans.graph_engine` (V002, `CHECK IN ('age','neo4j')`; V015: starter / growth → `age`, enterprise → `neo4j`),
+reached through `organizations.plan_id`. Both development organizations are on `enterprise`, so their intended engine is
+`neo4j`. There is no per-org routing record: the table `organization_routing_config` named in the resolver's placeholder
+comment does not exist, and the resolver stamps `graph_engine = 'age'` for every org. The live PostgreSQL is the official
+`postgres:16-alpine` (16.14) with no AGE package, no `ag_catalog` and no graph schema or role. Future ownership is frozen
+in `docs/03_BACKEND_RULES.md` → "S12-G0": an AGE-capable server image is infrastructure; `CREATE EXTENSION age` is a
+Flyway migration; per-org graph namespaces and labels are operator / provision tooling; runtime roles and grants are
+operator scripts; a per-org routing record (effective engine, migration state, Neo4j endpoint + Vault credential ref) is
+a future migration pending operator decision D-G4. AGE graph data would live inside PostgreSQL and therefore inside every
+`pg_dump`; restore proofs would then need an AGE-capable image. Nothing is created by S12-G0; V044 stays frozen; no V045.
