@@ -1632,3 +1632,18 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   fingerprint, no INSERT / DELETE) while the API was DOWN; its other grants are byte-identical.
 - **Operator stores.** The 13 pre-existing `%USERPROFILE%/.orqentra*` files are unchanged; the only new store is the
   intended `.orqentra-pg-resolve.xml`. The durable Vault stayed unsealed throughout; no unseal material was involved.
+
+### S13-9B2A — application activation security boundary (2026-10-12)
+
+- **Human gates kept.** The durable Vault (re-sealed by the overnight sleep) was unsealed by the operator by hand; the IAM
+  Vault token was minted by the operator's own `start-local-dev.ps1` run at the `CONFIRM` prompt. Claude handled no unseal
+  material, no Vault token, no JWT private key, no database password and no operator login.
+- **Service secret isolation unchanged:** IAM and API received only their own secrets through the existing launcher;
+  the frontend received none (its served configuration holds only the two local URLs). Launcher log lines naming
+  `JWT_PRIVATE_KEY` carry the launcher's "(not displayed)" text, never a value.
+- **No authorization shortcut.** No test header, role override or bypass was added; anonymous entity requests are refused
+  (401). The authenticated admin / analyst / unauthorized-role proof waits for B2B's operator browser session.
+- **Restricted identities unchanged:** the API connects only as `orqentra_api` (NOSUPERUSER, NOBYPASSRLS, the B1 grants);
+  the resolver stays `orqentra_resolve`; no grant, role or credential changed; the resolver credential was not rotated.
+- **Operator stores:** only the two Vault-token state files the launcher documents were rewritten (attributed by time to
+  the operator's run); every other store, including `.orqentra-pg-resolve.xml`, is byte-identical.

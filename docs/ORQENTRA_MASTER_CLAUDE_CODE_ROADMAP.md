@@ -231,7 +231,9 @@ documentation-only commits do not move the functional baseline.
 > - **PRE-CUTOVER READINESS GO (2026-10-11, read only + docs):** **S13-9A — real-development cutover preflight** (commit `docs: record entity cutover preflight`). Real development verified ready: head V043, entity tables empty, pg_trgm already present (docker init), restricted roles exact, `orqentra_resolve` absent, image supply restored, durable Vault unsealed by the operator by hand, backup / restore rehearsed (amended procedure), S13-1 boundary effect accepted. The forward-only S13-9B order (resolver first; API with Polling off; frontend; controlled smoke; Polling) is frozen in `docs/03_BACKEND_RULES.md` → "S13-9A". Nothing migrated, provisioned, deployed, restarted or toggled.
 > - *(Superseded 2026-10-11: "NEXT: S13-9B — real-development cutover execution. NOT AUTHORIZED".)*
 > - **DONE + VERIFIED (2026-10-11, operational):** **S13-9B1 — database + resolver cutover** (commit `docs: record entity database resolver cutover`). Fresh restore-proven backup → frozen **V044 APPLIED LIVE** exactly once (checksum `865528881`; pg_trgm pre-existed) → `orqentra_resolve` bootstrap + exact grants → the S13-2 API entity grants (API DOWN) → live CurrentUser-DPAPI resolver credential, SCRAM / posture verified → `resolve-runtime.ps1 -Action activate`: **persistent resolver ACTIVE + HEALTHY** (`entity_registry_database_healthy`), lag 0, entity tables 0 / 0 / 0. API, IAM, frontend and Polling remain OFF; no vendor contact; no smoke. Record: `docs/03_BACKEND_RULES.md` → "S13-9B1".
-> - **NEXT: S13-9B2 — API + frontend + live smoke + Polling.** NOT AUTHORIZED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+> - *(Superseded 2026-10-12: "NEXT: S13-9B2 — API + frontend + live smoke + Polling. NOT AUTHORIZED".)*
+> - **DONE + VERIFIED (2026-10-12, operational):** **S13-9B2A — API + IAM + frontend activation** (commit `docs: record entity application activation`). After the overnight sleep stopped the stack, an operator-approved `docker start` restart (persistent resolver configuration preserved) and a manual Vault unseal; then the operator-run `start-local-dev.ps1 -SkipDockerStack -SkipFrontend` (CONFIRM) brought **IAM** and the **HEAD API** up, and the **S13-7 frontend** was started on :5174. All healthy and stable over 5 minutes; **Polling OFF**; **entity registry EMPTY**; **no vendor contact**. Record: `docs/03_BACKEND_RULES.md` → "S13-9B2A".
+> - **NEXT: S13-9B2B — controlled Odoo smoke + Polling restore.** NOT AUTHORIZED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 > - **BLOCKED:** Step 13 dependency-graph implementation, on the Step 12 graph engine (no AGE / Neo4j; `orqentra-graph` is README-only).
 > - **UNTOUCHED by Step 13 so far:** E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the connectors and Vault. *(Superseded clause: "Real development is unchanged." Since S13-9B1, real development carries V044, `orqentra_resolve` + its credential and the active persistent resolver.)*
 > - *(Superseded wording, kept for history: "NOT STARTED: Connector Scheduler Identity; the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED.)*
@@ -433,9 +435,10 @@ Build Order Step 13 — entity registry / alias / proposals   IN PROGRESS — 20
   S13-8 disposable E2E                                     DONE + VERIFIED + PUSHED — 2026-10-10 (cross-service entity path DISPOSABLE-PROVEN; nothing live)
   S13-9A cutover preflight (read only)                     PRE-CUTOVER READINESS GO — 2026-10-11 (nothing migrated, provisioned, deployed or restarted)
   S13-9B1 database + resolver cutover                      DONE + VERIFIED — 2026-10-11 (V044 LIVE; orqentra_resolve + credential LIVE; persistent resolver ACTIVE)
-  S13-9B2 API + frontend + live smoke + Polling            NEXT — NOT AUTHORIZED (requires separate explicit authorization)
+  S13-9B2A API + IAM + frontend activation                 DONE + VERIFIED — 2026-10-12 (HEAD IAM / API / S13-7 frontend LIVE; Polling OFF; registry EMPTY)
+  S13-9B2B controlled Odoo smoke + Polling restore         NEXT — NOT AUTHORIZED (requires separate explicit authorization)
   S13-G dependency-graph bootstrapping                     BLOCKED — Step 12 graph engine (AGE / Neo4j) absent
-  (V044 APPLIED LIVE + FROZEN 2026-10-11 (S13-9B1, checksum 865528881); pg_trgm pre-existed from database bootstrap; API / IAM / frontend DOWN; Polling OFF)
+  (V044 APPLIED LIVE + FROZEN 2026-10-11 (S13-9B1, checksum 865528881); pg_trgm pre-existed from database bootstrap; persistent resolver LIVE; IAM / API / frontend LIVE since S13-9B2A 2026-10-12; Polling OFF; registry EMPTY)
 
 Developer tooling (outside Item 11):
   local dev launcher ingest url        DONE — c1b31f5, PUSHED
@@ -5457,14 +5460,19 @@ permissive placeholders.
     - **Live now:** **V044 APPLIED LIVE + FROZEN** (exactly once, 21:43:34Z, checksum `865528881`, by `orqentra_dev`; pre / post validate 45; 0 failed; no V045); **pg_trgm PRE-EXISTED** (V044 skipped it); FORCE RLS, invoker transition guard, U1 / U2 / U3, alias identity key and tenant FKs verified; **`orqentra_resolve` LIVE + VERIFIED** (exact posture, exact committed column matrix); **resolver credential LIVE DPAPI + SCRAM VERIFIED** (`%USERPROFILE%/.orqentra-pg-resolve.xml`); `orqentra_api` gained only the S13-2 entity columns; **persistent resolver ACTIVE + HEALTHY** (`orqentra-resolve:local` = `998ce021…`, `entity_registry_persistent` + `entity_registry_database_healthy` true, restart 0, lag 0); rollback tag `orqentra-resolve:pre-s13` = `00836480…`.
     - **Safety:** fresh backup `orqentra-pre-v044-20261011-214140.dump` (608,765 bytes, SHA-256 `750029e0…d002`) restore-proven identical; one build, one restore container, `docker-scout` spike waited out; entity tables 0 / 0 / 0; DLQ / validated / resolved offsets unchanged; barrier unchanged; the 13 prior operator stores unchanged + the intended resolver store.
     - **Still OFF:** API, IAM, frontend, Polling; Odoo / Business Central not contacted; no live smoke; no backfill.
-91. **NEXT: S13-9B2 — API + FRONTEND + LIVE SMOKE + POLLING** — NOT AUTHORIZED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+91. *(Superseded by items 92–93.)* **NEXT: S13-9B2 — API + FRONTEND + LIVE SMOKE + POLLING** — NOT AUTHORIZED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
+92. **S13-9B2A — API + IAM + FRONTEND ACTIVATION — DONE + VERIFIED** (2026-10-12; operational + documentation; commit `docs: record entity application activation`; record in `docs/03_BACKEND_RULES.md` → "S13-9B2A").
+    - **Entry finding:** the overnight Windows sleep (00:58:58 local) had stopped every live container; with operator approval they were restarted by `docker start` (via `start-local-stack.ps1`, then the six pipeline containers directly after its known ClickHouse healthcheck stop); the persistent resolver configuration survived; the operator unsealed Vault by hand.
+    - **Live now:** **IAM LIVE + HEALTHY** (:3101, operator-run launcher with CONFIRM); **API LIVE + HEALTHY** (:5000, HEAD `80cfd294…`, `orqentra_api`, ready without a scheduler probe); **frontend LIVE + SERVING** (S13-7 Vite :5174, local URLs only); **persistent resolver LIVE + HEALTHY**; V044 LIVE + FROZEN; **Polling OFF**; **entity registry EMPTY** (0 / 0 / 0); **vendor contact NONE** (Odoo runs 147, connector runs 0 unchanged). 5-minute stability diff: zero changes.
+    - **Deferred to B2B:** the authenticated admin / analyst / 403 entity proof (no operator credential handled in B2A), the controlled Odoo smoke and the Polling restore.
+93. **NEXT: S13-9B2B — CONTROLLED ODOO SMOKE + POLLING RESTORE** — NOT AUTHORIZED; requires separate explicit authorization. **S13-G: BLOCKED ON STEP 12 GRAPH ENGINE.**
 
 **Build Order Step 13: IN PROGRESS** (design checkpoint). **Dependency-graph implementation: BLOCKED on the Step 12 graph
 engine.** V043 live / frozen; **V044 CREATED IN SOURCE (S13-2), FROZEN, NOT APPLIED live** *(superseded: "V044 ABSENT")*. Untouched by the
 design: E6 / F3 / F4 / F5 / the event-type barrier, V042, V043, Scheduler Identity, Polling, Add Connector, the Odoo and
 Business Central adapters, and the Vault secret model.
 
-**Still NOT STARTED:** Step 13 slice S13-9B2 (S13-1 … S13-8 are DONE; S13-9A preflight GO and S13-9B1 database + resolver cutover DONE 2026-10-11) and the graph slice S13-G; connector suites beyond Odoo and Business
+**Still NOT STARTED:** Step 13 slice S13-9B2B (S13-1 … S13-8 are DONE; S13-9A preflight GO and S13-9B1 database + resolver cutover DONE 2026-10-11; S13-9B2A application activation DONE 2026-10-12) and the graph slice S13-G; connector suites beyond Odoo and Business
 Central; the other downstream platform services. *(Superseded wording: "Connector Scheduler Identity (separate security
 frontier); the Add Connector frontend workflow (not approved)". Both are DONE + VERIFIED, items 55 and 63.)*
 

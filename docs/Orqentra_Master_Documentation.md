@@ -1746,7 +1746,11 @@ The following sequence ensures every build dependency is resolved before work be
 > **S13-9B1 (2026-10-11): DATABASE + RESOLVER CUTOVER DONE + VERIFIED.** Frozen V044 is APPLIED LIVE (exactly once; pg_trgm
 > pre-existed from database bootstrap); the restricted `orqentra_resolve` identity, its exact grants and its CurrentUser-DPAPI
 > credential are live and SCRAM-verified; the HEAD persistent resolver is ACTIVE and healthy. API, IAM, frontend and Polling
-> remain OFF. **S13-9B2 (API + frontend + live smoke + Polling) requires separate explicit authorization.**
+> remain OFF. *(Superseded: "S13-9B2 (API + frontend + live smoke + Polling) requires separate explicit authorization.")*
+>
+> **S13-9B2A (2026-10-12): API + IAM + FRONTEND ACTIVATION DONE + VERIFIED.** The HEAD IAM / API and the S13-7 frontend are LIVE
+> and stable against frozen V044 and the persistent resolver; Polling is OFF, the entity registry is EMPTY and no vendor
+> operation has run. **S13-9B2B (controlled Odoo smoke + Polling restore) requires separate explicit authorization.**
 
 ---
 

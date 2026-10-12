@@ -2389,3 +2389,14 @@ columns exactly S13-2); the S13-5 tools' own proofs (`provision-password`, `veri
 2-minute stability window (restart count 0, one consumer member on 3 partitions, lag 0, other containers unchanged).
 **Resource discipline held:** one build, one restore container, no parallel heavy work; the post-build `docker-scout` spike
 (1.9 GB free) was waited out (bounded) before the backup. No live entity smoke ran (that is S13-9B2); entity tables 0 / 0 / 0.
+
+### S13-9B2A — live application activation evidence (2026-10-12; operational, no test code)
+
+No test, harness or production file changed, and no heavy suite ran (no Vitest / Playwright aggregate, no `pnpm build`,
+no disposable stack). Evidence (record: `docs/03_BACKEND_RULES.md` → "S13-9B2A"): the overnight-sleep stop attributed from
+the Windows System log (event 42 at 00:58:58 local) and container finish times; the approved `docker start` restart with
+the resolver's persistent configuration read back; Vault, DB, Kafka and barrier re-verified; IAM / API health and
+readiness; the API's HEAD ProductVersion and entity types; anonymous 401s (with the default-deny caveat); Polling-off
+proofs (no scheduler probe, no scheduler session or advisory lock, run counts 147 / 0 unchanged); the frontend served
+module set and runtime URLs; a 5-minute two-snapshot stability diff with zero differences. Memory gates were enforced at
+every heavy step (Chrome closed by the operator before the builds; a bounded wait before the frontend).

@@ -382,3 +382,8 @@ automatic retry. After a decision, focus goes to the card now at the decided pos
 **Deferred (not built, recorded honestly):** the "Previously reviewed" link from a re-proposed pair to its earlier history —
 there is no pair-history route, and scanning every history page in the browser is not acceptable; the origin label is
 shown instead. No graph view, no entity create / edit / delete, no manual alias or merge control.
+
+**Live activation status (S13-9B2A, 2026-10-12):** the S13-7 Entities / merge-review frontend from HEAD is served by the
+local Vite dev server on `localhost:5174`, configured only for the local API (:5000) and IAM (:3101). It serves; no
+authenticated entity screen has been exercised against real development yet (the registry is empty) — the operator's
+browser check belongs to S13-9B2B.

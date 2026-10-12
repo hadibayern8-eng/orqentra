@@ -1259,7 +1259,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
-| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); S13-9B2 (API + frontend + smoke + Polling) NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
+| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12** (Polling OFF); S13-9B2B (controlled Odoo smoke + Polling) NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
@@ -1674,3 +1674,50 @@ Executed exactly steps 1–13 of the frozen order above, strictly one heavy oper
   `.orqentra-pg-resolve.xml`.
 - **Rollback options from here (unused):** `resolve-runtime.ps1 -Action deactivate` (legacy, flag absent), then the
   `pre-s13` image as a secondary fallback. V044, the role, its grants and the credential stay (forward-only).
+
+### S13-9B2A — API + IAM + frontend activation (2026-10-12, operational) — DONE + VERIFIED
+
+Step 14–16 of the frozen order, with Polling OFF and no vendor contact; then STOPPED. **S13-9B2B (controlled Odoo smoke +
+Polling restore) is NOT authorized by this record.**
+
+- **Entry finding — the stack was down.** Windows entered sleep at 2026-10-12 00:58:58 local (21:58:58Z); Docker / WSL
+  stopped every live container at 21:57:54–59Z (PostgreSQL, Redis, both Vaults exit 0; Node services and Kafka 137; no
+  OOM), five minutes after the B1 verification. Not caused by any Step 13 command. With the operator's explicit approval
+  the stack was restarted through `scripts/start-local-stack.ps1` (`docker start` only, configuration preserved); it
+  started PostgreSQL, Redis, Kafka, ClickHouse and the durable Vault, then stopped on ClickHouse's known healthcheck defect
+  (`wget localhost` refused while `/ping` answers `Ok.`), so the six pipeline containers were started with the same
+  `docker start`, in the script's order. The dev-mode `orqentra-vault` stays stopped (the script excludes it by design;
+  nothing on the cutover path uses it). The resolver container kept its overlay configuration: image `998ce021…`,
+  `POSTGRES_USER=orqentra_resolve`, `ENTITY_REGISTRY_PERSISTENT_ENABLED=true`, ready with `entity_registry_database_healthy`.
+  The durable Vault came back sealed; the operator unsealed it by hand.
+- **Live state re-verified before any launch:** Flyway 044 (one successful V044 row, 0 failed), entity tables 0 / 0 / 0,
+  lag 0, offsets unchanged (`dlq` 0 / 226 / 0, raw 1000, validated / resolved 954), barrier `95ce1450…8c6c`, Odoo runs 147
+  (last 2026-10-04), connector runs 0, no clock skew (host = Docker VM = PostgreSQL).
+- **Launch audit:** `scripts/start-local-dev.ps1 -SkipDockerStack -SkipFrontend` skips Docker, builds IAM (`npm run build`),
+  mints the IAM Vault token behind the human `CONFIRM`, starts IAM :3101, rotates the narrow API Vault token, builds the API
+  (`dotnet build -c Release`) and starts it :5000. No launcher kills a process (a busy port refuses); nothing sets
+  `Odoo__PollingEnabled`; no Docker image build (so no `docker-scout` trigger).
+- **Resource discipline:** the operator closed Chrome to lift free memory from 3.6 to 4.5 GB before the builds; after the
+  API started, the frontend waited (bounded) until ≥ 4 GB was free again.
+- **IAM (operator-run, CONFIRM typed by the operator):** node :3101 (started 11:47:43Z), `/v1/health` 200 with PostgreSQL up.
+- **API:** dotnet :5000 (started 11:48:10Z), `OrqentraApi.dll` ProductVersion `1.0.0+80cfd29408bbee4129cbdfd4853f2d55af6080e2`
+  (HEAD), containing `EntitiesController`, the `EntityRead` / `EntityManage` policies and `PostgresEntityRegistryRepository`.
+  `/health/ready` 200: postgres, vault, clickhouse healthy; **no `scheduler_database_verified` check** (it is registered
+  only when `Odoo:PollingEnabled` is true). Database session: `orqentra_api` only, NOSUPERUSER, NOBYPASSRLS; its grants are
+  the B1 set (no change). Anonymous `GET /v1/entities`, `/v1/entities/proposals` and `/v1/entities/{id}` → 401. *(401 is the
+  API's default-deny for every anonymous request — an unknown path also answers 401 — so it proves authentication is
+  enforced; route presence is proved by the HEAD assembly. The authenticated 200 / 403 proof is deferred to B2B's
+  operator browser step: no operator credential or signing key was handled.)*
+- **Scheduler / Polling:** Polling OFF — no override in any scope, no scheduler readiness check, 0 `orqentra_scheduler`
+  sessions, 0 advisory locks, Odoo runs 147 and connector runs 0 before and after; `scheduler-db-credential.ps1 -Action status
+  -IncludeDatabase` = consistent.
+- **Frontend:** the S13-7 Vite dev server from HEAD (`pnpm dev` in `apps/web-dashboard`, as `start-local-dev.ps1` runs it),
+  VITE 5.4.21, `localhost:5174` (strictPort), `/` 200 ("Orqentra"), the Entities page modules served; the served runtime
+  configuration names only `http://localhost:5000` and `http://localhost:3101`; no secret in it; error log empty. No
+  browser or aggregate test suite ran.
+- **Stability (5 minutes, 11:54:59–12:00:14Z):** zero difference across the 11 containers (restart counts 0), the three
+  host processes, IAM / API / resolver / frontend health, Vault unsealed, Flyway, entity tables 0 / 0 / 0, run counts,
+  scheduler sessions, lag, all offsets, barrier and Polling.
+- **Operator stores:** unchanged except `.orqentra-vault-mfa-state.xml` (11:47:30Z) and `.orqentra-vault-api-state.xml`
+  (11:47:48Z), written by the operator's `start-local-dev.ps1` run (IAM token at CONFIRM; API token rotation) — documented
+  launcher behaviour. The resolver store is unchanged.

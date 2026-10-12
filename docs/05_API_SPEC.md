@@ -607,3 +607,9 @@ always survives. **Reject:** tenant context; lock the proposal (none: 404; not p
 order: the approve audit row is written last inside the transaction rather than first, so that it can carry
 `aliases_moved` and `superseded_count`; it is the same transaction, so atomicity is identical. Both audit `changes` also
 carry the `request_id`, as the organization audit does.)*
+
+**Live activation status (S13-9B2A, 2026-10-12):** the HEAD API (ProductVersion `1.0.0+80cfd294…`) carrying the five frozen
+S13-6 `/v1/entities` routes is LIVE in real development on :5000 as `orqentra_api` (NOSUPERUSER, NOBYPASSRLS) over V044,
+with Polling OFF. Anonymous requests answer 401 (default-deny). The registry is empty; no authenticated entity request,
+approve or reject has been made against real development yet — that is S13-9B2B. Record: `docs/03_BACKEND_RULES.md` →
+"S13-9B2A".
