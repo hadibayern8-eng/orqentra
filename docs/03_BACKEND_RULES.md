@@ -1259,7 +1259,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-6** entity / proposal API — **DONE + PUSHED 2026-10-08** (disposable-proven; not deployed) | list, detail, proposals, approve, reject; EntityRead / EntityManage; merge transaction; audit | S13-2 | `orqentra-api` | API validation / RBAC / tenant / race / audit tests on disposable PostgreSQL |
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
-| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12** (Polling OFF); S13-9B2B (controlled Odoo smoke + Polling) NOT authorized | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
+| **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12**; **S13-9B2B smoke + Polling restore: DONE + VERIFIED 2026-10-12** — **S13-9 DONE + VERIFIED** | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
 | **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** | — | — |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
@@ -1721,3 +1721,60 @@ Polling restore) is NOT authorized by this record.**
 - **Operator stores:** unchanged except `.orqentra-vault-mfa-state.xml` (11:47:30Z) and `.orqentra-vault-api-state.xml`
   (11:47:48Z), written by the operator's `start-local-dev.ps1` run (IAM token at CONFIRM; API token rotation) — documented
   launcher behaviour. The resolver store is unchanged.
+
+### S13-9B2B — controlled Odoo smoke + Polling restore (2026-10-12, operational) — DONE + VERIFIED
+
+**S13-9 — REAL-DEVELOPMENT ENTITY REGISTRY CUTOVER: DONE + VERIFIED.** Steps 17–19 of the frozen order, no build, no
+backfill, no republish, no Business Central operation, no merge decision.
+
+- **Entry:** HEAD `e027a9a9…` clean / synchronized; state identical to B2A's exit (11 containers, 0 restarts; IAM / API
+  / resolver / frontend 200; Vault unsealed; Flyway 044; registry 0 / 0 / 0; Odoo runs 147, connector runs 0; lag 0;
+  `dlq` 0 / 226 / 0, raw 1000, validated / resolved 954; barrier exact). A Windows sleep at 17:04:01–17:18:37 local
+  (before the operator confirmed sleep = Never) did not stop the stack this time (start times unchanged). Memory: the
+  operator accepted 3.7 GB free with a 3.0 GB floor (no builds in this slice); never breached.
+- **Method:** the dashboard's connector **Sync** → `POST /v1/connectors/{connectorId}/sync` (Operate policy; body-less;
+  trigger forced `Manual`; the same service, overlap guard and atomic claims as scheduled runs; incremental window
+  `[watermark − 30 min, cutoff)`). Never Backfill, never a watermark reset, never claim clearing. Run by the operator as the
+  existing org admin; Claude handled no credential.
+- **Source:** an existing Odoo `res.partner`, record id **9** (already synced before; no record created; no business name
+  recorded). Local watermark before: `res.partner` last_seen_write_date 2026-08-12 09:50:31.
+- **Edit #1 (operator, 14:41Z) → sync #1:** run `fd586417-06eb-42d6-8655-17da0d031471`, manual, real, success — 52 fetched,
+  **1 dispatched** (res.partner 9 only; the only model with a dispatch), 51 duplicates, 0 failed. Pipeline: raw 1000→1001,
+  validated / resolved / classified 954→955 (partition 1), DLQ unchanged, lag 0. Resolved event
+  `1ae4892f-98ee-4bfb-8848-41079e811e32`: `entity_resolution_status=new`, one entity **`ent_818a2d02-3a12-470a-9e8f-1417d80d03cc`**,
+  type `party`, method `proposed` (the S13-4 contract for a newly born canonical); no `ent_proposed_*`. Registry
+  **1 / 1 / 0**: canonical active, not merged; alias org `…0001`, connector `a1b2c3d4…`, `odoo` / `res.partner` / `9`,
+  `link_method=created`, founding = canonical, evidence digest present (never printed).
+- **Admin (operator-observed, normal login):** Entities in navigation; one row (`…d80d03cc`); detail type Party with the
+  Odoo / res.partner / 9 alias; no digest, fingerprint or subject-alias id shown; `GET /v1/entities` 200. No mutation.
+- **Analyst (existing principal, normal login):** the same entity and detail; Merge Review readable; no Approve / Reject
+  controls; a direct body-less `POST /v1/entities/proposals/3f0c2b9e-7d4a-4c1e-9b2f-1a2b3c4d5e6f/approve` with the analyst's
+  own token → **403** (authorization before resource existence). *(The operator's first curl attempt answered 401 because
+  of a copy error in the command; repeated correctly, 403.)* **Manager (existing, no EntityRead):** Entities not offered
+  in the UI; the direct API 403 was not executed (proved on disposable infrastructure in S13-6 / S13-8).
+- **Edit #2 (operator, same record 9, 15:53Z) → sync #2:** run `ee8efef1-f340-4058-94a3-94ea91673fde`, manual, real, success —
+  51 fetched, **1 dispatched** (res.partner 9; the watermark had advanced), 50 duplicates, 0 failed. Resolved event
+  `081a32bc-fb64-4cd0-9cf2-3fbaf893b74d`: `entity_resolution_status=resolved`, **the same `ent_818a2d02-…03cc`**, method
+  **`exact`**; its source idempotency key differs from smoke #1 (new `write_date` — expected, at-least-once, not
+  exactly-once). Registry still **1 / 1 / 0**; no second canonical, alias or proposal. Admin browser: still one row, same id,
+  same single alias.
+- **Polling restore (SI-5B stage-2 method):** the API alone was stopped with `scripts/lib/process-manager.ps1`
+  `Stop-ManagedProcess` (port-free proof; IAM and Vite untouched) and relaunched with `Start-ManagedProcess` running a
+  scratch wrapper that loads exactly `start-local-dev.ps1` step 6's four API credential loaders, sets
+  `Odoo__PollingEnabled=true` **in that process only**, and runs the unchanged `run-api-local.ps1 -SkipBuild` (the HEAD
+  `80cfd294` build). The launcher verified the scheduler credential (DPAPI, `orqentra_scheduler`, exact SI-1 posture);
+  `/health/ready` = postgres, vault, clickhouse, **`scheduler_database_verified` healthy**; "Odoo scheduler started -
+  interval=00:05:00". Checked-in `PollingEnabled` remains `false`; no user / machine / repository override.
+- **Scheduled ticks:** `f3c24201-0992-41a1-b6e4-f08c12006181` (15:57:46Z) and `60a3558b-f93b-4ec0-b489-f05bc98fe389`
+  (16:02:54Z), both `scheduled`, success, 51 fetched / 0 dispatched / 51 duplicates / 0 failed (`ENUMERATED count=1`,
+  candidate STARTED). Scheduler session observed during the second tick: `orqentra_scheduler`, NOSUPERUSER, NOBYPASSRLS,
+  application `orqentra-scheduler`; API session `orqentra_api` (NOSUPERUSER, NOBYPASSRLS).
+- **Stability (15:58–16:04Z):** zero difference in containers, health (IAM / API / resolver / frontend), Vault, lag, all
+  offsets and barrier; exactly one tick; no DLQ change; no restart.
+- **Final state:** canonical 1 (active 1, merged 0), aliases 1, proposals 0 (pending / approved / rejected / superseded all
+  0), entity audit actions 0; Odoo runs 151 (147 + 2 manual + 2 scheduled), connector runs 0; raw 1002, validated /
+  resolved 956, `dlq` 0 / 226 / 0. Operator stores: unchanged except `.orqentra-vault-api-state.xml` (15:57:25Z, the API
+  Vault-token rotation of the Polling relaunch — documented launcher behaviour).
+- **S13-1 boundary:** exercised deliberately — record 9 was re-emitted after the carrier deployment and received new ingest
+  keys; the other eligible records (res.partner 1 / 3 / 10, the six product.template records) were not re-emitted and stay
+  untouched until a real source edit. No historical backfill, republish or rewrite; the algorithm is unchanged.

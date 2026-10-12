@@ -12009,3 +12009,20 @@ only, and real development is untouched.
 
 **Tests:** `OdooEntitySubjectContractTests` (38 cases; see `docs/09_TESTING_RULES.md` → "S13-1"). API aggregate 4843
 total / 4365 passed / 0 failed / 478 infrastructure-gated skips. Mutation probes: **19 / 19 caught**, all restored byte-identically (docs/09).
+
+### S13-9B2B — Step 13 live smoke through the Odoo connector + Polling restore (2026-10-12)
+
+- **Manual sync path used:** the dashboard's Sync → `POST /v1/connectors/{connectorId}/sync` (Operate; body-less; trigger
+  `Manual`; same overlap guard, atomic claims and incremental window as scheduled runs). Backfill, watermark reset, claim
+  clearing and republish were not used.
+- **Runs:** two manual (`fd586417…`: 52 fetched / 1 dispatched / 51 duplicates; `ee8efef1…`: 51 / 1 / 50), each
+  dispatching only the operator-edited `res.partner` 9; then two scheduled (`f3c24201…`, `60a3558b…`: 51 / 0 / 51), 0
+  failures throughout. Odoo runs 147 → 151.
+- **Polling:** restored operationally by relaunching ONLY the API with `Odoo__PollingEnabled=true` in the launcher's own
+  process (SI-5B stage-2 method), the scheduler credential verified by `run-api-local.ps1`; `scheduler_database_verified`
+  healthy; interval 5 minutes; the scheduler session is `orqentra_scheduler` (NOSUPERUSER, NOBYPASSRLS). Checked-in
+  default `PollingEnabled=false` unchanged. Emergency disable = stop the API and relaunch without the override (or with
+  `-DisableOdooPolling`).
+- **S13-1 carriers live:** the re-emitted `res.partner` carried the entity-subject carriers and resolved to a persistent
+  `party` canonical; the second re-emission resolved `exact` to the same canonical. The boundary effect (a new ingest key
+  for a re-emitted eligible record) occurred exactly for record 9, as accepted in S13-9A.

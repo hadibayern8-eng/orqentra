@@ -613,3 +613,8 @@ S13-6 `/v1/entities` routes is LIVE in real development on :5000 as `orqentra_ap
 with Polling OFF. Anonymous requests answer 401 (default-deny). The registry is empty; no authenticated entity request,
 approve or reject has been made against real development yet — that is S13-9B2B. Record: `docs/03_BACKEND_RULES.md` →
 "S13-9B2A".
+
+**Live verification (S13-9B2B, 2026-10-12):** against the live registry (one canonical), the existing admin read the list
+and detail through the S13-7 UI (`GET /v1/entities` 200) and the existing analyst read the same; a body-less analyst
+`POST /v1/entities/proposals/{valid uuid}/approve` returned **403** (authorization before existence). No approve / reject
+was performed live. The API now runs with Polling enabled operationally (scheduler readiness `scheduler_database_verified`).

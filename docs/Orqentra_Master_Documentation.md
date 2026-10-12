@@ -1750,7 +1750,13 @@ The following sequence ensures every build dependency is resolved before work be
 >
 > **S13-9B2A (2026-10-12): API + IAM + FRONTEND ACTIVATION DONE + VERIFIED.** The HEAD IAM / API and the S13-7 frontend are LIVE
 > and stable against frozen V044 and the persistent resolver; Polling is OFF, the entity registry is EMPTY and no vendor
-> operation has run. **S13-9B2B (controlled Odoo smoke + Polling restore) requires separate explicit authorization.**
+> operation has run. *(Superseded: "S13-9B2B requires separate explicit authorization.")*
+>
+> **S13-9 (2026-10-12): REAL-DEVELOPMENT ENTITY REGISTRY CUTOVER DONE + VERIFIED.** A controlled real Odoo `res.partner` change
+> produced a persistent `party` canonical and a second re-emission resolved `exact` to the same canonical; admin / analyst
+> authorization was verified live without a bypass; scheduled Odoo Polling is restored (checked-in default still false).
+> **Step 13 entity-registry delivery is live and verified.** Dependency-graph bootstrapping (S13-G) remains BLOCKED on the
+> Step 12 graph engine.
 
 ---
 

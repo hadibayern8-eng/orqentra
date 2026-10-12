@@ -2400,3 +2400,14 @@ readiness; the API's HEAD ProductVersion and entity types; anonymous 401s (with 
 proofs (no scheduler probe, no scheduler session or advisory lock, run counts 147 / 0 unchanged); the frontend served
 module set and runtime URLs; a 5-minute two-snapshot stability diff with zero differences. Memory gates were enforced at
 every heavy step (Chrome closed by the operator before the builds; a bounded wait before the frontend).
+
+### S13-9B2B — live business-flow smoke evidence (2026-10-12; operational, no test code)
+
+No test, harness or production file changed; no build and no heavy suite ran. Evidence (record: `docs/03_BACKEND_RULES.md`
+→ "S13-9B2B"): two operator edits of one existing `res.partner` (id 9) and two manual syncs, each dispatching exactly that
+record; the resolved events read field-by-field without payload (`new` / `proposed` → `ent_818a2d02-…03cc`, then
+`resolved` / `exact` → the same id; differing source idempotency keys); catalog proof of the registry after each step
+(1 / 1 / 0); operator-observed admin / analyst / manager UI; the analyst's direct 403; the Polling relaunch's readiness
+(`scheduler_database_verified`) and two successful scheduled ticks; a 6-minute two-snapshot stability diff with zero
+differences; DLQ, lag and barrier unchanged throughout. The live smoke proves the canonical-stability success gate frozen
+in S13-9A. **Graph work (S13-G) remains unimplemented and blocked on Step 12.**

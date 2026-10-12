@@ -834,3 +834,9 @@ U1 / U2 / U3 unique indexes; the alias source-identity key; tenant-composite FKs
 `orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql` created the exact restricted role and its column matrix;
 the committed `orqentra_api_grants.sql` re-run added only the S13-2 entity columns (its other 15 grants unchanged). Full
 record: `docs/03_BACKEND_RULES.md` → "S13-9B1". V044 is forward-only: never edited, never down-migrated.
+
+**S13-9B2B (2026-10-12) — the live entity registry holds its first rows; no schema, grant or role change.** One controlled
+Odoo `res.partner` change (record 9) produced **one canonical** (`ent_818a2d02-3a12-470a-9e8f-1417d80d03cc`, `party`,
+active) and **one alias** (`odoo` / `res.partner` / `9`, `created`, founding = canonical), written by `orqentra_resolve`
+under FORCE RLS; a second change to the same record resolved `exact` to the same canonical (no new row); 0 merge
+proposals. Rows were never inserted, edited or deleted by hand. V044 stays live and frozen; no V045.

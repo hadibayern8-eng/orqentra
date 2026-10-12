@@ -387,3 +387,8 @@ shown instead. No graph view, no entity create / edit / delete, no manual alias 
 local Vite dev server on `localhost:5174`, configured only for the local API (:5000) and IAM (:3101). It serves; no
 authenticated entity screen has been exercised against real development yet (the registry is empty) — the operator's
 browser check belongs to S13-9B2B.
+
+**Live verification (S13-9B2B, 2026-10-12):** operator-observed in the real browser against real development: admin — Entities
+navigation, the single live entity (`…d80d03cc`, Party) and its detail with the Odoo / res.partner / 9 alias, no internal
+evidence shown, unchanged after the replay; analyst — the same read surface, Merge Review readable, no Approve / Reject
+controls; manager — Entities not offered. No live merge decision was made.

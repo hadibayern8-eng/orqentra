@@ -1647,3 +1647,18 @@ Full design: `docs/03_BACKEND_RULES.md` → "Build Order Step 13". Schema and gr
   the resolver stays `orqentra_resolve`; no grant, role or credential changed; the resolver credential was not rotated.
 - **Operator stores:** only the two Vault-token state files the launcher documents were rewritten (attributed by time to
   the operator's run); every other store, including `.orqentra-pg-resolve.xml`, is byte-identical.
+
+### S13-9B2B — live authorization and credential boundary (2026-10-12)
+
+- **Authorization verified live without a bypass:** admin EntityRead (UI + `GET /v1/entities` 200); analyst EntityRead
+  without EntityManage (no controls; body-less approve → 403 before existence); manager without EntityRead (Entities not
+  offered). All with existing principals and normal logins; no account, role or test authentication was created.
+- **No credential crossed to Claude:** Odoo edits and syncs were operator actions; the analyst's direct API check used the
+  operator's own session token in the operator's own terminal. Claude saw no password, token, key or unseal material.
+- **Polling override is process-scoped:** `Odoo__PollingEnabled=true` existed only in the API launcher's process (and its
+  API child); the scheduler password reached the API only through `run-api-local.ps1`'s verified, child-scoped path. The
+  scheduler connects as `orqentra_scheduler` (NOSUPERUSER, NOBYPASSRLS); the API as `orqentra_api`.
+- **No internal evidence exposed:** the registry digest is present in the database but never printed; the browser showed no
+  digest, fingerprint or subject-alias id; logs (86 API lines at relaunch) carry no secret-shaped value.
+- **Operator stores:** only `.orqentra-vault-api-state.xml` was rewritten (the API Vault-token rotation of the Polling
+  relaunch, documented launcher behaviour); the resolver, scheduler, API, IAM, ingest and validate stores are unchanged.
