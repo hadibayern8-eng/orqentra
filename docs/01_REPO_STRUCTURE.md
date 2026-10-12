@@ -179,3 +179,13 @@ contain a README only. Graph-related code that exists today: the enrich placehol
 dependency in any manifest, no compose service, no PostgreSQL extension source for AGE. The future layout (an AGE-capable
 image source, a graph client port with AGE / Neo4j adapters, `orqentra-graph` as the sole writer, operator scripts for
 identities) is proposed in `docs/03_BACKEND_RULES.md` → "S12-G0" and is not authorized yet.
+
+**S12-G1 (2026-10-12) — AGE engine foundation (source + disposable proof; nothing mounted or cut over).** New paths:
+`infra/docker/postgres/age/Dockerfile` (the pinned `postgres:16-alpine` digest + Apache AGE 1.6.0 from the SHA-512-pinned
+Apache source release; **not referenced by any compose file**), `packages/shared-graph` (`@orqentra/shared-graph`: the
+engine-agnostic graph client port, the AGE adapter, the per-org AGE namespace provisioner, bounds, a closed vocabulary and
+typed failures — **no service, app or connector depends on it**; a static test enforces that) and
+`scripts/test-graph-age-harness.ps1` (the disposable proof). The graph port lives in a shared package because the future
+writer (`orqentra-graph`) and the future read-only traversers (enrich, correlate) will share one client. No Neo4j code,
+no routing migration, no operator role / grant script and no credential tooling exist yet (S12-G2 … G4). Record:
+`docs/03_BACKEND_RULES.md` → "S12-G1".

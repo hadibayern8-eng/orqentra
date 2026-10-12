@@ -1687,3 +1687,36 @@ Frozen for every future graph slice (full design: `docs/03_BACKEND_RULES.md` →
   loopback or the compose network only.
 - **Data minimization.** Graph properties carry canonical ids, entity type and operational metadata only — never names,
   aliases, source ids, evidence digests, fingerprints or raw payloads; graph logs carry ids and counts, never properties.
+
+### S12-G1 — AGE engine foundation: security evidence and rules (2026-10-12; source + disposable proof)
+
+D-G1 Option A (local development) and **D-G2 Option A are APPROVED**; AWS topology DEFERRED. Proven in a disposable
+cluster only (full record: `docs/03_BACKEND_RULES.md` → "S12-G1"):
+
+- **Namespace from trusted identity only.** `orq_g_<32 hex of the org UUID>` from a `TrustedOrganizationId` (canonical,
+  non-nil, re-validated at every entry; a cast string fails). Display names, slugs, namespace strings and injection text
+  are refused before the engine is contacted. The port accepts no raw Cypher / SQL, graph name, schema, label string or
+  endpoint; labels come only from a closed, code-defined vocabulary (identity-checked objects).
+- **Values are parameters.** Every value travels in AGE's agtype parameter; the non-parameterizable tokens (graph name,
+  labels, property names, hop bound, LIMIT) are produced from validated sources and re-checked at one assembly site.
+- **Two-org isolation proven** through the production adapter: identical keys never mix; no traversal crosses orgs.
+- **Defense in depth on AGE storage:** ENABLE + FORCE RLS with a per-org policy on every AGE label table (direct SQL and
+  Cypher reads across orgs see nothing; direct-SQL writes are refused), **plus** the `orq_graph_org_stamp` CHECK, because
+  **AGE's CREATE / MERGE / SET bypass RLS WITH CHECK** (direct tuple writes) but do evaluate CHECK constraints. Never rely
+  on RLS alone for AGE writes.
+- **AGE enforces INSERT privilege only:** a SELECT-only role can Cypher-`SET` / `DETACH DELETE` visible rows, even in a
+  READ ONLY transaction (confined to its own tenant context by RLS). **Do not claim a graph identity is read-only on the
+  strength of grants** until S12-G2 resolves this.
+- **Least privilege holds for runtime:** AGE works for NOSUPERUSER / NOBYPASSRLS roles that own nothing, via
+  `LOAD '$libdir/plugins/age'` (the image's plugins symlink); plain `LOAD 'age'` stays superuser-only (42501). Only
+  `CREATE EXTENSION age` and namespace provisioning use bootstrap authority. Nothing is preloaded server-wide.
+- **Timeout:** AGE's variable-length traversal does not check for interrupts; the adapter's client deadline is the bound
+  that always holds and it destroys the connection; a runaway backend can outlive it server-side (residual risk for
+  S12-G2 health and the S12-G5 cutover decision).
+- **Failure never reads as data:** typed `GraphClientError` (code + SQLSTATE only, no driver text); no failure maps to
+  `[]`; any failed connection is destroyed.
+- **Supply chain:** base pinned by digest; AGE source pinned by version + SHA-512 (re-verified every build), signature
+  checked against the Apache KEYS file when pinned; no `latest`, no `curl | sh`, no third-party prebuilt image, no secret
+  in build args or history; no toolchain in the final image. Scanner (docker-scout) deferred by the 16 GB resource rule.
+- **No credential was created:** proof roles and passwords were per-run, disposable, never printed; no DPAPI store, Vault
+  secret, graph role or `.env` value. The unused local `NEO4J_*` values recorded in S12-G0 remain untouched.

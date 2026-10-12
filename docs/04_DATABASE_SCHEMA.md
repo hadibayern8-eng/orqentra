@@ -852,3 +852,17 @@ Flyway migration; per-org graph namespaces and labels are operator / provision t
 operator scripts; a per-org routing record (effective engine, migration state, Neo4j endpoint + Vault credential ref) is
 a future migration pending operator decision D-G4. AGE graph data would live inside PostgreSQL and therefore inside every
 `pg_dump`; restore proofs would then need an AGE-capable image. Nothing is created by S12-G0; V044 stays frozen; no V045.
+
+**S12-G1 (2026-10-12) — AGE storage facts proven in a DISPOSABLE cluster; no schema change in real development.** The
+existing chain V001 → V044 applies unchanged on the AGE-capable image (fresh disposable database; Flyway exit 0, head 044,
+no failed row; `flyway validate` still passes after `CREATE EXTENSION age`); locale / collation identical to real
+development (`en_US.utf8`, libc provider, UTF8); the five existing extensions unchanged and working. **AGE is enabled by
+`CREATE EXTENSION age` — not added as V045 in this slice** (the S12-G0 rule stands: when it reaches a real database it is a
+separately authorized Flyway migration run by the migration identity; per-org graphs are provisioning, not migrations).
+Per-org graph = PostgreSQL schema `orq_g_<32 hex of the org UUID>` holding `_ag_label_vertex` / `_ag_label_edge` and one
+table per label (inheriting from them; `id graphid`, `properties agtype`; edges also `start_id` / `end_id`), plus their
+sequences. The namespace primitive adds, on every label table, ENABLE + FORCE RLS and policy `orq_graph_tenant`
+(`current_setting('app.current_organization_id', true) = '<org>'`), and on both parents (inherited) CHECK
+`orq_graph_org_stamp` (element `organization_id` = the org, and the tenant context unset or the org). The stamp CHECK is
+data-valid for `pg_dump` / restore (an unset context passes). V044 stays live and frozen; V045 ABSENT; real development
+has no AGE extension, no `ag_catalog`, no graph schema. Record: `docs/03_BACKEND_RULES.md` → "S12-G1".

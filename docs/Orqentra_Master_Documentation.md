@@ -1763,6 +1763,17 @@ The following sequence ensures every build dependency is resolved before work be
 > `enterprise` plan (`neo4j`). The Starter / Growth AGE + Enterprise Neo4j target is retained unchanged; the frozen design,
 > the S13-G prerequisites and operator decisions D-G1…D-G7 are in `docs/03_BACKEND_RULES.md` → "S12-G0". The next
 > proposed slice (S12-G1, disposable only) is NOT authorized.
+>
+> **S12-G1 (2026-10-12): AGE engine foundation DONE — source + disposable proof only.** Operator decisions: **D-G1 Option A
+> approved for local development** (AGE in the primary PostgreSQL architecture via a pinned derivative of the same
+> `postgres:16-alpine` image) and **D-G2 Option A approved** (one graph namespace per organization from trusted identity,
+> service-mediated access, proven defense in depth); **AWS topology deferred**. Delivered: the AGE 1.6.0 image source, the
+> engine-agnostic graph client port (`packages/shared-graph`), the AGE adapter and the per-org namespace primitive, proven
+> on a disposable cluster (existing migrations through V044 intact; two-org isolation; RLS + an org-stamp CHECK on AGE
+> storage, since AGE writes bypass RLS WITH CHECK; non-superuser runtime; bounds; typed failures). Recorded AGE caveats:
+> SELECT-only roles can still Cypher-SET / DELETE within their tenant, and variable-length traversal ignores interrupts
+> server-side. **The live graph engine is NOT cut over; S13-G remains BLOCKED; Step 14 not started.** Record:
+> `docs/03_BACKEND_RULES.md` → "S12-G1".
 
 ---
 

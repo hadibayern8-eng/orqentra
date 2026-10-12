@@ -2434,3 +2434,28 @@ Live state was unchanged (Flyway 044, registry 1 / 1 / 0, Polling ticking normal
 - failure: engine down / timeout / write failure → retry without an offset commit, never an empty result as success;
 - backup: a `pg_dump` containing AGE graphs restores (into an AGE-capable image) with the graph intact;
 - resources: disposable proofs run one engine at a time, never beside the live stack on the 16 GB host.
+
+### S12-G1 — AGE foundation test evidence (2026-10-12)
+
+`scripts/test-graph-age-harness.ps1 [-MutationMatrix] [-MutationFilter <regex>] [-MinFreeMb 4500]` — requires the image
+`orqentra-postgres-age:16.14-age1.6.0` (build it first; the harness never builds, so heavy steps stay sequential) and
+refuses to start below the free-RAM floor. One disposable cluster on `127.0.0.1:55446`; container, network **and data
+volume** removed; source bytes verified unchanged. Real development is touched only by two read-only catalog queries
+(locale and extension baseline).
+
+- **Unit + static** (`pnpm --filter @orqentra/shared-graph test`, 43 tests): run anywhere; the integration suite skips
+  without the harness variables.
+- **Integration** (`test/age.integration.spec.ts`, 16 tests) under NON-superuser proof roles, fresh random org UUIDs per
+  run; the harness requires 0 skipped and a parsed Jest JSON report.
+- **Mutation matrix:** 23 mutants; a mutant counts as caught only if **its named assertion** is among the failed
+  assertions in Jest's JSON report, the exit code is a real non-zero code from the process handle (never `$null`, -999 or
+  the 124 wall-clock kill), and no suite failed to run (a compile failure is a FALSE catch and fails the matrix). Result:
+  23 / 23 caught directly, 0 false catches; files restored byte-identically; unmutated control green.
+- **Harness lessons recorded (Windows PowerShell 5.1):** the comma operator binds tighter than `+` inside `@(…)` (a
+  concatenated `sh -c` script became separate arguments and made a "no toolchain" check vacuous — now fed on STDIN with a
+  completion sentinel); piped native STDIN may start with a byte-order mark (first line sacrificial); `Out-String` emits
+  CRLF (strip `` before `(?m)…$`); `ConvertFrom-Json` emits a JSON array as one object (assign before iterating);
+  inner double quotes in Go templates are stripped (use `{{json …}}`); two identical SQL error texts once compared equal
+  in the locale check (the comparison now requires a well-formed value first).
+- **Characterization tests** pin two AGE 1.6.0 behaviours on purpose (`AGE-CAVEAT-WITHCHECK`, `AGE-CAVEAT-READER-WRITES`):
+  if an AGE upgrade changes them, the failure is the signal to revisit the S12-G1 / S12-G2 security design.

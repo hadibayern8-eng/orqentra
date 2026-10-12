@@ -17,6 +17,8 @@ infra/docker/
     init/
       01_extensions.sql           pg_trgm, uuid-ossp, citext, pgcrypto
       02_schema_placeholder.sql   Comment-only — schema is owned by Flyway migrations
+    age/
+      Dockerfile                  S12-G1: postgres:16-alpine (pinned digest) + Apache AGE 1.6.0 — disposable proof only, NOT used by compose
   clickhouse/
     init/
       01_events_table.sql         orqentra.events ReplacingMergeTree + severity MV
@@ -174,6 +176,11 @@ Exit codes: `0` ready · `1` a required service failed or Vault is uninitialized
 | `clickhouse-init` | (same) | — | One-shot: applies `01_events_table.sql` after ClickHouse is healthy |
 | `kafka-ui` | `provectuslabs/kafka-ui` | 8080 | Optional — inspect topics and messages |
 | `pgadmin` | `dpage/pgadmin4` | 5050 | Optional — PostgreSQL browser UI |
+
+> **S12-G1 (Build Order Step 12):** `postgres/age/Dockerfile` builds `orqentra-postgres-age:16.14-age1.6.0` — the exact
+> live `postgres:16-alpine` digest plus Apache AGE 1.6.0 compiled from the SHA-512-pinned Apache source release. It is
+> used only by `scripts/test-graph-age-harness.ps1` (disposable). The compose `postgres` service is **not** switched to it;
+> that live cutover is a separate, operator-authorized slice. See `docs/03_BACKEND_RULES.md` → "S12-G1".
 
 ### Pipeline Services (built from source)
 

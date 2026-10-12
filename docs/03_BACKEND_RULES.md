@@ -1260,7 +1260,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
 | **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12**; **S13-9B2B smoke + Polling restore: DONE + VERIFIED 2026-10-12** — **S13-9 DONE + VERIFIED** | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
-| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** (gap audited + design frozen in S12-G0, 2026-10-12) | — | "S12-G0" below |
+| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** (gap audited + design frozen in S12-G0, 2026-10-12; AGE foundation source + disposable proof DONE in S12-G1, 2026-10-12 — live engine NOT cut over) | — | "S12-G0" / "S12-G1" below |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
 
@@ -1911,3 +1911,177 @@ D-G1 and D-G2 must be decided before S12-G1; D-G3 and D-G4 before the live graph
 | S12-G4 | Neo4j adapter + single-instance disposable proof (on demand, never beside the live stack) | no | S12-G1 |
 | S12-G5 | real-development graph-engine cutover (derived image on the existing volume, `CREATE EXTENSION age`, per-org graphs, identities) | **yes** | S12-G1 … G3, D-G3 |
 | S13-G1 … G3 | dependency-graph model + bootstrap core (unmounted) → mount + disposable E2E → live bootstrap | G3 yes | Step 12 + the S13-G prerequisites above |
+
+## S12-G1 — AGE engine foundation: source + disposable proof (2026-10-12)
+
+**Operator decisions recorded:** **D-G1 Option A — APPROVED for local development** (AGE inside the existing primary
+PostgreSQL architecture via a pinned AGE-capable derivative of the same `postgres:16-alpine` image; this authorized source
++ disposable proof only — the live PostgreSQL image is NOT replaced). **D-G2 Option A — APPROVED** (one graph namespace
+per organization, derived only from trusted organization identity, all access through trusted Orqentra code, plus a direct
+defense-in-depth proof; FORCE RLS is not assumed to protect AGE internals). **AWS production topology: DEFERRED** until
+the full project is implemented. D-G3 … D-G7 stay open. **Live graph engine: NOT CUT OVER. S13-G: still BLOCKED. Step 14:
+not started.** `docs/02_BUILD_ORDER.md` is unchanged.
+
+### What exists now (source)
+
+| path | content |
+|---|---|
+| `infra/docker/postgres/age/Dockerfile` | two-stage build; **both stages** `FROM postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229` (the live image `fff3594b…`, PostgreSQL 16.14, Alpine 3.23.4, musl); AGE 1.6.0 from `https://archive.apache.org/dist/age/PG16/1.6.0/apache-age-1.6.0-src.tar.gz`, **SHA-512 re-verified on every build** (`1e0a434d…bd795c8`); `make USE_PGXS=1 with_llvm=no`; the final stage receives only `age.so`, `age.control`, `age--1.6.0.sql` and the symlink `$libdir/plugins/age.so -> ../age.so`. No toolchain, source, secret or credential in the final image; nothing in `shared_preload_libraries`. **The compose `postgres` service is unchanged.** |
+| `packages/shared-graph` (`@orqentra/shared-graph`) | the engine-agnostic port, the AGE adapter, the AGE namespace provisioner, bounds, closed vocabulary, typed failures; unit / static / integration tests. **Not mounted:** no service, app or connector depends on or imports it (a static test enforces this). |
+| `scripts/test-graph-age-harness.ps1` | the disposable proof (below); `-MutationMatrix` for non-vacuity |
+
+Pins and integrity: AGE release **1.6.0 for PostgreSQL 16** (tag `PG16/v1.6.0-rc0`, commit
+`2db2f060c4c9265a14d40f007eb8c56febf31e4c`; sampled files of the tarball are byte-identical to that commit); SHA-512 equal
+to the value Apache publishes; the detached `.asc` signature verifies against the Apache AGE `KEYS` file (release key
+`4293 0603 8E35 AC05 4DBB 4B58 26B6 CD9D CD5B 0045`; not web-of-trust certified on this host). Build:
+`docker build -t orqentra-postgres-age:16.14-age1.6.0 infra/docker/postgres/age` (67 s, unpatched, no compiler error).
+Final image id `sha256:0e6d01d3450e1bb7bb87f7f4eea21ab3211660bc90149e34520f881a9b0d3490` (local only, never pushed, so
+it has no registry digest); `age.so` links only musl libc. Build-stage Alpine packages come from the base image's own
+Alpine 3.23 repositories and are not version-pinned (build stage only). No vulnerability scanner was run (the resource
+boundary forbids docker-scout on this host) — deferred.
+
+### The port (engine-agnostic)
+
+`GraphReader { namespaceStatus(org), traverse(org, query) }`, `GraphWriter extends GraphReader { upsertVertex(org, cmd),
+upsertEdge(org, cmd) }`, `GraphNamespaceProvisioner { ensureNamespace(org), inspectNamespace(org) }`. Inputs are a
+`TrustedOrganizationId` (canonical, lower-case, non-nil UUID — re-validated at every entry, so a cast string fails), label
+**objects** from a closed code-defined vocabulary (`defineGraphVocabulary`, frozen, identity-checked — a forged or
+foreign label object is refused), element keys (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`), declared scalar properties and
+bounded integers. **No raw Cypher, raw SQL, graph name, schema, label string or endpoint** is accepted; nothing names AGE
+or SQL, so a Neo4j adapter (S12-G4) can implement the same contract. S12-G1 defines **no production vocabulary**: entity
+nodes and `DEPENDS_ON` belong to S13-G; tests use the test-only `S12g1ProofNode` / `S12G1_PROOF_LINK`.
+
+### Frozen namespace contract
+
+`orq_g_<the organization UUID's 32 lower-case hex digits, hyphens removed>` — e.g.
+`00000000-0000-0000-0000-000000000001` → `orq_g_00000000000000000000000000000001`. 38 characters (limit 63), alphabet
+`[a-z0-9_]`, starts with a letter, injective (one UUID ↔ one namespace), derived only from `TrustedOrganizationId`; no
+display name, slug, connector name or caller text. An AGE graph is a PostgreSQL schema of the same name.
+
+### Namespace primitive (bootstrap authority; grants nothing)
+
+`ensureNamespace` — one transaction, serialized per namespace by `pg_advisory_xact_lock`, idempotent (a replay issues no
+DDL; two concurrent first calls create exactly one graph): create the graph and the vocabulary labels if absent
+(`create_graph($1::name)`, `create_vlabel / create_elabel($1::text::cstring, …)`), then on **every** label table
+(`_ag_label_vertex`, `_ag_label_edge`, each label): **ENABLE + FORCE ROW LEVEL SECURITY** and policy `orq_graph_tenant`
+`USING / WITH CHECK (current_setting('app.current_organization_id', true) = '<org>')`; and CHECK constraint
+`orq_graph_org_stamp` on both AGE parents (inherited by every current and future label table): the element's
+`organization_id` property equals the org **and** the transaction's tenant context is unset or the org (unset is admitted
+so `pg_dump` / restore keeps working). `inspectNamespace` reports present / labels complete / isolation complete.
+
+### Adapter protocol
+
+One transaction per operation on one pooled connection: `BEGIN [READ ONLY]` → transaction-local `statement_timeout` →
+transaction-local `app.current_organization_id` (echo compared) → `LOAD '$libdir/plugins/age'` → transaction-local
+`search_path` → namespace lookup (`ag_catalog.ag_graph`) → the parameterized `cypher()` → `COMMIT`. Every value (org stamp,
+keys, properties) travels in the single agtype parameter `$1`; the only non-parameterizable tokens (graph name, labels,
+property names, the `*1..N` hop bound, `LIMIT`) are produced from validated sources and re-checked in
+`age-statements.ts`, the single assembly site. Vertex upsert = `MERGE` on (org, key); edge upsert = endpoints matched by
+(org, key) then `MERGE` on (org, from, to); traversal = start-existence check, then
+`MATCH (s {org, key})-[:E*1..N {organization_id: $org}]->(m) WHERE m.organization_id = $org AND id(m) <> id(s) WITH
+DISTINCT m RETURN label(m), m.key ORDER BY m.key, label(m) LIMIT n+1` (AGE 1.6.0 rejects ORDER BY on a `RETURN DISTINCT`
+alias). The adapter reads no environment, holds no secret and logs nothing; `GraphClientError` carries only the failure
+code and SQLSTATE (no driver text, no cause chain).
+
+**Frozen bounds:** hops 1 … **5** (source truth; not configurable); result cap default **100**, max **500**; timeout
+default **2000 ms**, range **50 … 4000 ms** (under the 5-second RCA SLA). Invalid / negative / fractional / oversized →
+`invalid_request` before any engine contact. The product values are owned by the enrich-mount / correlate slices (which
+may only lower them without a new decision).
+
+**Failure codes:** `invalid_organization`, `invalid_request`, `graph_unavailable` (connect refused / lost, 08xxx,
+57P0x), `graph_misconfigured` (plugin / catalog absent, privilege denied), `namespace_absent` (lookup empty or AGE
+3F000 inside execution), `query_timeout` (57014 or the client deadline), `endpoint_absent`, `query_failed`. A legitimate
+empty answer is `{ startFound, vertices: [], truncated: false }`; no failure is ever mapped to `[]`. **Any failure
+destroys the pooled connection**; on the client deadline (timeout + 1 s) the socket is closed immediately.
+
+### Disposable proof (scripts/test-graph-age-harness.ps1)
+
+One cluster from the S12-G1 image (`orqentra-graph-age-disposable`, own network, `127.0.0.1:55446`, per-run passwords on
+STDIN, labelled; container, network **and data volume** removed afterwards). Image hygiene (16.14, Alpine 3.23.4 / musl,
+`age.so` + plugins symlink, no toolchain / source / secret-bearing history, probe-completion sentinel); the compose init
+mount + the committed fence and scheduler bootstraps + **Flyway V001 → V044** (exit 0, head 044, 0 failed rows, 44
+versions); locale / collation **identical to real development** (`en_US.utf8|en_US.utf8|UTF8|c|-`, read-only comparison);
+extensions identical (`citext,pg_trgm,pgcrypto,plpgsql,uuid-ossp`) and exercised before and after AGE; **`CREATE EXTENSION
+age`** (disposable bootstrap authority — test setup, not a migration) → AGE **1.6.0**; `flyway validate` still exit 0;
+two proof-only roles `s12g1_graph_writer_proof` / `s12g1_graph_reader_proof` (LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT,
+own nothing). Exact AGE setup statements: bootstrap `CREATE EXTENSION age;` once per database; per runtime transaction
+`LOAD '$libdir/plugins/age'` and `search_path = ag_catalog, pg_catalog`. Proof-only grants (S12-G2 owns the real ones):
+`USAGE ON SCHEMA ag_catalog`, `SELECT ON ag_catalog.ag_graph`, `USAGE ON SCHEMA <ns>`, writer DML on all tables +
+`USAGE` on all sequences of `<ns>`, reader `SELECT` on all tables of `<ns>`.
+
+Integration spec (`test/age.integration.spec.ts`, fresh random synthetic org UUIDs each run): AGE loaded, nothing
+preloaded; the proof roles cannot `LOAD 'age'` (42501) but can `LOAD '$libdir/plugins/age'`; provisioning replay creates
+nothing (1 graph / 4 labels / 4 policies / 4 stamps unchanged) and concurrent first provisioning creates exactly one
+graph; inspection complete; vertex / edge upserts replayed 3× leave exactly 4 vertices / 3 edges (no duplicate physical
+element); identical keys in A and B never mix, neither traverses into the other, a smuggled `graph` field is ignored;
+display names, slugs, a namespace string and injection text are refused and create no graph; hostile property text is
+stored verbatim; hops 5 / 2 / inbound exact and 6 refused; result cap 5 → truncated; a dense 12-vertex complete graph at
+`timeoutMs: 50` → `query_timeout` (57014) and the pool stays healthy; absent namespace / dead port / reader write →
+`namespace_absent` / `graph_unavailable` / `graph_misconfigured`; an isolated vertex → empty success.
+
+### D-G2 defense in depth — AGE physical storage and RLS (proven, with two AGE caveats)
+
+Each org graph is its own schema: `_ag_label_vertex` / `_ag_label_edge` parents, one table per label inheriting from them,
+an `id` graphid and an agtype `properties`; edges also `start_id` / `end_id`. Proven as the NON-superuser writer role:
+
+- **RLS + FORCE RLS apply** to every AGE label table and AGE keeps working (all integration tests run under it).
+- **Direct SQL across orgs is denied:** under A's context every B table reads 0 rows; `INSERT` → 42501 (RLS WITH CHECK);
+  `UPDATE` / `DELETE` affect 0 rows; with no context nothing is visible.
+- **Cypher reads honour RLS:** under A's context `MATCH` and variable-length `MATCH` in B's graph return 0; `SET` /
+  `DETACH DELETE` there affect 0 rows.
+- **Caveat 1 — AGE writes bypass RLS WITH CHECK.** AGE's CREATE / MERGE / SET executors write tuples directly
+  (`table_tuple_insert` / `table_tuple_update`), so a WITH CHECK clause never runs; proven by the characterization test
+  that drops the stamp CHECK on a test namespace and watches a Cypher CREATE under A's context land in it. They **do**
+  evaluate CHECK constraints, so `orq_graph_org_stamp` is the layer that refuses every cross-org Cypher write (foreign
+  stamp, missing stamp, right stamp under the wrong context, MERGE, path CREATE) — B unchanged, and the same statements
+  with the right context and stamp succeed. AGE 1.6.0 sometimes reports these violations as XX000 "invalid perminfoindex"
+  while formatting the message; the write is refused either way.
+- **Caveat 2 — AGE checks INSERT privilege only.** A SELECT-only role can run Cypher `SET` and `DETACH DELETE` on rows it
+  can see, even inside `BEGIN READ ONLY`; CREATE is refused (42501). RLS still confines it to its own tenant context
+  (cross-org `SET` / `DELETE` affect 0 rows). **A read-only graph identity therefore cannot be enforced by grants or READ
+  ONLY transactions alone** — S12-G2 must decide how (e.g. a reader that only ever runs the adapter's fixed read
+  statements, a standby / replica, or an AGE-level fix) before enrich / correlate rely on "read-only".
+- Variable-length expansion (AGE's global graph context) scans the graph's label tables directly, without RLS; within a
+  per-org namespace every row carries that org's stamp (enforced by the CHECK), so it cannot reach foreign data. Graph
+  names are visible cluster-wide in `pg_namespace` (as for any schema); they reveal organization UUIDs, not data.
+- **Runtime privilege:** AGE runs for a role that is NOSUPERUSER, NOBYPASSRLS and owns nothing, with FORCE RLS on;
+  only `CREATE EXTENSION age` (bootstrap) and namespace provisioning (schema owner) need elevated authority. Tenant context
+  a future policy needs: `app.current_organization_id`, transaction-local, the same GUC as the relational RLS.
+
+### AGE timeout caveat (observed once; mitigated, residual risk recorded)
+
+AGE 1.6.0's `age_vle.c` / `age_global_graph.c` contain no `CHECK_FOR_INTERRUPTS`: `statement_timeout` (and cancel /
+terminate) take effect only between result rows. During the first full integration run a 5-hop traversal of a tiny
+graph — on a pooled connection that had just served a cancelled traversal — ran for over nine minutes despite its 2 s
+`statement_timeout`, until the disposable container was removed. It could not be reproduced afterwards (four
+cancel-timing variants in psql and eight adapter rounds, all clean), so no root cause is claimed. Mitigations in the
+adapter: the client deadline returns `query_timeout` and closes the socket at once; every failure destroys the
+connection, so AGE session state is never reused after an error or cancellation. **Residual risk:** an uninterruptible
+backend can keep running server-side after the client gives up; S12-G2's health / readiness must watch long-running
+graph backends, and the live cutover decision (S12-G5) must weigh it.
+
+### Tests
+
+Unit + static (`packages/shared-graph`, 43): namespace format / identity / invalid org / cast bypass; bounds; closed
+vocabulary; protocol order; tenant-context echo; parameterization; org stamp; hop literal; bounds before execution;
+forged labels; caller graph ignored; typed failures incl. client deadline and destroy-on-failure; truncation; provisioner
+DDL / replay / inspection / catalog-name guard; port surface; single assembly site; no logging / env / Neo4j; not
+mounted; Dockerfile pins and hygiene; compose not cut over; no V045 / no AGE migration. Integration (16) as above.
+**Harness: ALL 112 CHECKS PASSED**, including the mutation matrix: **23 mutants, each caught DIRECTLY by its
+named assertion** (read from Jest's JSON report; a suite that fails to compile counts as a false catch — 0 false
+catches); exit codes taken from the process handle (never `$null`); every file restored byte-identically; unmutated
+control green.
+
+### Not done (by design)
+
+No V045, no live `CREATE EXTENSION`, no live graph / role / grant, no image cutover, no routing migration, no
+`tenant_plans` / organization change, no Neo4j, no domain vocabulary, no enrich / correlate mount, no credential (DPAPI /
+Vault / `.env`), no Kafka publication, no vendor contact.
+
+### Proposed next slice (NOT authorized)
+
+**S12-G2 — runtime graph identities + grants + credential tooling + health / readiness:** `orqentra_graph` writer and a
+traversal identity (LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, own nothing) with the exact grant set proven here;
+bootstrap / grant operator scripts (`infra/docker/postgres/operator/`); DPAPI credential tooling; graph health /
+readiness (extension present, plugin loadable, namespace inspection, long-running-backend watch); **resolution of AGE
+caveat 2** (read-only enforcement) and the reader posture; disposable proof only.
