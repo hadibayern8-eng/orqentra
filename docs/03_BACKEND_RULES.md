@@ -1260,7 +1260,7 @@ superseded, X's recommendation reappears only when X's evidence next changes. Th
 | **S13-7** admin merge-review UI — **DONE + PUSHED 2026-10-09** (frontend only; not deployed) | `EntitiesPage` list, detail drawer, proposal queue | S13-6 | web-dashboard | Vitest + Playwright (existing harness) |
 | **S13-8** disposable end-to-end — **DONE + VERIFIED + PUSHED 2026-10-10** (nothing live) | whole chain from adapter to UI | S13-1…7 | tests / harness only | full rehearsal green (`docs/09` → "S13-8") |
 | **S13-9** real-development cutover — **S13-9A preflight: PRE-CUTOVER READINESS GO 2026-10-11** (read only); **S13-9B1 database + resolver: DONE + VERIFIED 2026-10-11** (V044 live, persistent resolver active); **S13-9B2A API + IAM + frontend: DONE + VERIFIED 2026-10-12**; **S13-9B2B smoke + Polling restore: DONE + VERIFIED 2026-10-12** — **S13-9 DONE + VERIFIED** | preflight (read only), then execution | S13-8; separate authorization | operational | "S13-9A" below (frozen order supersedes "Live cutover") |
-| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** (gap audited + design frozen in S12-G0, 2026-10-12; AGE foundation source + disposable proof DONE in S12-G1, 2026-10-12 — live engine NOT cut over) | — | "S12-G0" / "S12-G1" below |
+| **S13-G** graph bootstrapping | DEPENDS_ON seeding / inference | **BLOCKED on the Step 12 graph engine** (gap audited + design frozen in S12-G0; AGE foundation in S12-G1; runtime security + health in S12-G2 — all 2026-10-12, source + disposable proof; live engine NOT cut over) | — | "S12-G0" / "S12-G1" / "S12-G2" below |
 
 ### S13-3 — resolver registry core, as delivered (2026-10-07; NOT MOUNTED)
 
@@ -2085,3 +2085,120 @@ traversal identity (LOGIN, NOSUPERUSER, NOBYPASSRLS, NOINHERIT, own nothing) wit
 bootstrap / grant operator scripts (`infra/docker/postgres/operator/`); DPAPI credential tooling; graph health /
 readiness (extension present, plugin loadable, namespace inspection, long-running-backend watch); **resolution of AGE
 caveat 2** (read-only enforcement) and the reader posture; disposable proof only.
+
+## S12-G2 — AGE runtime identities, grants, credential tooling, read-only / query hardening + health / readiness (2026-10-12; source + disposable proof)
+
+**State:** S12-G1 DONE + ACCEPTED. D-G1 Option A (local development) and D-G2 Option A remain approved. **Live AGE: NOT CUT
+OVER. S13-G: BLOCKED. Neo4j: NOT STARTED. AWS: DEFERRED. Step 14: not started.** `docs/02_BUILD_ORDER.md` unchanged.
+
+S12-G2 closes the two release gates S12-G1 found:
+
+- **Finding A (read-only privilege failure):** AGE checks only INSERT privilege, so SELECT-only grants and READ ONLY
+  transactions do not stop Cypher SET / DELETE. **Closed by removing direct AGE access from every runtime identity.**
+- **Finding B (uninterruptible variable-length traversal):** AGE's VLE code has no interrupt checks. **Closed by never
+  using variable-length syntax**: traversal is a bounded breadth-first search of single hops, each an ordinary
+  (interruptible) executor plan under its own server `statement_timeout`.
+
+### Frozen runtime authority split
+
+| authority | identity | may | may not |
+|---|---|---|---|
+| provisioning / bootstrap | the migration / bootstrap superuser (operator path) | `CREATE EXTENSION age`; the roles; the `orq_graph` schema; grants; per-org graph, labels, label registry, RLS + FORCE RLS, org-stamp CHECK, executor table grants | — (never a runtime credential) |
+| graph writer runtime | `orqentra_graph_writer` — LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT, no membership, owns nothing | EXECUTE the reader wrappers + `upsert_vertex`, `upsert_edge` | ag_catalog, any AGE entry point, any graph schema / table, DDL, policy, grant, role, delete |
+| graph reader runtime | `orqentra_graph_reader` — same posture | EXECUTE `namespace_present`, `namespace_posture`, `vertex_id`, `neighbors`, `runtime_version`, `runtime_posture` | everything else, including every writer wrapper |
+| wrapper executors | `orqentra_graph_read_exec`, `orqentra_graph_write_exec` — **NOLOGIN** NOSUPERUSER NOBYPASSRLS NOINHERIT, no membership, own only their wrapper functions (no table, no schema) | read_exec: USAGE ag_catalog, EXECUTE `cypher`, SELECT `ag_graph` / `ag_label`, SELECT on namespace tables; write_exec: same + SELECT / INSERT / UPDATE on namespace tables + sequence USAGE | DELETE / TRUNCATE anywhere, any other AGE entry point, login |
+
+### Source
+
+| path | content |
+|---|---|
+| `infra/docker/postgres/operator/orqentra_graph_bootstrap.sql` | creates / asserts the four roles; refuses every privilege-adding drift (only INHERIT → NOINHERIT is normalized) |
+| `infra/docker/postgres/graph/orqentra_graph_runtime.sql` | schema `orq_graph`: `label_registry` (pattern CHECKs), internal helpers (SECURITY INVOKER), six SECURITY DEFINER wrappers, `runtime_posture`, `runtime_version` (`orq_graph/s12g2.1`); every function `SET search_path = ag_catalog, pg_catalog, pg_temp`; PUBLIC EXECUTE revoked. Custom SQLSTATEs OG001 namespace absent / OG002 label not registered / OG003 invalid context, key, property or bound. **Future home: a versioned Flyway migration after the `CREATE EXTENSION age` migration, in the authorized live-cutover slice — not V045 now** |
+| `infra/docker/postgres/operator/orqentra_graph_grants.sql` | revokes PUBLIC EXECUTE on every AGE entry point (cypher, create / drop / alter graph, labels, loaders, generators, prepare); normalizes then grants the exact surface; aborts unless `orq_graph.runtime_posture()` is all-true for both runtime roles |
+| `scripts/graph-db-credential.ps1` | `-Identity writer|reader`, separate CurrentUser-DPAPI stores `$HOME\.orqentra-pg-graph-writer.xml` / `-reader.xml` (operator-only ACL), status / load / provision-password / rotate-password / verify-role (resolver-tool pattern) |
+| `packages/shared-graph` | port split into `GraphTraversalClient` / `GraphMutationClient` / `GraphProvisioningClient`; `AgeTraversalClient`, `AgeMutationClient`, `AgeNamespaceProvisioner`, `AgeGraphHealth`; **no Cypher text anywhere in TypeScript** |
+| `scripts/test-graph-age-harness.ps1`, `scripts/test-graph-db-credential.ps1` | the disposable proof |
+
+Separation: server image (AGE capability, S12-G1) · extension (`CREATE EXTENSION age`, migration identity) · wrapper
+schema (`orqentra_graph_runtime.sql`, future migration) · roles / grants (operator scripts) · credentials (DPAPI tool) ·
+per-org namespaces (provisioner). No OS package in Flyway; no credential in any SQL file.
+
+### Wrapper boundary
+
+No wrapper takes an organization, graph name, schema, Cypher or identifier. The namespace is
+`'orq_g_' || replace(current_setting('app.current_organization_id'), '-', '')` after a canonical-UUID check — the same
+GUC the RLS policies compare, so namespace and policy cannot disagree; caller-settable state (other GUCs, `search_path`)
+does not move it (tested). Labels must be registered by bootstrap authority (`label_registry`), are re-checked by CHECK
+constraints and embedded in back-quotes; properties must be declared for the label and scalar; every value is the single
+agtype parameter. The executors are not table owners, so RLS applies inside every wrapper (FORCE is retained for the
+bootstrap owner) and the org-stamp CHECK applies to every write. Reader wrappers contain no mutation template (static
+guard + fingerprint proof).
+
+**Trust model (unchanged from the relational RLS):** the runtime role serves all tenants; it chooses the tenant by setting
+`app.current_organization_id` from the trusted organization identity (Kafka header / authenticated session). Within one
+call nothing can make a wrapper operate on any namespace other than that context's.
+
+### Traversal and the server-side bound
+
+`AgeTraversalClient.traverse`: one `REPEATABLE READ, READ ONLY` transaction; `vertex_id` (start) then at most `maxHops`
+(≤ 5) calls of `orq_graph.neighbors(frontier, visited, edge, direction, needed)`; each call excludes every visited vertex
+(cycles never re-expand), asks only for the rows still needed (`limit + 1` overall → truncation detectable), and is
+preceded by `statement_timeout` = the remaining budget; visited / frontier sets ≤ 502 ids. Bounds unchanged: hops 5,
+cap 100 (max 500), timeout 2000 ms (50–4000 ms) for the whole traversal; invalid values fail before execution. The client
+deadline (budget + 1 s) closes the socket; every failure destroys the connection.
+
+**Proof (dense disposable graph: one hub with 20,000 neighbours):** the same one-hop traversal with a 4000 ms budget
+succeeds and takes ~760–820 ms; with a 150 ms budget, five consecutive rounds each return `query_timeout` with SQLSTATE
+**57014** (cancelled by the server) within budget + 1 s; one second later `pg_stat_activity` shows **0 active** reader
+backends and no accumulation (≤ the pool size). No runtime role holds `pg_signal_backend` / `pg_terminate_backend` or
+SUPERUSER; an operator-only emergency termination remains outside the runtime. (The budget covers connection acquisition,
+which is re-done every round because failed connections are destroyed; at 50 ms a round could end on the client
+deadline instead — the reason the proof uses 150 ms.)
+
+### Proven (disposable)
+
+Reader: traverses; cannot CREATE / DROP graph, create a label, CREATE / MERGE / SET / DELETE through any path (writer
+wrappers, direct `ag_catalog.cypher`, direct table DML), read backing tables, write the label registry, `SET ROLE` to an
+executor, define or alter a function, `LOAD 'age'` — all **42501**; hostile values through its wrappers are refused as
+data errors (OG002 / OG003); graph fingerprints of both orgs unchanged. Writer: typed upserts only; direct Cypher, DDL,
+`DISABLE ROW LEVEL SECURITY`, `DROP POLICY`, dropping the CHECK, `CREATE ROLE`, `ALTER ROLE … SUPERUSER / BYPASSRLS`,
+`SET ROLE`, registry write, function definition — 42501; a non-owner GRANT changes nothing; unregistered label OG002;
+reserved / undeclared / hostile property OG003; writes never reach another org. Executors under A's context read 0 rows
+of B and cannot insert into B (direct SQL 42501; Cypher refused by the stamp CHECK). Bootstrap and grants scripts are
+idempotent and refuse drift (CREATEDB, membership); grants normalize excess grants; `runtime_posture` reports each drift
+by name. Two-org isolation, idempotent replay (no duplicate elements), concurrent first provisioning (one graph),
+cycles, cap, hop bounds, typed failures (`namespace_absent`, `graph_unavailable`, `graph_unauthorized`,
+`graph_misconfigured`, `query_timeout`, `invalid_request`, `endpoint_absent`) — never `[]`.
+
+**Health / readiness** (`AgeGraphHealth`): health = `SELECT 1`; readiness = AGE 1.6.0 present, plugin loadable, wrapper
+version, session = expected role, `runtime_posture` all-true AND exactly the expected 20 checks, each requested namespace
+present / labelled / isolated / granted, frozen bounds intact, no backend of the role active beyond the threshold
+(default 10 s). One READ ONLY transaction, rolled back; reads only counts from `pg_stat_activity` (never query text);
+never terminates; fail-closed per check. Proven ready on an exact engine and not ready on grant drift, wrong identity,
+absent namespace and a deliberately long-running backend.
+
+**Credential tooling** (temporary stores only): both identities provisioned (48-char CSPRNG, DPAPI, store-first, quiet
+ALTER over STDIN), scram network-login proof with denials, wrong and cross-role passwords refused, separate passwords,
+no plaintext in the store, operator-only ACL, verify, rotate (old refused), load sets Process scope only (no User /
+Machine variable), wrong-role and corrupt stores refused, GRANT_DRIFT / ROLE_DRIFT refusals, no default target, never
+overwrites, no secret in output, temporary stores removed. **No real-development graph credential exists.**
+
+### Tests
+
+Unit + static 55 · integration 24 · credential 19 · harness **ALL 124 CHECKS PASSED** with the mutation matrix:
+**26 mutants, each caught directly by its named assertion** (Jest JSON report, CREDCHECK id or LINGER-EVIDENCE),
+0 false catches, strict exit codes, files restored byte-identically, unmutated controls green.
+
+### Recorded limits
+
+- Within its own tenant context a writer can upsert into any registered label of that tenant (by design: generic Step 12
+  primitive). The S13-G domain vocabulary and domain-specific wrappers are S13-G's.
+- Graph names (derived from organization UUIDs) are visible in the catalogs to any role, as every schema name is.
+- The resource floor for this proof was operator-approved at 4.5 GB free (target 5 GB) on this 16 GB host.
+
+### Next (proposed, NOT authorized): S12-G3
+
+Per-organization graph routing authority (D-G4 must be decided first): a routing record (effective engine, migration
+state, future Neo4j endpoint + Vault credential reference) as a separately authorized migration, the resolver's routing
+placeholder wired to it, and the graph clients' engine selection through it — source + disposable proof only. No
+retiering, no Neo4j, no live cutover.

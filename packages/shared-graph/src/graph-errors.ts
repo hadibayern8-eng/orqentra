@@ -14,8 +14,10 @@ export type GraphFailureCode =
   | 'invalid_request'
   /** the engine could not be reached, or the connection was lost */
   | 'graph_unavailable'
-  /** the engine is reachable but not usable as configured: extension / plugin / catalog absent, or privilege denied */
+  /** the engine is reachable but not usable as configured: extension / plugin / wrapper schema absent, label unregistered */
   | 'graph_misconfigured'
+  /** the database identity is not permitted to do this (SQLSTATE 42501): a grant / authority failure, never data */
+  | 'graph_unauthorized'
   /** the organization's graph namespace does not exist (never provisioned, or removed) */
   | 'namespace_absent'
   /** the per-query timeout fired */

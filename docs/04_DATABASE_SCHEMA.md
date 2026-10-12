@@ -866,3 +866,15 @@ sequences. The namespace primitive adds, on every label table, ENABLE + FORCE RL
 `orq_graph_org_stamp` (element `organization_id` = the org, and the tenant context unset or the org). The stamp CHECK is
 data-valid for `pg_dump` / restore (an unset context passes). V044 stays live and frozen; V045 ABSENT; real development
 has no AGE extension, no `ag_catalog`, no graph schema. Record: `docs/03_BACKEND_RULES.md` → "S12-G1".
+
+**S12-G2 (2026-10-12) — the `orq_graph` runtime schema, in SOURCE only; no schema change in real development.**
+`infra/docker/postgres/graph/orqentra_graph_runtime.sql` defines schema `orq_graph`: table `label_registry (name PK,
+kind vertex|edge, properties text[])` with pattern CHECKs (written only by bootstrap authority), SECURITY DEFINER wrappers
+`namespace_present()`, `namespace_posture()`, `vertex_id(text, text)`, `neighbors(bigint[], bigint[], text, text,
+integer)`, `upsert_vertex(text, text, jsonb)`, `upsert_edge(text, text, text, text, text, jsonb)` owned by the NOLOGIN
+executors, internal helpers, `runtime_version()` = `orq_graph/s12g2.1` and the exact verifier `runtime_posture(name)`.
+Every function pins `search_path = ag_catalog, pg_catalog, pg_temp`; PUBLIC EXECUTE is revoked here and on the AGE entry
+points by `orqentra_graph_grants.sql`. Per-org graph tables additionally grant the executors read_exec SELECT and
+write_exec SELECT / INSERT / UPDATE + sequence USAGE (provisioner) — never DELETE / TRUNCATE, never a runtime role. It
+becomes a versioned Flyway migration (after the `CREATE EXTENSION age` migration) only in the authorized live-cutover
+slice. **V044 live and frozen; V045 ABSENT; real development has no AGE, no `orq_graph`, no graph role.**

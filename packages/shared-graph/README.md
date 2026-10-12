@@ -1,31 +1,48 @@
 # shared-graph
 
-Build Order Step 12, **S12-G1** — the engine-agnostic graph client port, the Apache AGE adapter and the per-organization
-AGE namespace primitive. **Not mounted into any service.** Enrich keeps its `[]` placeholder; `orqentra-graph`,
-`orqentra-correlate` and `orqentra-provision` have no code yet; there is no Neo4j adapter (S12-G4 owns it). Full record:
-`docs/03_BACKEND_RULES.md` → "S12-G1".
+Build Order Step 12 — the engine-agnostic graph client port, the Apache AGE clients, the per-organization AGE namespace
+primitive and the graph health / readiness foundation. **Not mounted into any service.** Enrich keeps its `[]`
+placeholder; `orqentra-graph`, `orqentra-correlate` and `orqentra-provision` have no code yet; there is no Neo4j adapter
+(S12-G4). Records: `docs/03_BACKEND_RULES.md` → "S12-G1" and "S12-G2".
 
-## Contents
+## Capabilities (S12-G2 split — nothing extends anything)
+
+| port | class | database identity | future consumer |
+|---|---|---|---|
+| `GraphTraversalClient` (`namespaceStatus`, `traverse`) | `AgeTraversalClient` | `orqentra_graph_reader` | orqentra-enrich, orqentra-correlate |
+| `GraphMutationClient` (`upsertVertex`, `upsertEdge`) | `AgeMutationClient` | `orqentra_graph_writer` | orqentra-graph |
+| `GraphProvisioningClient` (`ensureNamespace`, `inspectNamespace`) | `AgeNamespaceProvisioner` | bootstrap / migration authority | orqentra-provision, operator |
+| health / readiness | `AgeGraphHealth` | the runtime role being checked | every graph service |
+
+No method accepts raw Cypher / SQL, a graph name, a schema, a label string or an endpoint.
+
+## Runtime boundary
+
+The runtime roles reach the graph **only** through the SECURITY DEFINER wrappers in schema `orq_graph`
+(`infra/docker/postgres/graph/orqentra_graph_runtime.sql`). They have no usage on `ag_catalog`, no access to any graph
+schema or table and no AGE entry point, so the reader cannot mutate the graph whatever the code does. Wrappers derive the
+namespace `orq_g_<32 hex>` from the transaction tenant context (`app.current_organization_id`), accept only labels
+registered by bootstrap authority, pass every value as a parameter, and never use variable-length traversal: the
+traversal client runs a bounded breadth-first search of single hops, each with its own `statement_timeout`.
 
 | module | role |
 |---|---|
-| `graph-client.port.ts` | `GraphReader` (`namespaceStatus`, `traverse`), `GraphWriter` (+ `upsertVertex`, `upsertEdge`), `GraphNamespaceProvisioner` (`ensureNamespace`, `inspectNamespace`). No raw Cypher / SQL, graph name, schema, label string or endpoint is accepted. |
-| `organization-identity.ts` | `TrustedOrganizationId` — a canonical, lower-case, non-nil UUID; the only organization input the port takes. |
-| `graph-vocabulary.ts` | closed, code-defined label vocabulary (`defineGraphVocabulary`); the adapter accepts only member label objects. S12-G1 defines **no production vocabulary** (S13-G owns entity / `DEPENDS_ON`). |
-| `graph-bounds.ts` | frozen bounds: hops 1–5, result cap 100 (max 500), timeout 2000 ms (50–4000 ms); invalid values fail before execution. |
-| `graph-errors.ts` | `GraphClientError` with a closed failure code; never an empty result on failure. |
-| `age/age-namespace.ts` | the frozen namespace format `orq_g_<32 lower-case hex of the org UUID>`. |
-| `age/age-statements.ts` | the only place AGE statement text is assembled; every value is in the single agtype parameter. |
-| `age/age-graph-client.ts` | the AGE adapter (one transaction per operation; tenant context; plugin LOAD; client deadline; destroy-on-failure). |
-| `age/age-namespace-provisioner.ts` | bootstrap-authority namespace creation: graph, labels, ENABLE + FORCE RLS + tenant policy, org-stamp CHECK. Grants nothing. |
+| `graph-client.port.ts` | the three capability interfaces |
+| `organization-identity.ts` | `TrustedOrganizationId` — canonical, lower-case, non-nil UUID |
+| `graph-vocabulary.ts` | closed, code-defined label vocabulary (S12-G2 has **no production vocabulary**; S13-G owns it) |
+| `graph-bounds.ts` | frozen bounds: hops 1–5, result cap 100 (max 500), timeout 2000 ms (50–4000 ms) for the whole traversal |
+| `graph-errors.ts` | `GraphClientError` with a closed failure code (incl. `graph_unauthorized`); never an empty result on failure |
+| `age/age-statements.ts` | the only SQL the runtime clients send: fixed wrapper calls with bind parameters |
+| `age/age-session.ts` | one transaction per operation; tenant context; per-statement server timeout; client deadline; destroy-on-failure |
+| `age/age-traversal-client.ts` / `age/age-mutation-client.ts` | the two runtime capabilities |
+| `age/age-namespace-provisioner.ts` | graph, labels, registry, ENABLE + FORCE RLS + tenant policy, org-stamp CHECK, executor grants |
+| `age/age-graph-readiness.ts` | health (`SELECT 1`) and fail-closed readiness (AGE, plugin, wrapper version, identity, exact posture, namespaces, bounds, long-running backends) |
 
-## Runtime requirements (AGE)
+## Provisioning order (bootstrap authority; nothing of this is applied to real development yet)
 
-- the S12-G1 image (`infra/docker/postgres/age`) — it exposes `$libdir/plugins/age.so`, so a non-superuser can
-  `LOAD '$libdir/plugins/age'`; nothing is added to `shared_preload_libraries`;
-- `CREATE EXTENSION age` by bootstrap / migration authority (never by a runtime role);
-- a runtime role needs `USAGE` on `ag_catalog`, `SELECT` on `ag_catalog.ag_graph`, `USAGE` on the org graph schema, DML on
-  its label tables and `USAGE` on its sequences (S12-G2 owns the real identities and grants).
+1. image with AGE (`infra/docker/postgres/age`) · 2. `CREATE EXTENSION age` · 3. `infra/docker/postgres/operator/orqentra_graph_bootstrap.sql`
+· 4. `infra/docker/postgres/graph/orqentra_graph_runtime.sql` · 5. `infra/docker/postgres/operator/orqentra_graph_grants.sql`
+· 6. per organization `AgeNamespaceProvisioner.ensureNamespace` · 7. passwords: `scripts/graph-db-credential.ps1`.
 
 ## Tests
 

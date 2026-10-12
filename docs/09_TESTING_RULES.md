@@ -2459,3 +2459,20 @@ volume** removed; source bytes verified unchanged. Real development is touched o
   in the locale check (the comparison now requires a well-formed value first).
 - **Characterization tests** pin two AGE 1.6.0 behaviours on purpose (`AGE-CAVEAT-WITHCHECK`, `AGE-CAVEAT-READER-WRITES`):
   if an AGE upgrade changes them, the failure is the signal to revisit the S12-G1 / S12-G2 security design.
+
+### S12-G2 — AGE runtime security test evidence (2026-10-12)
+
+`scripts/test-graph-age-harness.ps1 [-MutationMatrix]` now migrates a TEMPLATE database (V001 → V044, no AGE); every run
+of `test/age.integration.spec.ts` creates a fresh database from it and applies `CREATE EXTENSION age` and the three graph
+SQL files from the working tree (so SQL mutants are what is tested), drops and recreates the cluster-wide graph roles
+(disposable cluster only) and drops its database afterwards. `scripts/test-graph-db-credential.ps1` proves the credential
+tool in a separate disposable database with TEMPORARY stores. Unit + static 55, integration 24, credential 19; harness
+**ALL 124 CHECKS PASSED**; mutation matrix **26 / 26 caught directly, 0 false catches** — runners: Jest named
+assertion (JSON report), `CREDCHECK` id, and `LINGER-EVIDENCE` (the timeout test must print its linger line, so deleting
+the linger assertion is itself caught). Drift-style mutants are appended AFTER a script's own verification (a later
+excess grant / attribute), so the runtime tests — not only the script's self-check — must catch them.
+
+Lessons: AGE's `agtype → text` cast yields string scalars unquoted (a JSON decode on top fails); a regprocedure string
+that names `ag_catalog.agtype` needs ag_catalog USAGE (look functions up by OID instead); a timeout budget that includes
+connection acquisition can end on the client deadline under memory pressure (the server-side proof uses 150 ms against a
+~800 ms hop and asserts SQLSTATE 57014 every round).

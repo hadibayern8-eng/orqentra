@@ -9,13 +9,12 @@ export type Handler = (text: string, values: readonly unknown[] | undefined) => 
 
 export const rows = (...r: Record<string, unknown>[]): AgeQueryResult => ({ rows: r, rowCount: r.length });
 
-/** Echoes the tenant context, reports the namespace present, and answers everything else with no rows. */
-export function happyHandler(overrides: (text: string, values: readonly unknown[] | undefined) => AgeQueryResult | undefined = () => undefined): Handler {
+/** Echoes the tenant context and answers everything else with the override or no rows. */
+export function happyHandler(overrides: (text: string, values: readonly unknown[] | undefined) => AgeQueryResult | Promise<AgeQueryResult> | undefined = () => undefined): Handler {
   return (text, values) => {
     const o = overrides(text, values);
     if (o) return o;
     if (text.includes("set_config('app.current_organization_id'")) return rows({ organization_id: values?.[0] });
-    if (text.includes('FROM ag_catalog.ag_graph WHERE name')) return rows({ present: 1 });
     return rows();
   };
 }

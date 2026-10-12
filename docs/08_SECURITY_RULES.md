@@ -1720,3 +1720,25 @@ cluster only (full record: `docs/03_BACKEND_RULES.md` → "S12-G1"):
   in build args or history; no toolchain in the final image. Scanner (docker-scout) deferred by the 16 GB resource rule.
 - **No credential was created:** proof roles and passwords were per-run, disposable, never printed; no DPAPI store, Vault
   secret, graph role or `.env` value. The unused local `NEO4J_*` values recorded in S12-G0 remain untouched.
+
+### S12-G2 — AGE runtime security rules (2026-10-12; source + disposable proof)
+
+Full record: `docs/03_BACKEND_RULES.md` → "S12-G2". Frozen for every graph runtime:
+
+- **No runtime identity reaches AGE directly.** `orqentra_graph_reader` / `orqentra_graph_writer` have no usage on
+  `ag_catalog`, no AGE entry point (PUBLIC EXECUTE revoked on cypher, create / drop / alter graph, labels, loaders,
+  generators, prepare), no graph schema or table and no registry write — only EXECUTE on an exact `orq_graph` wrapper
+  allowlist. Grants and READ ONLY are NOT a read-only boundary for AGE (S12-G1); this is.
+- **Wrappers:** SECURITY DEFINER, owned by NOLOGIN NOSUPERUSER NOBYPASSRLS executors that own no table (so RLS and the
+  org-stamp CHECK apply inside them); `search_path` pinned with `pg_temp` last; no organization / graph / schema / Cypher /
+  identifier parameter; namespace only from `app.current_organization_id`; labels only from the bootstrap registry;
+  values only as parameters; reader wrappers carry no mutation template.
+- **No variable-length AGE traversal** in production code (static guard); bounded single hops under a server
+  `statement_timeout` — proven cancelled by the server (57014) with no lingering backend. Runtime roles never get
+  `pg_signal_backend`, `pg_terminate_backend` or SUPERUSER; emergency termination is an operator act.
+- **Exact verification** (`orq_graph.runtime_posture`): role posture, memberships, ownership, schema / relation / function
+  privileges, executor posture, wrapper ownership / SECURITY DEFINER / search_path, PUBLIC EXECUTE. Used by the grants
+  script (aborts), the credential tool (refuses with classes) and readiness (not ready).
+- **Credentials:** separate writer / reader CurrentUser-DPAPI stores (operator-only ACL), CSPRNG 48 chars, store-first,
+  STDIN-only ALTER in a log-suppressed session, scram network-login proof, cross-role reuse refused, Process-scope load
+  only. **No real-development graph credential was created.**

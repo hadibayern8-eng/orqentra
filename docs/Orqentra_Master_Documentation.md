@@ -1774,6 +1774,14 @@ The following sequence ensures every build dependency is resolved before work be
 > SELECT-only roles can still Cypher-SET / DELETE within their tenant, and variable-length traversal ignores interrupts
 > server-side. **The live graph engine is NOT cut over; S13-G remains BLOCKED; Step 14 not started.** Record:
 > `docs/03_BACKEND_RULES.md` → "S12-G1".
+>
+> **S12-G2 (2026-10-12): AGE runtime security + health foundation DONE — source + disposable proof only.** Runtime graph
+> identities (`orqentra_graph_writer`, `orqentra_graph_reader`) reach the graph only through hardened SECURITY DEFINER
+> wrappers owned by NOLOGIN executors; the reader is technically unable to mutate the graph; no runtime role can run
+> Cypher, DDL or provisioning; traversal is bounded single hops whose timeouts the server enforces (no lingering backend);
+> exact role / grant verification, DPAPI credential tooling (no real credential created) and fail-closed readiness exist.
+> S12-G1 remains DONE + ACCEPTED. **Live AGE NOT cut over; S13-G BLOCKED; Neo4j NOT started; AWS deferred; Step 14 not
+> started.** Record: `docs/03_BACKEND_RULES.md` → "S12-G2".
 
 ---
 

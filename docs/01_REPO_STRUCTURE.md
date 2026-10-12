@@ -189,3 +189,11 @@ typed failures — **no service, app or connector depends on it**; a static test
 writer (`orqentra-graph`) and the future read-only traversers (enrich, correlate) will share one client. No Neo4j code,
 no routing migration, no operator role / grant script and no credential tooling exist yet (S12-G2 … G4). Record:
 `docs/03_BACKEND_RULES.md` → "S12-G1".
+
+**S12-G2 (2026-10-12) — AGE runtime security + health (source + disposable proof; nothing mounted, provisioned or cut
+over).** New paths: `infra/docker/postgres/graph/orqentra_graph_runtime.sql` (the hardened `orq_graph` wrapper schema —
+future migration content, not applied anywhere live), `infra/docker/postgres/operator/orqentra_graph_bootstrap.sql` and
+`orqentra_graph_grants.sql` (roles and the exact privilege surface), `scripts/graph-db-credential.ps1` (writer / reader
+DPAPI credential tool) and `scripts/test-graph-db-credential.ps1`. `packages/shared-graph` is split into traversal
+(`AgeTraversalClient`), mutation (`AgeMutationClient`) and provisioning (`AgeNamespaceProvisioner`) capabilities plus
+`AgeGraphHealth`; it still has no consumer. Record: `docs/03_BACKEND_RULES.md` → "S12-G2".
