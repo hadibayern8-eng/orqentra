@@ -900,3 +900,8 @@ SOURCE-ONLY and unchanged).** Graph database `neo4j` of one Enterprise tenant's 
 `orq_key_<Label>` NODE KEY `(organization_id, key)`; relationships carry `organization_id`. V045's `neo4j_uri` and
 `neo4j_credential_ref` (credential ROOT; runtime refs `<root>/reader`, `<root>/writer`) are consumed as frozen; the
 adapter additionally refuses an IP-literal endpoint.
+
+**S12-G5A (2026-10-13) — live schema verified unchanged (read-only, operator-authorized).** Real development: Flyway
+head 044, no V045 row, no `organization_graph_routing`, no `age` extension, no `orqentra_graph_*` role; 2 organizations,
+both `enterprise` (`graph_engine = neo4j`), which V045 would backfill as `neo4j` / `unprovisioned`. Route transitions
+are one-way at `ready` (no `ready → unprovisioned`), so the live transition needs the guarded S12-G5P tool.

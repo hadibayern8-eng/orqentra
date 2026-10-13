@@ -2518,7 +2518,212 @@ no retiering (D-G3 open); no AGE change or AGE container during the proof; no S1
 
 ### Next required action
 
-**D-G3 + S12-G5 live-cutover planning** (separately authorized): decide what engine the Enterprise development
+**D-G3 + S12-G5 live-cutover planning** (separately authorized) *(done: D-G3 Option B APPROVED; S12-G5A preflight below)*: decide what engine the Enterprise development
 organizations exercise, then plan V045 application, route provisioning (serve-ready routes), the resolver deployment gate
 recorded in S12-G3, the AGE image / extension / runtime migration and, if chosen, a dedicated local Neo4j with the
 settings above.
+
+## S12-G5A — real-development Enterprise Neo4j cutover PREFLIGHT (2026-10-13; read-only / planning only)
+
+**State:** S12-G1 … S12-G4 DONE + ACCEPTED. **D-G3 Option B APPROVED** (2026-10-13): the two local development
+organizations stay **Enterprise** (no Growth retiering); their live graph engine target is **dedicated local Neo4j, one
+instance per tenant**; AGE stays the Starter / Growth engine and is not the selected live engine for them. D-G3 does not by
+itself authorize a live Neo4j start or V045 application. **V045 FROZEN SOURCE-ONLY / NOT LIVE (real development V044).
+Live graph routing, live AGE, live Neo4j: NONE. S12-G5B: NOT AUTHORIZED. S13-G: BLOCKED. AWS: DEFERRED. Step 14: NOT
+STARTED.** `docs/02_BUILD_ORDER.md` unchanged. Nothing was cut over, created or deployed.
+
+**RESULT: S12-G5A BLOCKED — LOCAL ENTERPRISE NEO4J CAPACITY NOT PROVEN** (projected steady-state host headroom below
+the 3 GB safety principle; see Capacity). Independently of capacity, S12-G5B also needs the source-only prep slice
+**S12-G5P** (below) and an explicit persistent-Enterprise-licence approval.
+
+### Live state and authorized read (2026-10-13)
+
+Docker 29.8.2 up; every Orqentra container stopped since the 2026-10-12 laptop sleep (PostgreSQL exited 0, the others
+137); no API / IAM / frontend process; no Neo4j or AGE container. **Operator-authorized:** `orqentra-postgres` ALONE was
+started for a read-only inventory (`BEGIN READ ONLY` sessions, no Flyway, no write, no CREATE) and stopped again as the
+operator requested (final state: exited, restarts 0). Read: Flyway head **044**, 0 failed rows, V044 one row, **no V045
+row**, no `organization_graph_routing`, no `age` extension, no `orqentra_graph_*` role; database 13 MB.
+
+### Organization inventory (fresh read)
+
+| organization_id | display | plan | plan graph_engine | state | members | entity registry |
+|---|---|---|---|---|---|---|
+| `00000000-0000-0000-0000-000000000001` | Int (`org-integration-test-001`) | enterprise | neo4j | active | 3 | 1 canonical / 1 alias / 0 proposals |
+| `00000000-0000-0000-0000-000000000002` | Isolation Test Org (`org-isolation-test-002`) | enterprise | neo4j | active | 1 | 0 / 0 / 0 |
+
+### Traffic / serving set
+
+| org | connectors (enabled) | polling | recent evidence | class | graph-ready before new resolver? |
+|---|---|---|---|---|---|
+| A `…0001` | Odoo `a1b2c3d4…` (polling 300 s, healthy, credential configured); Business Central `c0d57475…` (polling 300 s, healthy, credential configured, **no run ever**) | Odoo **scheduled** (140 scheduled + 64 manual successful runs; last scheduled 2026-10-12 21:04 UTC, last success 21:04:13); BC: on-demand only (the scheduler enumerates `source_system = 'odoo'` only) | 59 runs / 2 events dispatched in the last 3 days | **ACTIVE_TRAFFIC** | **YES** |
+| B `…0002` | none | none | none ever | NO_CURRENT_TRAFFIC — but an Org B admin can create and enable a connector through the existing Add Connector workflow at any time; nothing technical prevents emission | **YES** |
+
+**Why B cannot be excluded:** the resolver consumer throws on a routing failure and KafkaJS leaves the offset uncommitted
+and redelivers (`kafka.consumer.ts`), so ONE event of an unprovisioned organization stalls its partition — and with
+`${org}:${connector}` keys over 3 partitions, Org A's events behind it too (head-of-line blocking). A technical alternative
+(refusing connector enable / sync for organizations whose route is not serve-ready) would be new source and is NOT
+proposed here. **Serving set = {A, B}; Enterprise serving organizations = 2; required concurrently available dedicated
+Neo4j instances = 2. No instance may be shared.**
+
+### Proposed topology (not created)
+
+| instance | org | DNS name (cert SAN) | Bolt | caps | volumes |
+|---|---|---|---|---|---|
+| `orqentra-neo4j-g00000001` | `…0001` | `g-00000000000000000000000000000001.graph.orqentra.internal` | 127.0.0.2:7687 (host loopback alias) + network alias on `orqentra-network` | heap 512 MB (init = max), page cache 128 MB, `dbms.memory.transaction.total.max` 256 MB, `db.memory.transaction.max` 128 MB, container limit 1.2 GB | `orqentra-neo4j-g00000001-data`, `-logs` |
+| `orqentra-neo4j-g00000002` | `…0002` | `g-00000000000000000000000000000002.graph.orqentra.internal` | 127.0.0.3:7687 + network alias | same | `orqentra-neo4j-g00000002-data`, `-logs` |
+
+Both: official `neo4j:5.26.31-enterprise@sha256:02d30e0a80f0aaed71cfdfaa85c8ea01cf44aacd55510d4a2b4a53f9f1a2e1ad`; Bolt
+only; HTTP / HTTPS off; `server.bolt.tls_level=REQUIRED`; usage reporting off; `db.transaction.monitor.check.interval=50ms`;
+`db.transaction.timeout=10s`; advertised `<dns>:7687` (one address valid for host and in-network clients — the reason for
+per-instance loopback IPs instead of per-instance host ports; Docker Desktop publishing on 127.0.0.2/.3 is a **to-prove
+item for S12-G5P**, fallback: distinct host ports with host-side clients only); restart policy `unless-stopped`;
+readiness = `Neo4jGraphHealth` + `Neo4jInstanceProvisioner.inspectNamespace`.
+
+### Capacity (host ~16 GB; RESULT-DETERMINING)
+
+Measured now: host total 16 276 MB, free 7 184 MB with the whole stack stopped; WSL / Docker VM `MemTotal` **8.27 GB**
+(the WSL default — no `.wslconfig`); `vmmem` 1.4 GB idle (it held 3.4 GB after the S12-G4 runs and releases slowly);
+other resident: VS Code ~2.2 GB, system services ~1.1 GB, Defender ~0.4 GB. One Neo4j at 512 MB heap / 256 MB page cache
+measured 1.14 GiB in S12-G4. **The live stack has never been measured** (no record; starting it only to measure is not
+allowed in this slice), so it is estimated from its configuration: Kafka (cp-kafka default 1 GB heap) ~1.2 GB, ClickHouse
+~0.3–0.5 GB, PostgreSQL ~0.15 GB, Vault ~0.1 GB, Redis (512 MB cap, nearly empty) ~0.02 GB, six Node pipeline services
+~0.5–0.6 GB → ~2.3–2.6 GB in the VM; host-side API + IAM + Vite ~0.8–1.0 GB.
+
+| scenario | projected host free |
+|---|---|
+| stack only | ~4.7 GB |
+| stack + 1 Neo4j | ~3.6 GB |
+| **stack + 2 Neo4j (required)** | **~2.4 GB steady state**; worst case near exhaustion (the VM can grow to its 8.27 GB cap through page cache before reclaim) |
+
+Steady state is below the ~3 GB operating-reserve principle and the worst case is unbounded by the current WSL
+configuration → **capacity NOT proven. Sharing an instance is not a workaround.** Unblocking requires all of: (1) an
+operator-authorized MEASUREMENT of the real stack in normal operation (docker stats + host free over a polling window);
+(2) S12-G5P source with tightened caps (Neo4j heap 384–512 MB / page cache 64–128 MB for these tiny graphs; Kafka heap
+512 MB via `KAFKA_HEAP_OPTS` — a compose change requiring its own review); (3) an operator WSL setting
+(`%USERPROFILE%\.wslconfig` with `autoMemoryReclaim=gradual` and an explicit `memory=` cap), which takes effect only after
+the OPERATOR restarts WSL — the agent never does. Re-run the capacity gate after (1)–(3).
+
+### Disk
+
+E: 246 GB free (repo); C: 72 GB free (Docker's WSL disk; images 74 GB with 62 GB reclaimable and 70 GB build cache —
+NOT pruned). Image already present (0.97 GB). Per instance: data + transaction logs ~0.5 GB initially (cap tx-log
+retention, e.g. `db.tx_log.rotation.retention_policy=1 days 256M`), logs ~0.1 GB; backups: PostgreSQL dump < 10 MB, Neo4j
+volume archives < 0.5 GB each. Total < 3 GB against 72 GB free → **disk OK.**
+
+### Persistent Enterprise licence gate
+
+The S12-G4 approval covered a local, disposable, non-production proof only — **NOT** persistent development containers.
+The official image requires `NEO4J_ACCEPT_LICENSE_AGREEMENT` on the container (`eval` = the Neo4j Evaluation Agreement,
+whose terms — including any time limit — the operator must accept; `yes` = the operator holds a commercial licence). It is
+stored in the container's own configuration (needed for every restart), never as a user / machine environment variable.
+**Required operator approval text for S12-G5B (verbatim intent):** "I accept the Neo4j [Evaluation Agreement | our
+commercial Neo4j Enterprise licence] for the persistent local, non-production Orqentra development containers
+`orqentra-neo4j-g00000001` and `orqentra-neo4j-g00000002` on this workstation only. This does not authorize AWS, hosted,
+AuraDB, production or commercial use." No legal conclusion is drawn here.
+
+### Credentials (local development; none created)
+
+Principals per instance: `orqentra_graph_reader`, `orqentra_graph_writer`, `orqentra_graph_provisioner` (exact S12-G4
+model) and the instance's initial admin (operator bootstrap only). Proposed CurrentUser-DPAPI stores (existing
+`graph-db-credential.ps1` pattern: 48-char CSPRNG, store-first, operator-only ACL, Process-scope load, child-process
+injection only): `%USERPROFILE%\.orqentra-neo4j-g00000001-{bootstrap,provisioner,writer,reader}.xml` and the same for
+`g00000002` — 8 stores, never shared between instances or roles. The route's `neo4j_credential_ref` root
+(`vault:secret/orqentra/development/organizations/<org>/graph/neo4j`) derives `<root>/reader` / `<root>/writer`; for local
+development a DPAPI-backed `Neo4jCredentialProvider` maps exactly those two references to the matching stores (S12-G5P).
+Proof per principal: direct Bolt login over TLS + `SHOW CURRENT USER` + exact privileges; cross-principal / cross-instance
+reuse refused. No `.env`, no persistent secret variable, no Vault write (local Vault not required for this path).
+
+### TLS (no parser change)
+
+`neo4j+s://g-<32 hex>.graph.orqentra.internal:7687` (`.internal` is reserved for private use; satisfies the frozen
+parser; no IP literal, no insecure scheme). A persistent local development CA signs one server certificate per instance
+(SAN = that DNS name only); the CA private key is destroyed after issuing (rotation = a new CA + re-issue); certificates /
+keys live under `%LOCALAPPDATA%\Orqentra\neo4j\<instance>\ssl` (operator-only ACL), mounted read-only. Trust is
+process-local (`NODE_EXTRA_CA_CERTS` for the Node clients; the CA file mounted read-only into future graph containers) —
+**no OS trust-store change.** **Operator action (elevated, S12-G5B):** two `hosts` entries mapping the names to 127.0.0.2 /
+127.0.0.3 (host-side clients); in-network clients resolve the Docker network aliases.
+
+### Tooling readiness
+
+| source / tool | exists? | missing |
+|---|---|---|
+| `Neo4jAuthorityBootstrap`, `Neo4jInstanceProvisioner`, `Neo4jGraphHealth` (library) | yes | an operator entry point to run them against a persistent instance |
+| persistent Neo4j launcher (create / start / verify instances, volumes, TLS mounts, licence env, restart policy, memory caps, network aliases) | **no** | all of it — the S12-G4 harness is disposable-only and is NOT a supported launcher |
+| Neo4j credential tool (DPAPI stores, provision / rotate / verify / load) | **no** | all of it (`graph-db-credential.ps1` is the AGE / PostgreSQL tool) |
+| local DPAPI `Neo4jCredentialProvider` | **no** | the provider mapping derived references to stores |
+| route-transition tool (`unprovisioned → ready` with endpoint + root, guarded, idempotent, audited) | **no** | all of it (only harnesses touch the table); ad-hoc SQL is not acceptable |
+| pre-V045 backup + restore rehearsal | pattern yes (V040 / V044 cutovers, `test-connector-config-rehearsal.ps1`) | a G5B runbook step reusing it |
+| resolver build / deploy (`resolve-runtime.ps1`) | yes | after V045 + grants its verify-role matches; run only in the order below |
+| capacity measurement procedure | no | an operator-authorized measurement step |
+
+### Frozen S12-G5B order (NOT executed; valid only after S12-G5P + capacity + licence)
+
+1. Approvals recorded: licence text; capacity re-run passes; hosts entries done by the operator.
+2. **Fence:** keep the API stopped (it hosts the scheduler, manual sync and Add Connector), so no connector can emit or be
+   created; stop the resolver. Kafka accumulates; nothing is published through an invalid route.
+3. Fresh `pg_dump -Fc` of `orqentra`; restore-proven into a disposable database; checksums recorded.
+4. Flyway `migrate -target=045` as the migration identity; `validate`; exactly one V045 row; checksum **108178196**.
+5. Verify: 2 routes, `neo4j` / `unprovisioned` / revision 1; RLS + FORCE; triggers; policy canonical.
+6. `orqentra_resolve_bootstrap.sql` + `orqentra_resolve_grants.sql`; `resolve-db-credential.ps1 -Action verify-role`.
+   (From here the pre-S12-G3 resolver can no longer start: its exact-matrix posture check refuses the new grant — it is
+   NEVER restarted again.)
+7. TLS material; Neo4j credential stores (8); start both instances with caps, licence, telemetry off, monitor 50 ms.
+8. Per instance: `Neo4jAuthorityBootstrap.apply` → `Neo4jInstanceProvisioner.ensureNamespace(<its org>)` → reader +
+   writer readiness READY; Org A ↔ B cross-instance mismatch proven both ways.
+9. Route transition per organization `unprovisioned → ready` with its instance's endpoint and credential root (S12-G5P
+   tool); verify revision 2; **both routes ready before step 10.**
+10. Build the S12-G3 + S12-G4 resolver image; `resolve-runtime.ps1 preflight`, then `activate`; startup posture passes.
+11. Drain: the resolver consumes the accumulated backlog; every resolved event carries `graph_engine = neo4j` (read-only
+    observation of the resolved topic; no test publication); DLQ delta 0; lag returns to 0.
+12. Restore API (scheduler) / IAM / frontend in the established order; Polling resumes; first scheduled Odoo poll observed
+    end to end.
+13. Infrastructure-only graph smoke per instance (synthetic test vocabulary node + edge by the writer, bounded traversal by
+    the reader, synthetic data removed by the provisioning / bootstrap path) — no entity nodes, no `DEPENDS_ON`, no
+    event-derived graph data.
+14. Stability window ≥ 24 h including one Windows sleep / resume and one Docker Desktop restart: instances return,
+    binding / roles / TLS intact, readiness READY, resolver healthy, no stalled partition.
+
+**Downtime:** the resolver (and the API fence) is down from step 2 to step 10. **Bound: well under 72 h** —
+`orqentra.pipeline.validated` / `.resolved` retain 3 days (`retention.ms` 259 200 000; raw topics 7 days), so the window
+must end long before the oldest unconsumed validated record ages out (at the last scheduled Odoo poll, 2026-10-12 21:04 UTC,
+scheduled runs had dispatched 0 events; the backlog is expected to be tiny). **Offsets:** a stopped resolver commits nothing; the new resolver resumes from the committed
+offsets; a routing failure throws and is never committed or DLQ'd; no republish or backfill is needed. **New connector for
+an unprovisioned organization after cutover:** impossible in this topology (both routes ready); any future organization
+must receive its instance and a ready route BEFORE a connector is enabled (runbook rule; no permissive fallback).
+
+### Backup / rollback
+
+V045 is forward-only once live — **Flyway history is never edited.** The pre-V045 dump is disaster recovery only. Before
+step 6 the old resolver is still compatible (it ignores the route table). Routes cannot go back from `ready` to
+`unprovisioned` (no such V045 transition) — after step 9 rollback is FIX-FORWARD: the resolver does not contact Neo4j, so
+a Neo4j fault does not stop the pipeline; a resolver fault means stopping it (Kafka accumulates) and redeploying a fixed
+S12-G3+ build — **never the pre-S12-G3 build (hardcoded `age`, and refused by its own posture check after step 6).**
+Neo4j: archive each data volume after step 8 with the instance stopped (graph data is derived and rebuildable).
+Credentials: rotate per store; containers / image: the pinned digest is retained.
+
+### Runtime persistence
+
+Laptop sleep already killed the stack (exit 137) once. With named volumes and `unless-stopped`, after a Docker Desktop
+restart or reboot each instance restarts from its volume: tenant binding, users / roles and constraints persist in the
+data volume (system + `neo4j` databases); certificates persist on the host mount; nothing lives in the container
+filesystem. Credentials stay in DPAPI and are injected per child process. Runbook (S12-G5P): after any sleep / Docker
+restart, run instance readiness for both before trusting graph work; the resolver itself is unaffected by a Neo4j outage.
+WSL hangs after sleep (`docs` memory: WslService StopPending) are an operator recovery.
+
+### GO checklist (2026-10-13)
+
+organization set exact: YES · instance count exact: YES (2) · RAM safe: **NO** · disk safe: YES · licence authorization
+complete: **NO** · credential plan complete: YES (tooling missing) · TLS plan complete: YES (operator hosts entries pending;
+loopback-alias publishing to prove) · V045 order frozen: YES · route-transition path safe: **NO (tool missing)** ·
+persistent Neo4j tooling ready: **NO** · resolver sequence safe: YES · Polling fence frozen: YES · backup / rollback frozen:
+YES · tenant isolation preserved: YES.
+
+### Next (proposed, NOT authorized)
+
+1. **Capacity unblock** (operator decisions): a measurement window of the real stack; the `.wslconfig` memory settings
+   (operator-applied WSL restart); review of tightened Kafka / Neo4j caps.
+2. **S12-G5P — persistent Enterprise Neo4j operator tooling (source-only + disposable proof):** instance launcher (caps,
+   volumes, TLS mounts, licence env passed only at create, telemetry off, monitor interval, network alias, loopback
+   publishing proof), Neo4j DPAPI credential tool, local DPAPI `Neo4jCredentialProvider`, guarded idempotent route-transition
+   tool (`unprovisioned → ready`, endpoint + root, revision CAS, audit), restart / sleep recovery runbook, capacity gate.
+3. Re-run the S12-G5A gate, then a separately authorized **S12-G5B** live cutover.

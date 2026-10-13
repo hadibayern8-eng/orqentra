@@ -2520,3 +2520,10 @@ Lessons: a JavaScript number is a Bolt FLOAT (`LIMIT` needs `neo4j.int`); Neo4j 
 deadline; `DROP INDEX … IF EXISTS` on a missing index is not a privilege test; big `DETACH DELETE` clean-ups exhaust a
 small heap — recreate the disposable database instead; the driver mutates its config object (pass a copy); Neo4j logs
 announce usage reporting unless it is disabled — assert its absence.
+
+### S12-G5A — preflight evidence rules (2026-10-13)
+
+The live inventory was read only after explicit operator approval (PostgreSQL started alone, `BEGIN READ ONLY`, stopped
+again). A capacity gate must use MEASURED figures for the live stack; S12-G5A had none and therefore could not prove
+capacity — S12-G5P must add an operator-authorized measurement procedure. A preflight is never GO while any executable
+step (launcher, credential tool, route transition) exists only as a disposable harness.

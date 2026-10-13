@@ -1800,6 +1800,14 @@ The following sequence ensures every build dependency is resolved before work be
 > engine selection only through the per-organization route. **V045 SOURCE-ONLY; live AGE and live Neo4j NOT cut
 > over; D-G3 unresolved; S13-G BLOCKED; AWS deferred; Step 14 not started.** Record: `docs/03_BACKEND_RULES.md` →
 > "S12-G4".
+>
+> **S12-G5A (2026-10-13): Enterprise Neo4j live-cutover preflight — BLOCKED (local capacity not proven).** D-G3
+> Option B is approved: the development organizations stay Enterprise on dedicated local Neo4j (one instance per
+> tenant; no sharing, no retiering). Both organizations must be graph-ready before the S12-G3 resolver is deployed, so
+> two instances are required; the projected headroom on the 16 GB workstation is below the 3 GB reserve. The
+> 14-step S12-G5B order, fence, backup and fix-forward rollback are frozen; persistent operator tooling (S12-G5P) and a
+> persistent licence approval are still required. **V045 not live; no graph cutover; S13-G BLOCKED; Step 14 not
+> started.** Record: `docs/03_BACKEND_RULES.md` → "S12-G5A".
 
 ---
 

@@ -1776,3 +1776,14 @@ Full record: `docs/03_BACKEND_RULES.md` → "S12-G4". Frozen:
   was set — disclosed in the S12-G4 record).
 - **Bounded work:** server-side transaction timeouts with `db.transaction.monitor.check.interval` ≤ 50 ms; no runtime
   kill / terminate privilege.
+
+### S12-G5A — live-cutover security constraints (2026-10-13; preflight)
+
+- One dedicated Neo4j instance per Enterprise tenant also in local development; never shared to save memory.
+- Persistent Enterprise containers need their own explicit licence approval (the S12-G4 disposable approval does not
+  extend); the acceptance lives only in the container configuration, never a user / machine environment variable.
+- Local Neo4j credentials: per instance and per principal CurrentUser-DPAPI stores (8), child-process injection only,
+  no `.env`, no Vault write; TLS names `g-<32 hex>.graph.orqentra.internal` (no parser change, no OS trust-store change;
+  `hosts` entries are an operator action).
+- Fence before routing changes: API (scheduler, manual sync, Add Connector) and resolver stopped; no event is ever
+  published through an unproven route.
