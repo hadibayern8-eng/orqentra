@@ -205,3 +205,10 @@ New paths: `migrations/postgresql/V045__organization_graph_routing_authority.sql
 (`graphRouteFromRecord`, `GraphEngineSelector`, `RoutedGraphClientProvider`; still not mounted),
 `scripts/test-graph-routing-harness.ps1` and `OrqentraApi.Tests/Migration/GraphRoutingAuthorityGuardTests.cs`. Record:
 `docs/03_BACKEND_RULES.md` → "S12-G3".
+
+**S12-G4 (2026-10-13) — Neo4j adapter (source + disposable proof; nothing mounted or deployed).** New paths:
+`packages/shared-graph/src/neo4j/` (connection / credential derivation, the single Cypher statement site, session,
+traversal, mutation, instance provisioner, authority bootstrap, health / readiness), `test/neo4j-adapter.spec.ts`,
+`test/neo4j.integration.spec.ts`, `test/support/disposable-dns.ts` (test-only), `scripts/test-graph-neo4j-harness.ps1`.
+`neo4j-driver` 6.2.0 added to shared-graph only (lockfile: that package and its two sub-packages). Record:
+`docs/03_BACKEND_RULES.md` → "S12-G4".

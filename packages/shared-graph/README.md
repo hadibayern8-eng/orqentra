@@ -57,3 +57,13 @@ a frozen `GraphRoute`; `GraphEngineSelector({ age })` selects the route's engine
 only — missing → `route_missing`, forged → `route_invalid`, other organization → `route_unauthorized`, unprovisioned →
 `route_not_ready`, no adapter → `engine_unavailable`. No fallback in any direction; callers cannot name an engine,
 endpoint or graph. `RoutedGraphClientProvider` reads the route on every call. Still NOT mounted; no Neo4j adapter (S12-G4).
+
+## S12-G4 — Neo4j adapter (dedicated instance per Enterprise tenant)
+
+`src/neo4j/`: `connectNeo4jRuntime(route, 'reader' | 'writer', provider)` (credential refs derived `<root>/reader`,
+`<root>/writer` from the S12-G3 route), `connectNeo4jOperator('provisioner' | 'bootstrap', endpoint, credential)`,
+`Neo4jTraversalClient`, `Neo4jMutationClient`, `Neo4jInstanceProvisioner`, `Neo4jAuthorityBootstrap`, `Neo4jGraphHealth`.
+TLS (`neo4j+s`) only; tenant binding verified before every operation; exact Enterprise RBAC; AGE-compatible bounded
+traversal; server-side timeouts. Server requirements: Neo4j 5.26.31 Enterprise, Bolt TLS REQUIRED, HTTP / HTTPS off,
+usage reporting off, `db.transaction.monitor.check.interval` ≤ 50 ms. Still NOT mounted. Record:
+`docs/03_BACKEND_RULES.md` → "S12-G4".

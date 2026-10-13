@@ -112,6 +112,23 @@ const optionalEngine = (v: unknown): GraphEngine | null => {
 /** Routes minted here, and only these, can be selected: a hand-built or mutated object is refused. */
 const MINTED = new WeakSet<GraphRoute>();
 
+/** S12-G4: the production endpoint contract, shared by every Neo4j connection (route-derived or operator). */
+export function assertNeo4jEndpoint(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 270 || !NEO4J_ENDPOINT.test(value)) throw new GraphRoutingError('route_invalid');
+  // stricter than V045 (which admits numeric labels): the host must be a DNS NAME — an IP literal is refused, so the TLS
+  // hostname check always runs against a name. A route row holding an IP therefore fails closed here.
+  const host = value.slice('neo4j+s://'.length).split(':')[0] as string;
+  const tld = host.split('.').pop() as string;
+  if (!/^[a-z]/.test(tld)) throw new GraphRoutingError('route_invalid');
+  return value;
+}
+
+/** S12-G4: only a route minted by graphRouteFromRecord (frozen, validated, unmodified) is usable by an adapter. */
+export function assertMintedGraphRoute(route: unknown): GraphRoute {
+  if (typeof route !== 'object' || route === null || !MINTED.has(route as GraphRoute)) throw new GraphRoutingError('route_invalid');
+  return route as GraphRoute;
+}
+
 /**
  * Validates one route record against the V045 contract and the organization the caller trusts. Anything the database
  * would have refused is refused here too; a route that passes is frozen and minted.

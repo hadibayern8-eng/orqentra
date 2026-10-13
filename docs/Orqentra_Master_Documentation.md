@@ -1791,6 +1791,15 @@ The following sequence ensures every build dependency is resolved before work be
 > no fallback; a plan change never switches the engine. **V045 SOURCE-ONLY — real development stays V044; live graph
 > routing NOT cut over; live AGE absent; D-G3 unresolved; Neo4j NOT started; S13-G BLOCKED; Step 14 not started.**
 > Record: `docs/03_BACKEND_RULES.md` → "S12-G3".
+>
+> **S12-G4 (2026-10-13): Neo4j adapter + isolated disposable proof DONE — source + disposable proof only.** The
+> Enterprise engine adapter exists in `packages/shared-graph` (not mounted): official Neo4j 5.26.31 Enterprise (LTS,
+> digest-pinned; Evaluation Agreement for the local proof), TLS-only `neo4j+s`, one dedicated instance per Enterprise
+> tenant guarded by a unique binding node checked before every operation, server-enforced reader / writer /
+> provisioner roles, fixed parameterized templates, AGE-compatible bounded traversal with server-side timeouts, and
+> engine selection only through the per-organization route. **V045 SOURCE-ONLY; live AGE and live Neo4j NOT cut
+> over; D-G3 unresolved; S13-G BLOCKED; AWS deferred; Step 14 not started.** Record: `docs/03_BACKEND_RULES.md` →
+> "S12-G4".
 
 ---
 

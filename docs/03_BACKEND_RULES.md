@@ -2343,8 +2343,182 @@ data volume removed. Permanent suites: resolver 586 passed; shared-graph 98; C# 
 dashboard entity contract guard 11.
 **V045 FROZEN:** SHA-256 `f7ea0c7ff9731f914f5895697e9ec2002426d1105903b57663f0ec40e58c64f3`, Flyway checksum `108178196`.
 
-### Next (proposed, NOT authorized): S12-G4
+### Next (proposed, NOT authorized): S12-G4 *(superseded: authorized and DONE — see "S12-G4" below)*
 
 Neo4j adapter + single-instance disposable proof (on demand, never beside the live stack): an implementation of the
 traversal / mutation ports over the Neo4j driver, consuming `GraphRoute.neo4j` (endpoint + Vault reference resolved by a
 Vault reader), registered in `GraphEngineSelector` under `neo4j`. The live cutover (S12-G5) additionally needs D-G3.
+
+## S12-G4 — dedicated-instance Neo4j adapter (2026-10-13; source + isolated disposable proof)
+
+**State:** S12-G1, S12-G2 and S12-G3 DONE + ACCEPTED. D-G1 Option A (local AGE), D-G2 Option A and D-G4 Option A remain
+approved. **V045 FROZEN SOURCE-ONLY / NOT LIVE (real development V044). Live AGE: NOT CUT OVER. Live Neo4j: NOT CUT OVER (none
+exists). D-G3: UNRESOLVED (deferred to live-cutover planning). S13-G: BLOCKED. AWS: DEFERRED. Step 14: NOT STARTED.**
+`docs/02_BUILD_ORDER.md` unchanged. Nothing is mounted: no service, app or connector depends on `@orqentra/shared-graph`.
+
+### Engine and supply chain (pinned)
+
+| item | value |
+|---|---|
+| image | official `neo4j:5.26.31-enterprise` (Debian trixie), **5.26 LTS line**, pinned by index digest `sha256:02d30e0a80f0aaed71cfdfaa85c8ea01cf44aacd55510d4a2b4a53f9f1a2e1ad` (amd64 manifest `sha256:b991b56f5f5bad29acaf7787cb43c4c637c66aa04b7421099ef25643b771a7f9`, local image id `sha256:fd91147ae06d…`, tarball `neo4j-enterprise-5.26.31-unix.tar.gz` SHA-256 `191b06ef05643360a8cb326e48222fc0a9d857085082d88a7a32076222167fd3`) |
+| edition | **Enterprise — required**: Community has no RBAC, so it cannot technically separate reader / writer / provisioner |
+| licence | **Neo4j Evaluation Agreement** (`NEO4J_ACCEPT_LICENSE_AGREEMENT=eval`), explicitly approved by the operator on 2026-10-13 for this local, disposable, non-production proof; the server log records the acceptance. Production licensing (AuraDB / commercial) is not decided here |
+| driver | official `neo4j-driver` **6.2.0** (exact pin; `neo4j-driver-core` / `-bolt-connection` 6.2.0); Bolt **5.8** negotiated with the server — compatible |
+| floating refs / third-party image | none |
+
+The disposable instance runs with: Bolt only, published on `127.0.0.1` only; HTTP and HTTPS connectors disabled (no
+Browser / admin endpoint); `server.bolt.tls_level=REQUIRED` with an ephemeral CA; `dbms.usage_report.enabled=false`;
+`db.transaction.timeout=10s` (backstop); **`db.transaction.monitor.check.interval=50ms`**; 1 GB heap, 256 MB page cache.
+
+**Disclosure.** During the design spike, before telemetry was disabled, one throwaway spike container ran for about 30 s
+with Neo4j's default anonymous usage reporting enabled (its log announced it). It was removed immediately; every later run
+(and the harness, statically guarded) disables usage reporting, and the harness asserts the log carries no such line.
+
+### Package surface (`packages/shared-graph/src/neo4j/`, NOT MOUNTED)
+
+| module | role |
+|---|---|
+| `neo4j-connection.ts` | the ONLY driver import. `connectNeo4jRuntime(route, 'reader' \| 'writer', provider)`, `connectNeo4jOperator('provisioner' \| 'bootstrap', endpoint, credential)`, `deriveNeo4jCredentialReference`, fixed driver config (pool 5, 3 s acquisition / connect, **no retries**, no logging), no transport override |
+| `neo4j-statements.ts` | the ONLY Cypher assembly site: minted statement objects; every value a `$parameter`; labels / types only from the closed vocabulary, re-checked and back-quoted; the privilege model and admin commands |
+| `neo4j-session.ts` | one transaction per operation: server-side `timeout`, tenant-binding check first, client deadline (budget + 1 s), bounded rollback / close |
+| `neo4j-traversal-client.ts` | `Neo4jTraversalClient implements GraphTraversalClient` (reader connection only) |
+| `neo4j-mutation-client.ts` | `Neo4jMutationClient implements GraphMutationClient` (writer connection only) |
+| `neo4j-provisioning-client.ts` | `Neo4jInstanceProvisioner implements GraphProvisioningClient` (provisioner only) |
+| `neo4j-authority.ts` | `Neo4jAuthorityBootstrap` (operator's initial admin only): roles, users, exact privileges, PUBLIC hardening |
+| `neo4j-graph-readiness.ts` | `Neo4jGraphHealth` — health / readiness |
+
+No public method accepts Cypher, a label / type string, a database name, an endpoint, a username, a credential or a
+tenant other than a `TrustedOrganizationId`; the clients expose exactly the port methods (static guard). The database is
+the closed constant `neo4j` (`system` only for the operator's authority commands).
+
+### TLS contract (unchanged from S12-G3, enforced again here)
+
+Every connection is `neo4j+s://<dns name>[:port]`: the driver verifies the chain against the process's trusted CAs and
+the hostname against the endpoint's DNS name (SNI). The adapter is **stricter than V045**: an IP-literal host is refused
+(V045's pattern admits numeric labels; such a row fails closed with `route_invalid`). Proven refused: `neo4j://`,
+`bolt://`, `bolt+s://`, `neo4j+ssc://`, `http(s)://`, `file://`, user info, password / token in query, fragment, path,
+`localhost`, `127.0.0.1`. Proven against the instance: a certificate for another DNS name is refused (raw driver AND the
+production adapter), a process that does not trust the ephemeral CA is refused, and the server refuses plaintext Bolt.
+The disposable proof keeps the production name: the CA is trusted by the test process only (`NODE_EXTRA_CA_CERTS`) and
+`*.graph.orqentra.test` is mapped to 127.0.0.1 inside that process only (`test/support/disposable-dns.ts`, never imported
+by `src/`). No hosts file, no OS trust store; the CA private key is deleted right after signing and the whole TLS
+directory after the run.
+
+### Dedicated-instance tenant binding
+
+One Enterprise tenant per instance. The instance's tenant authority is the infrastructure node
+`(:OrqentraInstanceBinding {singleton: 'orqentra', organization_id})` — Step 12 metadata, not a domain entity — with
+`orq_instance_binding_singleton` (UNIQUE `singleton`: at most one binding) and `orq_instance_binding_organization`
+(`organization_id IS NOT NULL`). `Neo4jInstanceProvisioner.ensureNamespace(org)`: read the binding (another organization →
+`tenant_binding_mismatch`, nothing changed); create the binding constraints, one `orq_key_<Label>` NODE KEY
+`(organization_id, key)` per vocabulary label and the relationship-type / property-name tokens; MERGE the binding
+(created only if absent) and re-check it. Replay for the same organization creates nothing. **Every runtime transaction
+first verifies the binding** (absent → `namespace_absent`, other organization → `tenant_binding_mismatch`) and a runtime
+connection refuses any organization but its route's before contacting the engine. The endpoint is never the tenant
+authority: an Org B route aimed at Org A's instance cannot read, write or see status there. Elements still carry
+`organization_id` (defense in depth); only synthetic keys are stored.
+
+### Exact authority model (Neo4j RBAC, enforced by the server)
+
+| principal (user = role) | privileges (exactly) |
+|---|---|
+| `orqentra_graph_reader` | ACCESS on `neo4j`; MATCH {*} on all nodes / relationships; EXECUTE `dbms.components`; SHOW CONSTRAINT |
+| `orqentra_graph_writer` | the reader's, plus CREATE of each vocabulary label / type and SET PROPERTY of `organization_id`, `key` and each declared property on them — nothing else |
+| `orqentra_graph_provisioner` | ACCESS; CREATE CONSTRAINT, SHOW CONSTRAINT; CREATE NEW NODE LABEL / RELATIONSHIP TYPE / PROPERTY NAME; EXECUTE `db.createProperty`, `db.createRelationshipType`, `dbms.components`; MATCH / CREATE / SET PROPERTY {organization_id, singleton} on `OrqentraInstanceBinding` only; SHOW ROLE, SHOW PRIVILEGE |
+| `PUBLIC` | hardened to `ACCESS ON HOME DATABASE` only (the defaults `EXECUTE PROCEDURE *`, `EXECUTE USER DEFINED FUNCTION *` and `LOAD ON ALL DATA` — LOAD CSV, an SSRF / file-read path — are revoked) |
+| bootstrap admin (`neo4j`) | the instance's initial admin; operator only, never a runtime credential; creates users / roles and applies the model |
+
+`Neo4jAuthorityBootstrap.apply` is idempotent and normalizing (excess privileges and extra roles revoked, missing ones
+granted). Proven against the instance (all `Neo.ClientError.Security.Forbidden`): the reader cannot CREATE / MERGE a node
+or relationship, SET / REMOVE a property, DELETE / DETACH DELETE, create / drop a constraint or index, create a token, call
+token procedures, write the binding, LOAD CSV, create / alter users or roles, GRANT / DENY, or create a database; the
+writer cannot DELETE, change labels, create a label / property it was not granted, change schema, call token procedures,
+rebind / delete / create the binding, LOAD CSV, administer users / roles / privileges, or create / stop a database; each
+principal's password authenticates no other principal. Reader / writer / provisioner clients refuse a connection of the
+wrong authority. **Recorded limits:** the writer may REMOVE a property it may SET (Neo4j treats it as SET PROPERTY to
+null); the provisioner holds SET PROPERTY on the binding node (required for its MERGE), so rebind refusal against a
+malicious operator rests on the code path, not on RBAC — the provisioner is operator authority, never a runtime service.
+
+### Credential-reference model (V045 frozen — no change needed)
+
+`neo4j_credential_ref` is a non-secret **credential ROOT**
+(`vault:secret/orqentra/<env>/organizations/<org>/graph/neo4j`, organization-bound by V045 and `graphRouteFromRecord`).
+Runtime references are DERIVED from the closed role list: `<root>/reader` (enrich / correlate) and `<root>/writer`
+(orqentra-graph) — distinct Vault paths, so each service gets a Vault policy for its own path only (for example
+`path "secret/data/orqentra/+/organizations/+/graph/neo4j/reader" { capabilities = ["read"] }`); no secret ever lives at the
+root. The provisioner credential is not derived from a route (operator path). A `Neo4jCredentialProvider` resolves a
+minted reference; the returned username must be exactly the role's principal. No caller can append a path, escape the
+root or name another organization (the route refuses such roots). No Vault secret was created in S12-G4.
+
+### Traversal, bounds and the server-side bound
+
+Same semantics as AGE (S12-G2): bounded breadth-first search of single hops (never variable-length Cypher), ≤ 5 hops,
+result cap 100 default / 500 max, visited-set exclusion (cycles never re-expand), de-duplicated, ordered (key, label),
+`limit + 1` rows to detect truncation; timeout 2000 ms default, 50 … 4000 ms. The whole traversal is ONE read
+transaction whose server-side `timeout` is the budget (Bolt integers via `neo4jInteger`). **Proof** (400 000 distinct
+second-hop candidates): cold control completes in ~1.2–1.4 s; with a 100 ms budget, 5 / 5 rounds return `query_timeout`
+in ≤ ~150 ms — far below the 1.1 s client deadline, so the SERVER cancelled each — and one second later no transaction
+of the reader is listed. **Production requirement found:** Neo4j checks transaction timeouts only every
+`db.transaction.monitor.check.interval` (default **2 s**); with the default, a 100 ms timeout ran ~1.1 s and was ended by
+the client deadline instead. A dedicated instance must set it to ≤ 50 ms (or accept that granularity). No runtime role
+needs or holds a kill / terminate privilege.
+
+### Engine selection (S12-G3 contract)
+
+`GraphEngineSelector({ age, neo4j })`: a ready Neo4j route selects the Neo4j adapter and traverses; a ready AGE route still
+selects AGE; an unprovisioned route → `route_not_ready`; no Neo4j adapter → `engine_unavailable`; never Neo4j → AGE,
+AGE → Neo4j, plan fallback or hardcoded engine. `deriveNeo4jCredentialReference` / `connectNeo4jRuntime` accept only
+minted, serving Neo4j routes (AGE → `engine_unavailable`, unprovisioned → `route_not_ready`, forged → `route_invalid`).
+
+### Health / readiness
+
+`health()` = `RETURN 1` over TLS. `readiness(org)` checks, each fail-closed with its code: `server_version` (5.26.31
+Enterprise), `tls` (by construction: `neo4j+s` only), `tenant_binding`, `identity` (session user = the role's principal,
+roles exactly `[PUBLIC, role]`), `privileges_exact` (role model + hardened PUBLIC, nothing more), `constraints`, `bounds`,
+`no_long_running`. One read transaction, rolled back — proven to write nothing. Proven NOT READY on: an Org B identity on
+Org A's instance; an excess DELETE on the writer; PUBLIC LOAD restored; the writer role added to the reader; a dropped NODE
+KEY constraint — and READY again after the bootstrap / provisioning replay.
+
+### Failure semantics
+
+`graph_unavailable` (dead endpoint, connection loss), `graph_unauthorized` (bad credential, Forbidden),
+`graph_misconfigured` (provider failure, principal mismatch, missing database / procedure), `namespace_absent` (no
+binding), `tenant_binding_mismatch`, `route_not_ready` / `engine_unavailable` (routing), `query_timeout`, `query_failed`,
+`endpoint_absent`; a legitimate empty answer is `{ startFound, vertices: [], truncated: false }`. No failure becomes `[]`;
+no driver text, Cypher, parameter, endpoint or reference survives in an error; the package logs nothing.
+
+### Proof
+
+`scripts/test-graph-neo4j-harness.ps1 -MutationMatrix` — **ALL 127 CHECKS PASSED** (resource gate 5313 MB free ≥ 5000 MB
+before start, 5106 MB with Neo4j running, after the operator closed ordinary applications; ONE instance; no other graph
+engine). Instance checks: only Bolt published on 127.0.0.1:57687; licence `eval` logged; usage reporting off; HTTP /
+HTTPS off; Bolt TLS REQUIRED; the CA private key destroyed right after signing. Integration spec: **27 / 27 passed, 0
+skipped** (N4J-VERSION, TLS-HOSTNAME, TLS-ADAPTER-HOSTNAME, TLS-UNTRUSTED-CA, TLS-PLAINTEXT-REFUSED, AUTHORITY-EXACT,
+AUTHORITY-NORMALIZES, PRINCIPAL-SEPARATION, PROVISION-BIND, PROVISION-REBIND-REFUSED, BINDING-UNIQUE,
+WRITER-UPSERT-IDEMPOTENT, READER-TRAVERSE, READER-CYCLES, READER-DENIED, WRITER-DENIED, TENANT-MISMATCH, SELECTOR,
+CREDENTIAL-ROOT, HEALTH-READY, NOT-READY-TENANT / -EXCESS / -WRONG-ROLE / -CONSTRAINT, FAILURES, TIMEOUT-SERVER-BOUND,
+NO-LINGER). Timeout evidence: `control=ok control_ms=1247 codes=query_timeout rounds=5 max_round_ms=149
+active_after_grace=0`. Whole shared-graph suite 182 passed. **Mutation matrix: 28 / 28 caught directly by the named
+test, 0 false catches** (raw Cypher method, caller database field, endpoint contract skipped, insecure scheme, URI user
+info, TLS verification disabled, role not closed, provider principal swap, reader write grant, writer provisioning
+grant, PUBLIC hardening removed, binding check removed, binding organization not compared, rebind allowed, binding
+uniqueness removed, edge MERGE → CREATE, hop bound, result cap, server timeout removed, failure → empty result, literal
+LIMIT, interpolated label, health ignores tenant mismatch / excess privilege, secret logged, Browser port published,
+V045 changed, `docs/02_BUILD_ORDER.md` changed); strict exit codes; every file restored byte-identically; unmutated
+controls green. Cleanup: container, network, both volumes, TLS directory removed; the pinned image kept. Also: the
+server-free unit spec (52), shared-graph total 155 unit / static passing outside the harness, resolver suite 586 (store
+intact), `pnpm install --frozen-lockfile --offline` clean. Lockfile delta: `neo4j-driver`, `neo4j-driver-core`,
+`neo4j-driver-bolt-connection` 6.2.0 only.
+
+### Not done (by design)
+
+No live Neo4j, AuraDB, AWS, Vault secret or real credential; no V045 change or live application; no routing / plan change,
+no retiering (D-G3 open); no AGE change or AGE container during the proof; no S13-G vocabulary (entity nodes,
+`DEPENDS_ON`, maturity, inference); no enrich / correlate mount; no graph API / UI.
+
+### Next required action
+
+**D-G3 + S12-G5 live-cutover planning** (separately authorized): decide what engine the Enterprise development
+organizations exercise, then plan V045 application, route provisioning (serve-ready routes), the resolver deployment gate
+recorded in S12-G3, the AGE image / extension / runtime migration and, if chosen, a dedicated local Neo4j with the
+settings above.

@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'fs';
-import { join, relative, resolve } from 'path';
+import { join, relative, resolve, sep } from 'path';
 
 const PKG = resolve(__dirname, '..');
 const ROOT = resolve(PKG, '..', '..');
@@ -52,7 +52,7 @@ describe('S12-G2 static boundary — the public graph port', () => {
     expect(block('GraphMutationClient')).not.toMatch(/ensureNamespace|inspectNamespace|traverse/);
     expect(port).not.toMatch(/interface [A-Za-z]+ extends/);
     const fields = [...port.matchAll(/^ {2}readonly ([a-zA-Z]+)[?]?:/gm)].map((m) => m[1]);
-    for (const forbidden of ['graph', 'graphName', 'namespace', 'schema', 'cypher', 'sql', 'text', 'endpoint', 'uri', 'url', 'connection']) {
+    for (const forbidden of ['graph', 'graphName', 'namespace', 'schema', 'cypher', 'sql', 'text', 'endpoint', 'uri', 'url', 'connection', 'database', 'credential', 'username', 'password']) {
       expect(fields).not.toContain(forbidden);
     }
     for (const input of ['GraphVertexRef', 'GraphUpsertVertexCommand', 'GraphUpsertEdgeCommand', 'GraphTraversalQuery']) {
@@ -68,8 +68,8 @@ describe('S12-G2 static boundary — the public graph port', () => {
     expect(mutation).not.toMatch(/create_graph|create_vlabel|ensureNamespace|GRANT|ALTER/);
   });
 
-  it('NO-TS-CYPHER: no TypeScript source assembles Cypher or calls an AGE entry point', () => {
-    for (const f of srcFiles) {
+  it('NO-TS-CYPHER: no TypeScript source assembles Cypher or calls an AGE entry point (except the ONE Neo4j statement site)', () => {
+    for (const f of srcFiles.filter((x) => relative(SRC, x).split(sep).join('/') !== 'neo4j/neo4j-statements.ts')) {
       const t = read(f);
       expect(t).not.toContain('ag_catalog.cypher(');
       expect(t).not.toMatch(/MATCH [(]|MERGE [(]|DETACH DELETE/);
@@ -124,10 +124,70 @@ describe('S12-G2 static boundary — the public graph port', () => {
     for (const f of srcFiles) expect(read(f)).not.toMatch(/console[.]|process[.]env|pino|logger/i);
   });
 
-  it('NO-NEO4J-ADAPTER: no Neo4j driver or adapter exists', () => {
-    for (const f of srcFiles) expect(read(f)).not.toMatch(/from ['"]neo4j|require[(]['"]neo4j/);
-    expect(srcFiles.some((f) => /neo4j/i.test(relative(SRC, f)))).toBe(false);
-    expect(JSON.stringify(JSON.parse(read(join(PKG, 'package.json'))))).not.toMatch(/neo4j/i);
+  it('NEO4J-DRIVER-BOUNDARY: the pinned official driver is loaded only by neo4j-connection.ts; no transport override anywhere', () => {
+    const rel = (f: string) => relative(SRC, f).split(sep).join('/');
+    const loaders = srcFiles.filter((f) => /^import (?!type )[^;]*from ['"]neo4j-driver['"]|require[(]['"]neo4j-driver/m.test(read(f))).map(rel);
+    expect(loaders).toEqual(['neo4j/neo4j-connection.ts']);
+    const deps = JSON.parse(read(join(PKG, 'package.json'))).dependencies as Record<string, string>;
+    expect(deps['neo4j-driver']).toBe('6.2.0');
+    for (const f of srcFiles) {
+      const t = read(f).replace(/[/][*][\s\S]*?[*][/]/g, '').replace(/[/][/].*$/gm, '');
+      expect([rel(f), /trustedCertificates|TRUST_ALL|TRUST_CUSTOM|rejectUnauthorized|encrypted\s*:|resolver\s*:|['"]bolt:|['"]neo4j:[/]|['"]neo4j[+]ssc:|['"]https?:|NODE_TLS_REJECT|dns[.]lookup/.test(t)])
+        .toEqual([rel(f), false]);
+    }
+    const created = srcFiles.filter((f) => read(f).includes('Neo4jGraphConnection.create(')).map(rel);
+    expect(created).toEqual(['neo4j/neo4j-connection.ts']);
+    const index = read(join(SRC, 'index.ts'));
+    expect(index).not.toMatch(/neo4j-statements|neo4j-session|neo4j-failure/);
+    expect(index).toMatch(/export type [{][^}]*Neo4jGraphConnection/);
+  });
+
+  it('NEO4J-STATEMENTS: fixed templates; values only as $parameters; tokens only from the closed vocabulary; no passthrough', () => {
+    const s = read(join(SRC, 'neo4j', 'neo4j-statements.ts'));
+    expect(s).not.toMatch(/[$][{]/);
+    expect(s).not.toMatch(/organization_id: ['"]|key: ['"][a-z]/);
+    expect(s).not.toMatch(/export function [a-zA-Z]*[(](text|cypher|query|statement)[:]/i);
+    for (const f of srcFiles.filter((x) => relative(SRC, x).split(sep)[0] === 'neo4j' && !x.endsWith('neo4j-statements.ts'))) {
+      expect([f, /mint[(]|\.run[(]['"`]/.test(read(f))]).toEqual([f, false]);
+    }
+    const clients = ['neo4j-traversal-client.ts', 'neo4j-mutation-client.ts', 'neo4j-provisioning-client.ts', 'neo4j-graph-readiness.ts', 'neo4j-authority.ts']
+      .map((n) => read(join(SRC, 'neo4j', n)));
+    for (const c of clients) expect(c).not.toMatch(/[.]run[(]|driver[.]session|session[(]/);
+  });
+
+  it('NEO4J-PUBLIC-SURFACE: the Neo4j clients expose exactly the port methods — no Cypher, driver or session passthrough', () => {
+    const methods = (file: string, cls: string) => {
+      const text = read(join(SRC, 'neo4j', file));
+      const body = text.slice(text.indexOf('export class ' + cls));
+      return [...body.matchAll(/^ {2}(?:async )?([a-zA-Z]+)[(]/gm)].map((m) => m[1]).filter((m) => m !== 'constructor').sort();
+    };
+    expect(methods('neo4j-traversal-client.ts', 'Neo4jTraversalClient')).toEqual(['namespaceStatus', 'traverse']);
+    expect(methods('neo4j-mutation-client.ts', 'Neo4jMutationClient')).toEqual(['upsertEdge', 'upsertVertex']);
+    expect(methods('neo4j-provisioning-client.ts', 'Neo4jInstanceProvisioner')).toEqual(['ensureNamespace', 'inspectNamespace']);
+    expect(methods('neo4j-graph-readiness.ts', 'Neo4jGraphHealth')).toEqual(['health', 'readiness']);
+  });
+
+  it('HARNESS-CONTAINER: the disposable Neo4j publishes only Bolt on 127.0.0.1, HTTP / HTTPS off, telemetry off, TLS required, licence explicit', () => {
+    const full = read(join(ROOT, 'scripts', 'test-graph-neo4j-harness.ps1'));
+    const h = full.slice(full.indexOf('$runArgs = @('), full.indexOf('$Image)', full.indexOf('$runArgs = @(')));
+    expect(h.length).toBeGreaterThan(200);
+    const published = [...h.matchAll(/'-p', ['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    expect(published).toEqual(['127.0.0.1:${HostPort}:7687']);
+    for (const flag of ['NEO4J_server_http_enabled=false', 'NEO4J_server_https_enabled=false', 'NEO4J_dbms_usage__report_enabled=false',
+      'NEO4J_server_bolt_tls__level=REQUIRED', 'NEO4J_ACCEPT_LICENSE_AGREEMENT=eval', 'NEO4J_db_transaction_monitor_check_interval=50ms']) expect(h).toContain(flag);
+    expect(full).toContain("$Image     = 'neo4j@sha256:02d30e0a80f0aaed71cfdfaa85c8ea01cf44aacd55510d4a2b4a53f9f1a2e1ad'");
+    expect(h).not.toMatch(/:7474|:7473|0[.]0[.]0[.]0:/);
+  });
+
+  it('NEO4J-CAPABILITY-CLASSES: the traversal client cannot write or provision; the mutation client cannot provision', () => {
+    const traversal = read(join(SRC, 'neo4j', 'neo4j-traversal-client.ts'));
+    const mutation = read(join(SRC, 'neo4j', 'neo4j-mutation-client.ts'));
+    expect(traversal).not.toMatch(/Upsert|'write'|ensureNamespace|Constraint|bind[^i]/);
+    expect(traversal).toContain("assertConnection(connection, 'reader')");
+    expect(mutation).not.toMatch(/Constraint|ensureNamespace|createProperty|createRelationshipType|NEO4J_ADMIN|STATEMENTS[.]bind/);
+    expect(mutation).toContain("assertConnection(connection, 'writer')");
+    expect(read(join(SRC, 'neo4j', 'neo4j-provisioning-client.ts'))).toContain("assertConnection(connection, 'provisioner')");
+    expect(read(join(SRC, 'neo4j', 'neo4j-authority.ts'))).toContain("assertConnection(connection, 'bootstrap')");
   });
 
   it('NOT-MOUNTED: no service, app or connector depends on or imports @orqentra/shared-graph', () => {
@@ -185,6 +245,12 @@ describe('S12-G1 static boundary — image source, compose and migrations', () =
     const svc = compose.slice(compose.indexOf('  postgres:'), compose.indexOf('container_name: orqentra-postgres'));
     expect(svc).toContain('image: postgres:16-alpine');
     expect(compose).not.toMatch(/orqentra-postgres-age|postgres[/]age|orq_graph/);
+  });
+
+  it('FROZEN-MIGRATIONS: V044 and V045 are their frozen bytes', () => {
+    const sha = (f: string) => require('crypto').createHash('sha256').update(readFileSync(join(ROOT, 'migrations', 'postgresql', f))).digest('hex');
+    expect(sha('V044__entity_registry_authority.sql')).toBe('e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c');
+    expect(sha('V045__organization_graph_routing_authority.sql')).toBe('f7ea0c7ff9731f914f5895697e9ec2002426d1105903b57663f0ec40e58c64f3');
   });
 
   it('NO-MIGRATION: only the S12-G3 routing authority V045 follows V044, and no migration creates the AGE extension or the graph runtime', () => {

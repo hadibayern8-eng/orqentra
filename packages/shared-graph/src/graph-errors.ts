@@ -18,8 +18,11 @@ export type GraphFailureCode =
   | 'graph_misconfigured'
   /** the database identity is not permitted to do this (SQLSTATE 42501): a grant / authority failure, never data */
   | 'graph_unauthorized'
-  /** the organization's graph namespace does not exist (never provisioned, or removed) */
+  /** the organization's graph namespace does not exist (never provisioned, or removed); for a dedicated Neo4j instance:
+   *  the instance carries no tenant binding yet */
   | 'namespace_absent'
+  /** S12-G4: a dedicated Neo4j instance is bound to a DIFFERENT organization than the one named (nothing was run) */
+  | 'tenant_binding_mismatch'
   /** the per-query timeout fired */
   | 'query_timeout'
   /** an edge upsert named an endpoint vertex that does not exist in the organization's namespace */

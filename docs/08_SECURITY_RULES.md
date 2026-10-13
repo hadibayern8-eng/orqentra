@@ -1757,3 +1757,22 @@ Full record: `docs/03_BACKEND_RULES.md` → "S12-G3". Frozen:
   operational metadata: never logged, never in Kafka, UES, audit payloads or API responses; the resolver cannot read them.
 - **Fail closed, no fallback:** missing / invalid / unprovisioned / unsupported routes and absent adapters are typed
   failures; never `age`, never the plan, never neo4j → AGE, never an empty graph answer. No Redis routing cache.
+
+### S12-G4 — Neo4j adapter security rules (2026-10-13; source + disposable proof)
+
+Full record: `docs/03_BACKEND_RULES.md` → "S12-G4". Frozen:
+
+- **Enterprise RBAC is mandatory** for separated reader / writer / provisioner authority (Community cannot enforce it).
+  Runtime principals hold exactly their model; PUBLIC is hardened to home-database access (no `LOAD CSV`, no procedure
+  or UDF wildcard); the initial admin is operator-only.
+- **TLS only:** `neo4j+s://<dns name>[:port]`, chain + hostname verified, no trust override, no IP literal, no user
+  info / query / fragment; Bolt TLS REQUIRED on the server; HTTP / HTTPS (Browser) connectors disabled; Bolt never
+  exposed beyond the private network (127.0.0.1 in the proof).
+- **One tenant per instance:** the binding node is checked before every operation; the endpoint is never the tenant
+  authority.
+- **Credentials:** never in a route row; derived Vault references `<root>/reader`, `<root>/writer` (separate policies);
+  the provider must return the role's exact principal; nothing logged; no Vault secret created in S12-G4.
+- **No vendor telemetry:** `dbms.usage_report.enabled=false` on every instance (one spike container ran ~30 s before it
+  was set — disclosed in the S12-G4 record).
+- **Bounded work:** server-side transaction timeouts with `db.transaction.monitor.check.interval` ≤ 50 ms; no runtime
+  kill / terminate privilege.

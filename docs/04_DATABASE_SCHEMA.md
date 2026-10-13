@@ -892,3 +892,11 @@ and `organization_graph_routing_establish` (AFTER INSERT ON organizations: the r
 functions SECURITY INVOKER, `search_path = pg_catalog`, PUBLIC EXECUTE revoked. Backfill: one `unprovisioned` route per
 organization at its plan default; an unsupported plan engine fails the migration. No grant in the migration; the resolver
 gets column SELECT (`organization_id`, `effective_engine`, `routing_state`) from `orqentra_resolve_grants.sql`.
+
+**S12-G4 (2026-10-13) — Neo4j dedicated-instance schema (disposable only; no relational change; V044 live, V045
+SOURCE-ONLY and unchanged).** Graph database `neo4j` of one Enterprise tenant's instance: binding node
+`(:OrqentraInstanceBinding {singleton: 'orqentra', organization_id})` with `orq_instance_binding_singleton` (UNIQUE
+`singleton`) and `orq_instance_binding_organization` (`organization_id IS NOT NULL`); per vocabulary label
+`orq_key_<Label>` NODE KEY `(organization_id, key)`; relationships carry `organization_id`. V045's `neo4j_uri` and
+`neo4j_credential_ref` (credential ROOT; runtime refs `<root>/reader`, `<root>/writer`) are consumed as frozen; the
+adapter additionally refuses an IP-literal endpoint.

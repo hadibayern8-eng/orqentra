@@ -2498,3 +2498,25 @@ Lessons: in PostgreSQL `boolean || text` renders `true` / `false` (not `t` / `f`
 BOM-less script as cp1252, so a UTF-8 arrow or box character in a string literal becomes a quote token — harness scripts
 stay ASCII; SQL mutants that would trip a migration's own self-check also neutralize it, so the RUNTIME probe is what
 catches them.
+
+### S12-G4 — Neo4j adapter test evidence (2026-10-13)
+
+`scripts/test-graph-neo4j-harness.ps1 [-MutationMatrix]` — ONE disposable digest-pinned Neo4j 5.26.31 Enterprise
+(Evaluation Agreement, operator-approved) over TLS with an ephemeral CA; resource gate 5000 MB; no other graph engine
+container may run. `test/neo4j.integration.spec.ts` (27 named proofs: version, TLS ×4, authority ×2, principal
+separation, provisioning / rebind / binding uniqueness, idempotency, traversal, cycles, reader / writer denials,
+wrong-tenant refusal, engine selection, credential root, health / readiness ×5, failures, server-side timeout,
+no-linger) resets the instance in `beforeAll` (`CREATE OR REPLACE DATABASE neo4j`, principals dropped, PUBLIC
+defaults restored) so it replays; `test/neo4j-adapter.spec.ts` covers the server-free contract.
+**Result (2026-10-13): ALL 127 CHECKS PASSED; integration 27 / 27; shared-graph 182; mutation matrix 28 / 28 caught
+directly, 0 false catches** — runners: `unit` (neo4j-adapter / static-boundary / graph-routing specs), `int` (the
+integration spec against the instance) and `static` (`docs/02_BUILD_ORDER.md` equal to HEAD); Jest JSON report, named
+test, no broken suite, strict exit codes. A first matrix run exposed two harness defects (a mutant-only open driver
+connection kept Jest alive; CRLF line endings written by an editing script made three find-strings miss); both were
+fixed and the counted run is the clean second run.
+
+Lessons: a JavaScript number is a Bolt FLOAT (`LIMIT` needs `neo4j.int`); Neo4j enforces transaction timeouts only at
+`db.transaction.monitor.check.interval` (2 s default) — prove server cancellation by finishing far below the client
+deadline; `DROP INDEX … IF EXISTS` on a missing index is not a privilege test; big `DETACH DELETE` clean-ups exhaust a
+small heap — recreate the disposable database instead; the driver mutates its config object (pass a copy); Neo4j logs
+announce usage reporting unless it is disabled — assert its absence.
