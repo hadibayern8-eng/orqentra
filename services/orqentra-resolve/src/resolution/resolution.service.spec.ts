@@ -6,6 +6,7 @@ import { ResolutionService, ValidatedKafkaRecord } from './resolution.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { EntityRegistryService, EntityLookupResult } from '../entity/entity-registry.service';
 import { RoutingConfigService, RoutingConfig } from '../routing/routing-config.service';
+import { GraphRoutingError } from '../routing/graph-route';
 import { ValidatedEvent } from './interfaces/validated-event.interface';
 import { ValidatedEnvelope } from './validated-envelope';
 
@@ -653,6 +654,24 @@ describe('ResolutionService', () => {
       routingLookupMock.mockRejectedValueOnce(new SyntaxError('Unexpected token in JSON'));
       await expect(service.handleRecord(record())).rejects.toThrow(SyntaxError);
       expect(publishMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['route_missing', 'route_invalid', 'route_not_ready', 'engine_unsupported', 'route_unauthorized', 'route_store_unavailable'] as const)(
+      'S12-G3: a graph routing failure (%s) THROWS before any entity work — nothing published, never DLQ-ed',
+      async (code) => {
+        routingLookupMock.mockRejectedValueOnce(new GraphRoutingError(code));
+        const error = await service.handleRecord(record()).catch((e) => e);
+        expect(error).toBeInstanceOf(GraphRoutingError);
+        expect(error.failure).toBe(code);
+        expect(publishMock).not.toHaveBeenCalled();
+        expect(entityLookupMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('S12-G3: the published routing_config.graph_engine is exactly the route engine (neo4j stays neo4j)', async () => {
+      routingLookupMock.mockResolvedValueOnce({ graph_engine: 'neo4j', kafka_topic_mode: 'bulk' });
+      await service.handleRecord(record());
+      expect(publishMock.mock.calls[0][0].value.routing_config).toEqual({ graph_engine: 'neo4j', kafka_topic_mode: 'bulk' });
     });
 
     it('a resolved-topic publish failure THROWS and is never DLQ\'d', async () => {

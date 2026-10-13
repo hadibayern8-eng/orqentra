@@ -19,7 +19,7 @@ import type { ResolveRuntime } from './entity-mount.module';
 
 /**
  * S13-4 — THE MOUNTED RESOLVER, END TO END, against REAL disposable Kafka (KRaft, auto-create OFF), Redis and
- * PostgreSQL 16 at the frozen V044, through the PRODUCTION startup path: prepareResolveRuntime(env) →
+ * PostgreSQL 16 at V045 (S12-G3: the per-organization graph route), through the PRODUCTION startup path: prepareResolveRuntime(env) →
  * AppModule.forRoot(runtime) → KafkaConsumerService → ResolutionService → (persistent) PgEntityRegistry as the literal
  * orqentra_resolve login. Every assertion is read back from the broker (resolved topic, committed offsets), Redis and
  * PostgreSQL (through the disposable OWNER, used only to seed and inspect).
@@ -234,9 +234,13 @@ suite('S13-4 mounted resolver — real Kafka, Redis and PostgreSQL (disposable)'
       jest.spyOn(Logger.prototype, m).mockImplementation((...args: unknown[]) => void logLines.push(args.map(String).join(' '))))) void spy;
 
     await q(`INSERT INTO organizations (id, name, slug, region, plan_id)
-             SELECT v.id, v.name, v.slug, 'eu-west', (SELECT id FROM tenant_plans ORDER BY id LIMIT 1)
+             SELECT v.id, v.name, v.slug, 'eu-west', (SELECT id FROM tenant_plans WHERE plan_code = 'growth')
                FROM (VALUES ($1::uuid, 'Mount Org A', 'mount-org-a'), ($2::uuid, 'Mount Org B', 'mount-org-b')) v(id, name, slug)
              ON CONFLICT (id) DO NOTHING`, [ORG_A, ORG_B]);
+    // S12-G3: V045 created both routes (growth → age, unprovisioned); an unprovisioned route fails closed, so the
+    // disposable proof marks them provisioned — the explicit, legal unprovisioned → ready transition.
+    await q(`UPDATE organization_graph_routing SET routing_state = 'ready'
+              WHERE organization_id IN ($1::uuid, $2::uuid) AND routing_state = 'unprovisioned'`, [ORG_A, ORG_B]);
     await q(`INSERT INTO users (id, organization_id, email, role) VALUES ($1, $2, 'reviewer@resolve-mount.invalid', 'admin')
              ON CONFLICT (id) DO NOTHING`, [USER_A, ORG_A]);
     const declaration = JSON.stringify([{ event_type: 'sale_order_created', default_category: 'commercial', default_subcategory: 'sales', default_severity: 'info' }]);
@@ -269,15 +273,15 @@ suite('S13-4 mounted resolver — real Kafka, Redis and PostgreSQL (disposable)'
       await q('TRUNCATE entity_merge_proposals, entity_aliases, entity_canonical');
       await redis.flushdb();
       await waitFor('no resolver session yet', async () => ((await resolverSessions()) === 0 ? true : undefined), 30_000);
-      mode = await startMode('a', await prepareResolveRuntime({}));
+      // S12-G3: disabled still needs its database — graph routing reads the per-organization route through it.
+      mode = await startMode('a', await prepareResolveRuntime(enabledEnv({ ENTITY_REGISTRY_PERSISTENT_ENABLED: 'false' })));
     });
     afterAll(async () => mode?.app.close());
 
-    it('an ELIGIBLE event keeps the legacy placeholder; no pool, no session, no registry row', async () => {
+    it('an ELIGIBLE event keeps the legacy placeholder; no registry row (the pool serves graph routing only)', async () => {
       const entity = await send(mode, subjectOf({}));
       expect(entity.canonical_id).toMatch(/^ent_proposed_/);
       expect(entity.type).toBe('unknown');
-      expect(await resolverSessions()).toBe(0);
       expect(await counts()).toEqual({ canonicals: 0, aliases: 0, proposals: 0 });
       expect(mode.app.get(HealthController).ready()).not.toHaveProperty('entity_registry_persistent');
     });

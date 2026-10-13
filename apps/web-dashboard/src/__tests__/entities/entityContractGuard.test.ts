@@ -142,14 +142,17 @@ describe('S13-7 entity frontend contract guard', () => {
       .toBe('33b72671d3d3c57c37dbe07ab1a989e619909c850f5fc43793c6b7791f0224d9');
   });
 
-  it('V043 and V044 are frozen and V045 does not exist', () => {
+  it('V043, V044 and V045 are frozen and nothing follows V045', () => {
     const dir = join(REPO, 'migrations/postgresql');
     expect(sha256(readFileSync(join(dir, 'V043__scheduler_enumeration_policy.sql'))))
       .toBe('bbd644872fc3b685ddcda3344a7384ce98464ab0bd48f6ab083eede5b2fa266d');
     expect(sha256(readFileSync(join(dir, 'V044__entity_registry_authority.sql'))))
       .toBe('e85b76e630b0e25f7d98ddca61faaf5c8c3f75085a2ba92e33cc9c0865ec167c');
     const versions = readdirSync(dir).map(f => /^V(\d+)__/.exec(f)?.[1]).filter(Boolean).map(Number);
-    expect(Math.max(...versions)).toBe(44);
-    expect(existsSync(join(dir, 'V045'))).toBe(false);
+    // S12-G3: V045 is the per-organization graph routing authority (no entity change); nothing follows it.
+    expect(sha256(readFileSync(join(dir, 'V045__organization_graph_routing_authority.sql'))))
+      .toBe('f7ea0c7ff9731f914f5895697e9ec2002426d1105903b57663f0ec40e58c64f3');
+    expect(Math.max(...versions)).toBe(45);
+    expect(existsSync(join(dir, 'V046'))).toBe(false);
   });
 });

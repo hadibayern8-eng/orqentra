@@ -1782,6 +1782,15 @@ The following sequence ensures every build dependency is resolved before work be
 > exact role / grant verification, DPAPI credential tooling (no real credential created) and fail-closed readiness exist.
 > S12-G1 remains DONE + ACCEPTED. **Live AGE NOT cut over; S13-G BLOCKED; Neo4j NOT started; AWS deferred; Step 14 not
 > started.** Record: `docs/03_BACKEND_RULES.md` → "S12-G2".
+>
+> **S12-G3 (2026-10-13): per-organization graph routing authority DONE — source + disposable proof only.** D-G4 Option A
+> is APPROVED and implemented in source: `tenant_plans.graph_engine` stays the plan default and only seeds an
+> organization's initial route; V045 `organization_graph_routing` (one row per organization, RLS + FORCE RLS, a
+> constrained five-state provisioning / migration model, Neo4j endpoint + Vault credential REFERENCE only) is the
+> operational authority. The resolver's hardcoded `age` is gone; routing fails closed; graph-client engine selection has
+> no fallback; a plan change never switches the engine. **V045 SOURCE-ONLY — real development stays V044; live graph
+> routing NOT cut over; live AGE absent; D-G3 unresolved; Neo4j NOT started; S13-G BLOCKED; Step 14 not started.**
+> Record: `docs/03_BACKEND_RULES.md` → "S12-G3".
 
 ---
 

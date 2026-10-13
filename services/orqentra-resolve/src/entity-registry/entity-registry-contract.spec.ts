@@ -28,13 +28,17 @@ describe('the frozen V044 contract', () => {
     );
   });
 
-  it('V044 is the head: no V045 or later exists', () => {
+  it('V044 is frozen; only the S12-G3 V045 (graph routing authority, frozen) follows it', () => {
     const versions = readdirSync(MIGRATIONS)
       .map((f) => /^V(\d+)__/.exec(f)?.[1])
       .filter((v): v is string => v !== undefined)
       .map(Number);
-    expect(Math.max(...versions)).toBe(44);
+    expect(Math.max(...versions)).toBe(45);
     expect(versions.filter((v) => v === 44)).toHaveLength(1);
+    expect(versions.filter((v) => v === 45)).toHaveLength(1);
+    expect(sha256(join(MIGRATIONS, 'V045__organization_graph_routing_authority.sql'))).toBe(
+      'f7ea0c7ff9731f914f5895697e9ec2002426d1105903b57663f0ec40e58c64f3',
+    );
   });
 
   it('the TypeScript vocabulary is exactly V044 entity_canonical_type_check', () => {

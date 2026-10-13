@@ -21,7 +21,8 @@ import { PersistentEntityResolver } from './persistent-entity-resolver';
  * unreachable") S13-4 deliberately ends. What must now hold forever:
  *
  *   1. the checked-in activation is FALSE, and only the exact string `true` enables the persistent registry;
- *   2. the disabled default constructs no pool, reads no database configuration and mounts a `null` resolver;
+ *   2. the disabled default mounts a `null` resolver (since S12-G3 it still needs its database: graph routing reads the
+ *      per-organization route through the same posture-checked pool, and there is no default engine);
  *   3. the persistent path is reachable only through the explicit gate: bootstrap → AppModule.forRoot →
  *      EntityMountModule → ResolutionService (and readiness). The Kafka consumer still reaches entity resolution only
  *      through ResolutionService.handleRecord, and the trusting S13-3 CachedEntityRegistry is never mounted.
@@ -67,10 +68,14 @@ const importersOf = (dir: string) =>
     .map(rel)
     .sort();
 
+const database = {
+  POSTGRES_HOST: 'h', POSTGRES_PORT: '5432', POSTGRES_DB: 'd', POSTGRES_USER: 'orqentra_resolve', POSTGRES_PASSWORD: 'p',
+};
+
 describe('S13-4 mount boundary — the activation gate', () => {
   it('the checked-in default is DISABLED: absent or exactly "false"', () => {
-    expect(loadResolveEnv({})).toEqual({ persistentRegistry: false });
-    expect(loadResolveEnv({ [PERSISTENT_ACTIVATION_VARIABLE]: 'false' })).toEqual({ persistentRegistry: false });
+    expect(loadResolveEnv(database)).toMatchObject({ persistentRegistry: false });
+    expect(loadResolveEnv({ ...database, [PERSISTENT_ACTIVATION_VARIABLE]: 'false' })).toMatchObject({ persistentRegistry: false });
   });
 
   it.each(['TRUE', 'True', '1', 'yes', 'on', '', ' true', 'true '])('refuses the ambiguous gate value %p', (value) => {
@@ -88,10 +93,9 @@ describe('S13-4 mount boundary — the activation gate', () => {
     }
   });
 
-  it('disabled: no pool is ever constructed and no database variable is read', async () => {
+  it('S12-G3: disabled still refuses an invalid database configuration before any pool exists (no default route)', async () => {
     const createPool = jest.fn();
-    const runtime = await prepareResolveRuntime({ POSTGRES_USER: 'not-even-valid', POSTGRES_PORT: 'x' }, createPool);
-    expect(runtime).toEqual({ persistentRegistry: false });
+    await expect(prepareResolveRuntime({ POSTGRES_USER: 'not-even-valid', POSTGRES_PORT: 'x' }, createPool)).rejects.toBeInstanceOf(ResolveStartupError);
     expect(createPool).not.toHaveBeenCalled();
   });
 });
@@ -100,7 +104,8 @@ describe('S13-4 mount boundary — the Nest graph', () => {
   const compile = (runtime: ResolveRuntime) => Test.createTestingModule({ imports: [AppModule.forRoot(runtime)] }).compile();
 
   it('disabled: the persistent resolver is null everywhere it is injected; the legacy registry is still provided', async () => {
-    const app = await compile({ persistentRegistry: false });
+    const pool = { connect: jest.fn(), query: jest.fn(), end: jest.fn().mockResolvedValue(undefined) };
+    const app = await compile({ persistentRegistry: false, pool: pool as unknown as Pool });
     expect(app.get(PERSISTENT_ENTITY_RESOLVER)).toBeNull();
     expect(app.get(ENTITY_REGISTRY_STATUS)).toEqual({ enabled: false, verified: false });
     expect((app.get(ResolutionService) as unknown as { persistentResolver: unknown }).persistentResolver).toBeNull();

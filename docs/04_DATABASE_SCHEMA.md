@@ -878,3 +878,17 @@ points by `orqentra_graph_grants.sql`. Per-org graph tables additionally grant t
 write_exec SELECT / INSERT / UPDATE + sequence USAGE (provisioner) — never DELETE / TRUNCATE, never a runtime role. It
 becomes a versioned Flyway migration (after the `CREATE EXTENSION age` migration) only in the authorized live-cutover
 slice. **V044 live and frozen; V045 ABSENT; real development has no AGE, no `orq_graph`, no graph role.**
+
+**S12-G3 (2026-10-13) — V045 `organization_graph_routing`, FROZEN in SOURCE only; real development stays V044 (no V045
+row, no table).** Columns: `organization_id` UUID PK, FK → `organizations(id)` ON DELETE CASCADE; `effective_engine`
+`age|neo4j`; `routing_state` `unprovisioned|ready|target_provisioning|dual_write|rollback_window`; `target_engine`;
+`previous_engine`, `previous_retained_until`; `neo4j_uri` (`neo4j+s://<dns name>[:port]` only); `neo4j_credential_ref`
+(exactly `vault:secret/orqentra/<env>/organizations/<this org>/graph/neo4j` — a reference, never a credential);
+`revision` BIGINT (database-maintained); `created_at`, `updated_at`. CHECKs bind target / previous / binding to the
+state (see the S12-G3 table in `docs/03_BACKEND_RULES.md`). ENABLE + FORCE RLS, canonical `tenant_isolation`. Triggers:
+`organization_graph_routing_guard` (BEFORE INSERT / UPDATE / DELETE: born `unprovisioned` at the plan default, legal
+transitions only, revision +1, delete only by cascade), `organization_graph_routing_guard_truncate`, `set_updated_at`,
+and `organization_graph_routing_establish` (AFTER INSERT ON organizations: the route in the same statement). Both
+functions SECURITY INVOKER, `search_path = pg_catalog`, PUBLIC EXECUTE revoked. Backfill: one `unprovisioned` route per
+organization at its plan default; an unsupported plan engine fails the migration. No grant in the migration; the resolver
+gets column SELECT (`organization_id`, `effective_engine`, `routing_state`) from `orqentra_resolve_grants.sql`.

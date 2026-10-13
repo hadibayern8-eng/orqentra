@@ -35,7 +35,8 @@ const good = (): Record<string, unknown> => ({
   v044_indexes: V044_INDEXES.length,
   transition_guard: true,
   pg_trgm: true,
-  rls_forced_tables: 3,
+  routing_authority: true,
+  rls_forced_tables: 4,
 });
 const db = (row: Record<string, unknown> | undefined) => ({ query: jest.fn().mockResolvedValue({ rows: row ? [row] : [] }) });
 
@@ -50,6 +51,19 @@ describe('RESOLVER_COLUMN_MATRIX is the committed S13-2 grant matrix', () => {
     }
     const derived = [...grouped.entries()].map(([k, cols]) => `${k}:${cols.sort().join(',')}`).sort();
     expect(derived).toEqual([...RESOLVER_COLUMN_MATRIX]);
+  });
+
+  it('S12-G3: the V045 artifacts the check requires are what V045 creates, and the route grant is SELECT on three columns', () => {
+    const v045 = readFileSync(resolve(__dirname, '../../../../migrations/postgresql/V045__organization_graph_routing_authority.sql'), 'utf8');
+    expect(v045).toContain('CREATE TRIGGER organization_graph_routing_guard\n');
+    expect(v045).toContain('CREATE TRIGGER organization_graph_routing_establish\n');
+    expect(v045).toContain('ALTER TABLE public.organization_graph_routing FORCE ROW LEVEL SECURITY;');
+    expect(RESOLVER_COLUMN_MATRIX.filter((m) => m.startsWith('organization_graph_routing.'))).toEqual([
+      'organization_graph_routing.SELECT:effective_engine,organization_id,routing_state',
+    ]);
+    const grants = readFileSync(GRANTS, 'utf8');
+    expect(grants).toContain('GRANT SELECT (organization_id, effective_engine, routing_state)\n    ON TABLE public.organization_graph_routing TO orqentra_resolve;');
+    expect(grants).not.toMatch(/GRANT (INSERT|UPDATE|DELETE)[^;]*organization_graph_routing/);
   });
 
   it('the V044 artifacts the check requires are what the frozen V044 creates', () => {
@@ -95,6 +109,12 @@ describe('assertRegistryDatabasePosture', () => {
     ['no transition guard', { transition_guard: false }, 'transition guard'],
     ['no pg_trgm', { pg_trgm: false }, 'pg_trgm'],
     ['RLS not forced', { rls_forced_tables: 2 }, 'RLS'],
+    ['S12-G3: RLS not forced on the graph route', { rls_forced_tables: 3 }, 'graph route'],
+    ['S12-G3: a V044-only database (no V045 routing authority)', { routing_authority: false }, 'V045 graph routing authority'],
+    ['S12-G3: graph route INSERT granted', { column_privileges: RESOLVER_COLUMN_MATRIX.join(';') + ';organization_graph_routing.INSERT:organization_id' }, 'column matrix'],
+    ['S12-G3: graph route UPDATE granted', { column_privileges: RESOLVER_COLUMN_MATRIX.join(';') + ';organization_graph_routing.UPDATE:effective_engine' }, 'column matrix'],
+    ['S12-G3: the Vault reference readable', { column_privileges: RESOLVER_COLUMN_MATRIX.join(';').replace('effective_engine,organization_id,routing_state', 'effective_engine,neo4j_credential_ref,organization_id,routing_state') }, 'column matrix'],
+    ['S12-G3: graph route read not granted', { column_privileges: RESOLVER_COLUMN_MATRIX.filter((m) => !m.startsWith('organization_graph_routing.')).join(';') }, 'column matrix'],
   ])('refuses %s', async (_label, change, property) => {
     const error = await assertRegistryDatabasePosture(db({ ...good(), ...change })).catch((e) => e);
     expect(error).toBeInstanceOf(ResolveStartupError);

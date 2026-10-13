@@ -1,12 +1,12 @@
 -- =============================================================================
 -- OPERATOR SCRIPT — least-privilege grants for the orqentra_resolve role
--- (Build Order Step 13, S13-2)
+-- (Build Order Step 13, S13-2; graph-route read added by Build Order Step 12, S12-G3)
 -- =============================================================================
 --
 -- THIS IS NOT A FLYWAY MIGRATION AND IT NEVER RUNS AUTOMATICALLY. Role-scoped privileges are applied out-of-band by
 -- a privileged operator, never by Flyway (migrations/postgresql/README.md).
 --
--- Run it AFTER the bootstrap and AFTER V044:
+-- Run it AFTER the bootstrap and AFTER V045 (which needs V044):
 --
 --     psql -U <owner> -d <database> -v ON_ERROR_STOP=1 -f orqentra_resolve_grants.sql
 --
@@ -15,7 +15,12 @@
 --     CONNECT on the target database
 --     USAGE (not CREATE) on schema public
 --     the column privileges in the RESOLVER COLUMN MATRIX block below (SELECT / INSERT / UPDATE on named columns of
---     entity_canonical, entity_aliases and entity_merge_proposals only), as COLUMN grants — never table-level
+--     entity_canonical, entity_aliases and entity_merge_proposals; SELECT on organization_id, effective_engine and
+--     routing_state of organization_graph_routing), as COLUMN grants — never table-level
+--
+-- THE GRAPH ROUTE (S12-G3, V045) IS READ-ONLY: SELECT on exactly the three columns the resolver needs to emit
+-- routing_config.graph_engine. Never target / previous engine, retention, revision, the Neo4j endpoint or the Vault
+-- credential reference; never INSERT, UPDATE or DELETE — route mutation belongs to the future provisioning path.
 --
 -- In particular: UPDATE is exactly entity_aliases (subject_evidence_digest) and entity_merge_proposals (status,
 -- superseded_at, superseded_reason) — V044's transition guard limits the latter to pending → superseded
@@ -24,9 +29,9 @@
 --
 -- PRECONDITIONS (all refused, nothing changed): the role exists with the exact posture (LOGIN NOSUPERUSER
 -- NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT), has no membership in either direction and owns
--- nothing; V044 is applied (every matrix column exists and the transition guard trigger is present, SECURITY
--- INVOKER); each entity table ENABLEs and FORCEs row level security and carries exactly the V016 tenant_isolation
--- policy. This script never creates or alters a role, a policy, a function or a table.
+-- nothing; V044 and V045 are applied (every matrix column exists and the transition guard trigger is present,
+-- SECURITY INVOKER); each entity table and organization_graph_routing ENABLEs and FORCEs row level security and
+-- carries exactly the V016-form tenant_isolation policy. This script never creates or alters a role, a policy, a function or a table.
 --
 -- IDEMPOTENT AND NORMALIZING: it revokes the role's table, column, sequence and function privileges in public first,
 -- then grants back exactly the matrix, so re-running it also removes privilege drift. It never touches another
@@ -92,7 +97,10 @@ SELECT tbl, col, priv FROM
     ('entity_merge_proposals', 'origin', 'INSERT'),
     ('entity_merge_proposals', 'status', 'UPDATE'),
     ('entity_merge_proposals', 'superseded_at', 'UPDATE'),
-    ('entity_merge_proposals', 'superseded_reason', 'UPDATE')
+    ('entity_merge_proposals', 'superseded_reason', 'UPDATE'),
+    ('organization_graph_routing', 'organization_id', 'SELECT'),
+    ('organization_graph_routing', 'effective_engine', 'SELECT'),
+    ('organization_graph_routing', 'routing_state', 'SELECT')
 ) AS matrix (tbl, col, priv)
 -- END RESOLVER COLUMN MATRIX
 ;
@@ -130,7 +138,7 @@ BEGIN
 END
 $$;
 
--- ── 2. The V044 schema and the row-level-security topology ───────────────────
+-- ── 2. The V044 / V045 schema and the row-level-security topology ────────────
 DO $$
 DECLARE
     t        text;
@@ -145,7 +153,7 @@ BEGIN
                         WHERE a.attrelid = to_regclass('public.' || m.tbl)
                           AND a.attname = m.col AND a.attnum > 0 AND NOT a.attisdropped);
     IF missing IS NOT NULL THEN
-        RAISE EXCEPTION 'Refusing to grant: V044 is not applied (missing columns: %). Apply V044 first.', missing;
+        RAISE EXCEPTION 'Refusing to grant: V044 / V045 are not applied (missing columns: %). Apply them first.', missing;
     END IF;
 
     IF NOT EXISTS (
@@ -156,7 +164,8 @@ BEGIN
         RAISE EXCEPTION 'Refusing to grant: the V044 transition guard is absent or is not SECURITY INVOKER.';
     END IF;
 
-    FOREACH t IN ARRAY ARRAY['entity_canonical', 'entity_aliases', 'entity_merge_proposals'] LOOP
+    FOREACH t IN ARRAY ARRAY['entity_canonical', 'entity_aliases', 'entity_merge_proposals',
+                             'organization_graph_routing'] LOOP
         c := to_regclass('public.' || t);
         IF NOT (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = c) THEN
             RAISE EXCEPTION 'Refusing to grant: public.% does not ENABLE and FORCE row level security.', t;
@@ -209,6 +218,9 @@ GRANT INSERT (organization_id, source_entity_id, target_entity_id, subject_alias
     ON TABLE public.entity_merge_proposals TO orqentra_resolve;
 GRANT UPDATE (status, superseded_at, superseded_reason)
     ON TABLE public.entity_merge_proposals TO orqentra_resolve;
+
+GRANT SELECT (organization_id, effective_engine, routing_state)
+    ON TABLE public.organization_graph_routing TO orqentra_resolve;
 
 -- ── 4. Post-grant verification ───────────────────────────────────────────────
 DO $$
@@ -267,7 +279,7 @@ BEGIN
     SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO unexpected
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-       AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals')
+       AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals', 'organization_graph_routing')
        AND (has_any_column_privilege('orqentra_resolve', c.oid, 'SELECT')
             OR has_any_column_privilege('orqentra_resolve', c.oid, 'INSERT')
             OR has_any_column_privilege('orqentra_resolve', c.oid, 'UPDATE')
@@ -285,6 +297,14 @@ BEGIN
        OR has_table_privilege('orqentra_resolve', 'public.entity_aliases', 'TRUNCATE')
        OR has_table_privilege('orqentra_resolve', 'public.entity_merge_proposals', 'TRUNCATE') THEN
         RAISE EXCEPTION 'orqentra_resolve must hold no DELETE or TRUNCATE on the entity tables.';
+    END IF;
+    IF has_any_column_privilege('orqentra_resolve', 'public.organization_graph_routing', 'INSERT')
+       OR has_any_column_privilege('orqentra_resolve', 'public.organization_graph_routing', 'UPDATE')
+       OR has_any_column_privilege('orqentra_resolve', 'public.organization_graph_routing', 'REFERENCES')
+       OR has_table_privilege('orqentra_resolve', 'public.organization_graph_routing', 'DELETE')
+       OR has_table_privilege('orqentra_resolve', 'public.organization_graph_routing', 'TRUNCATE')
+       OR has_table_privilege('orqentra_resolve', 'public.organization_graph_routing', 'TRIGGER') THEN
+        RAISE EXCEPTION 'orqentra_resolve must hold only SELECT on organization_graph_routing.';
     END IF;
 
     SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO unexpected

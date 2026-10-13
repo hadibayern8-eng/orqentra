@@ -38,7 +38,8 @@ export function createRegistryPool(database: ResolveDatabaseConfig, onIdleError:
 /**
  * The RESOLVER COLUMN MATRIX the S13-2 grant script grants (`orqentra_resolve_grants.sql`, pinned equal by
  * registry-database.spec.ts) as `table.privilege:sorted,columns`. The role's EFFECTIVE column privileges must equal it
- * exactly — no more (overbroad drift) and no less (V044 or the grants not applied).
+ * exactly — no more (overbroad drift) and no less (V044 / V045 or the grants not applied). S12-G3 added the read-only
+ * graph route: SELECT on organization_graph_routing (organization_id, effective_engine, routing_state), nothing else.
  */
 export const RESOLVER_COLUMN_MATRIX = Object.freeze([
   'entity_aliases.INSERT:canonical_id,confidence_score,connector_id,founding_canonical_id,id,link_method,organization_id,source_id,source_model,source_system,subject_evidence_digest',
@@ -49,6 +50,7 @@ export const RESOLVER_COLUMN_MATRIX = Object.freeze([
   'entity_merge_proposals.INSERT:confidence_score,evidence_fingerprint,evidence_type,organization_id,origin,proposed_by,source_entity_id,subject_alias_id,target_entity_id',
   'entity_merge_proposals.SELECT:evidence_fingerprint,id,organization_id,source_entity_id,status,subject_alias_id,target_entity_id',
   'entity_merge_proposals.UPDATE:status,superseded_at,superseded_reason',
+  'organization_graph_routing.SELECT:effective_engine,organization_id,routing_state',
 ]);
 
 /** The fourteen columns V044 adds — all must exist (a V043 database has none of them). */
@@ -72,6 +74,10 @@ export const V044_INDEXES = Object.freeze([
 /**
  * The one read-only catalog query the startup check runs. Exported so a test pins it.
  *
+ * S12-G3: the same query proves the V045 routing authority — organization_graph_routing is one of the tables whose
+ * column privileges must equal the matrix, it must FORCE row level security, and both V045 triggers (the SECURITY
+ * INVOKER route guard and the organization-creation route trigger) must be present.
+ *
  * Catalog and privilege inspection only — every relation it names is a catalog the least-privilege role can read.
  * It deliberately does NOT read flyway_schema_history: the S13-2 grant design gives orqentra_resolve no privilege
  * outside the three entity tables, so the frozen V044 contract is proved from what V044 itself creates (columns, the
@@ -79,7 +85,8 @@ export const V044_INDEXES = Object.freeze([
  * database fails every one of those properties.
  */
 export const REGISTRY_POSTURE_SQL = `
-WITH entity_tables(t) AS (VALUES ('entity_canonical'), ('entity_aliases'), ('entity_merge_proposals')),
+WITH entity_tables(t) AS (VALUES ('entity_canonical'), ('entity_aliases'), ('entity_merge_proposals'),
+                               ('organization_graph_routing')),
      privs(p) AS (VALUES ('SELECT'), ('INSERT'), ('UPDATE'))
 SELECT session_user::text AS session_user,
        current_user::text AS current_user,
@@ -99,7 +106,8 @@ SELECT session_user::text AS session_user,
        (SELECT count(*)::int
           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-           AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals')
+           AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals',
+                                 'organization_graph_routing')
            AND (has_any_column_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'INSERT')
                 OR has_any_column_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE')
                 OR has_table_privilege(c.oid, 'TRUNCATE'))) AS other_relation_privileges,
@@ -117,6 +125,12 @@ SELECT session_user::text AS session_user,
                 WHERE tg.tgrelid = to_regclass('public.entity_merge_proposals') AND NOT tg.tgisinternal
                   AND tg.tgname = 'entity_merge_proposal_guard_transition' AND NOT p.prosecdef) AS transition_guard,
        EXISTS (SELECT 1 FROM pg_extension e WHERE e.extname = 'pg_trgm') AS pg_trgm,
+       (EXISTS (SELECT 1 FROM pg_trigger tg JOIN pg_proc p ON p.oid = tg.tgfoid
+                 WHERE tg.tgrelid = to_regclass('public.organization_graph_routing') AND NOT tg.tgisinternal
+                   AND tg.tgname = 'organization_graph_routing_guard' AND NOT p.prosecdef)
+        AND EXISTS (SELECT 1 FROM pg_trigger tg JOIN pg_proc p ON p.oid = tg.tgfoid
+                     WHERE tg.tgrelid = to_regclass('public.organizations') AND NOT tg.tgisinternal
+                       AND tg.tgname = 'organization_graph_routing_establish' AND NOT p.prosecdef)) AS routing_authority,
        (SELECT count(*)::int FROM entity_tables et JOIN pg_class c ON c.oid = to_regclass('public.' || et.t)
          WHERE c.relrowsecurity AND c.relforcerowsecurity) AS rls_forced_tables
   FROM pg_roles r
@@ -161,7 +175,8 @@ export async function assertRegistryDatabasePosture(db: PostureQueryable): Promi
   if (row.v044_indexes !== V044_INDEXES.length) failures.push('V044 candidate and U1 / U2 / U3 indexes present');
   if (row.transition_guard !== true) failures.push('V044 SECURITY INVOKER transition guard present');
   if (row.pg_trgm !== true) failures.push('pg_trgm present');
-  if (row.rls_forced_tables !== 3) failures.push('RLS enabled and forced on the three entity tables');
+  if (row.routing_authority !== true) failures.push('V045 graph routing authority present');
+  if (row.rls_forced_tables !== 4) failures.push('RLS enabled and forced on the three entity tables and the graph route');
 
   if (failures.length > 0) {
     throw new ResolveStartupError(

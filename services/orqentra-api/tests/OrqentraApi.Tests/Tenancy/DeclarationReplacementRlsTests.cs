@@ -57,7 +57,7 @@ public sealed class DeclarationReplacementRlsTests
         // V042 (the H1c harness pins -target=042), V043 (the SI-3 harness runs every Tenancy suite on the scheduler
         // policy's database) or V044 (the S13-6 entity API harness runs every Tenancy suite on the frozen entity schema):
         // all carry the V042 fence this suite proves; neither V043 nor V044 grants the API anything on the history table.
-        (await AdminScalarAsync<string>("SELECT max(version) FROM flyway_schema_history WHERE success")).Should().BeOneOf("042", "043", "044");
+        (await AdminScalarAsync<string>("SELECT max(version) FROM flyway_schema_history WHERE success")).Should().BeOneOf("042", "043", "044", "045");
         (await AdminScalarAsync<bool>(
             $"SELECT has_table_privilege('orqentra_api', '{History}', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')"))
             .Should().BeFalse("the API is never granted history access; V042's definer triggers own it");

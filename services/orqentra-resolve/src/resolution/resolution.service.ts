@@ -70,8 +70,9 @@ export class ResolutionService {
    * A TERMINAL defect — a null value, a value that is not UTF-8 JSON, a broken five-header envelope, a body that
    * fails its schema, or a header/body organization mismatch — is REFUSED: the canonical pipeline DLQ record is
    * published and awaited, and only then does this return, so the offset commits only once the refusal is durable.
-   * A failed DLQ publish THROWS and Kafka redelivers. A TRANSIENT failure (Redis, the registry, the routing cache,
-   * the resolved publish) is never DLQ'd: it throws, the offset stays uncommitted and Kafka redelivers.
+   * A failed DLQ publish THROWS and Kafka redelivers. A TRANSIENT failure (Redis, the registry, the graph route —
+   * including a missing, invalid or unprovisioned route — the resolved publish) is never DLQ'd: it throws, the offset
+   * stays uncommitted and Kafka redelivers.
    */
   async handleRecord(record: ValidatedKafkaRecord): Promise<void> {
     const source: SourceCoordinates = { topic: record.topic, partition: record.partition, offset: record.offset };
@@ -137,8 +138,8 @@ export class ResolutionService {
     const event = raw as ValidatedEvent;
 
     // ── 1b. Header and body name the SAME organization ───────────────────────
-    // Two real identities that disagree: neither is chosen. Refused BEFORE the entity-registry and routing lookups,
-    // so no tenant-scoped Redis read or write ever runs under an unverified organization.
+    // Two real identities that disagree: neither is chosen. Refused BEFORE the routing and entity-registry lookups,
+    // so no tenant-scoped PostgreSQL or Redis read or write ever runs under an unverified organization.
     if (event.organization_id !== envelope.organizationId) {
       await this.publishToDlq({
         reason: 'ENVELOPE_ORGANIZATION_MISMATCH',
@@ -151,7 +152,13 @@ export class ResolutionService {
       return;
     }
 
-    // ── 2. Entity resolution ─────────────────────────────────────────────────
+    // ── 2. Graph routing (S12-G3) ────────────────────────────────────────────
+    // The authoritative per-organization route (V045), read under the VERIFIED organization's own tenant context and
+    // BEFORE any entity-registry write: an event whose route is missing, invalid, unsupported or unprovisioned throws
+    // GraphRoutingError here — nothing is written, nothing is published, Kafka redelivers. No default engine exists.
+    const routing = await this.routingConfig.lookup(event.organization_id);
+
+    // ── 3. Entity resolution ─────────────────────────────────────────────────
     // S13-4: with the persistent registry ENABLED, an event carrying a VALID approved entity subject is resolved by
     // PostgreSQL (the S13-3 core) under its verified organization. Any persistent failure THROWS — the record is
     // redelivered; it never falls back to the legacy placeholder. Every other event (persistent registry disabled,
@@ -172,9 +179,6 @@ export class ResolutionService {
       ({ entities, status } = this.buildEntities(lookupResult, event));
     }
 
-    // ── 3. Routing config lookup ─────────────────────────────────────────────
-    const routing = await this.routingConfig.lookup(event.organization_id);
-
     // ── 4. Compose resolved event ────────────────────────────────────────────
     const resolvedEvent: ResolvedEvent = {
       ...event,
@@ -185,7 +189,7 @@ export class ResolutionService {
     };
 
     // ── 5. Publish to resolved topic ─────────────────────────────────────────
-    // The legacy path writes nothing. On the persistent path the registry transaction COMMITTED in step 2, before this
+    // The legacy path writes nothing. On the persistent path the registry transaction COMMITTED in step 3, before this
     // publish (D-S13-10): the event carries the committed canonical, and an ambiguous publish replays to the same one.
     await this.kafka.publish({
       topic: this.resolvedTopic,

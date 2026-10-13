@@ -8,6 +8,7 @@ import { ResolutionService } from './resolution.service';
 import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.producer';
 import { EntityRegistryService } from '../entity/entity-registry.service';
 import { RoutingConfigService } from '../routing/routing-config.service';
+import { GraphRoutingError } from '../routing/graph-route';
 import { PERSISTENT_ENTITY_RESOLVER } from '../entity-mount/entity-mount.module';
 import { EntityRegistryFailure } from '../entity-registry/registry-errors';
 import { EntityRegistryResolution } from '../entity-registry/registry-result';
@@ -63,6 +64,15 @@ async function setup(persistent: { resolve: jest.Mock } | null) {
 }
 
 describe('ResolutionService — persistent registry mounted', () => {
+  it('S12-G3: an unprovisioned / missing route stops the event BEFORE the persistent registry writes anything', async () => {
+    const persistent = { resolve: jest.fn().mockResolvedValue(resolution()) };
+    const s = await setup(persistent);
+    s.routing.mockRejectedValueOnce(new GraphRoutingError('route_not_ready'));
+    await expect(s.service.resolve(body(partner), envelope, SOURCE)).rejects.toBeInstanceOf(GraphRoutingError);
+    expect(persistent.resolve).not.toHaveBeenCalled();
+    expect(s.publish).not.toHaveBeenCalled();
+  });
+
   it('an eligible subject is resolved by the persistent registry with the VERIFIED organization and connector', async () => {
     const persistent = { resolve: jest.fn().mockResolvedValue(resolution()) };
     const s = await setup(persistent);

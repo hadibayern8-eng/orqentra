@@ -45,16 +45,17 @@ public sealed class EventTypeFencePersistenceGuardTests
         => HashOf(FileName).Should().Be(PinnedSha256, "V042 is frozen; any schema correction is V043");
 
     [Fact]
-    public void V040_AndV041_RemainFrozen_AndOnlyV043AndV044FollowV042()
+    public void V040_AndV041_RemainFrozen_AndOnlyV043V044AndV045FollowV042()
     {
         HashOf("V040__odoo_rls_policy_normalisation.sql").Should().Be("b216879aabee92c21d07ed6fb1b8bc6530399374a8892725835151229951c440");
         HashOf("V041__event_type_declaration_seed_repair.sql").Should().Be("b28eac281beea31689aa7a8caa21b36f68e50d643cbf1296398ab91608883f38");
         // Connector Scheduler Identity SI-1 added V043 (pinned by SchedulerDatabaseAuthorityGuardTests) and Step 13 S13-2
-        // added V044 (pinned by EntityRegistryDatabaseAuthorityGuardTests); neither names a fence object, and nothing else
-        // follows V042.
+        // added V044 (pinned by EntityRegistryDatabaseAuthorityGuardTests) and Step 12 S12-G3 added V045 (pinned by
+        // GraphRoutingAuthorityGuardTests); none names a fence object, and nothing else follows V042.
         Directory.EnumerateFiles(Path.Combine(RepoRoot(), "migrations", "postgresql"), "V*__*.sql")
-            .Select(Path.GetFileName).Order(StringComparer.Ordinal).TakeLast(3)
-            .Should().Equal([FileName, "V043__scheduler_enumeration_policy.sql", "V044__entity_registry_authority.sql"]);
+            .Select(Path.GetFileName).Order(StringComparer.Ordinal).TakeLast(4)
+            .Should().Equal([FileName, "V043__scheduler_enumeration_policy.sql", "V044__entity_registry_authority.sql",
+                             "V045__organization_graph_routing_authority.sql"]);
     }
 
     [Fact]

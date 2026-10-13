@@ -1742,3 +1742,18 @@ Full record: `docs/03_BACKEND_RULES.md` → "S12-G2". Frozen for every graph run
 - **Credentials:** separate writer / reader CurrentUser-DPAPI stores (operator-only ACL), CSPRNG 48 chars, store-first,
   STDIN-only ALTER in a log-suppressed session, scram network-login proof, cross-role reuse refused, Process-scope load
   only. **No real-development graph credential was created.**
+
+### S12-G3 — graph routing authority rules (2026-10-13; source + disposable proof)
+
+Full record: `docs/03_BACKEND_RULES.md` → "S12-G3". Frozen:
+
+- **The per-organization route is tenant data:** RLS + FORCE RLS, canonical tenant policy; no unscoped or pre-tenant
+  route lookup exists. The resolver reads it only under the verified event organization's transaction-local context.
+- **Read-only for every runtime:** `orqentra_resolve` holds column SELECT on three columns; nothing holds INSERT / UPDATE /
+  DELETE except the migration identity; there is no API or UI surface for graph routing. Future transitions belong to the
+  provisioning path.
+- **No secret in a route:** the Neo4j endpoint is TLS-only with no user info / query / fragment, and the credential is a
+  fixed-shape Vault reference bound to the organization (DB CHECK + TS validation). Vault references are sensitive
+  operational metadata: never logged, never in Kafka, UES, audit payloads or API responses; the resolver cannot read them.
+- **Fail closed, no fallback:** missing / invalid / unprovisioned / unsupported routes and absent adapters are typed
+  failures; never `age`, never the plan, never neo4j → AGE, never an empty graph answer. No Redis routing cache.

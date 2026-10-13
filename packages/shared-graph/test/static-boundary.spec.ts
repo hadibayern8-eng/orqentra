@@ -187,9 +187,9 @@ describe('S12-G1 static boundary — image source, compose and migrations', () =
     expect(compose).not.toMatch(/orqentra-postgres-age|postgres[/]age|orq_graph/);
   });
 
-  it('NO-MIGRATION: no V045 (or later) and no migration creates the AGE extension or the graph runtime', () => {
+  it('NO-MIGRATION: only the S12-G3 routing authority V045 follows V044, and no migration creates the AGE extension or the graph runtime', () => {
     const migrations = readdirSync(join(ROOT, 'migrations', 'postgresql'));
-    expect(migrations.filter((m) => /^V(04[5-9]|0[5-9][0-9]|[1-9][0-9]{2,})__/.test(m))).toEqual([]);
+    expect(migrations.filter((m) => /^V(04[5-9]|0[5-9][0-9]|[1-9][0-9]{2,})__/.test(m))).toEqual(['V045__organization_graph_routing_authority.sql']);
     for (const m of migrations) {
       const t = read(join(ROOT, 'migrations', 'postgresql', m));
       expect(t).not.toMatch(/CREATE EXTENSION[^;]*[^a-z_]age[^a-z_]/i);

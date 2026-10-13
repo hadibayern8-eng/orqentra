@@ -12,6 +12,7 @@ import { KafkaProducerService, KafkaPublishOptions } from '../kafka/kafka.produc
 import { RedisService } from '../redis/redis.service';
 import { EntityRegistryService } from '../entity/entity-registry.service';
 import { RoutingConfigService } from '../routing/routing-config.service';
+import { GRAPH_ROUTE_READER } from '../routing/graph-route';
 import { ResolutionService, ValidatedKafkaRecord } from './resolution.service';
 
 /**
@@ -75,6 +76,7 @@ describeReal('resolve safe refusal against REAL Kafka and Redis (disposable)', (
   let producer: Producer;
   let redis: Redis;
   let app: TestingModule;
+  const routeReader = { readServingRoute: jest.fn(async (organizationId: string) => ({ organizationId, engine: 'age' as const })) };
   let resolvedObserver: Consumer | undefined;
   let dlqObserver: Consumer | undefined;
 
@@ -217,7 +219,11 @@ describeReal('resolve safe refusal against REAL Kafka and Redis (disposable)', (
     });
 
     app = await Test.createTestingModule({
-      providers: [KafkaProducerService, RedisService, EntityRegistryService, RoutingConfigService, ResolutionService, KafkaConsumerService],
+      providers: [
+        KafkaProducerService, RedisService, EntityRegistryService, RoutingConfigService, ResolutionService, KafkaConsumerService,
+        // S12-G3: the route authority is PostgreSQL (not under test here) — a recording fake that serves AGE for any org.
+        { provide: GRAPH_ROUTE_READER, useValue: routeReader },
+      ],
     }).compile();
 
     const kafkaProducer = app.get(KafkaProducerService);
@@ -351,9 +357,10 @@ describeReal('resolve safe refusal against REAL Kafka and Redis (disposable)', (
       expect({ name: c.name, reason: records[0].value.failure_reason }).toEqual({ name: c.name, reason: c.reason });
       expect(isResolved(c.eventId)).toBe(false);
     }
-    // Refused BEFORE any tenant-scoped Redis work: no entity or routing key was ever read-through or written for Org B.
+    // Refused BEFORE any tenant-scoped work: no entity key was read-through or written and no route read for Org B.
     expect(await redis.keys(`*${ORG_B}*`)).toEqual([]);
-    expect(await redis.exists(`routing:${ORG_A}`)).toBe(1); // anti-vacuity: valid Org A traffic DID write its routing key
+    expect(routeReader.readServingRoute).not.toHaveBeenCalledWith(ORG_B);
+    expect(routeReader.readServingRoute).toHaveBeenCalledWith(ORG_A); // anti-vacuity: valid Org A traffic WAS routed
   });
 
   it('4. headers reach the consumer as REAL KafkaJS runtime values', () => {

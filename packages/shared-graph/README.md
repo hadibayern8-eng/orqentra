@@ -49,3 +49,11 @@ traversal client runs a bounded breadth-first search of single hops, each with i
 `pnpm --filter @orqentra/shared-graph test` runs the unit and static suites; `test/age.integration.spec.ts` runs only
 under `scripts/test-graph-age-harness.ps1` (disposable PostgreSQL 16.14 + AGE 1.6.0; `-MutationMatrix` for the
 non-vacuity proof).
+
+## S12-G3 — engine selection through the per-organization route
+
+`graph-routing.ts`: `graphRouteFromRecord(org, record)` validates an `organization_graph_routing` record (V045) and mints
+a frozen `GraphRoute`; `GraphEngineSelector({ age })` selects the route's engine client for the caller's own organization
+only — missing → `route_missing`, forged → `route_invalid`, other organization → `route_unauthorized`, unprovisioned →
+`route_not_ready`, no adapter → `engine_unavailable`. No fallback in any direction; callers cannot name an engine,
+endpoint or graph. `RoutedGraphClientProvider` reads the route on every call. Still NOT mounted; no Neo4j adapter (S12-G4).

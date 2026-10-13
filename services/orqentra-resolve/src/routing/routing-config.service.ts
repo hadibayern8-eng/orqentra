@@ -1,60 +1,29 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { RedisService } from '../redis/redis.service';
+import { Inject, Injectable } from '@nestjs/common';
+import { GRAPH_ROUTE_READER, GraphEngine, GraphRouteReader } from './graph-route';
 
+/** The existing routing_config wire shape on orqentra.pipeline.resolved — unchanged by S12-G3. */
 export interface RoutingConfig {
-  graph_engine: 'age' | 'neo4j';
+  graph_engine: GraphEngine;
   kafka_topic_mode: 'priority' | 'bulk';
 }
 
-const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
-  graph_engine: 'age',
-  kafka_topic_mode: 'bulk',
-};
+/**
+ * kafka_topic_mode is NOT graph routing and has no authority yet: it keeps its pre-S12-G3 placeholder value. Only
+ * graph_engine comes from the per-organization route.
+ */
+const KAFKA_TOPIC_MODE: RoutingConfig['kafka_topic_mode'] = 'bulk';
 
 @Injectable()
 export class RoutingConfigService {
-  private readonly logger = new Logger(RoutingConfigService.name);
-  private readonly cacheTtlSec = 60;
-
-  constructor(private readonly redis: RedisService) {}
+  constructor(@Inject(GRAPH_ROUTE_READER) private readonly routes: GraphRouteReader) {}
 
   /**
-   * Look up the routing configuration for an organization.
-   * 1. Redis cache lookup
-   * 2. PostgreSQL fallback (placeholder — returns default until wired)
-   *
-   * Organization isolation: cache key always includes organization_id.
+   * BUILD ORDER STEP 12, S12-G3 — the routing configuration for one VERIFIED organization, from the authoritative
+   * per-organization graph route (PostgreSQL, read on every call; no cache). There is no default engine: a missing,
+   * invalid, unsupported or unprovisioned route throws GraphRoutingError, and the caller publishes nothing.
    */
   async lookup(organizationId: string): Promise<RoutingConfig> {
-    const cacheKey = `routing:${organizationId}`;
-
-    const cached = await this.redis.get(cacheKey);
-    if (cached) {
-      return JSON.parse(cached) as RoutingConfig;
-    }
-
-    // Placeholder: returns default config until PostgreSQL is wired.
-    // Production query: SELECT graph_engine, kafka_topic_mode
-    // FROM organization_routing_config WHERE organization_id = $1
-    const config = await this.queryPostgres(organizationId);
-
-    await this.redis.set(cacheKey, JSON.stringify(config), this.cacheTtlSec);
-
-    this.logger.log(
-      JSON.stringify({
-        msg: 'Routing config resolved',
-        organization_id: organizationId,
-        graph_engine: config.graph_engine,
-        kafka_topic_mode: config.kafka_topic_mode,
-      }),
-    );
-
-    return config;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  private async queryPostgres(_organizationId: string): Promise<RoutingConfig> {
-    // Placeholder: returns the default config for all orgs until wired.
-    return { ...DEFAULT_ROUTING_CONFIG };
+    const route = await this.routes.readServingRoute(organizationId);
+    return { graph_engine: route.engine, kafka_topic_mode: KAFKA_TOPIC_MODE };
   }
 }

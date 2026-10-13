@@ -15,7 +15,8 @@
 -- ORDER:
 --     1. this script                      creates / asserts the role (needs no V044)
 --     2. Flyway V044                      the entity schema (needs no role: the guard compares role names)
---     3. orqentra_resolve_grants.sql      normalizes the exact column matrix (refuses without V044)
+--     3. orqentra_resolve_grants.sql      normalizes the exact column matrix (refuses without V044 / V045; S12-G3
+--                                         adds SELECT on three organization_graph_routing columns)
 --
 -- WHAT THIS SCRIPT DOES — AND ONLY THIS:
 --   1. creates the role when it is absent, with exactly
@@ -140,7 +141,10 @@ BEGIN
     ('entity_merge_proposals', 'origin', 'INSERT'),
     ('entity_merge_proposals', 'status', 'UPDATE'),
     ('entity_merge_proposals', 'superseded_at', 'UPDATE'),
-    ('entity_merge_proposals', 'superseded_reason', 'UPDATE')
+    ('entity_merge_proposals', 'superseded_reason', 'UPDATE'),
+    ('organization_graph_routing', 'organization_id', 'SELECT'),
+    ('organization_graph_routing', 'effective_engine', 'SELECT'),
+    ('organization_graph_routing', 'routing_state', 'SELECT')
 ) AS matrix (tbl, col, priv)
 -- END RESOLVER COLUMN MATRIX
                  WHERE n.nspname = 'public' AND matrix.tbl = c.relname AND matrix.col = att.attname

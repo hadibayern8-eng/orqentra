@@ -197,3 +197,11 @@ future migration content, not applied anywhere live), `infra/docker/postgres/ope
 DPAPI credential tool) and `scripts/test-graph-db-credential.ps1`. `packages/shared-graph` is split into traversal
 (`AgeTraversalClient`), mutation (`AgeMutationClient`) and provisioning (`AgeNamespaceProvisioner`) capabilities plus
 `AgeGraphHealth`; it still has no consumer. Record: `docs/03_BACKEND_RULES.md` → "S12-G2".
+
+**S12-G3 (2026-10-13) — per-organization graph routing authority (source + disposable proof; nothing applied live).**
+New paths: `migrations/postgresql/V045__organization_graph_routing_authority.sql` (FROZEN SOURCE-ONLY), resolver
+`src/routing/graph-route.ts` (vocabulary, `GraphRoutingError`, `servingRouteFromRows`) and `pg-graph-route-reader.ts`
+(the authoritative route read; the Redis routing cache is gone), `packages/shared-graph/src/graph-routing.ts`
+(`graphRouteFromRecord`, `GraphEngineSelector`, `RoutedGraphClientProvider`; still not mounted),
+`scripts/test-graph-routing-harness.ps1` and `OrqentraApi.Tests/Migration/GraphRoutingAuthorityGuardTests.cs`. Record:
+`docs/03_BACKEND_RULES.md` → "S12-G3".

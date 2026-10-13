@@ -1857,8 +1857,8 @@ plan-level on `tenant_plans`; (3) edge direction is never defined.
   (`neo4j+s`); the browser / admin endpoint is never exposed; provision owns creation, backup policy and upgrade.
 - **Routing authority.** `tenant_plans.graph_engine` stays the *intended* engine per plan. A **per-org routing record**
   (effective engine, migration state, Neo4j endpoint + Vault credential ref) is needed for dual-write upgrades and
-  per-tenant Neo4j (operator decision D-G4; a future migration, separately authorized). The resolver's hardcoded `'age'`
-  must be replaced by that authority before any consumer relies on `routing_config.graph_engine`.
+  per-tenant Neo4j. **D-G4 Option A APPROVED and implemented in source by S12-G3** (V045 `organization_graph_routing`,
+  below): the resolver's hardcoded `'age'` is gone; the route is the only runtime authority and fails closed.
 - **Extension / migration separation.** OS / package / image work (an AGE-capable server image) is infrastructure, never
   Flyway. `CREATE EXTENSION age` (superuser-only — to be confirmed in S12-G1) is a versioned Flyway migration run by the
   migration identity. Per-org graph and label creation are operator / provision tooling (they depend on org existence).
@@ -2196,9 +2196,155 @@ Unit + static 55 · integration 24 · credential 19 · harness **ALL 124 CHECKS 
 - Graph names (derived from organization UUIDs) are visible in the catalogs to any role, as every schema name is.
 - The resource floor for this proof was operator-approved at 4.5 GB free (target 5 GB) on this 16 GB host.
 
-### Next (proposed, NOT authorized): S12-G3
+### Next (proposed, NOT authorized): S12-G3 *(superseded: authorized and DONE — see "S12-G3" below)*
 
 Per-organization graph routing authority (D-G4 must be decided first): a routing record (effective engine, migration
 state, future Neo4j endpoint + Vault credential reference) as a separately authorized migration, the resolver's routing
 placeholder wired to it, and the graph clients' engine selection through it — source + disposable proof only. No
 retiering, no Neo4j, no live cutover.
+
+## S12-G3 — per-organization graph routing authority (2026-10-13; source + disposable proof)
+
+**State:** S12-G1 and S12-G2 DONE + ACCEPTED. **D-G4 Option A APPROVED and implemented in source.** D-G1 Option A (local
+development) and D-G2 Option A remain approved. **V045 is SOURCE-ONLY: real development stays at V044. Live graph routing:
+NOT CUT OVER. Live AGE: ABSENT. D-G3: UNRESOLVED (deferred to live cutover planning). Neo4j: NOT STARTED. S13-G: BLOCKED.
+Step 14: NOT STARTED.** `docs/02_BUILD_ORDER.md` unchanged.
+
+### Frozen authority (D-G4 Option A)
+
+| | authority | runtime use |
+|---|---|---|
+| `tenant_plans.graph_engine` | plan default / product-tier policy (starter → age, growth → age, enterprise → neo4j) | seeds an organization's INITIAL route only; never a runtime fallback |
+| `organization_graph_routing` (V045) | OPERATIONAL authority, one row per organization | the only source of `routing_config.graph_engine` and of graph-client engine selection |
+
+Missing / invalid / unsupported / unprovisioned route, or no adapter for the route's engine → **fail closed**. Never
+`'age'`, never the plan, never neo4j → AGE. A plan change never changes the route.
+
+### V045 `organization_graph_routing`
+
+`organization_id` UUID PK + FK → `organizations(id)` ON DELETE CASCADE (production soft-deletes only) · `effective_engine`
+`age|neo4j` · `routing_state` · `target_engine` · `previous_engine` + `previous_retained_until` · `neo4j_uri` +
+`neo4j_credential_ref` · `revision` (database-maintained: 1 at birth, +1 per update — the compare-and-set token for the
+future provisioner; no cache exists to invalidate) · `created_at` / `updated_at`. ENABLE + FORCE RLS, canonical
+`tenant_isolation` policy (V016 form). No graph-name column: the AGE namespace stays derived from the organization UUID
+(D-G2).
+
+| state | meaning | effective engine serves? | target | required metadata |
+|---|---|---|---|---|
+| `unprovisioned` | route born from the plan; engine not provisioned | **no** | none | no Neo4j binding |
+| `ready` | effective engine provisioned and serving | yes | none | Neo4j binding iff effective = neo4j |
+| `target_provisioning` | serving on effective; target being provisioned / backfilled | yes | ≠ effective | binding iff neo4j involved |
+| `dual_write` | reads on effective; writes to effective + target | yes | ≠ effective | binding iff neo4j involved |
+| `rollback_window` | after cutover: serving on the new engine; previous retained until `previous_retained_until` | yes | none | previous ≠ effective, deadline set; binding iff neo4j involved |
+
+**Cutover** is the single atomic transition `dual_write → rollback_window` (effective := old target, previous := old
+effective). Legal transitions (route guard, SECURITY INVOKER): unprovisioned → ready; unprovisioned → unprovisioned only
+re-derived to the CURRENT plan default; ready → target_provisioning; target_provisioning → dual_write;
+target_provisioning | dual_write → ready (abort); dual_write → rollback_window; rollback_window → ready (finalize, or roll
+back to previous); same state with engines unchanged (binding rotation). Everything else, an organization / creation-time
+change and any revision write are refused. DB CHECKs reject: unknown engines / states; a target outside a migration or
+equal to the effective engine; a previous engine outside the rollback window; half a binding; a binding on an AGE-only or
+unprovisioned route; a serving Neo4j route without one; any endpoint that is not `neo4j+s://<dns name>[:port]` (user
+info, password, path, query, fragment, non-TLS and `file:` all refused); any credential reference other than exactly
+`vault:secret/orqentra/<env>/organizations/<this organization>/graph/neo4j`. **No plaintext credential can be stored.**
+
+**Backfill + creation invariant.** V045 locks `organizations` (SHARE ROW EXCLUSIVE), refuses an organization without a plan
+or a plan with an unsupported `graph_engine` (no guessed route), backfills one `unprovisioned` route per organization
+(soft-deleted included) at its plan default, verifies 1:1 coverage, then enables RLS and creates
+`organization_graph_routing_establish` (AFTER INSERT ON organizations, SECURITY INVOKER): the route is inserted by the
+same statement as the organization, under the new organization's transaction-local tenant context (restored afterwards; a
+session scoped to a different organization is refused). An identity without route-insert authority cannot create an
+organization at all. Routes are deleted only by the cascade from their organization; TRUNCATE is refused. Bypass: only a
+superuser's `session_replication_role = replica` (pg_dump / restore). No production code creates organizations today
+(only V018 and test fixtures); the future `orqentra-provision` identity will need INSERT on organizations and the route,
+SELECT on organizations and tenant_plans.
+
+**Route write authority.** No runtime role can write a route: the resolver, graph reader / writer, API and frontend have
+no INSERT / UPDATE / DELETE; there is no API or UI surface for graph routing. Future transitions belong to
+`orqentra-provision` / the operator provisioning path (not implemented; the migration saga is not built).
+
+### Resolver
+
+`RoutingConfigService.lookup` → `PgGraphRouteReader`: one `BEGIN READ ONLY` transaction on the posture-checked
+`orqentra_resolve` pool, transaction-local `app.current_organization_id` (echo-checked), `SELECT organization_id,
+effective_engine, routing_state FROM public.organization_graph_routing WHERE organization_id = $1`, COMMIT; the client is
+destroyed unless COMMIT / ROLLBACK is observed. `servingRouteFromRows` decides: no row → `route_missing`; >1 →
+`route_invalid`; another organization's row → `route_unauthorized`; unknown state → `route_invalid`; unknown engine →
+`engine_unsupported`; `unprovisioned` → `route_not_ready`; 42501 → `route_unauthorized`; anything else →
+`route_store_unavailable`. `GraphRoutingError` carries only the code + SQLSTATE. The route is read **before** any
+entity-registry write; a routing failure throws (TRANSIENT, never DLQ'd), nothing is published, Kafka redelivers. The
+Redis routing cache (`routing:{org}`, 60 s) is **removed** — PostgreSQL is read on every event, so no stale engine choice
+can survive a cutover. The wire is unchanged: `routing_config = { graph_engine, kafka_topic_mode: 'bulk' }`
+(`kafka_topic_mode` keeps its placeholder; it is not graph routing). No endpoint, reference, target or revision leaves the
+reader; nothing about the route is logged.
+
+**Startup.** The resolver database (`POSTGRES_*` as `orqentra_resolve`) is now required in BOTH entity-registry modes
+(routing has no default engine); `ENTITY_REGISTRY_PERSISTENT_ENABLED` still gates only the persistent entity registry. The
+startup posture check additionally requires the route column grant, FORCE RLS on the route table (4 tables) and both V045
+triggers (SECURITY INVOKER).
+
+**Grants (source only, NOT applied live).** `orqentra_resolve_grants.sql` / `_bootstrap.sql` (byte-identical matrix) add
+`organization_graph_routing.SELECT:effective_engine,organization_id,routing_state` — column SELECT only; no target /
+previous / revision / endpoint / Vault reference; no INSERT / UPDATE / DELETE / TRUNCATE; no `tenant_plans` or
+`organizations` grant. The grants refuse a database without V045. `scripts/resolve-db-credential.ps1` verifies the same
+surface (4 RLS-forced tables).
+
+### Graph-client engine selection (`packages/shared-graph`, still NOT mounted)
+
+`graphRouteFromRecord(org, record)` validates a route record against the V045 constraints (engine, state, target /
+previous combinations, binding presence, endpoint and reference patterns, organization binding) and mints a frozen
+`GraphRoute`. `GraphEngineSelector({ age })` selects only minted routes for the caller's own organization: missing →
+`route_missing`, forged / mutated → `route_invalid`, other organization → `route_unauthorized`, unprovisioned →
+`route_not_ready`, no adapter for the engine → `engine_unavailable` (a Neo4j route with no Neo4j adapter never gets
+AGE). `RoutedGraphClientProvider` reads the route from a `GraphRouteSource` on every call. Callers cannot name an engine,
+endpoint or graph. No production Neo4j adapter exists (tests use a fake client); no graph runtime reads the route yet (how
+a graph identity reads it is decided with the live cutover).
+
+### Deployment gates created by S12-G3 (for the live cutover slice)
+
+1. **A resolver built from this source must not be deployed** until real development has V045, the updated
+   `orqentra_resolve` grants and **serve-ready** routes: every backfilled route is `unprovisioned`, and an unprovisioned
+   route fails closed — the resolver would publish nothing. (Both dev organizations are `enterprise` → `neo4j`
+   unprovisioned; D-G3 decides what they become.)
+2. `scripts/resolve-runtime.ps1 preflight / activate` against live V044 now refuses (the committed matrix names the route
+   columns). The running resolver container is unaffected.
+3. V044-era disposable harnesses (`test-resolve-mount`, `test-resolve-credential-runtime`, `test-resolve-registry-core`,
+   `test-entity-registry-authority`, `test-entity-registry-e2e`, `test-entity-api`, `test-entity-registry-e2e-guard`,
+   `test-graph-age`, `test-resolve-tooling-guard`, `test-entity-ui-mutation`) pin "no V045" / head 044 and refuse at
+   pre-flight (fail closed); reconciling them is carried debt. Their permanent Jest / xUnit / Vitest guards were updated
+   and pass. The two harness-only resolver specs they drive (`mounted-resolver.e2e.spec.ts`,
+   `structural-verification.integration.spec.ts`) were updated for the new routing contract but not executed here.
+
+### Proof
+
+`scripts/test-graph-routing-harness.ps1 -MutationMatrix` — **ALL 208 CHECKS PASSED** (one disposable plain
+`postgres:16-alpine`, 127.0.0.1 only, resource gate 5821 MB free ≥ 5000 MB). Fresh V001 → V045: exit 0, head 045, 45
+versions, 0 failed, validate clean, rerun a no-op, the V018 seed organization gets one `neo4j` `unprovisioned` route.
+Upgrade (V044 template + Starter / Growth / Enterprise / soft-deleted Growth + the V018 seed): 5 organizations → 5
+routes, 1:1, no duplicates, starter / growth → age and enterprise → neo4j, all `unprovisioned`, revision 1; organization
+rows byte-identical; V044 checksum unchanged; exactly one successful V045; identical V045 checksum on both paths
+(`108178196`). Corrupt plan (`janusgraph`): V045 fails naming the refusal; no table, no V045 row, head 044. The resolver
+grants refuse a V044-only database and apply on V045. **81 named SQL probes, 0 failed** (17 constraint cases + a positive
+control, the guard lifecycle / abort / rollback / finalize / re-derivation / illegal transitions / birth rules, the
+creation invariant incl. rollback, unknown plan, invalid plan engine, duplicates, orphan / cascade, delete / truncate
+refusal, a creator without route authority, a foreign tenant context; plan change in four forms; RLS A↔B, no / empty
+context, cross-org UPDATE / DELETE = 0 rows; the resolver's exact posture, three-column SELECT surface and denials of
+the Vault reference, endpoint, target, INSERT / UPDATE / DELETE / TRUNCATE, `tenant_plans` and `organizations` writes).
+Resolver routing specs incl. the PRODUCTION path against this database: 175 passed, 0 skipped (RS-POSTURE / RS-AGE /
+RS-NEO4J / RS-NOT-READY / RS-MISSING / RS-CROSS-ORG / RS-NO-REF); shared-graph selection spec 43 passed. **Mutation
+matrix: 28 / 28 caught directly by the named probe / test, 0 false catches** (hardcoded age, missing → age, missing →
+plan, no tenant context, not-ready treated as ready, Vault reference on the wire DTO, neo4j → AGE, route state ignored,
+missing → AGE in the selector, RLS removed, FORCE removed, permissive policy, resolver UPDATE / DELETE / INSERT / Vault
+reference, creation trigger removed, FK removed, PK removed, plan-follows trigger, invalid engine, invalid state,
+plaintext credential, URI user info, target == effective, born ready, PUBLIC EXECUTE, a `docs/02_BUILD_ORDER.md` edit);
+strict process exit codes; every file restored byte-identically; unmutated controls green. Container, network and
+data volume removed. Permanent suites: resolver 586 passed; shared-graph 98; C# migration guards 225 (full C# suite
+3,277 passed / 0 failed, then the test host crashed on rdkafka reaching the stopped live Kafka — environmental); the
+dashboard entity contract guard 11.
+**V045 FROZEN:** SHA-256 `f7ea0c7ff9731f914f5895697e9ec2002426d1105903b57663f0ec40e58c64f3`, Flyway checksum `108178196`.
+
+### Next (proposed, NOT authorized): S12-G4
+
+Neo4j adapter + single-instance disposable proof (on demand, never beside the live stack): an implementation of the
+traversal / mutation ports over the Neo4j driver, consuming `GraphRoute.neo4j` (endpoint + Vault reference resolved by a
+Vault reader), registered in `GraphEngineSelector` under `neo4j`. The live cutover (S12-G5) additionally needs D-G3.

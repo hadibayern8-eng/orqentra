@@ -122,8 +122,8 @@ public sealed class EventTypeFenceRoleBootstrapGuardTests
         Directory.EnumerateFiles(migrations, "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__"))
             .Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(44, "V044 (the Step 13 entity registry authority, S13-2) is the highest migration; "
-                + "it names no fence object (this scan proves it)");
+            .Max().Should().Be(45, "V045 (the S12-G3 graph routing authority) is the highest migration; "
+                + "neither it nor V044 names a fence object (this scan proves it)");
 
         var sources = new[] { "services", "tools", "packages", "infra", "migrations" }
             .Select(d => Path.Combine(RepoRoot(), d))

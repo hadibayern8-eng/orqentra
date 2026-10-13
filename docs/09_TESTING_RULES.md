@@ -2476,3 +2476,25 @@ Lessons: AGE's `agtype → text` cast yields string scalars unquoted (a JSON dec
 that names `ag_catalog.agtype` needs ag_catalog USAGE (look functions up by OID instead); a timeout budget that includes
 connection acquisition can end on the client deadline under memory pressure (the server-side proof uses 150 ms against a
 ~800 ms hop and asserts SQLSTATE 57014 every round).
+
+### S12-G3 — graph routing authority test evidence (2026-10-13)
+
+`scripts/test-graph-routing-harness.ps1 [-MutationMatrix]` — one disposable plain `postgres:16-alpine` cluster (no AGE):
+fresh V001 → V045, upgrade (V044 template with synthetic Starter / Growth / Enterprise / soft-deleted organizations →
+V045), corrupt-plan refusal, the committed resolver grants, named SQL probes (constraints, guard, creation invariant,
+plan change, RLS both ways, cross-org mutation, resolver least privilege, V045 posture), the production resolver routing
+path (`src/routing/graph-routing.integration.spec.ts`, RS-* ids) and the shared-graph selector spec.
+**Result (2026-10-13): ALL 208 CHECKS PASSED; 81 SQL probes; resolver routing specs 175; selector spec 43; mutation
+matrix 28 / 28 caught directly, 0 false catches** — runners: `sql` (a fresh V044 copy migrated with the mutated sources;
+the named probe must fail and the migration must succeed), `resolve` / `resolve-int` / `graph` (Jest JSON report, named
+test, no broken suite) and `static` (`docs/02_BUILD_ORDER.md` equal to HEAD). V045 frozen: SHA-256 `f7ea0c7f…`,
+Flyway checksum `108178196` (computed with Flyway's CRC32 line algorithm; the same method yields V044's recorded live
+`865528881`). Permanent guards updated for V045: resolver `entity-registry-contract`, `registry-database`, `bootstrap`,
+`resolve-env`, `mount-boundary`; shared-graph `static-boundary`; dashboard `entityContractGuard`; C#
+`GraphRoutingAuthorityGuardTests` (new), `EntityRegistryDatabaseAuthorityGuardTests`, `SchedulerDatabaseAuthorityGuardTests`,
+`EventTypeFence*GuardTests`, `V039MigrationFreezeTests`.
+
+Lessons: in PostgreSQL `boolean || text` renders `true` / `false` (not `t` / `f`); Windows PowerShell 5.1 reads a
+BOM-less script as cp1252, so a UTF-8 arrow or box character in a string literal becomes a quote token — harness scripts
+stay ASCII; SQL mutants that would trip a migration's own self-check also neutralize it, so the RUNTIME probe is what
+catches them.

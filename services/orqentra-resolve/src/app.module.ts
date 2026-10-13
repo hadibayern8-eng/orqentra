@@ -11,7 +11,8 @@ import { HealthModule } from './health/health.module';
 /**
  * The application, composed only through {@link AppModule.forRoot} from a runtime bootstrap.ts prepared (S13-4): the
  * persistent entity registry is mounted only when that runtime enabled and verified it; otherwise its provider is
- * `null` and the legacy resolver runs unchanged.
+ * `null` and the legacy entity path runs. Graph routing (S12-G3) always reads the per-organization route through the
+ * runtime's posture-checked pool.
  */
 @Module({})
 export class AppModule {
@@ -33,7 +34,7 @@ export class AppModule {
         RedisModule,
         EntityModule,
         EntityMountModule.register(runtime),
-        RoutingModule,
+        RoutingModule.register(runtime.pool),
         ResolutionModule,
         // KafkaModule last: KafkaConsumerService depends on ResolutionService
         KafkaModule,

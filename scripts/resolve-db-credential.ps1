@@ -205,7 +205,7 @@ function Get-ExpectedMatrix {
 #>
 $StateSql = @"
 WITH r AS (SELECT * FROM pg_roles WHERE rolname = '$Role'),
-     t(n) AS (VALUES ('entity_canonical'), ('entity_aliases'), ('entity_merge_proposals')),
+     t(n) AS (VALUES ('entity_canonical'), ('entity_aliases'), ('entity_merge_proposals'), ('organization_graph_routing')),
      p(x) AS (VALUES ('SELECT'), ('INSERT'), ('UPDATE'))
 SELECT array_to_string(ARRAY[
   ((SELECT count(*) FROM r))::text,
@@ -226,7 +226,7 @@ SELECT array_to_string(ARRAY[
   ((SELECT count(*) FROM r, pg_class c, LATERAL aclexplode(c.relacl) e WHERE e.grantee = r.oid))::text,
   ((SELECT count(*) FROM r, pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-      AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals')
+      AND c.relname NOT IN ('entity_canonical', 'entity_aliases', 'entity_merge_proposals', 'organization_graph_routing')
       AND (has_any_column_privilege(r.oid, c.oid, 'SELECT') OR has_any_column_privilege(r.oid, c.oid, 'INSERT')
            OR has_any_column_privilege(r.oid, c.oid, 'UPDATE') OR has_table_privilege(r.oid, c.oid, 'DELETE')
            OR has_table_privilege(r.oid, c.oid, 'TRUNCATE'))))::text,
@@ -292,7 +292,7 @@ function Get-StateFailures {
     if ($S.V044Indexes -ne '4') { Add-Failure V044_CONTRACT 'V044 trigram + U1 / U2 / U3 indexes' }
     if ($S.InvokerGuard -ne '1') { Add-Failure V044_CONTRACT 'V044 SECURITY INVOKER transition guard' }
     if ($S.PgTrgm -ne '1') { Add-Failure V044_CONTRACT 'pg_trgm' }
-    if ($S.RlsForced -ne '3') { Add-Failure V044_CONTRACT 'RLS enabled and forced on the three entity tables' }
+    if ($S.RlsForced -ne '4') { Add-Failure V044_CONTRACT 'RLS enabled and forced on the three entity tables and organization_graph_routing (V045)' }
     return $f
 }
 

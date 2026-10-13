@@ -6,15 +6,15 @@ import { prepareResolveRuntime } from './bootstrap';
 import { ResolveStartupError } from './config/resolve-env';
 
 async function bootstrap() {
-  // S13-4: the persistent entity-registry gate (and, only when enabled, its database posture) is settled BEFORE the
-  // application and its consumer exist. Disabled — the default — needs no database configuration at all.
+  // S13-4 + S12-G3: the entity-registry gate and the ALWAYS-required database posture (graph routing reads the
+  // per-organization route) are settled BEFORE the application and its consumer exist.
   const runtime = await prepareResolveRuntime(process.env);
 
   const app = await NestFactory.create(AppModule.forRoot(runtime), { bufferLogs: true });
 
   app.useLogger(app.get(Logger));
-  // Only the enabled runtime owns a pool that must end gracefully; the disabled default keeps its prior lifecycle.
-  if (runtime.persistentRegistry) app.enableShutdownHooks();
+  // Every runtime owns the orqentra_resolve pool (graph routing), which must end gracefully.
+  app.enableShutdownHooks();
 
   const port = Number(process.env.PORT ?? 3003);
   await app.listen(port);

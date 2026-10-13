@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { Test } from '@nestjs/testing';
+import type { Pool } from 'pg';
 import { KafkaModule } from './kafka.module';
 import { EntityModule } from '../entity/entity.module';
 import { RoutingModule } from '../routing/routing.module';
@@ -20,7 +21,8 @@ describe('KafkaModule — dependency injection wiring', () => {
       imports: [
         KafkaModule,    // must internally import ResolutionModule for DI to resolve
         EntityModule,   // global: provides EntityRegistryService consumed by ResolutionService
-        RoutingModule,  // global: provides RoutingConfigService consumed by ResolutionService
+        // global: provides RoutingConfigService consumed by ResolutionService (S12-G3: over the resolver pool)
+        RoutingModule.register({ connect: jest.fn(), end: jest.fn() } as unknown as Pool),
       ],
     })
       .overrideProvider(KafkaProducerService)

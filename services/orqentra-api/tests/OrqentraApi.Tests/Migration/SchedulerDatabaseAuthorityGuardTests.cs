@@ -28,7 +28,7 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
     // ── V043: frozen, the only new migration, exactly one policy ───────────────────────────────────────
 
     [Fact]
-    public void V043_IsFrozen_AndOnlyV044FollowsIt()
+    public void V043_IsFrozen_AndOnlyV044AndV045FollowIt()
     {
         Sha256(Migration(V043File)).Should().Be(V043Sha256, "V043 is frozen; any correction is V044 or later");
         Sha256(Migration("V042__event_type_fence_persistence.sql"))
@@ -36,8 +36,9 @@ public sealed class SchedulerDatabaseAuthorityGuardTests
         Directory.EnumerateFiles(MigrationsDir(), "V043__*").Select(Path.GetFileName).Should().Equal([V043File]);
         Directory.EnumerateFiles(MigrationsDir(), "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__")).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(44, "only V044 (the Step 13 entity registry authority, S13-2, pinned by "
-                + "EntityRegistryDatabaseAuthorityGuardTests) follows V043");
+            .Max().Should().Be(45, "only V044 (the Step 13 entity registry authority, S13-2, pinned by "
+                + "EntityRegistryDatabaseAuthorityGuardTests) and V045 (the S12-G3 graph routing authority, pinned by "
+                + "GraphRoutingAuthorityGuardTests) follow V043");
     }
 
     [Fact]

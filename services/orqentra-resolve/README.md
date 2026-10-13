@@ -47,7 +47,7 @@ records before deploying this enforcement; it is NOT backward-compatible with re
 
 - Entity cache in Redis (TTL 600s); PostgreSQL is the fallback source of truth
 - On cache miss, runs fuzzy matching against `entity_canonical` + `entity_aliases` tables
-- Looks up org routing config (`graph_engine`, `kafka_topic_mode`) from `orqentra:routing:{org_id}` (Redis, TTL 300s)
+- **S12-G3:** `routing_config.graph_engine` comes ONLY from the per-organization route (`organization_graph_routing`, V045), read from PostgreSQL on every event under the event organization's transaction-local tenant context, before any registry write. No Redis routing cache, no default engine: a missing / invalid / unprovisioned / unsupported route throws `GraphRoutingError` and nothing is published (TRANSIENT, redelivered). `kafka_topic_mode` keeps its `bulk` placeholder. The database (`POSTGRES_*` as `orqentra_resolve`) is required in both entity-registry modes. **Deploy only after V045, the updated grants and serve-ready routes exist (S12-G5).**
 
 ## Consumed Topics
 

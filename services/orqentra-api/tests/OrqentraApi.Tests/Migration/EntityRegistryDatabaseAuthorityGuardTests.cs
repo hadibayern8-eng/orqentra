@@ -27,7 +27,7 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
     // ── V044: frozen, the only new migration ───────────────────────────────────────────────────────────
 
     [Fact]
-    public void V044_IsFrozen_AndIsTheHighestMigration()
+    public void V044_IsFrozen_AndOnlyV045FollowsIt()
     {
         Sha256(Migration(V044File)).Should().Be(V044Sha256, "V044 is frozen; any correction is V045 or later");
         Sha256(Migration("V043__scheduler_enumeration_policy.sql"))
@@ -35,7 +35,8 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         Directory.EnumerateFiles(MigrationsDir(), "V044__*").Select(Path.GetFileName).Should().Equal([V044File]);
         Directory.EnumerateFiles(MigrationsDir(), "V*__*.sql").Select(Path.GetFileName)
             .Select(n => Regex.Match(n!, @"^V(\d+)__")).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value))
-            .Max().Should().Be(44, "nothing follows V044: no V045 exists");
+            .Max().Should().Be(45, "only V045 (the S12-G3 graph routing authority, pinned by "
+                + "GraphRoutingAuthorityGuardTests) follows V044");
     }
 
     [Fact]
@@ -122,13 +123,18 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         grants.Should().Be(bootstrap, "the bootstrap's drift check and the grant script's matrix are one list");
 
         var rows = Regex.Matches(grants!, @"\('(\w+)', '(\w+)', '(SELECT|INSERT|UPDATE)'\)").Select(m => $"{m.Groups[1]}.{m.Groups[2]}:{m.Groups[3]}").ToList();
-        rows.Should().HaveCount(50).And.OnlyHaveUniqueItems();
+        rows.Should().HaveCount(53).And.OnlyHaveUniqueItems();
         rows.Where(r => r.EndsWith(":UPDATE", StringComparison.Ordinal)).Should().BeEquivalentTo(
             "entity_aliases.subject_evidence_digest:UPDATE",
             "entity_merge_proposals.status:UPDATE", "entity_merge_proposals.superseded_at:UPDATE", "entity_merge_proposals.superseded_reason:UPDATE");
         rows.Should().NotContain(r => r.Contains("reviewed_", StringComparison.Ordinal), "the resolver never touches review metadata");
         rows.Should().NotContain(r => r.Contains("founding_canonical_id:UPDATE", StringComparison.Ordinal));
-        rows.Select(r => r.Split('.')[0]).Distinct().Should().BeEquivalentTo("entity_canonical", "entity_aliases", "entity_merge_proposals");
+        rows.Select(r => r.Split('.')[0]).Distinct().Should().BeEquivalentTo(
+            "entity_canonical", "entity_aliases", "entity_merge_proposals", "organization_graph_routing");
+        // S12-G3: the graph route is READ-ONLY for the resolver, and only the three columns it emits from.
+        rows.Where(r => r.StartsWith("organization_graph_routing.", StringComparison.Ordinal)).Should().BeEquivalentTo(
+            "organization_graph_routing.organization_id:SELECT", "organization_graph_routing.effective_engine:SELECT",
+            "organization_graph_routing.routing_state:SELECT");
     }
 
     [Fact]
@@ -137,10 +143,11 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         var executable = StripCommentsAndLiterals(File.ReadAllText(Operator("orqentra_resolve_grants.sql")));
 
         var grants = Regex.Matches(executable, @"(?is)\bGRANT\b.*?;").Select(m => Normalize(m.Value)).ToList();
-        grants.Should().HaveCount(9, "USAGE and eight column grants (CONNECT is granted through EXECUTE format, a literal here)");
+        grants.Should().HaveCount(10, "USAGE, eight entity column grants and the S12-G3 route read (CONNECT is granted "
+            + "through EXECUTE format, a literal here)");
         foreach (var g in grants.Where(g => g.Contains(" ON TABLE ", StringComparison.Ordinal)))
-            g.Should().MatchRegex(@"^GRANT (SELECT|INSERT|UPDATE) \([a-z_, ]+\) ON TABLE public\.entity_(canonical|aliases|merge_proposals) TO orqentra_resolve;$",
-                "every table grant is a column grant on an entity table: {0}", g);
+            g.Should().MatchRegex(@"^GRANT ((SELECT|INSERT|UPDATE) \([a-z_, ]+\) ON TABLE public\.entity_(canonical|aliases|merge_proposals)|SELECT \(organization_id, effective_engine, routing_state\) ON TABLE public\.organization_graph_routing) TO orqentra_resolve;$",
+                "every table grant is a column grant on an entity table, or the read-only graph route: {0}", g);
 
         var granted = grants.Where(g => g.Contains(" ON TABLE ", StringComparison.Ordinal))
             .SelectMany(g =>
@@ -240,7 +247,9 @@ public sealed class EntityRegistryDatabaseAuthorityGuardTests
         // The checked-in activation is the code default (absent = OFF); no tracked runtime configuration may switch it on
         // or carry the resolver identity (service .env.example files are untracked by repository convention).
         File.ReadAllText(Path.Combine(resolve, "src", "config", "resolve-env.ts"))
-            .Should().Contain("if (gate === undefined || gate === 'false') return", "absent means disabled");
+            .Should().Contain("const persistentRegistry = gate === 'true';",
+                "absent (or false) means the persistent registry is disabled; since S12-G3 the database is still required, "
+                + "for graph routing");
         File.ReadAllText(Path.Combine(RepoRoot(), "infra", "docker", ".env.example"))
             .Should().NotContain("ENTITY_REGISTRY_PERSISTENT_ENABLED").And.NotContain("orqentra_resolve");
         foreach (var file in RepositoryFiles(Path.Combine(RepoRoot(), "services", "orqentra-api", "src")))

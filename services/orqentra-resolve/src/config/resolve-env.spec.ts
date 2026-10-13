@@ -1,6 +1,6 @@
 import { loadResolveEnv, ResolveStartupError } from './resolve-env';
 
-/** S13-4 — the activation gate and the enabled-only database configuration. */
+/** S13-4 — the activation gate; S12-G3 — the database configuration is required in BOTH modes (graph routing). */
 
 const enabled = {
   ENTITY_REGISTRY_PERSISTENT_ENABLED: 'true',
@@ -12,8 +12,23 @@ const enabled = {
 };
 
 describe('loadResolveEnv', () => {
-  it('disabled needs nothing else, and ignores broken database values', () => {
-    expect(loadResolveEnv({ POSTGRES_USER: 'postgres' })).toEqual({ persistentRegistry: false });
+  const { ENTITY_REGISTRY_PERSISTENT_ENABLED: _gate, ...database } = enabled;
+
+  it('S12-G3 — disabled still requires the database (graph routing), and does not read the entity-cache TTL', () => {
+    expect(loadResolveEnv(database)).toEqual({
+      persistentRegistry: false,
+      database: { host: 'db.internal', port: 5432, database: 'orqentra', user: 'orqentra_resolve', password: 'p-secret-value' },
+    });
+    expect(loadResolveEnv({ ...database, ENTITY_CACHE_TTL_SEC: 'not-read' })).toMatchObject({ persistentRegistry: false });
+  });
+
+  it.each([
+    ['POSTGRES_USER', { POSTGRES_USER: 'postgres' }],
+    ['POSTGRES_HOST', { POSTGRES_HOST: undefined }],
+    ['POSTGRES_PASSWORD', { POSTGRES_PASSWORD: '' }],
+  ])('S12-G3 — disabled refuses a missing / invalid %s: no route can be read, so the resolver never starts', (name, change) => {
+    expect(() => loadResolveEnv({ ...database, ...change })).toThrow(name);
+    expect(() => loadResolveEnv({})).toThrow(ResolveStartupError);
   });
 
   it('enabled with complete configuration', () => {

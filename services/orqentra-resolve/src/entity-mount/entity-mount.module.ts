@@ -1,4 +1,4 @@
-import { DynamicModule, Global, Inject, Logger, Module, OnApplicationShutdown } from '@nestjs/common';
+import { DynamicModule, Global, Logger, Module } from '@nestjs/common';
 import type { Pool } from 'pg';
 import { PgEntityRegistry } from '../entity-registry/pg-entity-registry';
 import { RedisService } from '../redis/redis.service';
@@ -9,31 +9,23 @@ import { RedisEntityCacheStore } from './redis-entity-cache-store';
  * BUILD ORDER STEP 13, S13-4 — the persistent entity registry, MOUNTED behind the explicit activation gate.
  *
  * Composed only from a runtime bootstrap.ts prepared BEFORE Nest existed:
- *   - DISABLED (the checked-in default): PERSISTENT_ENTITY_RESOLVER is `null`. No pool exists, no PostgreSQL
- *     connection is opened and ResolutionService runs the legacy placeholder path for every event, exactly as before.
+ *   - DISABLED (the checked-in default): PERSISTENT_ENTITY_RESOLVER is `null` and ResolutionService runs the legacy
+ *     entity placeholder path for every event. (Since S12-G3 the pool exists in both modes: graph routing reads the
+ *     per-organization route through it — RoutingModule, which also ends the pool on shutdown.)
  *   - ENABLED: one PersistentEntityResolver over PgEntityRegistry (the accepted S13-3 core) on the posture-checked
- *     orqentra_resolve pool, and the existing RedisService as its non-authoritative cache. The pool ends on shutdown.
+ *     orqentra_resolve pool, and the existing RedisService as its non-authoritative cache.
  */
 export const PERSISTENT_ENTITY_RESOLVER = Symbol('orqentra-resolve.persistent-entity-resolver');
 export const ENTITY_REGISTRY_STATUS = Symbol('orqentra-resolve.entity-registry-status');
-const REGISTRY_POOL = Symbol('orqentra-resolve.entity-registry-pool');
 
 export type ResolveRuntime =
-  | { readonly persistentRegistry: false }
+  | { readonly persistentRegistry: false; readonly pool: Pool }
   | { readonly persistentRegistry: true; readonly pool: Pool; readonly entityCacheTtlSec: number };
 
 /** What startup proved. Only a verified enabled runtime is ever composed. */
 export interface EntityRegistryStatus {
   readonly enabled: boolean;
   readonly verified: boolean;
-}
-
-class RegistryPoolLifecycle implements OnApplicationShutdown {
-  constructor(@Inject(REGISTRY_POOL) private readonly pool: Pick<Pool, 'end'>) {}
-
-  async onApplicationShutdown(): Promise<void> {
-    await this.pool.end().catch(() => undefined);
-  }
 }
 
 const cacheLogger = new Logger('EntityRegistryCache');
@@ -57,7 +49,6 @@ export class EntityMountModule {
     return {
       module: EntityMountModule,
       providers: [
-        { provide: REGISTRY_POOL, useValue: runtime.pool },
         {
           provide: PERSISTENT_ENTITY_RESOLVER,
           useFactory: (redis: RedisService) =>
@@ -70,7 +61,6 @@ export class EntityMountModule {
           inject: [RedisService],
         },
         { provide: ENTITY_REGISTRY_STATUS, useValue: Object.freeze({ enabled: true, verified: true }) },
-        RegistryPoolLifecycle,
       ],
       exports: [PERSISTENT_ENTITY_RESOLVER, ENTITY_REGISTRY_STATUS],
     };
