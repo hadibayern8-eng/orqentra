@@ -1787,3 +1787,11 @@ Full record: `docs/03_BACKEND_RULES.md` → "S12-G4". Frozen:
   `hosts` entries are an operator action).
 - Fence before routing changes: API (scheduler, manual sync, Add Connector) and resolver stopped; no event is ever
   published through an unproven route.
+
+### S12-G5M — measurement-window rules (2026-10-13)
+
+- A live measurement window needs explicit operator approval and returns the stack to its prior state afterwards.
+- Human-only steps stay human: the operator unsealed Vault and confirmed the IAM start; the agent never received unseal
+  material or tokens.
+- Resource tuning must never weaken tenant isolation: one dedicated Neo4j instance per Enterprise tenant is not traded
+  for memory; WSL / Docker settings are changed only by the operator, in a separately approved slice.

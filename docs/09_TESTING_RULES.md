@@ -2527,3 +2527,12 @@ The live inventory was read only after explicit operator approval (PostgreSQL st
 again). A capacity gate must use MEASURED figures for the live stack; S12-G5A had none and therefore could not prove
 capacity — S12-G5P must add an operator-authorized measurement procedure. A preflight is never GO while any executable
 step (launcher, credential tool, route transition) exists only as a disposable harness.
+
+### S12-G5M — capacity measurement method (2026-10-13)
+
+Capacity gates use measured figures: `docker stats` per container, process working sets, `Win32_OperatingSystem`
+available / commit and `vmmem`, sampled every 30 s for ≥ 10 minutes after the stack is healthy, with no generated
+workload; record T0 / T+2 / T+5 / T+10, the lowest host available and the highest `vmmem`; measure `vmmem` again after
+stopping (retention). Projections add separately measured engine footprints; a reserve below 3 GB is NO-GO; an
+unmeasured mitigation (e.g. WSL reclaim) cannot carry a GO. Lesson: the ClickHouse healthcheck (`localhost` → `::1`)
+reports unhealthy while ClickHouse serves on IPv4 — verify with `127.0.0.1` before treating it as down.

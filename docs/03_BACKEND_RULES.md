@@ -2727,3 +2727,122 @@ YES · tenant isolation preserved: YES.
    publishing proof), Neo4j DPAPI credential tool, local DPAPI `Neo4jCredentialProvider`, guarded idempotent route-transition
    tool (`unprovisioned → ready`, endpoint + root, revision CAS, audit), restart / sleep recovery runbook, capacity gate.
 3. Re-run the S12-G5A gate, then a separately authorized **S12-G5B** live cutover.
+
+## S12-G5M — local Enterprise graph capacity MEASUREMENT + tuning plan (2026-10-13; measurement + design only)
+
+**State:** S12-G1 … S12-G4 DONE; S12-G5A complete (BLOCKED — capacity not proven). D-G3 Option B remains APPROVED
+(Enterprise development organizations on dedicated local Neo4j, one instance per tenant, 2 instances required).
+**V045 FROZEN SOURCE-ONLY / NOT LIVE. No Neo4j, no AGE, no configuration change, no WSL / Docker restart. S13-G: BLOCKED.
+Step 14: NOT STARTED.** `docs/02_BUILD_ORDER.md` unchanged.
+
+**RESULT: S12-G5M — OPTION B REQUIRES LOCAL RESOURCE TUNING** (classification `VIABLE_WITH_TUNING`). Next:
+**S12-G5T — local resource tuning application + measurement** (separately authorized; it needs operator approval for the
+`.wslconfig` edit and the operator-performed WSL / Docker restart).
+
+### Measurement window (operator-authorized)
+
+Operator answer to the exact S12-G5M question: **"YES"**. The existing Docker stack was started by the documented
+`scripts/start-local-stack.ps1` (state-first: `docker start` of the existing containers — no build, pull, recreate or
+migration). It reported **ClickHouse unhealthy** and stopped before the pipeline phase; diagnosis (read-only): ClickHouse
+was serving (`/ping` → `Ok.` on 127.0.0.1) — its healthcheck `wget http://localhost:8123/ping` fails because `localhost`
+resolves to `::1` and ClickHouse cannot bind `[::]` in the container (**pre-existing false-negative healthcheck — a
+separate infra fix, NOT changed here**). The six pipeline containers were then started with the same `docker start` the
+script performs. The durable Vault came up SEALED; **the operator** unsealed it and started IAM, API (scheduler) and the
+frontend with `scripts/start-local-dev.ps1 -SkipDockerStack` (human-only steps; no unseal material was seen by the agent).
+Representative stack: PostgreSQL, Redis, Kafka, ClickHouse, durable Vault, ingest / validate / resolve / classify / enrich /
+store, IAM, API (+ scheduler), Vite frontend — all running. No workload was generated (no Sync, Backfill or publication);
+ordinary scheduled Polling may have run. 21 samples, every 30 s, over 11 minutes (`docker stats`, process working sets,
+`Win32_OperatingSystem`). Afterwards the documented `scripts/stop-local-dev.ps1` (ports proven free) and `docker stop` of
+the 11 containers returned everything to the pre-slice stopped state.
+
+### Measured host
+
+| | value |
+|---|---|
+| physical RAM | 16 276 MB |
+| pre-start available / commit | 5 959 MB / 13.8 GB of 28.5 GB (page file 12 GB on D:, 0.5 GB used) |
+| pre-start `vmmem` / Docker Desktop | 1 272 MB / 623 MB |
+| **full stack running: host available** | T0 4 495 · T+2 4 459 · T+5 4 417 · T+10 4 401 MB; **lowest 4 333 MB** |
+| full stack: `vmmem` | 3 424 → **3 492 MB (highest)** |
+| full stack: commit | ~16.5–16.7 GB |
+| after stopping everything | available 5 135 MB, **`vmmem` still 3 423 MB** — WSL retained ~2.1 GB it no longer used |
+| desktop context | VS Code ~2.2 GB, system services ~1.1 GB, Defender ~0.45 GB; Chrome closed |
+| disk | C: 72 GB free; E: 246 GB free |
+
+### Measured components (11 minutes)
+
+| component | measured idle | peak | configured cap | notes |
+|---|---|---|---|---|
+| ClickHouse | 691 MB | **827 MB (still rising)** | none (`max_server_memory_usage_to_ram_ratio` 0.9 of the VM) | largest; unbounded growth |
+| Kafka | 580 MB | 668 MB | JVM `-Xms1G -Xmx1G` (image default), no container limit | |
+| PostgreSQL | 69 MB | 70 MB | none | |
+| Vault (durable) | 55 MB | 56 MB | none | |
+| store / validate / ingest / enrich / resolve / classify | 67 / 50 / 46 / 46 / 46 / 44 MB | ≤ 67 MB each | none | ~305 MB together |
+| Redis | 8 MB | 8 MB | `maxmemory 512mb` | nearly empty |
+| **containers total** | **~1.86 GB** | **~1.94 GB** | — | |
+| Vite (+ pnpm wrapper) | 208 + 81 MB | 209 + 81 MB | — | host |
+| API (scheduler) | 126 MB | 130 MB | — | host |
+| IAM | 88 MB | 88 MB | — | host |
+| **host processes total** | **~0.5 GB** | | | |
+| VM overhead above container RSS | ~1.6 GB | | | kernel, dockerd, retained page cache |
+
+### Docker / WSL resource model (read-only)
+
+No `%USERPROFILE%\.wslconfig` (WSL defaults). Docker / WSL VM `MemTotal` 7.7 GiB (8.27 GB — half the host), swap 2 GiB
+(unused), 8 CPUs; no container memory limits. The measured retention after stop (2.1 GB) shows the default does not hand
+idle memory back to Windows promptly; the 7.7 GiB cap — not the containers' real need (~2 GB) — is what the host can lose to
+the VM in the worst case.
+
+### Projections (measured baseline: host available 4 333 MB with the full stack; Neo4j measured 1.14 GiB ≈ 1 170 MB at 512 MB heap / 256 MB page cache in S12-G4)
+
+| scenario | stack | Neo4j (2) | host reserve | WSL (`vmmem`) | safe? |
+|---|---|---|---|---|---|
+| **A current settings** (512 MB heap / 256 MB page cache; Kafka 1 GB heap; no reclaim) | measured | ~2.34 GB | **~2.0 GB** | ~5.8 GB | **NO** |
+| **B conservative tuning** (Neo4j heap 384 MB / page cache 64 MB ≈ 0.82 GB each; Kafka `-Xmx512m` (−~0.08 GB now, bounds growth); ClickHouse capped at 1 GiB (bounds growth); WSL `autoMemoryReclaim=gradual` recovering an assumed ≥ 0.8 GB of the measured 1.6–2.1 GB retained) | measured − 0.08 | ~1.64 GB | **~3.6 GB** (only **~2.8 GB** if reclaim recovers nothing) | ~4.3 GB | **YES only if the reclaim effect is proven** |
+| C aggressive (Neo4j heap 256 MB / page cache 32 MB; Kafka 384 MB; ClickHouse 512 MiB + trimmed system logs) | measured − 0.5 | ~1.3 GB | ~4.7 GB | ~3.9 GB | NOT recommended — 256 MB heap leaves no margin for Neo4j Enterprise's system database, auth and Bolt threads |
+
+Option B therefore fits only with tuning, and the decisive term — WSL reclaim — is measured as a problem (2.1 GB retained)
+but its fix is not yet measured. Scenario B must be **applied and re-measured** (S12-G5T) before any GO.
+
+### Tuning candidates (local development only; NOT applied)
+
+| component | current | measured | proposed | risk |
+|---|---|---|---|---|
+| WSL | defaults: cap ~7.7 GiB, no reclaim | 2.1 GB retained after stop | `.wslconfig` below | needs an operator WSL restart (stops Docker); the cap must stay above the full need |
+| Kafka | `-Xms1G -Xmx1G` | 580–668 MB | `KAFKA_HEAP_OPTS=-Xms256m -Xmx512m` (local dev compose override) | low at development volume; watch GC / broker stalls during the S12-G5T window; production sizing untouched |
+| ClickHouse | uncapped (0.9 × VM) | 691 → 827 MB, rising | `max_server_memory_usage` 1 GiB via a `config.d` override; optionally shorter TTL / disabled `trace_log` / `metric_log` system tables | queries over the cap fail with a memory error (development data is tiny); fix the IPv6 healthcheck in the same infra slice |
+| Neo4j (×2) | proposed 512 MB heap / 128 MB page cache / 1.2 GB limit | 1.14 GiB at 512 / 256 (S12-G4) | heap 384 MB (init = max), page cache 64 MB, `db.memory.transaction.total.max` 128 MB, container limit 1 GB | to be proven by S12-G4-style readiness + timeout tests at these settings |
+| PostgreSQL, Redis, Vault, pipeline services | small | 7–70 MB each | none | — |
+| Vite / API / IAM | host | ~0.5 GB | none (Vite is optional when the UI is not needed) | — |
+
+### Proposed `.wslconfig` (NOT created; operator decision)
+
+```ini
+[wsl2]
+memory=6GB
+swap=2GB
+
+[experimental]
+autoMemoryReclaim=gradual
+```
+
+Current behaviour: the VM may grow to ~7.7 GiB and keeps freed memory (measured). Benefit: `gradual` reclaim returns idle
+VM memory to Windows; the 6 GB cap bounds the worst case the VM can take from the host. Need check: tuned containers ~1.9 +
+2 × ~0.8 GB Neo4j + ~0.6 GB VM overhead ≈ 4.1–4.3 GB → 6 GB leaves ~1.7 GB headroom plus 2 GB swap — **the cap does not
+create memory; it only stops retention and bounds growth.** Trade-off: an over-limit spike swaps or OOM-kills a container;
+gradual reclaim may cost some file-cache warmth. S12-G5T must confirm the setting keys against the installed WSL 3.0.1
+(the reclaim key has moved between `[experimental]` and `[wsl2]` across WSL releases). Applying it requires the OPERATOR to
+run `wsl --shutdown` (Docker Desktop and every container stop) — never the agent.
+
+### If tuning proves insufficient (operator roadmap choices — none taken)
+
+Revisit D-G3; use a host with more RAM; later remote / dedicated Neo4j infrastructure; deactivate a non-serving test
+organization only if separately authorized and architecturally valid. Tenant sharing is never an option.
+
+### Next (proposed, NOT authorized)
+
+**S12-G5T — local resource tuning application + measurement:** operator-approved `.wslconfig`, operator-performed WSL
+restart, the Kafka / ClickHouse local caps (+ the ClickHouse healthcheck fix) as reviewed local-development configuration,
+re-measurement of the full stack, then a separately approved bounded measurement of two tuned DISPOSABLE Neo4j instances
+beside it (scenario B) — still no V045, no persistent Neo4j, no licence change beyond what is separately approved. GO for
+S12-G5P only if steady-state host reserve ≥ 3 GB (prefer 4 GB) is measured.

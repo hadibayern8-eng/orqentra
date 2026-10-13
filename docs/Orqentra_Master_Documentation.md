@@ -1808,6 +1808,13 @@ The following sequence ensures every build dependency is resolved before work be
 > 14-step S12-G5B order, fence, backup and fix-forward rollback are frozen; persistent operator tooling (S12-G5P) and a
 > persistent licence approval are still required. **V045 not live; no graph cutover; S13-G BLOCKED; Step 14 not
 > started.** Record: `docs/03_BACKEND_RULES.md` → "S12-G5A".
+>
+> **S12-G5M (2026-10-13): local capacity measured — Option B requires local resource tuning.** The real development
+> stack (11 containers + IAM / API / frontend) measured ~1.9 GB in containers and ~0.5 GB on the host, leaving ≥ 4.33 GB
+> available; WSL retains ~2.1 GB it no longer uses. Two dedicated Neo4j instances fit only with WSL reclaim + a cap and
+> tighter Kafka / ClickHouse / Neo4j local caps (projected ~3.6 GB reserve), which must be applied and re-measured in
+> S12-G5T. **V045 not live; no persistent Neo4j; S13-G BLOCKED; Step 14 not started.** Record:
+> `docs/03_BACKEND_RULES.md` → "S12-G5M".
 
 ---
 
